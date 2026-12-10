@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,6 @@ import { migratedAdapter, legacyGoedelRegistry } from './fixtures/declarative-tr
 import { Kilo } from './kilo.js';
 import { SourceError, Sources } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import type { Source } from './source.js';
 
 const adapter = migratedAdapter('goedel');
@@ -170,7 +170,7 @@ describe('low open routes', () => {
 
   it.each(['primary', 'fixed', 'maintenance'])('reports one quota hold before backoff in %s routing', async mode => {
     const ids = mode === 'primary' ? ['opencode', 'kilo'] : ['zro', 'livekit'];
-    const registry = admitListed({ ...bundledRegistry, adapters: ids.map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
+    const registry = admitListed({ ...legacyKiloRegistry, adapters: ids.map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
     const limited: Source = { id: ids[0]!, available: async () => true, complete: async () => { throw new SourceError('quota', 'Quota exhausted', 120); } };
     const healthy: Source = { id: ids[1]!, available: async () => true, complete: async () => ({ text: 'ok' }) };
     const fixed = mode === 'fixed';
@@ -195,7 +195,7 @@ describe('low open routes', () => {
   });
 
   it('reports a route once when a failure benches it', async () => {
-    const registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
+    const registry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
     const quota = (id: string): Source => ({ id, available: async () => true, complete: async () => { throw new SourceError('quota', `${id} is out of quota`, 60); } });
     const sources = new Sources([quota('opencode'), quota('kilo')], { registry: () => registry, random: () => 0 });
     const dropped = vi.fn();
@@ -217,7 +217,7 @@ describe('low open routes', () => {
       return false;
     }, complete: async () => ({ text: 'zro' }) };
     const healthy: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'ok' }) };
-    const sources = new Sources([lost, healthy], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+    const sources = new Sources([lost, healthy], { registry: () => legacyKiloRegistry, random: () => 0, now: () => now });
     const dropped = vi.fn();
     sources.setRouteDropped(dropped);
     const probe = async () => {
@@ -250,7 +250,7 @@ describe('low open routes', () => {
 
   it.each(['logged_out', 'not_installed', 'upstream', 'timeout'] as const)('reports non-quota maintenance loss once (%s)', async code => {
     const lost: Source = { id: 'zro', available: async () => true, complete: async () => { throw new SourceError(code, 'Maintenance failed'); } };
-    const sources = new Sources([lost], { registry: () => bundledRegistry });
+    const sources = new Sources([lost], { registry: () => legacyKiloRegistry });
     const dropped = vi.fn();
     sources.setRouteDropped(dropped);
     try {
@@ -271,7 +271,7 @@ describe('low open routes', () => {
     let available = true;
     const lost: Source = { id: 'zro', available: async () => available, complete: async () => { available = false; throw new SourceError('logged_out', 'Credentials rejected'); } };
     const healthy: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'ok' }) };
-    const sources = new Sources([lost, healthy], { registry: () => bundledRegistry });
+    const sources = new Sources([lost, healthy], { registry: () => legacyKiloRegistry });
     const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'],
       open: async () => (await Promise.all(sources.sources.map(async source => await sources.available(source) && sources.openRoute(source.id)))).filter(Boolean).length,
@@ -291,7 +291,7 @@ describe('low open routes', () => {
       id, supportsFunctionTools: true, available: async () => true,
       complete: async () => { if (id === 'zro') throw new SourceError('quota', 'Quota exhausted', 120); return { text: 'ok' }; },
     }));
-    const sources = new Sources(providers, { registry: () => admitListed(bundledRegistry), now: () => now });
+    const sources = new Sources(providers, { registry: () => admitListed(legacyKiloRegistry), now: () => now });
     const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
     const live = async (source: Source) => await sources.available(source) && sources.openRoute(source.id);
     const open = async () => (await Promise.all(providers.map(live))).filter(Boolean).length;
@@ -320,7 +320,7 @@ describe('low open routes', () => {
   it.each(['upstream', 'quota'] as const)('preserves a newer maintenance failure during an access check (%s)', async code => {
     let release!: (available: boolean) => void;
     const source: Source = { id: 'zro', available: vi.fn(async () => true), complete: async () => { throw new SourceError(code, 'Maintenance failed', code === 'quota' ? 120 : undefined); } };
-    const sources = new Sources([source], { registry: () => bundledRegistry });
+    const sources = new Sources([source], { registry: () => legacyKiloRegistry });
     const dropped = vi.fn();
     sources.setRouteDropped(dropped);
     try {
@@ -366,7 +366,7 @@ describe('Sources recovery trigger', () => {
       id: 'runcrate', supportsFunctionTools: true, available: async () => true,
       complete: async () => ({ text: 'b' })
     };
-    const registry = { ...bundledRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
+    const registry = { ...legacyKiloRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
     const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0 });
     const events: { reason: string; id: string; activeRequests: number }[] = [];
     sources.setDemandPressure(({ reason, source, activeRequests }) => events.push({ reason, id: source.id, activeRequests }));
@@ -409,7 +409,7 @@ describe('Sources recovery trigger', () => {
       id: 'runcrate', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
       complete: async () => { backupStarted(); await backupGate; return { text: 'b' }; }
     };
-    const registry = { ...bundledRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
+    const registry = { ...legacyKiloRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
     const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0, hedgeAfterMs: 10 });
     const setup = vi.fn(async () => ({ unavailable: [] }));
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'], open: async () => 2, notify: () => {}, setup });
@@ -813,7 +813,7 @@ it('counts only healthy, unexhausted coding routes and excludes public-only and 
   expect(MAX_OPEN_ROUTES).toBe(4);
   expect(LOW_OPEN_ROUTES).toBe(4);
   const dir = await directory();
-  const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
+  const listed = (id: string) => legacyKiloRegistry.adapters.find(entry => entry.id === id);
   expect(countsTowardRecovery(openCodeApp(dir), dir, listed('opencode'))).toBe(true);
   expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
   expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
@@ -863,8 +863,8 @@ it.each(['banned', 'auth_invalid'] as const)('drops a great route and immediatel
     }
   };
   const backup: Source = { id: 'zro', supportsFunctionTools: true, available: async () => true, complete: async () => ({ text: 'backup ok' }) };
-  const adapters = [rottingId, 'zro'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }));
-  const sources = new Sources([rotting, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  const adapters = [rottingId, 'zro'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }));
+  const sources = new Sources([rotting, backup], { registry: () => ({ ...legacyKiloRegistry, adapters }), random: () => 0 });
   const setup = vi.fn(async () => ({ unavailable: [] }));
   const adapterFor = (id: string) => adapters.find(a => a.id === id);
   const recovery = new SourceRecovery({

@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "published": "2026-12-09T03:49:29Z",
+  "published": "2026-12-10T05:27:00Z",
   "adapters": [
     {
       "id": "opencode",
       "kind": "agent",
       "tier": "stable",
-      "weight": 0.12,
+      "weight": 0.13714285714285715,
       "modalities": [
         "text"
       ],
@@ -17,22 +17,10 @@
       ]
     },
     {
-      "id": "kilo",
-      "kind": "model",
-      "tier": "stable",
-      "weight": 0.1,
-      "modalities": [
-        "text",
-        "image"
-      ],
-      "install": "builtin:kilo",
-      "model": "particle-ai/particle-1:free"
-    },
-    {
       "id": "zro",
       "kind": "model",
       "tier": "stable",
-      "weight": 0.16,
+      "weight": 0.18285714285714286,
       "modalities": [
         "text"
       ],
@@ -45,7 +33,7 @@
       "id": "tokenharbor",
       "kind": "model",
       "tier": "stable",
-      "weight": 0.24,
+      "weight": 0.2742857142857143,
       "modalities": [
         "text",
         "image"
@@ -59,7 +47,7 @@
       "id": "runcrate",
       "kind": "model",
       "tier": "stable",
-      "weight": 0.18,
+      "weight": 0.2057142857142857,
       "modalities": [
         "text",
         "image"
@@ -932,6 +920,7 @@
     "aperture-ai",
     "inferall",
     "anyapi",
-    "opper"
+    "opper",
+    "kilo"
   ]
 }

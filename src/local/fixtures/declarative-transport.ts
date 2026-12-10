@@ -6,6 +6,7 @@ import { benchmarkRejects } from '../../model-gate.js';
 import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
 import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
+import { legacyKiloRegistry } from './kilo-registry.js';
 
 export const retiredAdapters: Adapter[] = JSON.parse(readFileSync(new URL('./retired-adapters.json', import.meta.url), 'utf8'));
 export function historicalAdapter(id: string) {
@@ -82,7 +83,7 @@ export function migratedAdapter(id: string) {
 
 // Historical provider tests install their own registry. Production never reads these entries.
 export function historicalRegistry(): Registry {
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(legacyKiloRegistry);
   const historical = [...retiredAdapters, legacyPollinations, legacyFikra].map(adapter => {
     const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
     return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);

@@ -1,3 +1,4 @@
+import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { ZRO_DEEPSEEK, readZroGrant, writeZroGrant, TOKENHARBOR_DEEPSEEK, writeTokenHarborGrant } from './fixtures/compatible-api.js';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -12,7 +13,6 @@ import { SourceAvailability } from './source-availability.js';
 import { SourceStatus } from './source-status.js';
 import { createLocalApp } from './api.js';
 import { configure } from './main.js';
-import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { legacyPoolRegistry } from './fixtures/declarative-transport.js';
@@ -26,8 +26,8 @@ const payload = { model: 'grunt', messages: [{ role: 'user', content: 'hello' }]
 const response = (model = ZRO_DEEPSEEK) => Response.json({ model, choices: [{ message: { content: 'Hello' } }], usage: { prompt_tokens: 37, completion_tokens: 2 } });
 
 it('ships Zro by default and keeps unvetted NVIDIA out of fresh signup', async () => {
-  expect(bundledRegistry.adapters.map(a => a.id)).toContain('zro');
-  expect(bundledRegistry.adapters.map(a => a.id)).not.toContain('nvidia');
+  expect(legacyKiloRegistry.adapters.map(a => a.id)).toContain('zro');
+  expect(legacyKiloRegistry.adapters.map(a => a.id)).not.toContain('nvidia');
   const shipped = configure({}).sources.find(s => s.id === 'zro');
   expect(shipped?.id).toBe('zro');
   const calls: string[] = [];
@@ -40,7 +40,7 @@ it('routes the normal grunt alias through its pinned Zro model', async () => {
   const path = await directory(); await writeZroGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => response());
   const source = new DeclarativeApi('zro', { directory: path, fetcher });
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry });
   const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   expect(result.status).toBe(200); expect(result.headers.get('x-grunt-source')).toBe('zro');
   const sent = fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions')).at(-1)!;
@@ -106,7 +106,7 @@ it('checks Zro availability from local grant presence without live inference, an
   expect(fetcher).toHaveBeenCalledOnce();
   // A real request on a paused key fails with 403, benches Zro, and fails over cleanly.
   const backup = { id: 'kilo', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'backup ok' })) };
-  const sources = new Sources([zro, backup], { registry: () => bundledRegistry, experimentalModels: true, random: () => 0 });
+  const sources = new Sources([zro, backup], { registry: () => legacyKiloRegistry, experimentalModels: true, random: () => 0 });
   try {
     const res = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
@@ -156,7 +156,7 @@ it('overlaps all three API signup jobs on one Squire connection', async () => {
   const squire = { signup: vi.fn(), runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
   const connect = vi.fn(async () => {});
   const path = await directory(); await recordDataSharingConsent(path, ['kilo']);
-  const work = setupFallbacks({ directory: path, adapters: ['kilo', 'zro', 'tokenharbor'], squire, connect,
+  const work = setupFallbacks({ registry: () => legacyKiloRegistry, directory: path, adapters: ['kilo', 'zro', 'tokenharbor'], squire, connect,
     run: async () => {}, notify: () => {},
     setupProvider: async (_notify, ids) => { started.push(...ids); await held; return {}; } });
   const [result] = await Promise.all([
@@ -192,7 +192,7 @@ it('routes Token Harbor through its exact free ID without a saved consent receip
   const path = await directory(); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/free-tier') ? Response.json({ models_enabled: true, exhausted: false }) : response(TOKENHARBOR_DEEPSEEK));
   const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry });
   const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   expect(result.status).toBe(200); expect(result.headers.get('x-grunt-source')).toBe('tokenharbor');
   expect(JSON.parse(String(fetcher.mock.calls.find(([url]) => String(url).endsWith('/chat/completions'))![1]?.body)).model).toBe(TOKENHARBOR_DEEPSEEK);
@@ -205,7 +205,7 @@ it('shows exhausted Token Harbor as rate limited and clears the label when free 
   await writeTokenHarborGrant(grant, path);
   let exhausted = true;
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ models_enabled: true, exhausted }));
-  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher })], { registry: () => bundledRegistry });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher })], { registry: () => legacyKiloRegistry });
   try {
     expect(await sources.models()).not.toContain('tokenharbor');
     expect(sources.status().sources[0]).toMatchObject({ id: 'tokenharbor', state: 'limited', errorCode: 'quota' });
@@ -231,7 +231,7 @@ it('keeps serving Token Harbor while its allowance read says exhausted, and show
       period_started_at: new Date(cached ? startedAt : resetAt).toISOString(),
       reset_at: new Date(cached ? resetAt : resetAt + 7 * 86400000).toISOString() });
   });
-  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => legacyKiloRegistry, now: () => now });
   const app = createLocalApp(sources);
   const send = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
@@ -263,7 +263,7 @@ it('benches a real 429 for the provider retry hint, not the weekly allowance res
     return Response.json({ models_enabled: true, exhausted: reads > 2,
       period_started_at: '2026-11-15T03:04:18Z', reset_at: '2026-11-22T03:04:18Z' });
   });
-  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => legacyKiloRegistry, now: () => now });
   const app = createLocalApp(sources);
   const send = (content: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -358,8 +358,8 @@ it('sets up every sharing service with its terms accepted by default', async () 
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => { throw new Error('offline test'); }));
   const run = vi.fn(async () => {}), signup = vi.fn(async () => {}), provider = vi.fn(async (_notify: (line: string) => void, _providers: string[]) => ({}));
   const squire = { signup, runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
-  const providers = bundledRegistry.adapters.map(adapter => adapter.id);
-  const result = await setupFallbacks({ directory: await directory(), adapters: providers,
+  const providers = legacyKiloRegistry.adapters.map(adapter => adapter.id);
+  const result = await setupFallbacks({ registry: () => legacyKiloRegistry, directory: await directory(), adapters: providers,
     squire, run, notify: () => {}, connect: async () => {}, setupProvider: provider });
   const started = provider.mock.calls.map(call => call[1][0]);
   expect(started).toEqual(expect.arrayContaining(['zro', 'livekit', 'kilo', 'tokenharbor', 'freepi']));
@@ -369,7 +369,7 @@ it('sets up every sharing service with its terms accepted by default', async () 
 
 
 it('accepts all consents in custom Kilo and OpenCode browser goals', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
   for (const provider of ['kilo', 'opencode']) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
   const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
@@ -383,7 +383,7 @@ it('honors an explicit sharing opt-out in fallback setup on a reused Squire clie
   const setupProvider = vi.fn<typeof setup>(async () => ({}));
   const options = {
     directory: await directory(), adapters, squire, run: vi.fn(), notify: () => {}, connect: async () => {},
-    setupProvider, registry: () => legacyPoolRegistry
+    setupProvider, registry: () => withHistoricalKilo(legacyPoolRegistry)
   };
   await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: [] });
   setupProvider.mockClear();

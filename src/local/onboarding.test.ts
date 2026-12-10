@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire } from './setup.js';
 import { SourceError } from './source.js';
 import { parallelMap } from './parallel.js';
-import { bundledRegistry, validateRegistry } from '../registry.js';
+import { validateRegistry } from '../registry.js';
 
 const dirs: string[] = [];
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
@@ -28,7 +29,7 @@ it('overlaps agent setup with anonymous Kilo and shares one Squire connection fo
   let checked = false;
   const connect = vi.fn(async () => { await release.promise; });
   const provider = vi.fn(async (_notify: (line: string) => void, providers?: string[]) => { started.add(providers![0]!); await release.promise; return {}; });
-  const pending = setupFallbacks({ directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire, connect,
+  const pending = setupFallbacks({ registry: () => legacyKiloRegistry, directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire, connect,
     run: async () => {}, notify: () => {},
     verify: async () => { started.add('opencode'); if (!checked) { checked = true; throw new SourceError('logged_out', 'sign in'); } },
     setupProvider: provider });
@@ -44,7 +45,7 @@ it('overlaps agent setup with anonymous Kilo and shares one Squire connection fo
 it('isolates a Kilo refusal and completes the other free routes', async () => {
   const verify = vi.fn(async () => {});
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } };
-  const result = await setupFallbacks({ directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire,
+  const result = await setupFallbacks({ registry: () => legacyKiloRegistry, directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire,
     run: async () => {}, notify: () => {}, verify,
     setupProvider: async (_notify, providers) => { if (providers?.includes('kilo')) throw new Error('refused'); return {}; } });
   expect(result).toEqual({ unavailable: ['kilo'] }); expect(verify).toHaveBeenCalledOnce();
@@ -72,7 +73,7 @@ it('cancels queued jobs and waits for active work before closing shared resource
 });
 
 it('shares vault metadata and egress grants, then refreshes metadata after capture', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
     if (name === 'list_credentials') return { credentials: [{ service: 'kilo', reference: 'vault://kilo', field_names: ['api_key'] }] };
     if (name === 'grant_app_access') return { base_url: 'https://grant.test/kilo', token: 'synthetic-grant' };
@@ -90,7 +91,7 @@ it('shares vault metadata and egress grants, then refreshes metadata after captu
 });
 
 it('does not cache failed grants', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ base_url: 'https://grant.test', token: 'synthetic' });
   await expect(squire.credentials.grant('vault://kilo')).rejects.toThrow('offline');
   await expect(squire.credentials.grant('vault://kilo')).resolves.toHaveProperty('token', 'synthetic');
@@ -98,9 +99,9 @@ it('does not cache failed grants', async () => {
 });
 
 it('pins Kilo installer and capabilities instead of accepting executable registry data', () => {
-  const kilo = bundledRegistry.adapters.find(a => a.id === 'kilo')!;
+  const kilo = legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!;
   for (const change of [{ install: 'npm:untrusted' }, { install: 'builtin:other' }, { kind: 'agent' }, { modalities: ['image'] }]) {
-    expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...kilo, ...change }] })).toThrow();
+    expect(() => validateRegistry({ ...legacyKiloRegistry, adapters: [{ ...kilo, ...change }] })).toThrow();
   }
 });
 

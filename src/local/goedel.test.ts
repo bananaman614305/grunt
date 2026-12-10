@@ -1,3 +1,4 @@
+import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -31,7 +32,7 @@ afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: t
 
 it('allows public-context automatic requests and normalizes native tool calls', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply());
-  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const goedelRegistry = admitListed(withHistoricalKilo(legacyGoedelRegistry));
   const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
   const sources = new Sources([source], { registry: () => goedelRegistry });
   const app = createLocalApp(sources, { cwd: directory });
@@ -59,7 +60,7 @@ it('allows public-context automatic requests and normalizes native tool calls', 
 
 it.each([false, true])('skips Gödel before provider contact on unclassified traffic (mixed=%s)', async mixed => {
   const fetcher = vi.fn<typeof fetch>();
-  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const goedelRegistry = admitListed(withHistoricalKilo(legacyGoedelRegistry));
   const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
   const complete = vi.spyOn(source, 'complete');
   const registry = () => goedelRegistry;
@@ -103,7 +104,7 @@ it('rejects a different upstream model', async () => {
 it('uses the fixed public probe for daily maintenance', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key()
     : Response.json({ model, choices: [{ message: { content: 'Hello.' } }] }));
-  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const goedelRegistry = admitListed(withHistoricalKilo(legacyGoedelRegistry));
   const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
   const sources = new Sources([source], { registry: () => goedelRegistry });
   try {

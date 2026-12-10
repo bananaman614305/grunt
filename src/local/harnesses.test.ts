@@ -1,3 +1,4 @@
+import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
@@ -1006,7 +1007,7 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
   };
   const registry = {
     ...bundledRegistry,
-    adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id))
+    adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id))
   };
   const pool = new Sources([byteCapped, cooling], { registry: () => registry, random: () => 0 });
   const app = createLocalApp(pool, { cwd: dir, port: 19878 });
@@ -1147,7 +1148,7 @@ it.each([
     acceptsRequest: request => request.publicContext === true,
     complete: vi.fn(async () => ({ text: 'Public route answered' }))
   };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
   const scoredRoute: Source = { id: 'zro', supportsFunctionTools: true,
     available: async () => resetsAt === undefined || Date.now() >= resetsAt,
     complete: async () => {
@@ -1850,7 +1851,6 @@ it('lists free models and excludes Google models from both harnesses, from priva
   expect(models).toEqual([
     { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
     { harness: 'opencode', model: 'opencode/big-pickle' },
-    { harness: 'pi', model: 'kilo/particle-ai/particle-1:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
@@ -2247,7 +2247,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
     ...bundledRegistry,
     adapters: [
       { ...bundledRegistry.adapters.find(a => a.id === 'zro')!, weight: 100, modalities: ['text'] as const },
-      { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, weight: 1, modalities: ['text', 'image'] as const }
+      { ...historicalKilo, weight: 1, modalities: ['text', 'image'] as const }
     ]
   } as typeof bundledRegistry;
   const pool = new Sources([zroSource, kiloSource], { registry: () => registry, experimentalModels: true, random: () => 0 });

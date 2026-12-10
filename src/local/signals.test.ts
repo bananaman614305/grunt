@@ -1,8 +1,8 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { expect, it } from 'vitest';
 import { FleetSignals } from './signals.js';
 import { drawPosterior, evidence, update, HALF_LIFE } from './bandit.js';
 import { buildSignals } from '../../scripts/build-signals.mjs';
-import { bundledRegistry } from '../registry.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { classify, endpoint, frontierOffer } from '../../scripts/registry-drift-check.mjs';
 
@@ -80,7 +80,7 @@ it('distinguishes a catalog outage from confirmed disappearance, sustained failu
 });
 
 it('resolves live, poor and candidate catalogs from API metadata and leaves unsupported adapters unprobed', () => {
-  const rows = [...historicalRegistry().adapters, ...(bundledRegistry.candidates ?? [])];
+  const rows = [...historicalRegistry().adapters, ...(legacyKiloRegistry.candidates ?? [])];
   for (const [id, url] of Object.entries({
     kilo: 'https://ai-gateway.kilo.ai/api/v1/models', orcarouter: 'https://api.orcarouter.ai/v1/models',
     gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',

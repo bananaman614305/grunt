@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { mkdtemp, realpath, rm, stat, chmod, symlink, writeFile } from 'node:fs/promises';
@@ -13,7 +14,6 @@ import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
 import { createLocalApp } from './api.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-import { bundledRegistry } from '../registry.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 
 const directories: string[] = [], stores: DiagnosticsStore[] = [];
@@ -318,7 +318,7 @@ it('records known eligibility, replayable failure, backup dispatch and accepted 
     throw new SourceError('upstream', 'PRIVATE', undefined, undefined, metadata);
   });
   const backup = source('livekit');
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   try {
@@ -368,7 +368,7 @@ it.each([false, true])('timestamps a backup probe during the primary attempt whe
     throw new SourceError('upstream', 'provider rejected the response');
   });
   const backup = { ...source('livekit'), available: vi.fn(() => admitBackup.promise) };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   await pool.available(primary);
@@ -618,7 +618,7 @@ it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose 
     return false;
   }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
   const good = source('livekit', async () => ({ text: 'answered' }));
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const sources = new Sources([paced, good], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   try {
@@ -639,7 +639,7 @@ it.each([
     observeAvailabilityFailure(new SourceError('quota', 'local wait', wait, undefined, { failureReason }));
     return false;
   }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
   const sources = new Sources([paced], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   try {
@@ -696,8 +696,8 @@ it('persists only matching request attribution and does not leak it to unrelated
 
 it('returns the currently configured routing tiers to the audit after a registry refresh', async () => {
   const value = await store(), pool = new Sources([source('kilo')]);
-  const adapter = { ...bundledRegistry.adapters[0]!, id: 'live-only' };
-  let registry = admitListed({ ...bundledRegistry, adapters: [adapter] });
+  const adapter = { ...legacyKiloRegistry.adapters[0]!, id: 'live-only' };
+  let registry = admitListed({ ...legacyKiloRegistry, adapters: [adapter] });
   pool.setChainRegistry(() => registry);
   pool.setDiagnostics(value);
   const app = createLocalApp(pool);

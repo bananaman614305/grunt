@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,8 +18,9 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 function published(delta: number, ids = ['kilo']): Registry {
-  return { ...structuredClone(bundledRegistry), published: new Date(Date.parse(bundledRegistry.published) + delta).toISOString(),
-    adapters: structuredClone(bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id))) };
+  const registry = ids.includes('kilo') ? legacyKiloRegistry : bundledRegistry;
+  return { ...structuredClone(registry), published: new Date(Date.parse(registry.published) + delta).toISOString(),
+    adapters: structuredClone(registry.adapters.filter(adapter => ids.includes(adapter.id))) };
 }
 
 it.each([-1000, 0])('an npm upgrade ignores an older or conflicting saved pool without sending its ETag (offset %s)', async offset => {

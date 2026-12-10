@@ -1,6 +1,6 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
 import { SourceAvailability } from './source-availability.js';
 import { SourceStatus } from './source-status.js';
@@ -25,7 +25,7 @@ function make(id: string, available: Source['available'] | undefined = undefined
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>) {
   const router = new StickyRouter(items, {
-    registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
     random: () => 0, attempt
   });
   routers.push(router);
@@ -141,7 +141,7 @@ it('probes the most promising sources first: recently positive, then never check
 it('reports the age of the last check and whether routing would consider the source now, without changing state', async () => {
   let clock = 5_000_000;
   const items = [make('kilo'), make('livekit')];
-  const sources = new Sources(items, { registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0, now: () => clock });
+  const sources = new Sources(items, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0, now: () => clock });
   try {
     const row = (id: string) => sources.status().sources.find(candidate => candidate.id === id)!;
     expect(row('kilo')).not.toHaveProperty('checkedAgoSeconds');

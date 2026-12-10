@@ -1,3 +1,4 @@
+import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { createLocalApp } from './api.js';
 import { createServer, request as httpRequest } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -444,7 +445,7 @@ it('hot-adds a declarative adapter into an automatic pool without restart, route
     return httpRequest({ hostname: '127.0.0.1', port, path: String(options.path), method: String(options.method), headers: options.headers as Record<string, string> }, cb);
   }) as never);
 
-  let current: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(a => a.id === 'kilo')!] };
+  let current: Registry = { ...legacyKiloRegistry, adapters: [historicalKilo] };
   const automatic = configure({ GRUNT_CONFIG_DIR: directory }, () => current);
   const manual = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => current);
   try {

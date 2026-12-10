@@ -1,13 +1,13 @@
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { validateToolConversation } from './tool-schema.js';
-import { Kilo, KILO_ORIGIN, KILO_DEFAULT_MODEL } from './kilo.js';
+import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { StickyRouter } from './routing.js';
 import { RequestError, SourceError, Sources, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
@@ -34,11 +34,11 @@ const post = (app: ReturnType<typeof createLocalApp>, path: string, body: unknow
   app.request(`http://localhost:8788${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 function kilo(sent: { body?: Record<string, unknown> }) {
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
-    if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [{ id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+    if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [{ id: KILO_FIXTURE_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     sent.body = JSON.parse(String(init?.body));
-    return Response.json({ model: KILO_DEFAULT_MODEL, choices: [{ message: { role: 'assistant', content: 'Continuing.' } }], usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } });
+    return Response.json({ model: KILO_FIXTURE_MODEL, choices: [{ message: { role: 'assistant', content: 'Continuing.' } }], usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } });
   });
-  const source = new Kilo({ directory, fetcher }); kilos.push(source);
+  const source = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher }); kilos.push(source);
   return { source, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
 }
 
@@ -141,7 +141,7 @@ it('answers every unparseable or non-object new call with an invalid-sample erro
 
 it('routes past an invalid sample through the sticky router with only a short bench', async () => {
   const bad = sourceReturning('kilo', { text: '', calls: calls(truncated) }), good = sourceReturning('livekit', { text: '', calls: calls('{"a":1}') });
-  const sources = new Sources([bad, good], { registry: () => admitListed({ ...bundledRegistry, adapters: [bad, good].map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0 });
+  const sources = new Sources([bad, good], { registry: () => admitListed({ ...legacyKiloRegistry, adapters: [bad, good].map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0 });
   const result = await sources.complete({ model: 'grunt', messages: [{ role: 'user', content: 'go' }], tools: [{ type: 'function', function: { name: 'Write', parameters: {} } }], cwd: '/tmp', stream: false }, AbortSignal.timeout(1000));
   expect(result.calls![0]!.function.arguments).toBe('{"a":1}');
   await sources.close();
@@ -159,7 +159,7 @@ function router(ids: string[], complete: (id: string) => Promise<Completion>, ex
     },
     complete: () => complete(id)
   }));
-  return new StickyRouter(items, { registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0,
+  return new StickyRouter(items, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0,
     ...(extra.pending ? { pending: new Set(extra.pending) } : {}) });
 }
 const refusing = ['kilo', 'numes', 'millionseek', 'mistral-vibe', 'beatapi'];

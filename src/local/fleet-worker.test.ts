@@ -20,7 +20,7 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
   try {
     for (const id of ['a', 'b', 'c']) {
       const response = await send(new Request(new URL('/v4/ping', url), { method: 'POST', body: JSON.stringify({
-        installHash: id.repeat(64), outcomes: Array.from({ length: 100 }, () => ({ route: 'kilo', ok: false, tools: true })) }) }));
+        installHash: id.repeat(64), outcomes: Array.from({ length: 100 }, () => ({ route: 'runcrate', ok: false, tools: true })) }) }));
       expect(response.status).toBe(204);
       if (id !== 'c') expect((await (await collector.fetch(new Request(url))).json()).routes).toEqual({});
     }
@@ -42,7 +42,7 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
     cache.get(url)!.headers.set('cache-control', 'public, max-age=14400');
     const snapshot = await send(new Request(url));
     expect(head.headers.get('etag')).toBe(snapshot.headers.get('etag'));
-    const prior = (await snapshot.json()).routes.kilo.prior;
+    const prior = (await snapshot.json()).routes.runcrate.prior;
     expect(prior.distinctInstalls).toBe(3);
     expect(prior.beta).toBeGreaterThan(24);
     expect(prior.beta).toBeLessThanOrEqual(25);

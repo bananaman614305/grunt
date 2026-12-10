@@ -1,15 +1,15 @@
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { setupCrowLLM } from './crowllm-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKey, isDeadGrant, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
-import { KILO_ORIGIN, KILO_DEFAULT_MODEL, Kilo } from './kilo.js';
+import { KILO_ORIGIN, Kilo } from './kilo.js';
 import { setupNumes } from './numes-setup.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { POLLINATIONS_MODEL, pollinationsGrantPath, readPollinationsGrant, writePollinationsGrant } from './pollinations.js';
@@ -26,7 +26,7 @@ import { DeclarativeApi } from './declarative-api.js';
 let directory: string;
 
 const kiloModel = () => ({
-  id: KILO_DEFAULT_MODEL,
+  id: KILO_FIXTURE_MODEL,
   isFree: true,
   context_length: 131072,
   pricing: { prompt: '0', completion: '0' },
@@ -34,7 +34,7 @@ const kiloModel = () => ({
 });
 
 const kiloReply = (text = 'Hello.') => ({
-  model: KILO_DEFAULT_MODEL,
+  model: KILO_FIXTURE_MODEL,
   choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
   usage: { prompt_tokens: 4, completion_tokens: 2, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } }
 });
@@ -74,7 +74,7 @@ describe('dead key detection, background resignup queue, and verification before
       throw new Error(`Unexpected URL: ${String(url)}`);
     });
 
-    const kilo = new Kilo({ directory, fetcher });
+    const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher });
     const pool = new Sources([kilo]);
     const store = await DiagnosticsStore.open({ directory });
     pool.setDiagnostics(store);
@@ -95,7 +95,7 @@ describe('dead key detection, background resignup queue, and verification before
       open: async () => 5,
       eligible: () => false,
       resignupEligible: id => id === 'kilo',
-      registry: () => bundledRegistry,
+      registry: () => legacyKiloRegistry,
       notify: () => {},
       setup: setupSpy as never
     });
@@ -164,7 +164,7 @@ describe('dead key detection, background resignup queue, and verification before
       open: async () => 5,
       eligible: () => false,
       resignupEligible: id => id === 'kilo',
-      registry: () => bundledRegistry,
+      registry: () => legacyKiloRegistry,
       notify: () => {},
       setup: setupSpy as never
     });
@@ -303,7 +303,7 @@ describe('dead key detection, background resignup queue, and verification before
       httpStatus: 401
     });
 
-    const squire = new BrowserSquire({ directory });
+    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     squire.useBatchSignup();
     let driveCalls = 0;
     vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
@@ -363,7 +363,7 @@ describe('dead key detection, background resignup queue, and verification before
   });
 
   it('treats Squire complete without captured key on unsigned-in page as failure with last step reached', async () => {
-    const squire = new BrowserSquire({ directory });
+    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     vi.spyOn(squire, 'call').mockImplementation(async name => {
       if (name === 'operate_drive') {
         return {
@@ -404,7 +404,7 @@ describe('dead key detection, background resignup queue, and verification before
       return new Response(null, { status: 503 });
     });
 
-    const kilo = new Kilo({ directory, fetcher });
+    const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher });
     const wrapped = new RefusalSource(kilo, directory);
     const pool = new Sources([wrapped]);
     const dropped: string[] = [];
@@ -435,9 +435,9 @@ describe('dead key detection, background resignup queue, and verification before
   });
 
   it('does not queue key replacement when an unconfigured source fails a cold maintenance check', async () => {
-    const zro = new DeclarativeApi('zro', { directory, registry: () => bundledRegistry });
+    const zro = new DeclarativeApi('zro', { directory, registry: () => legacyKiloRegistry });
     const wrapped = new RefusalSource(zro, directory);
-    const pool = new Sources([wrapped], { registry: () => bundledRegistry });
+    const pool = new Sources([wrapped], { registry: () => legacyKiloRegistry });
     const queued: string[] = [];
     pool.setRouteDropped(id => {
       if (pool.needsKeyReplacement(id)) queued.push(id);
@@ -487,7 +487,7 @@ describe('dead key detection, background resignup queue, and verification before
     await writeVaultEntry('kilo', { api_key: 'revoked-kilo-key', origin: 'https://api.kilo.ai', source: 'local' }, directory);
     await recordDeadKey(directory, 'kilo', { grant: { base_url: 'https://api.kilo.ai', token: 'revoked-kilo-key' }, httpStatus: 401 });
 
-    const squire = new BrowserSquire({ directory });
+    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     let capturedGoal = '';
     vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
       if (name === 'operate_drive') {
@@ -531,7 +531,7 @@ describe('dead key detection, background resignup queue, and verification before
       }
       return Response.json(kiloReply('Anonymous fallback after auth 403'));
     });
-    const kiloAuth = new RefusalSource(new Kilo({ directory, fetcher: auth403Fetcher }), directory);
+    const kiloAuth = new RefusalSource(new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher: auth403Fetcher }), directory);
     const reply = await kiloAuth.complete(chatRequest('kilo'), new AbortController().signal);
     expect(reply.text).toBe('Anonymous fallback after auth 403');
     expect(await hasDeadKey(directory, 'kilo')).toBe(true);
@@ -547,7 +547,7 @@ describe('dead key detection, background resignup queue, and verification before
         if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [kiloModel()] });
         return new Response(JSON.stringify({ error: 'Account banned for abuse' }), { status: 403 });
       });
-      const kiloBan = new RefusalSource(new Kilo({ directory: banDir, fetcher: banFetcher }), banDir);
+      const kiloBan = new RefusalSource(new Kilo({ registry: () => legacyKiloRegistry, directory: banDir, fetcher: banFetcher }), banDir);
       await expect(kiloBan.complete(chatRequest('kilo'), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
       expect(await readProviderRefusal(banDir, 'kilo')).toBeDefined();
       expect(await hasDeadKey(banDir, 'kilo')).toBe(false);
@@ -710,7 +710,7 @@ describe('dead key detection, background resignup queue, and verification before
     // Older vault entry exists WITHOUT any dead-key marker.
     await writeVaultEntry('kilo', { api_key: 'older-existing-kilo', origin: 'https://api.kilo.ai', source: 'local' }, directory);
 
-    const squire = new BrowserSquire({ directory });
+    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     vi.spyOn(squire, 'call').mockImplementation(async name => {
       if (name === 'operate_drive') {
         // Notice: `captured` is intentionally ABSENT (undefined).
@@ -758,7 +758,7 @@ describe('dead key detection, background resignup queue, and verification before
     const recovery = new SourceRecovery({
       directory,
       maxOpenRoutes: 1,
-      registry: () => bundledRegistry,
+      registry: () => legacyKiloRegistry,
       candidates: async () => [],
       open: async () => 1,
       notify: () => {},
@@ -939,7 +939,7 @@ describe('dead key detection, background resignup queue, and verification before
     };
 
     // Ordinary signup via runs.start on a fresh BrowserSquire (no prior credentials.list call).
-    const squireRun = new BrowserSquire({ directory });
+    const squireRun = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     vi.spyOn(squireRun, 'call').mockImplementation(async name => {
       if (name === 'operate_drive') {
         return {
@@ -963,7 +963,7 @@ describe('dead key detection, background resignup queue, and verification before
     }
 
     // Custom-goal key-capture signup on a fresh BrowserSquire.
-    const squireCustom = new BrowserSquire({ directory });
+    const squireCustom = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     vi.spyOn(squireCustom, 'call').mockImplementation(async name => {
       if (name === 'operate_drive') {
         return {
@@ -993,7 +993,7 @@ describe('dead key detection, background resignup queue, and verification before
       auth_strategy: 'api_key'
     };
 
-    const squire = new BrowserSquire({ directory });
+    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     vi.spyOn(squire, 'call').mockImplementation(async name => {
       if (name === 'operate_drive') {
         return {
@@ -1026,7 +1026,7 @@ describe('dead key detection, background resignup queue, and verification before
       grant: { base_url: 'https://api.kilo.ai', token: 'dead-unlabeled-kilo' },
       httpStatus: 401
     });
-    const squireUnlabeled = new BrowserSquire({ directory });
+    const squireUnlabeled = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     const clientA = (squireUnlabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
     vi.spyOn(clientA, 'listTools').mockResolvedValue({ tools: [
       { name: 'operate_drive', inputSchema: { type: 'object' } },
@@ -1073,7 +1073,7 @@ describe('dead key detection, background resignup queue, and verification before
       reference: 'vault://dead-labeled-kilo',
       httpStatus: 401
     });
-    const squireLabeled = new BrowserSquire({ directory });
+    const squireLabeled = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
     const clientB = (squireLabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
     vi.spyOn(clientB, 'listTools').mockResolvedValue({ tools: [
       { name: 'operate_drive', inputSchema: { type: 'object' } },

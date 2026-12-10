@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { describeRouteAdmission, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
 import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, releasedModelFeed, validateRegistry, withVersionedModelBoards, type Adapter } from './registry.js';
+import { historicalKilo, legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
 const routeGrade = (adapter: Adapter, registry = bundledRegistry) => modelGrades(adapter, registry)[0]!.verdict;
 
@@ -133,16 +134,18 @@ describe('model gate', () => {
     expect(gradeModel('baidu/ernie-5.5-flash-preview:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('42.3') });
   });
 
-  it('admits the Particle 1 pin for automatic Kilo dispatch', () => {
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo'))).toEqual(['particle-ai/particle-1:free']);
+  it('keeps Particle 1 admitted on a historical feed and closes automatic Kilo dispatch on the current feed', () => {
+    const admitted = () => dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo'));
+    expect(admitted()).toEqual([]);
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo', legacyKiloRegistry)))
+      .toEqual(['particle-ai/particle-1:free']);
   });
 
   it('keeps trial models out of feeds for clients that give every listed model full weight', () => {
-    const kilo = bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!;
-    const mixed = { ...kilo, model: undefined, models: ['big-pickle', 'z-ai/glm-5.4:free', 'house-auto:free'] };
+    const mixed = { ...historicalKilo, model: undefined, models: ['big-pickle', 'z-ai/glm-5.4:free', 'house-auto:free'] };
     // House Auto gets an unscored registry record of its own, which must not make it releasable.
     const records = [...bundledModels, { family: 'House Auto', aliases: ['house-auto:free'], context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-04' } }];
-    const full = validateRegistry({ ...bundledRegistry, modelFamilies: records, adapters: [...bundledRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
+    const full = validateRegistry({ ...legacyKiloRegistry, modelFamilies: records, adapters: [...legacyKiloRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
     const released = validateRegistry(releasedModelFeed(full));
     const aliases = new Set(released.modelFamilies!.flatMap(record => record.aliases));
     // The admitted provider spelling is added; the unscored ones are not.

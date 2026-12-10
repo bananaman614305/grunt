@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,7 +84,7 @@ it.each([
 });
 
 it('uses the local Squire browser driver and approved vault capture', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
   await squire.runs.start({ service: 'groq', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ url: 'https://console.groq.com/keys', goal: expect.stringContaining('operate_extract') }));
@@ -103,7 +104,7 @@ it.each([
   { reason: 'Provider denied automated account creation. credential SyntheticCredential!42', remaining: '' },
   { reason: 'Provider denied automated account creation. key might be SyntheticKey!42', remaining: '' }
 ])('reports only safe refusal details and drops only the refusing provider ($reason)', async ({ reason, remaining }) => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockResolvedValue({
     status: 'stuck', session_id: 'signup', reason, remaining
   });
@@ -137,7 +138,7 @@ it.each([true, false])('explicit Kilo setup connects once, provisioning only whe
 });
 
 it('uses the Kilo profile and gateway grant metadata for explicit signup', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
   await squire.runs.start({ service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({

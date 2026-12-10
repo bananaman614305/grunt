@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -17,7 +18,6 @@ import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import type { Client } from '@libsql/client';
 import type * as LibsqlClient from '@libsql/client';
-import { bundledRegistry } from '../registry.js';
 
 // Lets a test make a sibling process's lock refuse one exact statement on the store's own
 // connection, fail the next connection attempts, and records each refused COMMIT. A statement left attached to the connection can be
@@ -56,7 +56,7 @@ const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', conte
 const source = (id: string): Source & { complete: ReturnType<typeof vi.fn> } => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'PRIVATE_ANSWER' })) });
 const modelKey = (id: string) => inputLimitModel(id);
 function router(sources: Source[], status: SourceStatus, now: () => number) {
-  const value = new StickyRouter(sources, { registry: () => admitListed({ ...bundledRegistry, adapters: sources.map(s => ({ ...bundledRegistry.adapters.find(a => a.id === s.id)!, weight: 1, fit: 'possible' as const })) }), observation: status, now, random: () => 0 }); routers.push(value); return value;
+  const value = new StickyRouter(sources, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: sources.map(s => ({ ...legacyKiloRegistry.adapters.find(a => a.id === s.id)!, weight: 1, fit: 'possible' as const })) }), observation: status, now, random: () => 0 }); routers.push(value); return value;
 }
 afterEach(async () => { await Promise.all(routers.splice(0).map(r => r.close())); await Promise.all(stores.splice(0).map(s => s.close())); await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); vi.restoreAllMocks(); });
 

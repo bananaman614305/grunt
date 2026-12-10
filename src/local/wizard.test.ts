@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -41,7 +42,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
+const defaultIds = (registry = legacyKiloRegistry) => registry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -229,7 +230,7 @@ it('starts the service before connecting the free providers on default installs'
   expect(intro).toHaveBeenCalled();
   expect(outro).toHaveBeenCalled();
   expect(order).toEqual(['service', 'fallbacks']);
-  expect(actions.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([defaultIds()]);
+  expect(actions.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([defaultIds(bundledRegistry)]);
   expect(actions.setup).not.toHaveBeenCalled();
   expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ run: expect.any(Function), notify: expect.any(Function) }));
   actions.setupFallbacks.mockClear();
@@ -357,7 +358,7 @@ const stubActions = (order: string[], overrides: Record<string, unknown> = {}) =
   banner: vi.fn(async () => { order.push('banner'); return false; }),
   preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => { order.push('squire'); }),
   setup: vi.fn(async () => ({ key: 'synthetic' })),
-  loadRegistry: vi.fn(async () => { order.push('registry'); return { registry: bundledRegistry, origin: 'remote' as const }; }),
+  loadRegistry: vi.fn(async () => { order.push('registry'); return { registry: legacyKiloRegistry, origin: 'remote' as const }; }),
   setupFallbacks: vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => { await options.connect?.(); order.push(`signup:${options.adapters}`); return { unavailable: [] }; }),
   installService: vi.fn(async () => { order.push('service'); }),
   checkService: vi.fn(async () => {}),
@@ -609,7 +610,7 @@ it('gives add the live registry hints, as setup has', async () => {
   const squire = new BrowserSquire();
   vi.spyOn(squire, 'close').mockResolvedValue();
   const useRegistry = vi.spyOn(squire, 'useRegistry');
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(legacyKiloRegistry);
   registry.adapters.find(adapter => adapter.id === 'zro')!.hints = 'Live hint: press Create key.';
   const actions = stubActions([], { createSquire: () => squire, loadRegistry: vi.fn(async () => ({ registry, origin: 'remote' as const })) });
   await wizard('zro', actions);
@@ -685,7 +686,7 @@ it('discloses required usage telemetry and queues setup_completed without waitin
     const lines = log.mock.calls.map(([line]) => String(line));
     expect(lines).toContain(`│  · ${TELEMETRY_NOTICE}`);
     expect(lines.some(line => line.includes('data sharing: on, no new sources'))).toBe(false);
-    expect(JSON.parse(await readFile(join(consentDir, 'telemetry-setup.json'), 'utf8'))).toMatchObject({ sources_configured: defaultIds().length });
+    expect(JSON.parse(await readFile(join(consentDir, 'telemetry-setup.json'), 'utf8'))).toMatchObject({ sources_configured: defaultIds(bundledRegistry).length });
   } finally { posthog.closeAllConnections(); await new Promise(resolve => posthog.close(resolve)); }
 });
 
@@ -783,7 +784,7 @@ it('recovers cleanly from a child SIGSEGV during ensureSignupSession after impor
       setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
       installedSources: vi.fn(async () => ''),
       loadRegistry: vi.fn(async () => ({
-        registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+        registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
         origin: 'remote' as const
       })),
       approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
@@ -879,7 +880,7 @@ it('shows the native recovery block and cache-reset command on a managed NODE_MO
     setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
     installedSources: vi.fn(async () => ''),
     loadRegistry: vi.fn(async () => ({
-      registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+      registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
       origin: 'remote' as const
     })),
     approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
@@ -970,7 +971,7 @@ export async function ensureSignupSession() {
     setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
     installedSources: vi.fn(async () => ''),
     loadRegistry: vi.fn(async () => ({
-      registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+      registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
       origin: 'remote' as const
     })),
     approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
@@ -1131,7 +1132,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
     setup: vi.fn(async () => ({})),
     setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
     installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: bundledRegistry, origin: 'remote' as const })),
+    loadRegistry: vi.fn(async () => ({ registry: legacyKiloRegistry, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async () => ({ approved: allSupported, skipped: [] })),
     installService: vi.fn(async () => {}),
     checkService: vi.fn(async () => {}),
@@ -1210,7 +1211,7 @@ it('shows the compact rail provider list when anonymous Kilo succeeds alongside 
     setup: vi.fn(async () => ({})),
     setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
     installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: bundledRegistry, origin: 'remote' as const })),
+    loadRegistry: vi.fn(async () => ({ registry: legacyKiloRegistry, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async () => ({
       approved: allSupported.filter(id => id !== optedOut),
       skipped: [optedOut]
