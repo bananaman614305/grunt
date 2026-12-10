@@ -778,8 +778,28 @@ export default function gruntSessionExtension(pi) {
   });
 
   pi.on('session_before_compact', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt') return;
+    const context = await loadPiContext();
+    if (context) {
+      // Pi serializes these outbound copies into a summarization prompt.
+      const { preparation } = event;
+      preparation.messagesToSummarize = preparation.messagesToSummarize.map(context.withoutThinking);
+      if (preparation.turnPrefixMessages) preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(context.withoutThinking);
+    }
     const hooks = await receiptHooks(ctx);
     if (hooks) event.preparation.messagesToSummarize.push(await stateMessage(hooks, ctx.cwd));
+  });
+
+  pi.on('session_before_tree', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt' || !event.preparation.userWantsSummary) return;
+    const context = await loadPiContext();
+    if (!context) return;
+    const entries = event.preparation.entriesToSummarize;
+    for (const [index, entry] of entries.entries()) {
+      if (entry.type !== 'message') continue;
+      const message = context.withoutThinking(entry.message);
+      if (message !== entry.message) entries[index] = { ...entry, message };
+    }
   });
 
   pi.on('session_compact', async (_event, ctx) => {

@@ -112,6 +112,12 @@ it('replays reasoning verbatim on the matching assistant turn and only there', a
     { role: 'tool', tool_call_id: 'call-1', content: '{"ok":true}' }];
   await client.complete(ask({ tools: [tool], messages: other }), AbortSignal.timeout(5000));
   expect(bodyOf(fetcher, 2).messages[1].reasoning_content).toBe('');
+  await client.complete(ask({ piSession: true, tools: [tool], messages: [...turn, { role: 'user', content: 'Next task.' }] }), AbortSignal.timeout(5000));
+  expect(bodyOf(fetcher, 3).messages[1].reasoning_content).toBe('');
+  await client.complete(ask({ piSession: true, tools: [tool], messages: [
+    turn[0]!, { ...turn[1]!, reasoning_content: 'Active Pi reasoning' }, turn[2]!
+  ] }), AbortSignal.timeout(5000));
+  expect(bodyOf(fetcher, 4).messages[1].reasoning_content).toBe('Active Pi reasoning');
 });
 
 it('accepts the documented reasoning_content field name too', async () => {

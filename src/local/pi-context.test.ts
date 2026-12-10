@@ -39,13 +39,46 @@ const messageText = (message: Message | undefined) => {
 };
 const observation = (messages: Message[], id: string) => messages.find(message => message.toolCallId === id);
 
-function round(result: Result, turn: number): Message[] {
+it('projects only active tool-call thinking and keeps transcript messages intact', async () => {
+  const thinking = (value: string) => ({ type: 'thinking' as const, thinking: value, thinkingSignature: 'reasoning_content' });
+  const previousBatch = round(bashResult('previous output'), 1);
+  const activeBatch = round(bashResult('active output'), 3);
+  const nextBatch = round({ ...bashResult('another active output'), toolCallId: 'next-shell' }, 4);
+  const previousCall = { ...previousBatch[0], content: [thinking('previous plan'), ...previousBatch[0].content] };
+  const activeCall = { ...activeBatch[0], content: [thinking('active plan'), ...activeBatch[0].content] };
+  const nextCall = { ...nextBatch[0], content: [thinking('next step'), ...nextBatch[0].content] };
+  const answer = { role: 'assistant', stopReason: 'stop', content: [thinking('previous reasoning'), text('previous answer')] };
+  const interrupted = { role: 'assistant', content: [thinking('interrupted reasoning')] };
+  const prompt = { role: 'user', content: [text('next task')] };
+  const note = { role: 'custom', content: 'tool context' };
+  const messages = [
+    { role: 'user', content: [text('previous task')] }, previousCall, previousBatch[1], answer,
+    prompt, activeCall, activeBatch[1], note, interrupted, nextCall, nextBatch[1]
+  ];
+  const saved = structuredClone(messages);
+  const projected = (await hooks.context({ messages }, grunt()))!.messages;
+
+  expect(projected.filter(message => message.role !== 'custom')).toEqual([
+    messages[0], previousBatch[0], previousBatch[1], { ...answer, content: [text('previous answer')] },
+    prompt, activeCall, activeBatch[1], nextCall, nextBatch[1]
+  ]);
+  expect(projected).toContain(note);
+  expect(messages).toEqual(saved);
+  expect(await hooks.context({ messages }, { cwd, model: { provider: 'another-provider' } })).toBeUndefined();
+
+  const compacted = { role: 'compactionSummary', summary: 'Earlier progress' };
+  const compactedContext = [compacted, previousCall, previousBatch[1], answer, activeCall, activeBatch[1]];
+  expect((await hooks.context({ messages: compactedContext }, grunt()))!.messages.filter(message => message.role !== 'custom'))
+    .toEqual([compacted, previousBatch[0], previousBatch[1], { ...answer, content: [text('previous answer')] }, activeCall, activeBatch[1]]);
+});
+
+function round(result: Result, turn: number) {
   return [
     { role: 'assistant', timestamp: turn * 2, content: [
       { type: 'toolCall', id: result.toolCallId, name: result.toolName, arguments: result.input }
     ] },
     { ...result, role: 'toolResult', timestamp: turn * 2 + 1 }
-  ];
+  ] satisfies [Message, Message];
 }
 
 async function readRound(id: string, turn: number, input: Record<string, unknown>, content: string) {
