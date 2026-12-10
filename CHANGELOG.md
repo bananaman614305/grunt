@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.81 — 2026-12-10
+
+- Never let a Grunt-injected note (working set, spill index, receipt state, carry-over) be the final outbound message; the model always ends on the real conversation (#499).
+
 ## 0.10.80 — 2026-12-10
 
 - Give MillionSeek a longer acceptance window that fits its queue, accept its completed replies, and treat its 503 upstream_busy with retry_after as a short cooldown (#497).
