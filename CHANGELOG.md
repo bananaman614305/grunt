@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.84 — 2026-12-10
+
+- Managed Pi add-on switches can be set persistently in `grunt-addons.json` beside the managed extension; explicit environment values still win and defaults are unchanged. The coding eval forwards per-arm switch values (#508).
+
 ## 0.10.83 — 2026-12-10
 
 - Mistral Vibe and Hermes resume a valid tool continuation from the caller's conversation instead of refusing it as text-only, and Hermes passes prompts containing CR/control characters safely (#505).
