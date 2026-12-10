@@ -38,6 +38,8 @@ export const SANDBOX_PKG = '/sandbox/pkg';
 export const SANDBOX_WORK = '/sandbox/work';
 export const SANDBOX_OPENERS = '/sandbox/openers';
 export const SANDBOX_OPENER_PIPE = '/sandbox/opener.pipe';
+const systemMounts = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32'];
+const reservedWorkRoots = [...systemMounts, '/etc', '/proc', '/dev', '/sandbox', '/opt'];
 
 export interface AppSandboxPaths {
   appsRoot: string;
@@ -394,6 +396,7 @@ export interface SandboxMountSpec {
   mode: 'install' | 'auth' | 'run';
   pkgDir: string;
   workDir: string;
+  requestCwd?: string;
   homeDir?: string;
   openerDir?: string;
   openerPipePath?: string;
@@ -441,10 +444,20 @@ export function buildMacOsSandboxProfile(spec: SandboxMountSpec, hostHome = home
   return lines.join('\n') + '\n';
 }
 
-export function sandboxPathsFor(backend: SandboxBackend, pkgDir: string, workDir: string): { pkg: string; work: string } {
+function bwrapWorkPath(requestCwd?: string): string {
+  if (!requestCwd) return SANDBOX_WORK;
+  const work = resolve(requestCwd);
+  // Keep the disposable workspace from shadowing the sandbox's runtime mounts.
+  if (work === '/' || work === '/tmp' || reservedWorkRoots.some(root => work === root || work.startsWith(`${root}/`))) {
+    return SANDBOX_WORK;
+  }
+  return work;
+}
+
+export function sandboxPathsFor(backend: SandboxBackend, pkgDir: string, workDir: string, requestCwd?: string): { pkg: string; work: string } {
   return backend.kind === 'sandbox-exec'
     ? { pkg: resolve(pkgDir), work: resolve(workDir) }
-    : { pkg: SANDBOX_PKG, work: SANDBOX_WORK };
+    : { pkg: SANDBOX_PKG, work: bwrapWorkPath(requestCwd) };
 }
 
 async function resolveNpmPackageDir(realNode: string): Promise<{ npmPkgDir: string; npmCliRel: string; hostNpmCli: string } | undefined> {
@@ -562,6 +575,7 @@ export async function buildBwrapInvocation(
   args: string[],
   spec: SandboxMountSpec
 ): Promise<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string }> {
+  const work = bwrapWorkPath(spec.requestCwd);
   const bwrapArgs: string[] = [
     '--die-with-parent',
     ...(spec.localHttp ? ['--unshare-user', '--unshare-net', '--disable-userns'] : []),
@@ -577,7 +591,7 @@ export async function buildBwrapInvocation(
   ];
   if (spec.localHttp?.bridgeDir) bwrapArgs.push('--ro-bind', spec.localHttp.bridgeDir, '/sandbox/http-bridge');
 
-  for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32']) {
+  for (const sysDir of systemMounts) {
     if (existsSync(sysDir)) bwrapArgs.push('--ro-bind', sysDir, sysDir);
   }
   for (const etcEntry of ['/etc/ssl', '/etc/ca-certificates', '/etc/hosts', '/etc/nsswitch.conf', '/etc/passwd', '/etc/group', '/etc/alternatives', '/etc/ld.so.cache', '/etc/ld.so.conf', '/etc/ld.so.conf.d']) {
@@ -610,8 +624,8 @@ export async function buildBwrapInvocation(
     bwrapArgs.push('--dir', SANDBOX_HOME);
   }
 
-  // Empty per-request / staging work directory.
-  bwrapArgs.push('--bind', resolve(spec.workDir), SANDBOX_WORK);
+  // Only the staged files are mounted, even when the path names a host checkout.
+  bwrapArgs.push('--bind', resolve(spec.workDir), work);
 
   // Exact runtime files/packages bound RO at neutral paths.
   if (spec.extraRuntimeMounts?.length) {
@@ -623,14 +637,16 @@ export async function buildBwrapInvocation(
   }
   pathEntries.push('/usr/local/bin', '/usr/bin', '/bin');
 
-  bwrapArgs.push('--chdir', SANDBOX_WORK, '--', program, ...args);
+  bwrapArgs.push('--chdir', work, '--', program, ...args);
   const env = stripSandboxEnv(
     {
       ...(spec.openerDir ? { BROWSER: join(SANDBOX_OPENERS, 'xdg-open') } : {}),
-      ...(spec.env ?? {})
+      ...(spec.env ?? {}),
+      ...(spec.requestCwd ? { PWD: work } : {})
     },
     SANDBOX_HOME,
-    pathEntries
+    pathEntries,
+    work
   );
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }

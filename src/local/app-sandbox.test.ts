@@ -47,6 +47,16 @@ afterEach(async () => {
 });
 
 describe('app-sandbox', () => {
+  it.each(['/', '/usr', '/usr/local/project', '/tmp', '/sandbox/home/project', '/opt/grunt-rt'])
+    ('keeps the staging workspace when request cwd %s overlaps a sandbox mount', async requestCwd => {
+      const backend = { kind: 'bwrap', binary: '/usr/bin/bwrap' } as const;
+      const spec = { mode: 'run', pkgDir: '/host/pkg', workDir: '/host/staging', requestCwd } as const;
+      expect(sandboxPathsFor(backend, spec.pkgDir, spec.workDir, requestCwd).work).toBe(SANDBOX_WORK);
+      const launched = await buildBwrapInvocation('/bin/pwd', [], spec);
+      expect(launched.args.slice(-4)).toEqual(['--chdir', SANDBOX_WORK, '--', '/bin/pwd']);
+      expect(launched.env).toMatchObject({ PWD: SANDBOX_WORK, TMPDIR: SANDBOX_WORK });
+    });
+
   it('generates a macOS Seatbelt profile that denies host home and makes pkg read-only at runtime', () => {
     expect(sandboxPathsFor({ kind: 'bwrap', binary: '/usr/bin/bwrap' }, '/host/pkg', '/host/work'))
       .toEqual({ pkg: SANDBOX_PKG, work: SANDBOX_WORK });
