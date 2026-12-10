@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { daemonJson, diagnosticCursor, diagnosticTotals } from './diagnostics.mjs';
@@ -103,6 +104,21 @@ async function run(root, id, startedAt) {
     const started = performance.now();
     const roundStop = new AbortController();
     const deadline = AbortSignal.any([stop.signal, roundStop.signal, AbortSignal.timeout(task.minutes * 60_000)]);
+    // Drain the shared journal during the pair so unrelated traffic cannot
+    // roll its early requests out of retention before the verdict is ready.
+    const collect = (async () => {
+      try {
+        while (!deadline.aborted) {
+          await sleep(30_000, undefined, { signal: deadline });
+          await journal.read(diagnostics.read);
+        }
+      } catch (error) {
+        if (!deadline.aborted) {
+          roundStop.abort(error);
+          return error;
+        }
+      }
+    })();
     const outcomes = await Promise.allSettled(pair.map(async item => {
       try {
         const result = await runArm({ ...item, started, signal: deadline });
@@ -112,6 +128,9 @@ async function run(root, id, startedAt) {
         throw error;
       }
     }));
+    roundStop.abort();
+    const diagnosticError = await collect;
+    if (diagnosticError) throw diagnosticError;
     const failure = outcomes.find(outcome => outcome.status === 'rejected');
     if (failure) throw failure.reason;
     stop.signal.throwIfAborted();
