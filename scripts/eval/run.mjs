@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { daemonJson, diagnosticCursor, diagnosticTotals } from './diagnostics.mjs';
 import { pi, preparePi, runArm } from './pi.mjs';
+import { render, summarize } from './report.mjs';
 import { tasks } from './tasks.mjs';
 
 const execute = promisify(execFile);
@@ -56,42 +57,6 @@ async function prepare(root) {
   return sources;
 }
 
-const round = value => Math.round(value * 10) / 10;
-function summarize(rows, diagnosticsHealthy) {
-  return arms.map(arm => {
-    const results = rows.filter(row => row.arm === arm);
-    const passed = results.filter(row => row.passed).length;
-    const count = key => results.reduce((sum, row) => sum + row.diagnostics[key], 0);
-    const metered = count('metered');
-    const attempts = count('attempts');
-    const requests = count('requests');
-    const compositions = count('compositions');
-    const tokens = count('inputTokens') + count('outputTokens');
-    const completeUsage = diagnosticsHealthy && metered === attempts
-      && requests === count('finished') && results.every(row => row.diagnostics.requests > 0);
-    return {
-      arm, passed, tasks: results.length, tokens: metered || tokens ? tokens : null,
-      tokensPerPass: passed && (metered || tokens) ? Math.round(tokens / passed) : null,
-      completeUsage, metered, attempts, requests, compositions,
-      wallMinutes: round(results.reduce((sum, row) => sum + row.wallMs, 0) / 60_000),
-      stuckMinutes: results.reduce((sum, row) => sum + row.stuckMinutes, 0),
-    };
-  });
-}
-
-function render(result) {
-  const lines = [
-    `Grunt eval ${result.startedAt} · daemon ${result.daemonVersion} · Pi ${result.piVersion} · ${tasks[0].minutes} min/task\n`,
-    '| Arm | Tasks passed | Reported tokens/pass | Metered attempts | Request composition | Wall min | Stuck min |',
-    '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
-  ];
-  for (const row of result.summary) {
-    const efficiency = row.tokensPerPass === null ? '—' : (row.completeUsage ? '' : '≥') + row.tokensPerPass;
-    lines.push(`| ${row.arm} | ${row.passed}/${row.tasks} | ${efficiency} | ${row.metered}/${row.attempts} | ${row.compositions}/${row.requests} | ${row.wallMinutes} | ${row.stuckMinutes} |`);
-  }
-  return lines.join('\n') + '\n';
-}
-
 async function run(root, id, startedAt) {
   const sources = await prepare(root);
   // A misconfigured or already-passing fixture must not count as a coding result.
@@ -118,7 +83,7 @@ async function run(root, id, startedAt) {
   await journal.read(() => {});
   const rows = [];
   const callers = tasks.flatMap((_, index) => arms.map(arm => `eval-${id}-${index}-${arm}`));
-  const diagnostics = diagnosticTotals(callers);
+  const diagnostics = diagnosticTotals(callers, Date.parse(startedAt));
   let diagnosticsHealthy = true;
   for (const [index, task] of tasks.entries()) {
     stop.signal.throwIfAborted();

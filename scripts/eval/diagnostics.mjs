@@ -38,7 +38,19 @@ export async function diagnosticCursor() {
   };
 }
 
-export function diagnosticTotals(callers) {
+function servedModel({ finish, passedAttempts }) {
+  if (finish?.outcome !== 'passed' || finish.reason === 'local') return;
+  const matching = passedAttempts.filter(attempt =>
+    (!finish.source || attempt.source === finish.source)
+    && (!finish.model || !attempt.model || attempt.model === finish.model));
+  const first = matching[0];
+  if (first && matching.every(attempt => attempt.source === first.source && attempt.model === first.model)) {
+    return { source: first.source ?? finish.source ?? null, model: first.model ?? null };
+  }
+  return { source: finish.source ?? null, model: null };
+}
+
+export function diagnosticTotals(callers, since, until = Infinity) {
   const requests = new Map();
   const attempted = new Set();
   const counts = new Map(callers.map(caller => [caller, {
@@ -47,9 +59,10 @@ export function diagnosticTotals(callers) {
   }]));
   return {
     read(event) {
+      if (event.at < since || event.at > until) return;
       if (event.type === 'request.start' && counts.has(event.caller)) {
         const count = counts.get(event.caller);
-        requests.set(event.requestId, count);
+        requests.set(event.requestId, { count, passedAttempts: [] });
         count.requests++;
         if (event.requestComposition) {
           count.compositions++;
@@ -58,20 +71,40 @@ export function diagnosticTotals(callers) {
           }
         }
       }
-      const count = requests.get(event.requestId);
-      if (!count) return;
-      if (event.type === 'request.finish') count.finished++;
+      const request = requests.get(event.requestId);
+      if (!request) return;
+      const { count } = request;
+      if (event.type === 'request.finish') {
+        request.finish = event;
+        count.finished++;
+      }
       if (event.type === 'attempt.start' && !attempted.has(event.attemptId)) {
         attempted.add(event.attemptId);
         count.attempts++;
       }
       if (event.type === 'attempt.finish') {
+        if (event.outcome === 'passed') request.passedAttempts.push(event);
         if (!attempted.has(event.attemptId)) count.attempts++;
         if (Number.isSafeInteger(event.inputTokens)) count.inputTokens += event.inputTokens;
         if (Number.isSafeInteger(event.outputTokens)) count.outputTokens += event.outputTokens;
         if (Number.isSafeInteger(event.inputTokens) && Number.isSafeInteger(event.outputTokens)) count.metered++;
       }
     },
-    get: caller => counts.get(caller),
+    get(caller) {
+      const count = counts.get(caller);
+      const models = new Map();
+      for (const request of requests.values()) {
+        if (request.count !== count) continue;
+        const served = servedModel(request);
+        if (!served) continue;
+        const key = JSON.stringify([served.source, served.model]);
+        const previous = models.get(key);
+        if (previous) previous.turns++;
+        else models.set(key, { ...served, turns: 1 });
+      }
+      const servedModels = [...models.values()].sort((a, b) => b.turns - a.turns
+        || (a.source ?? '').localeCompare(b.source ?? '') || (a.model ?? '').localeCompare(b.model ?? ''));
+      return { ...count, servedModels };
+    },
   };
 }

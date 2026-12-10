@@ -10,11 +10,12 @@ The run uses four fixed tasks and their pinned commits. APM's two checks run the
 
 The runner starts a managed Pi session and a vanilla `--no-extensions` session together for each task. Both have up to 15 minutes from the same start. Each works in its own temporary checkout. Pi stays open between prompts and reopens the same session ID if the process exits. Managed Pi uses the installed Grunt extensions plus the installed compaction and retry settings. Its audit can read the installed Grunt configuration. Both use the installed `grunt/grunt` model configuration on the same daemon. The runner grades the checkout after each turn and stops an arm once its acceptance check passes.
 
-The table goes to standard output and a Markdown file. The accompanying JSON gives individual task scores, diagnostic coverage, and request composition byte counts. Files default to `${XDG_STATE_HOME:-~/.local/state}/grunt-eval` and can be redirected with `GRUNT_EVAL_RESULTS_DIR`. Use `GRUNT_EVAL_PI` to select the Pi executable, `GRUNT_EVAL_PI_PROFILE` to select the managed profile, or `GRUNT_EVAL_GRUNT_REPO` to use a local Grunt mirror.
+The table goes to standard output and a Markdown file. The accompanying JSON gives individual task scores, provider and model counts, diagnostic coverage, and request composition byte counts. Files default to `${XDG_STATE_HOME:-~/.local/state}/grunt-eval` and can be redirected with `GRUNT_EVAL_RESULTS_DIR`. Use `GRUNT_EVAL_PI` to select the Pi executable, `GRUNT_EVAL_PI_PROFILE` to select the managed profile, or `GRUNT_EVAL_GRUNT_REPO` to use a local Grunt mirror.
 
 - **Tasks passed** counts passing hidden checks across the four tasks.
 - **Reported tokens/pass** divides reported input and output tokens from tagged daemon attempts by tasks passed. Audit calls to other endpoints are outside this counter. Daemon input tokens already include any cache reads. A `≥` indicates incomplete usage. A dash indicates that no ratio was available.
 - **Metered attempts** shows attempts with both input and output counts. **Request composition** shows requests with byte counts.
+- **Provider/model turns** counts successful client requests by the serving attempt for each task and arm. Grunt's reported model labels are used as-is. Counts represent routing exposure when several models contribute to one task. Missing model labels appear as unreported.
 - **Wall min** adds the time each arm used across the task windows. **Stuck min** counts complete one-minute intervals with no Pi tool completion, including time spent waiting for a provider.
 
 For a Grunt behavior change, run the same suite before and after activating the change and put both tables in the pull request. Evaluate one behavior change at a time. Crash fixes are exempt.
