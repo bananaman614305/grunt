@@ -179,6 +179,8 @@ The run uses four fixed tasks and their pinned commits. APM's two checks run the
 
 The runner starts a managed Pi session and a vanilla `--no-extensions` session together for each task. Both have up to 15 minutes from the same start. Each works in its own temporary checkout. Pi stays open between prompts and reopens the same session ID if the process exits. Managed Pi uses the installed Grunt extensions plus the installed compaction and retry settings. Its audit can read the installed Grunt configuration. Both use the installed `grunt/grunt` model configuration on the same daemon. The runner grades the checkout after each turn and stops an arm once its acceptance check passes.
 
+When launching the eval, set `GRUNT_PI_CONTEXT_PRUNER`, `GRUNT_PI_RECEIPTS`, or `GRUNT_PI_OUTLINE_HASHLINE` to `0` to disable that add-on in managed Pi or `1` to enable it over a saved setting. The JSON result records the selected overrides in `managedPiEnv`.
+
 The table goes to standard output and a Markdown file. The accompanying JSON gives individual task scores, provider and model counts, diagnostic coverage, and request composition byte counts. Files default to `${XDG_STATE_HOME:-~/.local/state}/grunt-eval` and can be redirected with `GRUNT_EVAL_RESULTS_DIR`. Use `GRUNT_EVAL_PI` to select the Pi executable, `GRUNT_EVAL_PI_PROFILE` to select the managed profile, or `GRUNT_EVAL_GRUNT_REPO` to use a local Grunt mirror.
 
 - **Tasks passed** counts passing hidden checks across the four tasks.
@@ -1250,6 +1252,18 @@ continues to operate at its configured window.
 
 Pi reads these environment variables at startup. Set one to `0` to disable its
 add-on for new activity in that process. All six add-ons are enabled by default.
+
+To persist the first three switches, create `~/.pi/agent/extensions/grunt-addons.json`
+next to the installed `grunt-session.js`. If you use a custom Pi profile, use its
+`extensions` directory. Set each add-on you want to disable to `false`.
+
+```json
+{"contextPruner": false, "receipts": false, "outlineHashline": false}
+```
+
+The extension reads the file on startup. An explicit environment value takes
+precedence for its add-on. Beeline copies the file alongside the extension when
+it provisions a fresh Pi room.
 
 | Switch | Add-on disabled with `0` |
 | --- | --- |

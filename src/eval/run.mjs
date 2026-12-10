@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { daemonJson, diagnosticCursor, diagnosticTotals } from './diagnostics.mjs';
-import { pi, preparePi, runArm } from './pi.mjs';
+import { managedPiEnv, pi, preparePi, runArm } from './pi.mjs';
 import { render, summarize } from './report.mjs';
 import { tasks } from './tasks.mjs';
 
@@ -146,7 +146,7 @@ async function run(root, id, startedAt) {
   for (const row of rows) row.diagnostics = diagnostics.get(row.caller);
   const result = {
     id, startedAt, completedAt: new Date().toISOString(), daemonVersion: running.version,
-    piVersion: version.stdout.trim(), diagnosticsHealthy, rows,
+    piVersion: version.stdout.trim(), managedPiEnv, diagnosticsHealthy, rows,
     fixtures: tasks.map(({ id, repository, commit, minutes }) => ({ id, repository, commit, minutes })),
     summary: summarize(rows, diagnosticsHealthy),
   };

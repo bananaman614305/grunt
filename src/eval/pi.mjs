@@ -8,6 +8,11 @@ import { randomUUID } from 'node:crypto';
 
 export const daemon = 'http://127.0.0.1:8788';
 export const pi = process.env.GRUNT_EVAL_PI ?? 'pi';
+export const managedPiEnv = Object.fromEntries([
+  'GRUNT_PI_CONTEXT_PRUNER',
+  'GRUNT_PI_RECEIPTS',
+  'GRUNT_PI_OUTLINE_HASHLINE',
+].map(name => [name, process.env[name]]).filter(([, value]) => value === '0' || value === '1'));
 const retryMs = 30_000;
 const continuation = 'Continue the assigned task using the work already in this checkout. Finish any remaining changes and run relevant local checks.';
 const checkInstruction = 'Use --maxWorkers=2 if running Vitest.';
@@ -64,7 +69,10 @@ function startPi(cwd, arm, profile, signal, onToolEnd) {
     '--session-id', sessionId, '--session-dir', sessionDir,
     ...(arm === 'vanilla' ? ['--no-extensions'] : []),
   ];
-  const child = spawn(pi, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(pi, args, {
+    cwd, env: arm === 'managed' ? { ...env, ...managedPiEnv } : env,
+    detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+  });
   const output = createInterface({ input: child.stdout });
   const lines = output[Symbol.asyncIterator]();
   const closed = new Promise(resolve => {
