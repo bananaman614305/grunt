@@ -808,7 +808,10 @@ process.stdin.on('data', part => {
   input = '';
   process.stdout.write('\\nWorking...\\n');
   setTimeout(() => {
-    process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + match[1].trim() + '\\n╰' + '─'.repeat(42) + '╯\\n');
+    const fs = require('node:fs');
+    const context = fs.existsSync('AGENTS.md') ? fs.readFileSync('AGENTS.md', 'utf8').split('\\n')[0] : '';
+    const reply = JSON.stringify([match[1].trim(), process.cwd(), context]);
+    process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + reply + '\\n╰' + '─'.repeat(42) + '╯\\n');
     drawPrompt();
   }, 150);
 });
@@ -819,10 +822,13 @@ process.stdin.on('data', part => {
     output: { type: 'screen-idle', textPattern: '^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$' }
   }, fixture, realBwrap!, 5000);
   try {
-    const response = await chat('const double = x => x * 2;');
+    const cwd = '/client/terminal repository';
+    const response = await chat('const double = x => x * 2;', { cwd });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
-    expect(body.choices[0].message.content).toBe('const double = x => x * 2;');
+    expect(JSON.parse(body.choices[0].message.content)).toEqual([
+      'const double = x => x * 2;', '/sandbox/work', `Request working directory: ${JSON.stringify(cwd)}`
+    ]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);

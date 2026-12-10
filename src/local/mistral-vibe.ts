@@ -264,7 +264,7 @@ export class MistralVibe implements Source {
       const prompt = cliPrompt(request);
       if (!prompt?.trim()) throw new SourceError('upstream', 'No text in the Mistral Vibe request');
       const promptFile = join(temporary, 'prompt.txt'), output = join(temporary, 'export');
-      const hasProjectInstructions = await stageProjectInstructions(request, temporary);
+      const hasProjectInstructions = await stageProjectInstructions(request, temporary, { includeRequestCwd: true });
       await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
       const mcpTools = endpoint?.tools.map(tool => 'grunt_' + tool.name) ?? [];

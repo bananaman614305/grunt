@@ -577,7 +577,10 @@ export class DeclarativeApp implements Source {
     };
     let retained = false;
     try {
-      const hasProjectInstructions = await stageProjectInstructions(request, reqDir);
+      // Local HTTP apps may reuse the server's startup workspace across requests.
+      const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
+        includeRequestCwd: execution === 'inference' && transportType !== 'local-http',
+      });
       const backend = this.options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
       const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
