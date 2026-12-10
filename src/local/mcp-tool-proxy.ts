@@ -328,15 +328,24 @@ class Session {
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
   }
 
-  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
+  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number, replayHistory = false) {
     const assistant = messages[assistantIndex];
     const results = messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (this.history !== this.historyFor(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+    if (assistant?.role !== 'assistant' || assistant.content !== ''
       || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
       || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
-      this.close(mismatch());
-      throw mismatch();
+      const error = mismatch();
+      this.close(error);
+      throw error;
+    }
+    if (this.history !== this.historyFor(messages.slice(0, assistantIndex))) {
+      // The results match, but the paused CLI still has its original history.
+      // Replay-capable CLIs can start a new turn with the caller's updated context.
+      const error = mismatch();
+      this.close(error);
+      if (replayHistory) return false;
+      throw error;
     }
     if (this.strictToolChoice) {
       const selected = request.expectedFunctionCall?.name;
@@ -365,6 +374,7 @@ class Session {
       this.pending.delete(result.tool_call_id!);
     }
     this.schedule();
+    return true;
   }
 
   close(error: unknown) {
@@ -392,8 +402,7 @@ export class McpToolProxy {
     const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
     if (session) {
-      session.resume(request, messages, last);
-      return session.wait(signal);
+      return session.resume(request, messages, last, options?.replayHistory) ? session.wait(signal) : undefined;
     }
     if (request.sessionId) {
       for (const stale of candidates) if (stale.issued.length) stale.close(mismatch());

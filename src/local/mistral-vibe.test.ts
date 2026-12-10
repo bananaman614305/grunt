@@ -420,6 +420,28 @@ it('calls both read-file and read_file in the same Vibe session with collision-f
   } finally { await pool.close(); }
 });
 
+it('replays a paused tool turn when managed Pi adds a working-set note to its history', async () => {
+  const f = await fixture('tools', '', { mcpToolProxy: true });
+  const signal = AbortSignal.timeout(5000);
+  const base: ModelRequest = {
+    ...request('Read src/example.ts.'), piSession: true, sessionId: 'managed-pi',
+    tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
+  };
+  try {
+    const first = await f.source.complete(base, signal);
+    const [call] = first.calls!;
+    const { workdir } = JSON.parse(await readFile(f.snapshot, 'utf8'));
+    vi.stubEnv('MISTRAL_TEST_MODE', 'answer');
+    await expect(f.source.complete({ ...base, messages: [
+      ...base.messages,
+      { role: 'user', content: 'Working set\nVisible file slices\nsrc/example.ts (lines 1–40)' },
+      { role: 'assistant', content: '', tool_calls: [call!] },
+      { role: 'tool', content: 'File contents', tool_call_id: call!.id }
+    ] }, signal)).resolves.toMatchObject({ text: 'hello from GLM' });
+    expect(JSON.parse(await readFile(f.snapshot, 'utf8')).workdir).not.toBe(workdir);
+  } finally { await f.source.close(); }
+});
+
 it.skipIf(process.platform === 'win32')('sends only client functions and updates native tool choice after a tool result', async () => {
   const first = { type: 'function', function: { name: 'grunt_read_file' } };
   const second = { type: 'function', function: { name: 'grunt_apply_edit' } };
