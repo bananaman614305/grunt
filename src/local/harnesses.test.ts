@@ -325,8 +325,10 @@ it('Pi adds the latest same-directory final report only to a fresh session', asy
   expect(sendMessage).not.toHaveBeenCalled();
 });
 
-it('Pi sends the previous completion report in the first request of a fresh process', async () => {
+it.each(['default', 'carry-over disabled', 'Veritaserum disabled'])('Pi starts a fresh session with %s', async scenario => {
   if (!await onPath('pi')) return;
+  const carryOver = scenario !== 'carry-over disabled';
+  const veritaserum = scenario !== 'Veritaserum disabled';
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-process-'));
   const report = 'Both items were completed, committed, and pushed.';
   const requests: ModelRequest[] = [];
@@ -343,22 +345,32 @@ it('Pi sends the previous completion report in the first request of a fresh proc
     app = createLocalApp(pool, { cwd: dir, port: address.port });
     const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
     await configurePi(address.port, { env });
-    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
-    const run = (prompt: string) => new Promise<string>((resolve, reject) => {
+    await mockPiAudit(join(dir, 'extensions'), `
+      const { appendFile } = await import('node:fs/promises');
+      await appendFile(input.cwd + '/audits', 'audit\\n');
+      return { blocked: false };
+    `);
+    const run = (prompt: string, switches: NodeJS.ProcessEnv = {}) => new Promise<string>((resolve, reject) => {
       const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-tools',
-        '--provider', 'grunt', '--model', 'grunt', '-p', prompt], { env, cwd: dir, timeout: 10000 }, (error, stdout, stderr) => {
+        '--provider', 'grunt', '--model', 'grunt', '-p', prompt], { env: { ...env, ...switches }, cwd: dir, timeout: 10000 }, (error, stdout, stderr) => {
         if (error) reject(new Error(`${error.message}\n${stdout}\n${stderr}`));
         else resolve(stdout);
       });
       child.stdin?.end();
     });
     expect(await run('Finish both items.')).toContain(report);
-    expect(await run('What was finished in the previous session?')).toContain('Continuing from the previous report.');
+    expect(await run('What was finished in the previous session?', {
+      ...(carryOver ? {} : { GRUNT_PI_CARRYOVER: '0' }),
+      ...(veritaserum ? {} : { GRUNT_PI_VERITASERUM: '0' })
+    })).toContain('Continuing from the previous report.');
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[0]!.messages)).not.toContain('Previous Pi session');
-    expect(requests[1]!.messages).toContainEqual(expect.objectContaining({
+    const note = expect.objectContaining({
       role: 'user', content: 'Previous Pi session — final assistant report\n\n' + report
-    }));
+    });
+    if (carryOver) expect(requests[1]!.messages).toContainEqual(note);
+    else expect(requests[1]!.messages).not.toContainEqual(note);
+    expect(await readFile(join(dir, 'audits'), 'utf8')).toBe(veritaserum ? 'audit\naudit\n' : 'audit\n');
     expect(JSON.stringify(requests[1]!.messages)).not.toContain('Finish both items.');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -366,9 +378,12 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit'])('Pi keeps ordinary results whole and steers an unsupported pass claim (%s)', async scenario => {
+it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit', 'verbose test without pruner', 'verbose test without receipts'])('Pi keeps ordinary results whole and checks receipts (%s)', async scenario => {
   const claimPass = scenario !== 'no claim';
   const expectSteer = scenario === 'missing receipt' || scenario === 'test then edit';
+  const verbose = scenario.startsWith('verbose test');
+  const prunerOff = scenario === 'verbose test without pruner';
+  const receiptsOff = scenario === 'verbose test without receipts';
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
@@ -379,15 +394,15 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
   ];
   const cleanCommand = 'node --test sessions/sample.test.cjs';
   const mixedCommand = cleanCommand + " && printf 'throw Error()' >> sessions/sample.test.cjs";
-  const runTest = ['clean test', 'verbose test', 'test then edit'].includes(scenario);
-  const finalCommand = scenario === 'verbose test' ? `cat verbose.log && ${cleanCommand} && cat verbose.log`
+  const runTest = verbose || ['clean test', 'test then edit'].includes(scenario);
+  const finalCommand = verbose ? `cat verbose.log && ${cleanCommand} && cat verbose.log`
     : scenario === 'test then edit' ? mixedCommand : scenario === 'clean test' ? cleanCommand : 'printf recent';
   if (runTest) {
     execFileSync('git', ['init', '-q'], { cwd: dir });
     await mkdir(sessionDir);
     await writeFile(join(sessionDir, 'sample.test.cjs'), "require('node:test')('sample', () => {});\n");
   }
-  if (scenario === 'verbose test') await writeFile(join(dir, 'verbose.log'), 'a log message with details\n'.repeat(450));
+  if (verbose) await writeFile(join(dir, 'verbose.log'), 'a log message with details\n'.repeat(450));
   const paths = ['assets.txt', 'check.test.ts', 'index.html'];
   await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
   const calls = [
@@ -414,7 +429,9 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir,
+      ...(prunerOff ? { GRUNT_PI_CONTEXT_PRUNER: '0' } : {}),
+      ...(receiptsOff ? { GRUNT_PI_RECEIPTS: '0' } : {}) };
     await configurePi(address.port, { env });
     await mockPiAudit(join(dir, 'extensions'), `
       const { writeFile } = await import('node:fs/promises');
@@ -433,6 +450,7 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
     });
     expect(stdout, stderr).toContain(runTest && !expectSteer ? 'All tests passed.' : 'Replay finished');
     expect(requests).toHaveLength(expectSteer ? 8 : 7);
+    expect(JSON.stringify(requests[0]!.messages).includes('[GRUNT STATE ')).toBe(!receiptsOff);
     if (expectSteer) expect(JSON.stringify(requests[7]!.messages.at(-1))).toContain('receipt');
     const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
     const results = toolMessages(1);
@@ -440,19 +458,19 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
     const expectedTaggedRead = payloads[2]!.trimEnd().split('\n').map((line, i) => formatHashLine(i + 1, line)).join('\n');
     const stamped = results.map(message => String(message.content));
     for (const [index, value] of stamped.entries()) {
-      if (index < 2) expect(value).toMatch(/^\[RECEIPT rcpt_\d+ .*?\]\n/);
+      expect(/^\[RECEIPT rcpt_\d+ .*?\]\n/.test(value)).toBe(index < 2 && !receiptsOff);
       expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(index === 2 ? expectedTaggedRead : payloads[index]);
     }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
     if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);
-    else if (runTest) expect(toolMessages(6).at(-1)?.content).toContain('passed=1');
+    else if (runTest) expect(String(toolMessages(6).at(-1)?.content).includes('passed=1')).toBe(!receiptsOff);
     else expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
-    if (scenario === 'verbose test') {
+    if (verbose) {
       const output = String(toolMessages(6).at(-1)?.content);
-      expect(output).toMatch(/^\[RECEIPT /);
-      expect(output).toContain('Full tool output:');
-      expect(output).not.toMatch(/^ℹ pass 1$/m);
-      expect(Buffer.byteLength(output)).toBeLessThanOrEqual(8 * 1024);
+      expect(output.startsWith('[RECEIPT ')).toBe(!receiptsOff);
+      expect(output.includes('Full tool output:')).toBe(!prunerOff);
+      expect(/^ℹ pass 1$/m.test(output)).toBe(prunerOff);
+      expect(Buffer.byteLength(output) <= 8 * 1024).toBe(!prunerOff);
     }
     const file = (await readdir(sessionDir)).find(path => path.endsWith('.jsonl'));
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
@@ -1170,8 +1188,9 @@ it.each([
   { scenario: 'global exhaustion', terminal: true, sizeLimited: false, scoredUnavailable: false },
   { scenario: 'transient exhaustion', terminal: false, sizeLimited: false, scoredUnavailable: false },
   { scenario: 'scored model unavailable', terminal: false, sizeLimited: false, scoredUnavailable: true },
-  { scenario: 'size-limited backup', terminal: false, sizeLimited: true, scoredUnavailable: false }
-])('Pi resumes the same session after Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable }) => {
+  { scenario: 'size-limited backup', terminal: false, sizeLimited: true, scoredUnavailable: false },
+  { scenario: 'resume disabled', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeDisabled: true }
+])('Pi handles Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable, resumeDisabled = false }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
   const requests: Array<{ session: string | null; messages: Array<{ role: string; text: string }>; statusReads: number; at: number }> = [];
@@ -1226,7 +1245,7 @@ it.each([
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
     await pool.available(scoredUnavailable ? scoredRoute : otherRoute);
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, ...(resumeDisabled ? { GRUNT_PI_RESUME_STEER: '0' } : {}) };
     await configurePi(address.port, { env });
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false } }));
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
@@ -1243,6 +1262,12 @@ it.each([
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
     expect(firstResponse?.status).toBe(429);
+    if (resumeDisabled) {
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.session).toBeTruthy();
+      expect(statusReads).toHaveLength(0);
+      return;
+    }
     expect(firstResponse?.headers.get('retry-after')).toBe(scoredUnavailable ? '1' : String(retryAfter));
     if (scoredUnavailable) expect(await firstResponse?.json()).toEqual({ error: {
       type: 'server_error', code: 'quota',
@@ -2971,8 +2996,9 @@ it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs 
   await expect(configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).rejects.toThrow(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
 });
 
-it('Pi overrides built-in read and edit in a live pi process for outline-first reading and hashline editing', async () => {
+it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi process', async tools => {
   if (!await onPath('pi')) return;
+  const outlineHashline = tools === 'managed';
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-live-tools-'));
   const sessionDir = join(dir, 'sessions');
   const htmlLines = [
@@ -3030,13 +3056,15 @@ it('Pi overrides built-in read and edit in a live pi process for outline-first r
               name: 'edit',
               arguments: JSON.stringify({
                 path: 'index.html',
-                edits: [{ op: 'replace', startRef: `${retLine}:${retHash}`, content: '      return "hi " + name;' }],
+                edits: outlineHashline
+                  ? [{ op: 'replace', startRef: `${retLine}:${retHash}`, content: '      return "hi " + name;' }]
+                  : [{ oldText: '      return "hello " + name;', newText: '      return "hi " + name;' }],
               }),
             },
           }],
         };
       }
-      return { text: 'Updated computeGreeting via hashline.' };
+      return { text: 'Updated computeGreeting.' };
     },
   }]);
 
@@ -3047,7 +3075,7 @@ it('Pi overrides built-in read and edit in a live pi process for outline-first r
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, ...(outlineHashline ? {} : { GRUNT_PI_OUTLINE_HASHLINE: '0' }) };
     await configurePi(address.port, { env });
     await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
 
@@ -3063,13 +3091,20 @@ it('Pi overrides built-in read and edit in a live pi process for outline-first r
       child.stdin?.end();
     });
 
-    expect(stdout, stderr).toContain('Updated computeGreeting via hashline.');
+    expect(stdout, stderr).toContain('Updated computeGreeting.');
     expect(requests).toHaveLength(4);
     const toolText = (reqIdx: number, callId: string) =>
       requests[reqIdx]!.messages.find(m => m.role === 'tool' && m.tool_call_id === callId)?.content;
-    expect(toolText(1, 'call_outline')).toContain(`function computeGreeting(name) [L${fnLine}-L${fnLine + 2}]`);
-    expect(toolText(2, 'call_slice')).toContain(`${retLine}:${retHash}|      return "hello " + name;`);
-    expect(toolText(3, 'call_edit')).toContain('Applied 1 hashline edit(s)');
+    if (outlineHashline) {
+      expect(toolText(1, 'call_outline')).toContain(`function computeGreeting(name) [L${fnLine}-L${fnLine + 2}]`);
+      expect(toolText(2, 'call_slice')).toContain(`${retLine}:${retHash}|      return "hello " + name;`);
+      expect(toolText(3, 'call_edit')).toContain('Applied 1 hashline edit(s)');
+    } else {
+      expect(toolText(1, 'call_outline')).toContain('<!DOCTYPE html>');
+      expect(toolText(2, 'call_slice')).toContain('return "hello " + name;');
+      expect(toolText(3, 'call_edit')).not.toContain('hashline');
+      expect(JSON.stringify(requests[0]!.tools)).not.toContain('startRef');
+    }
     expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('return "hi " + name;');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

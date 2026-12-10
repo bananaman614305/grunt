@@ -668,16 +668,24 @@ async function carryOverPiReport(pi, event, ctx) {
 }
 
 export default function gruntSessionExtension(pi) {
+  const contextPruner = process.env.GRUNT_PI_CONTEXT_PRUNER !== '0';
+  const recordReceipts = process.env.GRUNT_PI_RECEIPTS !== '0';
+  const outlineHashline = process.env.GRUNT_PI_OUTLINE_HASHLINE !== '0';
+  const carryOver = process.env.GRUNT_PI_CARRYOVER !== '0';
+  const resumeSteer = process.env.GRUNT_PI_RESUME_STEER !== '0';
+  const veritaserum = process.env.GRUNT_PI_VERITASERUM !== '0';
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
   let managedRead = false;
   let piContext;
-  const loadPiContext = () => piContext ??= import('./${PI_CONTEXT_MODULE_FILE}')
-    .then(({ createPiContext }) => createPiContext())
-    .catch(() => undefined);
+  function loadPiContext() {
+    if (contextPruner) return piContext ??= import('./${PI_CONTEXT_MODULE_FILE}')
+      .then(({ createPiContext }) => createPiContext())
+      .catch(() => undefined);
+  }
   let receipts;
   let compactedState;
   function receiptHooks(ctx) {
-    if (ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
+    if (!recordReceipts || ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
     return receipts ??= import('./${PI_RECEIPTS_MODULE_FILE}').then(module => ({
       state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
       gate: module.evaluatePiCompletionGate
@@ -709,7 +717,7 @@ export default function gruntSessionExtension(pi) {
     receipts = undefined;
     compactedState = undefined;
     syncGruntTools(ctx?.model);
-    return carryOverPiReport(pi, event, ctx);
+    if (carryOver) return carryOverPiReport(pi, event, ctx);
   });
 
   pi.on('tool_call', async (event, ctx) => {
@@ -848,12 +856,15 @@ export default function gruntSessionExtension(pi) {
             }
           }
         }
-        const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
-        const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
-        if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+        if (veritaserum) {
+          const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
+          const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
+          if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+        }
       } catch { /* An unavailable audit must let the turn end. */ }
       return;
     }
+    if (!resumeSteer) return;
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
@@ -1089,6 +1100,7 @@ export default function gruntSessionExtension(pi) {
     }
   });
 
+  if (!outlineHashline) return;
   return Promise.all([
     import('./${PI_TOOLS_MODULE_FILE}'),
     import('@earendil-works/pi-coding-agent').catch(() => undefined)
