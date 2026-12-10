@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.82 — 2026-12-10
+
+- Add one switch per managed Pi add-on (context pruner, receipts/state note, outline and hashline tools, carry-over, resume steer, Veritaserum hook) so each can be evaluated on its own; defaults are unchanged (#502).
+
 ## 0.10.81 — 2026-12-10
 
 - Never let a Grunt-injected note (working set, spill index, receipt state, carry-over) be the final outbound message; the model always ends on the real conversation (#499).
