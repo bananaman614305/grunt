@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.75 — 2026-12-09
+
+- Tell the model the request's real working directory when an isolated CLI route (Mistral Vibe, Hermes, Freebuff CLI, OpenCode, Perch) serves a turn, instead of the CLI's temporary workspace (#486).
+
 ## 0.10.74 — 2026-12-09
 
 - Only real model output renews a streaming route's liveness limit; a provider sending only keepalive pings now times out and cools down, so retries move to another route (#484).
