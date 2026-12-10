@@ -29,6 +29,7 @@ type ToolUse = { type: 'toolCall'; id: string; name: string; arguments: Record<s
 type Part = ToolContent | { type: 'thinking'; thinking: string } | ToolUse;
 type Message = {
   role: string;
+  stopReason?: string;
   timestamp?: number;
   content?: string | Part[];
   summary?: string;
@@ -79,6 +80,12 @@ type Observation = {
 
 function toolText(parts: readonly Part[]) {
   return parts.filter(part => part.type === 'text').map(part => part.text).join('\n');
+}
+
+function withoutThinking(message: Message): Message {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) return message;
+  const content = message.content.filter(part => part.type !== 'thinking');
+  return content.length === message.content.length ? message : { ...message, content };
 }
 
 function replaceText<T extends Part>(parts: T[], text: string): (T | Text)[] {
@@ -377,6 +384,8 @@ export function createPiContext() {
   }
 
   return {
+    withoutThinking,
+
     messageEnd(event: { message: Message }, ctx: Context) {
       if (ctx.model?.provider !== 'grunt' || event.message.role !== 'assistant' || !Array.isArray(event.message.content)) return;
       batchIndex = undefined;
@@ -669,8 +678,15 @@ export function createPiContext() {
       const projected: Message[] = [];
       const prefix = summaries.get(undefined);
       if (prefix) projected.push(prefix);
+      // Keep the active tool chain's thinking available to providers that need it.
+      // Apply this after context budgeting so stored history and tool previews are unaffected.
+      const turnBoundary = messages.findLastIndex(message => message.role === 'user'
+        || (message.role === 'assistant' && message.stopReason === 'stop'));
       for (const [index, message] of messages.entries()) {
-        projected.push(message);
+        const activeToolCall = index > turnBoundary && message.role === 'assistant'
+          && Array.isArray(message.content) && message.content.some(part => part.type === 'toolCall');
+        const outbound = activeToolCall ? message : withoutThinking(message);
+        if (outbound === message || outbound.content?.length) projected.push(outbound);
         const lookup = indexNotices.get(index);
         if (lookup) projected.push(lookup.message);
         const update = summaries.get(messageKey(message));

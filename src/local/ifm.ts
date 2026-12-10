@@ -191,12 +191,12 @@ export class Ifm implements Source {
     const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(IFM_TOTAL_MS)])]);
     // The caller's output budget is passed through unchanged. Without one IFM's own default (the remaining context) applies.
     // Only the OpenAI chat fields are sent. IFM's gateway answers HTTP 422 to any assistant turn that carries text and
-    // no thinking field, so every assistant turn gets one: the remembered reasoning when this process produced the
-    // reply, otherwise the empty string, which IFM documents as valid (history that came from another source).
+    // no thinking field, so every assistant turn gets one. Use cached reasoning for clients that don't send their
+    // own thinking history. Managed Pi sends the active chain itself. IFM accepts an empty string for other history.
     const messages = coalesceParallelToolCalls(request.messages).map(message => {
       const role = message.role === 'developer' ? 'system' : message.role;
       return { role, content: typeof message.content === 'string' ? message.content : '',
-        ...(role === 'assistant' ? { reasoning_content: message.reasoning_content ?? this.memory.recall(message) ?? '' } : {}),
+        ...(role === 'assistant' ? { reasoning_content: message.reasoning_content ?? (request.piSession ? '' : this.memory.recall(message) ?? '') } : {}),
         ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}), ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}) };
     });
     // IFM recommends temperature 1.0 and top_p 0.95; reasoning effort "high" is the only level and the default.

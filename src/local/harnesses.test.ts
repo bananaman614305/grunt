@@ -526,9 +526,21 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   expect(appendEntry).not.toHaveBeenCalled();
   await handlers.get('input')!({ source: 'interactive' }, ctx);
   await handlers.get('tool_result')!(bash, ctx);
-  const preparation = { messagesToSummarize: [] };
+  const savedAssistant = { role: 'assistant', content: [
+    { type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text: 'Earlier answer' }
+  ] };
+  const outboundAssistant = { ...savedAssistant, content: [savedAssistant.content[1]] };
+  const preparation = { messagesToSummarize: [savedAssistant], turnPrefixMessages: [savedAssistant] };
   await handlers.get('session_before_compact')!({ preparation }, ctx);
-  expect(preparation.messagesToSummarize).toEqual([expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })]);
+  expect(preparation.messagesToSummarize).toEqual([
+    outboundAssistant, expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })
+  ]);
+  expect(preparation.turnPrefixMessages).toEqual([outboundAssistant]);
+  const savedEntry = { type: 'message', message: savedAssistant };
+  const branch = { userWantsSummary: true, entriesToSummarize: [savedEntry] };
+  await handlers.get('session_before_tree')!({ preparation: branch }, ctx);
+  expect(branch.entriesToSummarize).toEqual([{ ...savedEntry, message: outboundAssistant }]);
+  expect(savedEntry.message.content[0]).toEqual({ type: 'thinking', thinking: 'Private reasoning' });
   await handlers.get('session_compact')!({}, ctx);
   expect(sendMessage).not.toHaveBeenCalled();
   const summary = { role: 'compactionSummary', summary: 'Continue reading notes.txt.', timestamp: 1 };
