@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.78 — 2026-12-10
+
+- Stop resending completed turns' thinking in managed Pi requests and compaction summaries; thinking in an active tool-call chain is kept for providers that need it (#492).
+
 ## 0.10.77 — 2026-12-10
 
 - After Pi compacts, deliver the Grunt receipt state ahead of the task instead of appending it after the compacted history (#490).
