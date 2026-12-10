@@ -195,7 +195,7 @@ it('Pi keeps disjoint pages visible and retains spill references in parallel too
     batch,
     warmup,
     tightBatch,
-    ...Array.from({ length: 23 }, (_, i) => [call('bash_log_' + i, 'bash', { command: 'cat log.txt' })]),
+    ...Array.from({ length: 40 }, (_, i) => [call('bash_log_' + i, 'bash', { command: 'cat log.txt' })]),
     [call('read_after_mask', 'read', { path: 'notes.txt', full: true })]
   ];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true, complete: async request => {

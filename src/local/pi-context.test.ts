@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createPiContext, HIGH_WATER_TOKENS, LOW_WATER_TOKENS, RECENT_TOOL_TURNS } from './pi-context.js';
+import { createPiContext, RECENT_TOOL_TURNS, TOOL_RESULT_HIGH_WATER_BYTES, TOOL_RESULT_LOW_WATER_BYTES } from './pi-context.js';
 import { PiReceipts } from './pi-receipts.js';
 
 type ContextHooks = ReturnType<typeof createPiContext>;
@@ -334,8 +334,6 @@ it('budgets receipts and spill indexes across wide rolling batches', async () =>
   const messages: Message[] = [{ role: 'user', timestamp: 0, content: 'Check the fixture logs.' }];
   const receipts = new PiReceipts();
   const output = 'a long output line\n'.repeat(80);
-  const systemPrompt = 'Work in the fixture. '.repeat(120);
-  const ctx = { ...grunt(), getSystemPrompt: () => systemPrompt };
   let projected = messages.slice();
   for (let turn = 1; turn <= RECENT_TOOL_TURNS; turn++) {
     const batch = Array.from({ length: 100 }, (_, i) => {
@@ -352,7 +350,7 @@ it('budgets receipts and spill indexes across wide rolling batches', async () =>
       return { ...result, ...changed, role: 'toolResult', timestamp: turn } as Message;
     }));
     messages.push(assistant, ...ingested);
-    const next = (await hooks.context({ messages }, ctx))!.messages;
+    const next = (await hooks.context({ messages }, grunt()))!.messages;
     expect(next.slice(0, projected.length)).toEqual(projected);
     projected = next;
   }
@@ -360,13 +358,6 @@ it('budgets receipts and spill indexes across wide rolling batches', async () =>
   const recentText = projected.filter(message => message.role === 'toolResult' || message.customType === 'grunt-spill-index');
   const totalBytes = recentText.reduce((sum, message) => sum + Buffer.byteLength(messageText(message)), 0);
   expect(totalBytes).toBeLessThanOrEqual(96 * 1024);
-  const tokens = (value: string) => Math.ceil(Buffer.byteLength(value) / 4);
-  const estimated = projected.reduce((sum, message) => {
-    const calls = Array.isArray(message.content) ? message.content.filter(part => part.type === 'toolCall') : [];
-    return sum + 8 + tokens(messageText(message)) +
-      calls.reduce((count, call) => count + tokens(call.name + JSON.stringify(call.arguments)), 0);
-  }, tokens(systemPrompt));
-  expect(estimated).toBeLessThan(HIGH_WATER_TOKENS);
   const indexes = recentText.filter(message => message.customType === 'grunt-spill-index');
   expect(indexes.length).toBeGreaterThan(0);
   const saved = new Map<string, string>();
@@ -390,6 +381,17 @@ it('budgets receipts and spill indexes across wide rolling batches', async () =>
   }
 }, 30_000);
 
+it('keeps tool results outside the recent window when only the assistant history is large', async () => {
+  const history = Array.from({ length: RECENT_TOOL_TURNS * 3 }, (_, i) => round({
+    ...bashResult(`Result ${i}\n${'a bounded observation\n'.repeat(90)}`),
+    toolCallId: `shell-${i}`,
+    input: { command: 'pwd', notes: 'x'.repeat(23_000) }
+  }, i + 1)).flat();
+  const results = history.filter(message => message.role === 'toolResult');
+  const projected = (await hooks.context({ messages: history }, grunt()))!.messages;
+  expect(projected.filter(message => message.role === 'toolResult')).toEqual(results);
+});
+
 it('masks oldest observations at high water, keeps recent tool batches and errors, and holds the prefix until the next mask', async () => {
   const path = join(cwd, 'notes.txt');
   const contents = 'source note\n'.repeat(180);
@@ -399,38 +401,42 @@ it('masks oldest observations at high water, keeps recent tool batches and error
   expect(await hooks.toolCall(readCall('repeat', { path }), grunt())).toMatchObject({ block: true });
   const large = 'a verbose observation\n'.repeat(350);
   const history = [...read];
+  const lastTurn = 36;
+  const firstRecentTurn = lastTurn - RECENT_TOOL_TURNS + 1;
+  const errorTurn = lastTurn - 13;
   const makeRound = (i: number) => round({
-    ...bashResult(large), toolCallId: `shell-${i}`, isError: i === 12
+    ...bashResult(large), toolCallId: `shell-${i}`, isError: i === errorTurn
   }, i);
-  for (let i = 2; i <= 25; i++) history.push(...makeRound(i));
+  for (let i = 2; i <= lastTurn; i++) history.push(...makeRound(i));
   // A second result from the oldest protected assistant batch must also stay verbatim.
-  const batchIndex = history.findIndex(message => message.toolCallId === 'shell-18');
+  const batchIndex = history.findIndex(message => message.toolCallId === `shell-${firstRecentTurn}`);
   const batch = history[batchIndex - 1]!.content;
   if (!Array.isArray(batch)) throw new Error('Expected a tool call batch');
   batch.push({ type: 'toolCall', id: 'parallel', name: 'bash', arguments: {} });
-  history.splice(batchIndex + 1, 0, { role: 'toolResult', toolName: 'bash', toolCallId: 'parallel', timestamp: 37, content: [text(large)] });
+  history.splice(batchIndex + 1, 0, { role: 'toolResult', toolName: 'bash', toolCallId: 'parallel', timestamp: 2 * firstRecentTurn + 1, content: [text(large)] });
   const original = structuredClone(history);
-  const estimateText = (messages: Message[]) => messages.reduce((sum, message) => sum + Buffer.byteLength(messageText(message)) / 4, 0);
-  expect(estimateText(history)).toBeGreaterThan(HIGH_WATER_TOKENS);
+  const resultBytes = (messages: Message[]) => messages.filter(message => message.role === 'toolResult')
+    .reduce((sum, message) => sum + Buffer.byteLength(messageText(message)), 0);
+  expect(resultBytes(history)).toBeGreaterThan(TOOL_RESULT_HIGH_WATER_BYTES);
   const masked = (await hooks.context({ messages: history }, grunt()))!.messages;
   expect(history).toEqual(original);
   expect(messageText(observation(masked, 'read'))).toContain('output masked');
   expect(messageText(observation(masked, 'shell-2'))).toContain('output masked');
-  expect(messageText(observation(masked, 'shell-12'))).toBe(large);
+  expect(messageText(observation(masked, `shell-${errorTurn}`))).toBe(large);
   expect(messageText(observation(masked, 'parallel'))).toBe(large);
-  for (let i = 25 - RECENT_TOOL_TURNS + 1; i <= 25; i++) expect(messageText(observation(masked, `shell-${i}`))).toBe(large);
-  expect(estimateText(masked)).toBeLessThanOrEqual(LOW_WATER_TOKENS);
-  expect(estimateText(masked)).toBeGreaterThan(LOW_WATER_TOKENS - 3_000);
+  for (let i = firstRecentTurn; i <= lastTurn; i++) expect(messageText(observation(masked, `shell-${i}`))).toBe(large);
+  expect(resultBytes(masked)).toBeLessThanOrEqual(TOOL_RESULT_LOW_WATER_BYTES);
+  expect(resultBytes(masked)).toBeGreaterThan(TOOL_RESULT_LOW_WATER_BYTES - Buffer.byteLength(large));
   expect(await hooks.toolCall(readCall('after-mask', { path }), grunt())).toBeUndefined();
 
-  history.push(...makeRound(26));
+  history.push(...makeRound(lastTurn + 1));
   const grown = (await hooks.context({ messages: history }, grunt()))!.messages;
   expect(JSON.stringify(grown.slice(0, masked.length))).toBe(JSON.stringify(masked));
-  for (let i = 27; i <= 40; i++) history.push(...makeRound(i));
+  for (let i = lastTurn + 2; i <= lastTurn + 20; i++) history.push(...makeRound(i));
   const remasked = (await hooks.context({ messages: history }, grunt()))!.messages;
-  expect(messageText(observation(remasked, 'shell-18'))).toContain('output masked');
+  expect(messageText(observation(remasked, `shell-${firstRecentTurn}`))).toContain('output masked');
   expect(messageText(observation(remasked, 'read'))).toBe(messageText(observation(masked, 'read')));
-  expect(estimateText(remasked)).toBeLessThanOrEqual(LOW_WATER_TOKENS);
+  expect(resultBytes(remasked)).toBeLessThanOrEqual(TOOL_RESULT_LOW_WATER_BYTES);
 });
 
 it('passes through all hooks for another provider', async () => {

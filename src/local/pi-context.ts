@@ -9,8 +9,10 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-export const HIGH_WATER_TOKENS = 40_000;
-export const LOW_WATER_TOKENS = 20_000;
+// The reread-loop session had a median of 197 KB of tool results. Leave room
+// above that before masking and retain twice the 96 KiB recent preview allowance.
+export const TOOL_RESULT_HIGH_WATER_BYTES = 256 * 1024;
+export const TOOL_RESULT_LOW_WATER_BYTES = 192 * 1024;
 export const RECENT_TOOL_TURNS = 8;
 const READ_BYTES = 20 * 1024;
 const READ_LINES = 400;
@@ -55,7 +57,7 @@ type ToolResult = ToolCall & {
   details?: ToolDetails;
   structuredContent?: unknown;
 };
-type Context = { cwd: string; model?: { provider: string }; getSystemPrompt?: () => string; signal?: AbortSignal };
+type Context = { cwd: string; model?: { provider: string }; signal?: AbortSignal };
 type ReadRequest = { path: string; offset?: number; limit?: number; full?: boolean };
 type ReadWindow = ReadRequest & { id?: string; lines: number };
 type ReadSnapshot = { path: string; revision?: string };
@@ -284,26 +286,9 @@ function fileLabel(path: string, cwd: string) {
   return previewLabel(relative(cwd, path) || path);
 }
 
-function textTokens(text: string) {
-  return Math.ceil(Buffer.byteLength(text) / 4);
-}
-
-function messageTokens(message: Message) {
-  if (message.excludeFromContext) return 0;
-  let tokens = 8;
-  for (const text of [message.summary, message.command, message.output]) {
-    if (typeof text === 'string') tokens += textTokens(text);
-  }
-  if (typeof message.content === 'string') return tokens + textTokens(message.content);
-  for (const part of message.content ?? []) {
-    switch (part.type) {
-      case 'text': tokens += textTokens(part.text); break;
-      case 'thinking': tokens += textTokens(part.thinking); break;
-      case 'toolCall': tokens += textTokens(part.name + JSON.stringify(part.arguments)); break;
-      case 'image': tokens += 1024; break;
-    }
-  }
-  return tokens;
+function toolResultTextBytes(message: Message) {
+  if (message.excludeFromContext || !Array.isArray(message.content)) return 0;
+  return Buffer.byteLength(toolText(message.content));
 }
 
 function messageKey(message: Message) {
@@ -585,29 +570,16 @@ export function createPiContext() {
 
       const nextFirst = messages.length ? messageKey(messages[0]!) : undefined;
       const rebased = !lastMessage || nextFirst !== firstMessage || !messages.some(message => messageKey(message) === lastMessage);
-      if (rebased || changedPrefix) {
-        summaries.clear();
-        summaryText = '';
-      }
-      // Count the visible prompt without Pi's tool schemas. The reserve covers the working-set message.
-      const summaryTokens = [...summaries.values()].reduce((sum, message) => sum + messageTokens(message), 0);
-      let tokens = summaryTokens + Math.ceil(SUMMARY_BYTES / 4) + textTokens(ctx.getSystemPrompt?.() ?? '')
-        + [...indexNotices.values()].reduce((sum, { message }) => sum + messageTokens(message), 0)
-        + messages.reduce((sum, message) => sum + messageTokens(message), 0);
-      if (tokens > HIGH_WATER_TOKENS) {
-        if (summaries.size > 1) {
-          summaries.clear();
-          summaryText = '';
-          changedPrefix = true;
-          tokens -= summaryTokens;
-        }
+      // Count the visible text this pass can replace, including existing stubs.
+      let toolBytes = results.reduce((sum, { index }) => sum + toolResultTextBytes(messages[index]!), 0);
+      if (toolBytes > TOOL_RESULT_HIGH_WATER_BYTES) {
         for (const result of results) {
-          if (tokens <= LOW_WATER_TOKENS) break;
-          const { message, index, read, call } = result;
+          if (toolBytes <= TOOL_RESULT_LOW_WATER_BYTES) break;
+          const { message, read, call } = result;
           const age = turn - result.turn;
           if (masked.has(result.id) || age < RECENT_TOOL_TURNS || (message.isError && age < 2 * RECENT_TOOL_TURNS)) continue;
-          if (!Array.isArray(message.content) || !message.content.some(part => part.type === 'text')) continue;
-          const bytes = Buffer.byteLength(toolText(message.content));
+          const bytes = toolResultTextBytes(message);
+          if (!bytes) continue;
           const args = call && (call.arguments.path ?? call.arguments.command ?? call.arguments.query);
           const subject = read ? `${fileLabel(read.path, ctx.cwd)} (${linesLabel(read)})`
             : typeof args === 'string' ? previewLabel(args) : '';
@@ -617,10 +589,10 @@ export function createPiContext() {
             : read ? 'Re-read those lines if needed.' : 'Rerun only if needed.';
           const replacement = message.details?.gruntContext?.spillIndex ? '[See spill index]'
             : `[${message.toolName ?? call?.name ?? 'Tool'}${subject ? ' ' + subject : ''} output masked (${bytes} bytes). ${retrieval}]`;
-          if (Buffer.byteLength(replacement) >= bytes) continue;
-          const before = messageTokens(message);
+          const replacementBytes = Buffer.byteLength(replacement);
+          if (replacementBytes >= bytes) continue;
           mask(result, replacement);
-          tokens -= before - messageTokens(messages[index]!);
+          toolBytes -= bytes - replacementBytes;
         }
       }
 
