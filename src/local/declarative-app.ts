@@ -75,6 +75,17 @@ function usesHermesNousRoute(adapter: DeclarativeAppAdapter) {
     && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
 }
 
+function withHermesInference<T>(requestCwd: string, visibleWork: string, signal: AbortSignal, run: (apiBase: string) => Promise<T>,
+  endpoint?: McpToolEndpoint) {
+  return withCliToolChoice({
+    upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
+    toolNames: endpoint?.tools ?? [], expectedTool: () => endpoint?.expectedTool(),
+    ...(endpoint ? { liveness: endpoint.liveness } : {}),
+    wireName: name => HERMES_TOOL_PREFIX + name,
+    ...(requestCwd === visibleWork ? {} : { workingDirectory: { sandbox: visibleWork, request: requestCwd } })
+  }, signal, run);
+}
+
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
 
@@ -578,17 +589,19 @@ export class DeclarativeApp implements Source {
     let retained = false;
     try {
       // Local HTTP apps may reuse the server's startup workspace across requests.
+      const requestCwd = execution === 'inference' && transportType !== 'local-http' ? request.cwd : undefined;
       const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
-        includeRequestCwd: execution === 'inference' && transportType !== 'local-http',
+        includeRequestCwd: requestCwd !== undefined,
       });
       const backend = this.options.backend ?? await requireSandboxBackend();
-      const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
+      const visible = sandboxPathsFor(backend, paths.pkg, reqDir, requestCwd);
       const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
       const spec: SandboxMountSpec = {
         mode: 'run',
         pkgDir: paths.pkg,
         homeDir: paths.home,
         workDir: reqDir,
+        ...(requestCwd === undefined ? {} : { requestCwd }),
         extraRuntimeMounts: mounts,
         env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
           ?? adapter.declarativeApp.env ?? {},
@@ -662,16 +675,18 @@ export class DeclarativeApp implements Source {
         const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
           ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
           : undefined;
-        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>) => runTui(this.id, binInSandbox,
-          hermesEnv ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
+        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>, mcp = false) => runTui(this.id, binInSandbox,
+          mcp ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
           backend, prompt, runSignal, dispatch, fallbackTimeoutMs);
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv), undefined, { paths, backend });
+            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv, hermesEnv !== undefined), undefined, { paths, backend });
         }
-        rawText = await tui(signal);
+        rawText = usesHermesNousRoute(adapter) && request.cwd !== visible.work
+          ? await withHermesInference(request.cwd, visible.work, signal, apiBase => tui(signal, { NOUS_INFERENCE_BASE_URL: apiBase }))
+          : await tui(signal);
       } else {
         const transport = adapter.declarativeApp.transport;
         const run = async (runSignal: AbortSignal, endpoint?: McpToolEndpoint): Promise<Completion> => {
@@ -807,10 +822,8 @@ export class DeclarativeApp implements Source {
               lifetime, runSignal => {
                 const env = { HERMES_HOME: visibleProfile };
                 if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
-                return withCliToolChoice({ upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
-                  toolNames: endpoint.tools, expectedTool: endpoint.expectedTool, liveness: endpoint.liveness,
-                  wireName: name => HERMES_TOOL_PREFIX + name
-                }, runSignal, apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }));
+                return withHermesInference(request.cwd, visibleWork, runSignal,
+                  apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), endpoint);
               });
           } finally { await rm(profile, { recursive: true, force: true }); }
         };

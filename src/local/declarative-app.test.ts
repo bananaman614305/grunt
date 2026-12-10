@@ -11,6 +11,7 @@ import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, D
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
+import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
@@ -792,7 +793,7 @@ process.stdin.on('data', part => {
   } finally { await source.close(); }
 }, 10000);
 
-it.skipIf(!realBwrap || !hasTmux)('matches a boxed TUI idle prompt followed by a bottom border rule', async () => {
+it.skipIf(!realBwrap || !hasTmux)('reports the request cwd in a boxed TUI without exposing its host files', async () => {
   const rule = '─'.repeat(50);
   const fixture = `#!/usr/bin/env node
 process.stdin.setRawMode(true);
@@ -810,7 +811,8 @@ process.stdin.on('data', part => {
   setTimeout(() => {
     const fs = require('node:fs');
     const context = fs.existsSync('AGENTS.md') ? fs.readFileSync('AGENTS.md', 'utf8').split('\\n')[0] : '';
-    const reply = JSON.stringify([match[1].trim(), process.cwd(), context]);
+    const reply = JSON.stringify([match[1].trim(), process.cwd(), process.env.PWD, process.env.TMPDIR,
+      context, fs.existsSync('host-only.txt'), fs.existsSync('/sandbox/work')]);
     process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + reply + '\\n╰' + '─'.repeat(42) + '╯\\n');
     drawPrompt();
   }, 150);
@@ -822,16 +824,49 @@ process.stdin.on('data', part => {
     output: { type: 'screen-idle', textPattern: '^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$' }
   }, fixture, realBwrap!, 5000);
   try {
-    const cwd = '/client/terminal repository';
+    const parent = await makeTemp('grunt-cli-cwd-');
+    const cwd = join(parent, 'terminal repository');
+    await mkdir(cwd);
+    await writeFile(join(cwd, 'host-only.txt'), 'private');
     const response = await chat('const double = x => x * 2;', { cwd });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(JSON.parse(body.choices[0].message.content)).toEqual([
-      'const double = x => x * 2;', '/sandbox/work', `Request working directory: ${JSON.stringify(cwd)}`
+      'const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false
     ]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);
+
+it('replaces the native Hermes system cwd when it cannot mount the workspace at the request path', async () => {
+  const sandbox = '/sandbox/work';
+  const request = '/usr/local/project';
+  const nativeCwd = `Current working directory: ${sandbox}`;
+  const messages = [
+    { role: 'system', content: `Native system text\n${nativeCwd}\nOther native text` },
+    { role: 'user', content: nativeCwd },
+    { role: 'tool', content: sandbox }
+  ];
+  const signal = AbortSignal.timeout(5000);
+  const upstream = vi.fn<typeof fetch>(async (_url, init) => {
+    expect(JSON.parse(String(init?.body)).messages).toEqual([
+      { role: 'system', content: `Native system text\nCurrent working directory: ${request}\nOther native text` },
+      ...messages.slice(1)
+    ]);
+    return Response.json({ ok: true });
+  });
+  const status = await withCliToolChoice({
+    upstreamBase: 'https://example.test/v1', label: 'Hermes', model: 'fixture', toolNames: [],
+    expectedTool: () => undefined, wireName: name => name, workingDirectory: { sandbox, request }
+  }, signal, async url => {
+    const response = await fetch(`${url}/chat/completions`, {
+      method: 'POST', body: JSON.stringify({ model: 'fixture', messages }), signal
+    });
+    return response.status;
+  }, upstream);
+  expect(status).toBe(200);
+  expect(upstream).toHaveBeenCalledOnce();
+});
 
 it.skipIf(!realBwrap || !hasTmux)('reads a screen reply on clean exit when the CLI has no ready prompt', async () => {
   const fixture = `#!/usr/bin/env node
@@ -1087,6 +1122,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '  if (msg.method === "initialize") {',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-acp", version: "1.0.0" } } }));',
       '  } else if (msg.method === "session/new") {',
+      `    if (msg.params.cwd !== ${JSON.stringify(configDir)} || process.cwd() !== msg.params.cwd) throw new Error("Wrong ACP cwd");`,
       '    server = msg.params.mcpServers[0];',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_sess_1" } }));',
       '  } else if (msg.method === "session/set_config_option") {',

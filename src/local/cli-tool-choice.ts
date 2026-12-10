@@ -17,6 +17,7 @@ interface CliToolChoiceOptions {
   expectedTool(): { name?: string } | undefined;
   wireName(name: string): string;
   liveness?: () => ProviderLiveness | undefined;
+  workingDirectory?: { sandbox: string; request: string };
 }
 
 const maxRequestBytes = 16 * 1024 * 1024;
@@ -43,6 +44,18 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       const input = new Response(Readable.toWeb(request) as ReadableStream<Uint8Array>);
       const body = await readBoundedJson(input, active, maxRequestBytes);
       if (body.model !== options.model) { response.writeHead(400).end(); return; }
+      const cwd = options.workingDirectory;
+      if (cwd && Array.isArray(body.messages)) {
+        // Hermes emits this line in its native system prompt even with rules disabled.
+        const sandboxLine = `Current working directory: ${cwd.sandbox}`;
+        for (const value of body.messages) {
+          const message = record(value);
+          if (message.role === 'system' && typeof message.content === 'string') {
+            message.content = message.content.split('\n').map(line => line === sandboxLine
+              ? `Current working directory: ${cwd.request}` : line).join('\n');
+          }
+        }
+      }
       const expected = options.expectedTool();
       const selected = expected?.name && options.wireName(expected.name);
       const tools = Array.isArray(body.tools) ? body.tools.filter((tool: unknown) => {
