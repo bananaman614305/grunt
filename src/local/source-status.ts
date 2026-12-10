@@ -659,6 +659,10 @@ export class SourceStatus {
     if (!this.diagnostics) return withDiagnosticContext({ ...parent, attemptModel }, () => withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard)));
     const attemptId = randomUUID(), started = this.now(), startedMono = performance.now();
     const base = { version: 1 as const, requestId: parent.requestId, kind: parent.kind, attemptId, source: source.id };
+    const modelFields = (model: string | undefined) => model === undefined ? {} : {
+      model,
+      ...(parent.modelChanged ? { modelChanged: parent.modelChanged(model) } : {})
+    };
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
       ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
     const toolChoiceEvidence: { allConstrained?: boolean } = {};
@@ -689,7 +693,7 @@ export class SourceStatus {
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
           responseBytes: completionResponseBytes(result),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          ...(model ? { model } : {}),
+          ...modelFields(model),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
           ...(result.finishReason === 'length' ? { failureReason: 'length' } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
@@ -714,6 +718,7 @@ export class SourceStatus {
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: false } : {}),
           outcome: cancelled ? 'cancelled' : 'failed', errorCode: cancelled ? 'cancelled' : code,
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
+          ...modelFields(attemptModel.served ?? attemptModel.dispatched),
           durationMs: Math.max(0, performance.now() - startedMono), ...(!cancelled && typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
         throw error;
       } finally { settled = true; }
