@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { access, cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -42,10 +43,14 @@ export async function preparePi(profile, directory, arm, caller) {
     for (const name of entries) await cp(join(extensions, name), join(target, name), { recursive: true, dereference: true });
   }
 
-  // Only pass the local tooling environment and a separate home to Pi and its tools.
+  // The managed audit reads Grunt's native config. Keep Pi's tools and
+  // session history in their own home without copying the installed credentials.
+  const gruntConfig = process.env.GRUNT_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'grunt');
   const env = {
     HOME: home, PATH: process.env.PATH, LANG: process.env.LANG ?? 'C.UTF-8',
     PI_CODING_AGENT_DIR: agent, GIT_TERMINAL_PROMPT: '0',
+    VITEST_MAX_THREADS: '2', VITEST_MAX_FORKS: '2',
+    ...(arm === 'managed' ? { GRUNT_CONFIG_DIR: gruntConfig } : {}),
     ...(process.env.OPENBW_MPQ_DIR ? { OPENBW_MPQ_DIR: process.env.OPENBW_MPQ_DIR } : {}),
   };
   return { env, sessionId: randomUUID(), sessionDir: join(directory, 'sessions') };
