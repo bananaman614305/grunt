@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,12 +7,11 @@ import { writeAutomaticPool } from './automatic-pool.js';
 import { configure } from './main.js';
 import { answeredBy, SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
-import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 
 // A managed pool can keep a source with no registry entry, such as opt-in Codex.
 // It still uses registry routing for the curated sources.
-const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) });
+const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) });
 const request = (text: string, model = 'grunt'): ModelRequest => ({ model, messages: [{ role: 'user', content: text }], cwd: tmpdir(), tools: [], stream: false });
 const signal = () => AbortSignal.timeout(3000);
 let directory = '';

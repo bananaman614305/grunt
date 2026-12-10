@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
@@ -10,7 +11,6 @@ import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch } from './diagnostics.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import { SourceError, Sources } from './source.js';
 
 const execute = promisify(execFile);
@@ -191,9 +191,9 @@ it('reports idle and keeps the last success separate from the configured model',
 
 it('keeps usegrunt status out of provider exhausted when ready routes remain', async () => {
   const twoRouteRegistry = admitListed({
-    ...bundledRegistry,
+    ...legacyKiloRegistry,
     adapters: ['opencode', 'kilo'].map(id => ({
-      ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+      ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!,
       weight: 0.5
     }))
   });

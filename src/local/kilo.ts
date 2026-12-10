@@ -8,7 +8,7 @@ import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
-import { KILO_DEFAULT_MODEL, modelNotFound, preferredLiveModel } from './model-catalog.js';
+import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
@@ -19,7 +19,6 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
-export { KILO_DEFAULT_MODEL };
 export const KILO_BEAM = 'reflection/beam-free';
 export const KILO_CATALOG_CACHE_MS = 60000;
 export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
@@ -302,7 +301,7 @@ export class Kilo implements Source {
   }
   async healthCheck() { return this.available(); }
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> { return this.track(this.retryBadCalls(request, caller, output)); }
-  // Particle sometimes samples one function call that fails the tool schema.
+  // An upstream model can sample a function call that fails the tool schema.
   // Ask once more before reporting the failure, so one bad sample does not
   // end a coding-tool turn.
   private async retryBadCalls(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
@@ -369,7 +368,7 @@ export class Kilo implements Source {
           : live;
         const first = pickOrder && !pinned && candidates.length > 1
           ? undefined
-          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_DEFAULT_MODEL], candidates, this.options.registry?.());
+          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? current.models[0]!], candidates, this.options.registry?.());
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;

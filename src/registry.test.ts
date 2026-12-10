@@ -7,13 +7,14 @@ import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bun
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
+import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
 const directories: string[] = [];
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-registry-')); directories.push(path); return path; }
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
 it('preserves the established vetted sources while allowing reviewed pool additions', () => {
-  const established = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch'];
+  const established = ['opencode', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch'];
   const ids = bundledRegistry.adapters.map(adapter => adapter.id);
   expect(ids.filter(id => established.includes(id))).toEqual(established);
   for (const adapter of bundledRegistry.adapters) {
@@ -26,7 +27,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(bundledRegistry.retired).not.toContain(id);
   }
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
-    ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
+    ['opencode', 0.13714285714285715], ['zro', 0.18285714285714286], ['tokenharbor', 0.2742857142857143], ['runcrate', 0.2057142857142857]
   ]);
   const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
   expect(experimental.length).toBeGreaterThanOrEqual(established.length - 5);
@@ -44,7 +45,7 @@ it.each([
 ])('rejects invalid registries: %j', invalid => { expect(() => validateRegistry({ ...bundledRegistry, ...invalid })).toThrow(); });
 
 it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar settings', id => {
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(id === 'kilo' ? legacyKiloRegistry : bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
   adapter.models = id === 'kilo' ? ['kilo-mock:free'] : ['deepseek-v4.1-flash-free'];
@@ -60,12 +61,12 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
 });
 
 it('publishes Kilo model pools only to feeds supporting them', () => {
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(legacyKiloRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = ['kilo-mock:free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
-  const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
+  const v5 = publishedV5Registry(legacyKiloRegistry, { adapters: [] });
   const v6 = publishedV6Registry(publishedV5Registry(registry, { adapters: [] }));
   expect(v6.adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
@@ -126,7 +127,7 @@ it.each([new Response('bad json'), Response.json({ version: 9 }), new Response(n
 });
 it('ignores unknown adapter code and starts a route pass after every sync, changed or not', async () => {
   const synced = vi.fn();
-  const unknown = { ...bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!, id: 'unknown', install: 'npm:unknown' };
+  const unknown = { ...bundledRegistry.adapters[1]!, id: 'unknown', install: 'npm:unknown' };
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString(), adapters: [bundledRegistry.adapters[0], unknown] }, { headers: { ETag: '"first"' } }))
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
     .mockResolvedValueOnce(Response.json({ ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 2000).toISOString(), adapters: [bundledRegistry.adapters[1]] }));
@@ -134,7 +135,7 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   await sync.load(); await sync.sync(); await sync.sync();
   expect(synced).toHaveBeenCalledTimes(2);
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
-  await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
+  await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['zro']);
 });
 it('preserves released model pools, labels and retirements when projecting an eligible registry', () => {
   const [publishedV1, publishedV2, publishedV3, publishedV4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
@@ -148,7 +149,7 @@ it('preserves released model pools, labels and retirements when projecting an el
     for (const id of greatIds) {
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('great');
     }
-    for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe']) {
+    for (const id of ['opencode', 'perch', 'numes', 'mistral-vibe']) {
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('possible');
     }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
@@ -356,7 +357,8 @@ it('never sends an explicit registry override to another host', async () => {
 it('ranks active routes by weight and excludes retired routes', () => {
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
   const ranked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z'));
-  expect(ranked.slice(0, 5).map(adapter => adapter.id)).toEqual(['tokenharbor', 'runcrate', 'zro', 'opencode', 'kilo']);
+  expect(ranked.slice(0, 4).map(adapter => adapter.id)).toEqual(['tokenharbor', 'runcrate', 'zro', 'opencode']);
+  expect(ranked.map(adapter => adapter.id)).not.toContain('kilo');
   expect(ranked.map(adapter => adapter.id)).not.toContain('reflection-beam');
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
@@ -408,7 +410,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('reads shipped adapter modalities from the registry', () => {
   const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare'];
+  const image = ['tokenharbor', 'runcrate', 'cloudflare'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
@@ -422,11 +424,11 @@ it('reads shipped adapter modalities from the registry', () => {
   }
 });
 
-it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
+it('publishes the remaining image routes as text-only in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
-    expect(imageIds(legacy)).toEqual(['kilo']);
+    expect(imageIds(legacy)).toEqual([]);
     const unknownBuiltins = ['cloudflare', 'gemini'];
     expect(legacy.adapters.some(adapter => unknownBuiltins.includes(adapter.id))).toBe(false);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
@@ -435,8 +437,10 @@ it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 
 });
 
 it('keeps retired model offers out of the published pool', () => {
-  const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper'];
-  for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV4Registry(bundledRegistry)]) {
+  const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper', 'kilo'];
+  const legacyFeeds = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
+    .map(publish => publish(bundledRegistry));
+  for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV6Registry(bundledRegistry), ...legacyFeeds]) {
     expect(feed.retired).toEqual(expect.arrayContaining(removed));
     expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);
   }
@@ -764,7 +768,7 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
 
   expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
-  expect(v2.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id)).toEqual(['kilo']);
+  expect(v2.adapters.filter(adapter => adapter.modalities.includes('image'))).toEqual([]);
   for (const feed of [v2, v3, v4]) {
     expect(feed.adapters.some(adapter => ['omi', 'copilot'].includes(adapter.id))).toBe(false);
   }

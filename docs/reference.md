@@ -85,14 +85,12 @@ pnpm install --frozen-lockfile
 pnpm build
 node dist/local/main.js setup
 # Published package: npx usegrunt setup; installed bin: usegrunt.
-# Anonymous Kilo free models only, after current sharing approval:
-# GRUNT_SOURCES=kilo node dist/local/main.js
 ```
 
 It binds only `127.0.0.1:8788`. `GRUNT_PORT` changes the port. It provides
 `GET /v1/models`, `GET /v1/status`, Chat Completions, Anthropic Messages, and OpenAI Responses,
 including SSE. Choose model `grunt` for automatic source selection, or a source
-id such as `kilo`. Keep this endpoint on your own machine.
+id such as `opencode`. Keep this endpoint on your own machine.
 
 The local chat, messages and responses endpoints accept the request header
 `X-Grunt-Context: public`. It enables eligible requests through model `grunt`
@@ -625,44 +623,10 @@ Token Harbor uses `deepseek-v4.1-flash:free`; its weekly allowance is shared acr
 
 <a id="kilo-free-models"></a>
 
-Kilo initially prefers `particle-ai/particle-1:free`, a distinct model
-post-trained from DeepSeek V4.1 Flash, with a listed 1M-token context and native
-function calls. It calls the public `https://ai-gateway.kilo.ai/api/v1` endpoint
-without an account or API key. Before inference, grunt checks that the exact
-catalog entry is free, has at least 200K context and supports tools and output
-limits. It accepts only that exact returned model with zero reported inference
-cost and valid correlated function calls. A fallback model cannot pass as Particle.
-When a model returns HTTP 429, a server error (HTTP 5xx) or a reply naming a
-different model, the Kilo source tries another verified free model from the
-same live catalog: exact `:free` models and `reflection/beam-free` are eligible.
-A timeout or any other failure does not move on. The initial order is Particle,
-then Reflection Beam, then the rest in catalog order. Router aliases
-such as `kilo-auto/free` and `openrouter/free` are never used. For a request
-with function tools the rotation leaves out models with evidence against agentic
-tool work (`KILO_NOT_FOR_TOOL_WORK` in `src/local/kilo.ts`:
-`liquid/lfm-3-1.7b:free`, `reflection/beam-free`, `recursive/flint-v1.0:free`,
-`baidu/ernie-5.5-flash:free`, and `baidu/ernie-5.5-flash-preview:free`).
-Text-only requests and the model list used for availability checks are
-unchanged. If a tool request leaves no credible model in the rotation, Kilo
-refuses cleanly instead of falling back to excluded models. The model that
-answered last is tried first on the next request. When every listed model fails
-this way, Kilo reports quota with the earliest reported refill only if every model
-returned 429; otherwise it reports the last non-quota failure. The pool moves to
-its next route. The separate Reflection Beam
-route keeps its one model.
-The [documented anonymous limit](https://kilo.ai/docs/gateway/models-and-providers)
-is 200 requests per hour per IP, subject to upstream capacity. This is ongoing
-rate-limited zero-cost access rather than a one-time credit balance.
-
-Prompts, code and tool results pass through Kilo and the upstream serving the
-selected model. Free models may train on prompts; retention, staff review and
-training practices vary by upstream and are not established. Do not submit
-personal or confidential data. The current Kilo policy in
-`src/local/data-sharing.ts` covers every free model the source may rotate to.
-It is an explicit policy: setup and the daemon accept it by default without a
-prompt, and `GRUNT_SETUP_NO_DATA_SHARING=1` keeps Kilo off.
-The receipt and renewal rules are described in
-[free API and account setup](#free-api-and-account-setup).
+The Kilo route is retired. Kilo removed `particle-ai/particle-1:free` from
+its public catalog, and the available free models did not pass both the coding
+benchmark gate and live tool qualification. Grunt excludes Kilo from routing
+and setup when it reads a registry that records the retirement.
 
 CrowLLM is available as an optional local source through `npx usegrunt add crowllm`.
 It is outside the default registry while context capacity and live tools remain
@@ -1041,16 +1005,7 @@ scoped to `integrate.api.nvidia.com`; no other backend can answer its requests.
 API-provider keys stay in Squire; no provider reveal approval is requested.
 Mistral Vibe, LiveKit, Perch and Nous use native clients that own their
 local credential exchanges and storage.
-Use `usegrunt add <provider>` to set up a supported provider. For example,
-`usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
-after current approval without creating an account or capturing a provider key.
-If Kilo rejects a saved key with HTTP 401, Grunt retries the request on the
-anonymous free route and stops sending that key. The request log records the
-rejected attempt, and status keeps Kilo routable with `errorCode: "logged_out"`
-and a prompt to replace the key with `usegrunt vault set kilo`. (`usegrunt add kilo`
-only checks anonymous access and leaves the saved key in place.) Saving a
-different key clears the prompt; if Kilo rejects that key too, anonymous access
-continues and the prompt returns.
+Use `usegrunt add <provider>` to set up a supported provider.
 
 If verification, routing or a signup drive detects a provider account ban,
 Grunt records it in `refused-providers/<provider>.json` in its configuration
@@ -1125,11 +1080,6 @@ The scouting guide lives in the private operator repository. Public CI runs
 the validation workflow; publication workflows remain separately
 controlled.
 
-Kilo uses the direct [Particle free-model route](#kilo-free-models).
-Particle was post-trained from DeepSeek V4.1 Flash. The standard DeepSeek V4.1
-Flash and its 1017 variant were listed as paid in Kilo's catalogs during the
-release checks. See [Kilo's free-model guidance](https://kilo.ai/docs/getting-started/using-kilo-for-free).
-
 ### OpenCode app driver
 
 Select `opencode` as the Grunt model. Grunt runs the OpenCode app in an
@@ -1150,8 +1100,7 @@ cools down the route. CLI signup driver selection and failure handling follow
 the [router rules](router.md#1-greedy-first-pass-driver-cap).
 
 [OpenCode's free models](https://opencode.ai/docs/zen) may be free only for a
-limited time, and some retain prompts for training. See the
-[Kilo reference](#kilo-free-models) for its free-model data-sharing terms.
+limited time, and some retain prompts for training.
 Do not send confidential data through these free routes.
 
 ### opencode
@@ -1336,7 +1285,7 @@ user `config.toml` if you want grunt as the default. See the
 ### Codex source
 
 Codex is opt-in. With the official `codex` CLI already signed in using ChatGPT,
-set `GRUNT_SOURCES=codex,opencode,kilo` to enable it first. Enabling it
+set `GRUNT_SOURCES=codex,opencode` to enable it first. Enabling it
 spends your Codex plan allowance, including the weekly limit. Without
 `GRUNT_SOURCES`, grunt uses the bundled free pool and current data-sharing
 approvals; it never launches Codex. With Codex enabled, select model `codex` to use only Codex.

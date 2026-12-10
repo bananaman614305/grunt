@@ -1,3 +1,4 @@
+import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { historicalRegistry, legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -55,7 +56,7 @@ it('checks anonymous Particle access without provisioning an account or a legacy
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['kilo']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['kilo'], { directory: location, squire, signal })).resolves.toEqual({});
+  await expect(setup(notify, ['kilo'], { directory: location, squire, signal, registry: () => legacyKiloRegistry })).resolves.toEqual({});
   expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ registry: expect.any(Function), signal });
   expect(notify).toHaveBeenCalledWith(expect.stringContaining('no account or API key required'));
   expect(squire.signup).not.toHaveBeenCalled();
@@ -159,13 +160,13 @@ it('settles an unsupported Antseed platform without blocking another working fre
 
 it.each(['pollinations', 'beatapi', 'perch', 'kilo'] as const)('accepts %s terms by default without a saved approval', async provider => {
   const location = await directory(), squire = client();
-  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).resolves.toEqual({});
+  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => withHistoricalKilo(legacyPoolRegistry) })).resolves.toEqual({});
   expect(helpers[provider]).toHaveBeenCalledOnce();
 });
 
 it('keeps explicit sources off under the setup opt-out', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
-  await expect(setup(vi.fn(), ['kilo'], { directory: await directory(), squire: client(), registry: () => legacyPoolRegistry })).rejects.toThrow('GRUNT_SETUP_NO_DATA_SHARING=1');
+  await expect(setup(vi.fn(), ['kilo'], { directory: await directory(), squire: client(), registry: () => legacyKiloRegistry })).rejects.toThrow('GRUNT_SETUP_NO_DATA_SHARING=1');
   expect(helpers.kilo).not.toHaveBeenCalled();
 });
 

@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
@@ -13,10 +14,9 @@ import { createLocalApp } from './api.js';
 import { openAcpClient } from './acp-client.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 
-const opencode = bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
-const registry = { ...bundledRegistry, adapters: [{ ...opencode, id: 'kilo', install: 'builtin:kilo', weight: 0.5 }, { ...opencode, weight: 0.5 }] };
+const opencode = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+const registry = { ...legacyKiloRegistry, adapters: [{ ...opencode, id: 'kilo', install: 'builtin:kilo', weight: 0.5 }, { ...opencode, weight: 0.5 }] };
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
 const chain = (sources: Source[], sticky: boolean, deadline: number) =>
   new Sources(sources, sticky ? { registry: () => registry, random: () => 0 } : undefined, new Set(), deadline);
@@ -243,7 +243,7 @@ it('allows a large coding request to finish on its fallback at the observed prov
 it('bounds repeated deadline failover chains to failedAttemptBudgetMs while preserving fast quota failovers and replay safety', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro', 'runcrate', 'kilo'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
   const calls: string[] = [];
   const hang = (id: string): Source => ({
     id,
@@ -258,7 +258,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     })
   });
   const pool = new Sources(ids.map(hang), {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 90
@@ -291,7 +291,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     complete: vi.fn(async () => ({ text: 'kilo answered' }))
   };
   const fastPool = new Sources([quotaFail('beatapi'), quotaFail('zro'), quotaFail('runcrate'), tail], {
-    registry: () => admitListed({ ...bundledRegistry, adapters }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     failedAttemptBudgetMs: 1000
   });
@@ -306,7 +306,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
 it('enforces the recovery time ceiling live while a first or follow-up attempt hangs and retains the stream replay guard', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro', 'runcrate'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 1 / 3 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 1 / 3 }));
 
   // 1. First attempt hangs with the 90s silence window while failedAttemptBudgetMs is 70ms:
   //    aborted live at ~70ms without waiting for 90s or dispatching a second route.
@@ -319,7 +319,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   };
   const neverCalled: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'ok' })) };
   const firstPool = new Sources([firstHang, neverCalled], {
-    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 70
@@ -355,7 +355,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   };
   const third: Source = { id: 'runcrate', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'third' })) };
   const followPool = new Sources([slowFail1, hang2, third], {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 110
@@ -388,7 +388,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   };
   const streamBackup: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'must not replay' })) };
   const streamPool = new Sources([streamFail, streamBackup], {
-    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 40
@@ -408,7 +408,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
 it('keeps the recovery timer armed over HTTP through progress-only and buffered-preamble stalls until a visible chunk is accepted or completion validates', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
   const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
 
   const runHttpCase = async (options: {
@@ -455,7 +455,7 @@ it('keeps the recovery timer armed over HTTP through progress-only and buffered-
       complete: vi.fn(async () => ({ text: 'backup' }))
     };
     const pool = new Sources([primary, backup], {
-      registry: () => ({ ...bundledRegistry, adapters }),
+      registry: () => ({ ...legacyKiloRegistry, adapters }),
       random: () => 0,
       hedgeAfterMs: 10_000,
       failedAttemptBudgetMs: 45

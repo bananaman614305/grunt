@@ -1,9 +1,10 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NO_TOOL_SOURCE, requestRefusal, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
-import { admittedModels, bundledRegistry, modelGrades } from '../registry.js';
+import { admittedModels, modelGrades } from '../registry.js';
 import { forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
@@ -17,7 +18,7 @@ import { tmpdir } from 'node:os';
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'private prompt contents' }], cwd: '/tmp', tools: [], stream: false };
 const fake = (id: string): Source => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'private response' })) });
-const registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
+const registry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
 afterEach(() => vi.restoreAllMocks());
 
 it('reports exact catalog windows and prefers the stricter learned input ceiling in status', async () => {
@@ -51,7 +52,7 @@ it.each(['repin', 'expiry'] as const)('dispatches a formerly oversized request a
   const path = await mkdtemp(join(tmpdir(), 'grunt-input-limit-'));
   const newModel = 'deepseek/deepseek-v4.1-flash-free';
   const adapter = { ...historicalAdapter('orcarouter'), model: recovery === 'repin' ? 'hy4-preview' : newModel };
-  let currentRegistry = admitListed({ ...bundledRegistry, adapters: [adapter] });
+  let currentRegistry = admitListed({ ...legacyKiloRegistry, adapters: [adapter] });
   const orca = fake(adapter.id);
   const pools: Sources[] = [], stores: RoutingHistory[] = [];
   const start = async () => {
@@ -125,7 +126,7 @@ it.each(['rotation membership', 'local override'] as const)('resets a learned ce
 it('clears the status ceiling after repinning a named trial route (input-limit-trial-repin)', async () => {
   const originalModel = 'orca-trial-original', newModel = 'orca-trial-repin';
   const adapter = historicalAdapter('orcarouter');
-  const pinned = (model: string) => ({ ...bundledRegistry, adapters: [{ ...adapter, model }] });
+  const pinned = (model: string) => ({ ...legacyKiloRegistry, adapters: [{ ...adapter, model }] });
   let currentRegistry = pinned(originalModel);
   const orca = fake(adapter.id);
   const pool = new Sources([orca], { registry: () => currentRegistry });
@@ -266,13 +267,13 @@ it('keeps the existing host and origin protections on cached status', async () =
 
 it('keeps a streamed tool request’s 429 message to its first sentence', async () => {
   const ids = ['beatapi', 'perch', 'mistral-vibe', 'numes', 'opencode'];
-  const adapters = ids.map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!);
+  const adapters = ids.map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!);
   const [beatapi, perch, vibe, numes, opencode] = ids.map(id => ({ ...fake(id), supportsFunctionTools: id !== 'opencode' })) as [Source, Source, Source, Source, Source];
   vi.mocked(beatapi.available).mockResolvedValue(false);
   vi.mocked(perch.available).mockResolvedValue(false);
   vi.mocked(vibe.complete).mockRejectedValue(new SourceError('refused', 'private refusal detail'));
   vi.mocked(numes.complete).mockRejectedValue(new SourceError('quota', 'private quota detail', 45));
-  const sources = new Sources([beatapi, perch, vibe, numes, opencode], { registry: () => ({ ...bundledRegistry, adapters }) });
+  const sources = new Sources([beatapi, perch, vibe, numes, opencode], { registry: () => ({ ...legacyKiloRegistry, adapters }) });
   sources.setSetupFailure('beatapi', 'browser could not continue; private browser detail');
   sources.setSetupFailure('perch', 'startup isolation check failed');
   const app = createLocalApp(sources);
@@ -290,7 +291,7 @@ it('probes a route again right after its background signup succeeds', async () =
   const source = fake('pollinations');
   vi.mocked(source.available).mockResolvedValue(false);
   const now = 1000;
-  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
   try {
     expect(await sources.available(source)).toBe(false);
     vi.mocked(source.available).mockResolvedValue(true);
@@ -307,7 +308,7 @@ it('shows failed background setup in owner status and clears it when the route b
   const source = fake('beatapi');
   vi.mocked(source.available).mockResolvedValue(false);
   let now = 1000;
-  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
   await sources.available(source);
   const recovery = new SourceRecovery({ directory, candidates: async () => ['beatapi'], open: async () => 0,
     setup: async options => {
@@ -468,7 +469,7 @@ it('keeps an active setup probe verifying until its successful reply is admitted
 it('surfaces providers blocked on human verification as approval state with a usegrunt add resume hint', async () => {
   const source = fake('darus');
   vi.mocked(source.available).mockResolvedValue(false);
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry });
   try {
     await sources.available(source);
     sources.setSetupFailure('darus', 'needs human verification; Cloudflare challenge');
@@ -497,9 +498,9 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
   const routes = [zro, limited, mcp, native, publicOnly, noTools];
-  const adapters = routes.map(source => bundledRegistry.adapters.find(adapter => adapter.id === source.id)!);
+  const adapters = routes.map(source => legacyKiloRegistry.adapters.find(adapter => adapter.id === source.id)!);
   const sources = new Sources(routes, {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     now: () => now
   });
   const app = createLocalApp(sources);
@@ -568,7 +569,7 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
 });
 
 it('marks vanilla-blocked routes non-routable in status and readyCount while keeping named requests available', async () => {
-  const kenariOnly = { ...bundledRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] };
+  const kenariOnly = { ...legacyKiloRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] };
 
   const vanillaSource = { ...fake('kenari'), supportsFunctionTools: true };
   const vanillaPool = new Sources([vanillaSource], { registry: () => kenariOnly });

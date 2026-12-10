@@ -1,3 +1,4 @@
+import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { historicalRegistry, legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -55,7 +56,7 @@ it('offers curated Beam when active in a feed while keeping unqualified Vikey ex
 });
 
 it('keeps normal sticky routing when opt-in sources are configured', async () => {
-  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => admitListed(legacyReflectionBeamRegistry));
+  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => admitListed(withHistoricalKilo(legacyReflectionBeamRegistry)));
   const choose = vi.spyOn(Math, 'random').mockReturnValue(0);
   try {
     for (const source of pool.sources) {
@@ -143,7 +144,7 @@ it.each([[seller, 'address', 720], [seller, 'stake_required', undefined], ['othe
 
 it('uses a validated Kilo model pool in setup and inference when Particle is absent', async () => {
   const promoted = 'example/promoted:free';
-  const feed = structuredClone(bundledRegistry);
+  const feed = structuredClone(legacyKiloRegistry);
   const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = [promoted];

@@ -1,10 +1,11 @@
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_DEFAULT_MODEL, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
+import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { writeVaultEntry } from './vault.js';
@@ -17,16 +18,15 @@ import type { SourceError } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
 import { RegistrySync } from './registry.js';
-import { bundledRegistry } from '../registry.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 let directory: string;
 const sources: Kilo[] = [];
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-kilo-')); await recordDataSharingConsent(directory, ['kilo']); });
 afterEach(async () => { await Promise.all(sources.splice(0).map(source => source.close())); vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
 const request = (): ModelRequest => ({ model: 'kilo', messages: [{ role: 'user', content: 'Hello' }], tools: [], cwd: '/tmp', stream: false });
-const model = (id: string = KILO_DEFAULT_MODEL) => ({ id, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] });
+const model = (id: string = KILO_FIXTURE_MODEL) => ({ id, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] });
 const usage = () => ({ prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } });
-const result = (patch: Record<string, unknown> = {}) => ({ model: KILO_DEFAULT_MODEL, choices: [{ message: { role: 'assistant', content: 'Hello.' } }], usage: usage(), ...patch });
+const result = (patch: Record<string, unknown> = {}) => ({ model: KILO_FIXTURE_MODEL, choices: [{ message: { role: 'assistant', content: 'Hello.' } }], usage: usage(), ...patch });
 const tool = { type: 'function', function: { name: 'nonce', parameters: { type: 'object', properties: { nonce: { type: 'string', const: 'synthetic' } }, required: ['nonce'], additionalProperties: false } } };
 const call: ToolCall = { id: 'native_call', type: 'function', function: { name: 'nonce', arguments: '{"nonce":"synthetic"}' } };
 function fixture(options: { models?: string[]; catalog?: unknown; catalogRows?: unknown[]; reflectionBeam?: boolean; infer?: (init?: RequestInit) => Response | Promise<Response>; timeout?: number; anonymous?: () => boolean } = {}) {
@@ -36,11 +36,11 @@ function fixture(options: { models?: string[]; catalog?: unknown; catalogRows?: 
     throw new Error('Unexpected endpoint');
   });
   const pinned = options.reflectionBeam ? migratedAdapter('reflection-beam') : undefined;
-  const pool = options.models ?? (pinned ? [pinned.model] : [KILO_DEFAULT_MODEL]);
+  const pool = options.models ?? (pinned ? [pinned.model] : [KILO_FIXTURE_MODEL]);
   const id = pinned?.id ?? 'kilo';
   const registry = () => ({
-    ...bundledRegistry, modelFamilies: [{ family: 'Fixture', aliases: pool }],
-    adapters: [{ ...(pinned ?? bundledRegistry.adapters.find(entry => entry.id === id)!), models: pool }]
+    ...legacyKiloRegistry, modelFamilies: [{ family: 'Fixture', aliases: pool }],
+    adapters: [{ ...(pinned ?? legacyKiloRegistry.adapters.find(entry => entry.id === id)!), models: pool }]
   });
   const source = new Kilo({ directory, fetcher, registry, ...(pinned ? { pinned } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
   return { source, fetcher, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
@@ -78,7 +78,7 @@ it.each([true, false])('scores only choices conveyed in the Kilo POST (model sup
 it.each([false, true])('aborts a stalled Kilo stream after the first delta (client stream: %s)', async stream => {
   const f = fixture({ infer: () => new Response(new ReadableStream({
     start(controller) {
-      const frame = { model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'Hello' } }] };
+      const frame = { model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: 'Hello' } }] };
       controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
     }
   }), { headers: { 'content-type': 'text/event-stream' } }) });
@@ -93,10 +93,10 @@ it.each([false, true])('aborts a stalled Kilo stream after the first delta (clie
 it('uses only fixed anonymous Particle with no inherited key, and checks live free metadata before inference', async () => {
   vi.stubEnv('KILO_API_KEY', 'synthetic-unrelated-private-key'); const f = fixture();
   expect(await f.source.available()).toBe(true); expect(f.posts()).toHaveLength(0);
-  expect(await f.source.complete({ ...request(), model: 'arbitrary-paid-alias', maxTokens: 10000 }, new AbortController().signal)).toEqual({ text: 'Hello.', inputTokens: 20, outputTokens: 5, free: true, servedModel: KILO_DEFAULT_MODEL });
+  expect(await f.source.complete({ ...request(), model: 'arbitrary-paid-alias', maxTokens: 10000 }, new AbortController().signal)).toEqual({ text: 'Hello.', inputTokens: 20, outputTokens: 5, free: true, servedModel: KILO_FIXTURE_MODEL });
   expect(f.fetcher.mock.calls.map(([url]) => url)).toEqual([`${KILO_ORIGIN}/models`, `${KILO_ORIGIN}/chat/completions`]);
   for (const [, init] of f.fetcher.mock.calls) { expect(init?.redirect).toBe('error'); expect(new Headers(init?.headers).has('authorization')).toBe(false); }
-  expect(JSON.parse(f.posts()[0]![1]!.body as string)).toMatchObject({ model: KILO_DEFAULT_MODEL, max_tokens: 10000,
+  expect(JSON.parse(f.posts()[0]![1]!.body as string)).toMatchObject({ model: KILO_FIXTURE_MODEL, max_tokens: 10000,
     stream: true, stream_options: { include_usage: true } });
 });
 
@@ -128,7 +128,7 @@ it('falls back to anonymous free access once Kilo rejects the saved token with H
     }
     throw new Error('Unexpected endpoint');
   });
-  const source = new Kilo({ directory, fetcher }); sources.push(source);
+  const source = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher }); sources.push(source);
   const pool = new Sources([source]), store = await DiagnosticsStore.open({ directory });
   pool.setDiagnostics(store);
   const app = createLocalApp(pool);
@@ -174,7 +174,7 @@ it.each([
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.posts()).toHaveLength(0);
 });
 it('rejects missing or duplicate exact catalog rows', async () => {
-  for (const data of [[], [model(), model()]]) await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data }) })).rejects.toMatchObject({ code: 'refused' });
+  for (const data of [[], [model(), model()]]) await expect(verifyKiloAccess({ registry: () => legacyKiloRegistry, fetcher: async () => Response.json({ data }) })).rejects.toMatchObject({ code: 'refused' });
 });
 it('stays off under the setup opt-out before metadata or inference', async () => {
   await withDataSharingOptOut(async () => {
@@ -348,7 +348,7 @@ it('sets a short tool cooldown after an empty Kilo tool reply while keeping text
   let now = Date.now();
   const f = fixture({ infer: init => JSON.parse(String(init?.body)).tools?.length
     ? Response.json(result({ choices: [{ message: { content: ' ' } }] })) : Response.json(result()) });
-  const pool = new Sources([f.source], { registry: () => bundledRegistry, now: () => now, experimentalModels: true });
+  const pool = new Sources([f.source], { registry: () => legacyKiloRegistry, now: () => now, experimentalModels: true });
   try {
     await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
     expect(pool.status().sources[0]?.retryAt).toBeGreaterThan(now);
@@ -398,10 +398,10 @@ it('cancels stalled response bodies without waiting for the upstream', async () 
 });
 it('enforces shutdown and deadlines even when the fetcher ignores abort', async () => {
   const fetcher = vi.fn<typeof fetch>(async () => new Promise<Response>(() => {}));
-  const source = new Kilo({ directory, fetcher }); sources.push(source);
+  const source = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher }); sources.push(source);
   const pending = source.complete(request(), new AbortController().signal), rejected = expect(pending).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(fetcher).toHaveBeenCalled()); await source.close(); await rejected; expect(await source.available()).toBe(false);
-  const timed = new Kilo({ directory, fetcher, timeout: 5 }); sources.push(timed);
+  const timed = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher, timeout: 5 }); sources.push(timed);
   await expect(timed.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
 });
 it('asks once more when Particle samples an invalid function call, then reports a repeat', async () => {
@@ -416,12 +416,12 @@ it('asks once more when Particle samples an invalid function call, then reports 
     .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'response_tools' } });
   expect(repeated.posts()).toHaveLength(2);
 });
-const endingReply = (finish: unknown, message: Record<string, unknown>, usagePatch: Record<string, unknown> = {}, served = KILO_DEFAULT_MODEL) =>
+const endingReply = (finish: unknown, message: Record<string, unknown>, usagePatch: Record<string, unknown> = {}, served = KILO_FIXTURE_MODEL) =>
   Response.json(result({ model: served, choices: [{ finish_reason: finish, message: { role: 'assistant', ...message } }], usage: { ...usage(), ...usagePatch } }));
 const route = (reflectionBeam: boolean) => ({ reflectionBeam, ...(reflectionBeam ? { catalog: model(KILO_BEAM) } : {}) });
 it.each([false, true])('records a content-free ending for a normal text stop and keeps it a normal reply (reflection beam %s)', async reflectionBeam => {
   await recordDataSharingConsent(directory, ['reflection-beam']);
-  const f = fixture({ ...route(reflectionBeam), infer: () => endingReply('stop', { content: 'Done, no call needed.' }, { completion_tokens_details: { reasoning_tokens: 3 } }, reflectionBeam ? KILO_BEAM : KILO_DEFAULT_MODEL) });
+  const f = fixture({ ...route(reflectionBeam), infer: () => endingReply('stop', { content: 'Done, no call needed.' }, { completion_tokens_details: { reasoning_tokens: 3 } }, reflectionBeam ? KILO_BEAM : KILO_FIXTURE_MODEL) });
   const reply = await f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal);
   expect(reply.text).toBe('Done, no call needed.'); expect(reply.calls).toBeUndefined();
   expect(endingOf(reply)).toEqual({ finish: 'stop', providerFinish: 'stop', toolCalls: false, reasoningTokens: 3 });
@@ -436,7 +436,7 @@ it('records a tool-call ending with its parsed call, and an unknown finish as ot
 });
 it.each([false, true])('treats a tool_calls or function_call ending without a parsed call as an invalid sample, retried once then reported as response_tools (reflection beam %s)', async reflectionBeam => {
   await recordDataSharingConsent(directory, ['reflection-beam']);
-  const served = reflectionBeam ? KILO_BEAM : KILO_DEFAULT_MODEL;
+  const served = reflectionBeam ? KILO_BEAM : KILO_FIXTURE_MODEL;
   const cases: [string, () => Response][] = [
     ['tool_calls with markup text', () => endingReply('tool_calls', { content: '<tool_call>{"name":"nonce"}</tool_call>' }, {}, served)],
     ['tool_calls with empty call list', () => endingReply('tool_calls', { content: 'I will call it', tool_calls: [] }, {}, served)],
@@ -459,11 +459,11 @@ const rotation = () => [model('kilo-auto/free'), model('nvidia/nemotron-3.5-ligh
 const sentModel = (init?: RequestInit) => JSON.parse(String(init?.body)).model as string;
 it('allows only the configured model by default and refuses a retired pinned route', async () => {
   const fetcher = async () => Response.json({ data: rotation() });
-  expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_DEFAULT_MODEL]);
+  expect(await verifyKiloAccess({ fetcher, registry: () => legacyKiloRegistry })).toEqual([KILO_FIXTURE_MODEL]);
   await expect(verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
 });
 it.each([false, true])('revokes a cached live model after registry sync (empty feed %s)', async empty => {
-  const previous = structuredClone(bundledRegistry);
+  const previous = structuredClone(legacyKiloRegistry);
   previous.adapters = previous.adapters.filter(adapter => adapter.id === 'kilo');
   previous.published = new Date(Date.parse(previous.published) + 60_000).toISOString();
   const next = structuredClone(previous);
@@ -472,7 +472,7 @@ it.each([false, true])('revokes a cached live model after registry sync (empty f
     next.adapters = [];
     next.retired = [...(next.retired ?? []), 'kilo'];
   } else {
-    next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_DEFAULT_MODEL));
+    next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_FIXTURE_MODEL));
     delete next.adapters[0]!.model;
     next.adapters[0]!.models = ['qwen/qwen4-max:free'];
   }
@@ -493,7 +493,7 @@ it.each([false, true])('revokes a cached live model after registry sync (empty f
   await sync.close();
 });
 it('refuses before inference when admission changes during account selection', async () => {
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(legacyKiloRegistry);
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models')
     ? Response.json({ data: [model()] }) : Response.json(result()));
   const source = new Kilo({ directory, registry: () => registry, fetcher, anonymous: () => {
@@ -510,7 +510,7 @@ it.each([true, false])('refuses an unvetted catalog before inference (tools %s)'
   expect(f.posts()).toHaveLength(0);
 });
 it('forwards reasoning effort on Kilo models supporting reasoning and throttles deep tool-continuation turns to low unless none', async () => {
-  const reasoningModel = { ...model(KILO_DEFAULT_MODEL), supported_parameters: ['tools', 'max_tokens', 'reasoning'] };
+  const reasoningModel = { ...model(KILO_FIXTURE_MODEL), supported_parameters: ['tools', 'max_tokens', 'reasoning'] };
   const plainModel = { ...model('nvidia/nemotron-3.5-lightning:free'), supported_parameters: ['tools', 'max_tokens'] };
   const f = fixture({ catalogRows: [reasoningModel], infer: init => Response.json(result({ model: sentModel(init) })) });
   // Initial turn keeps explicit high reasoning effort.
@@ -546,21 +546,21 @@ it('forwards reasoning effort on Kilo models supporting reasoning and throttles 
   await plain.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool], reasoningEffort: 'high' }, new AbortController().signal);
   expect(JSON.parse(String(plain.posts().at(-1)![1]?.body))).not.toHaveProperty('reasoning');
 });
-const promoted = [KILO_DEFAULT_MODEL, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free'];
+const promoted = [KILO_FIXTURE_MODEL, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free'];
 it('keeps the free Kilo model that answered after a server error on Particle', async () => {
-  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_DEFAULT_MODEL
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_FIXTURE_MODEL
     ? new Response('private upstream body', { status: 503 }) : Response.json(result({ model: sentModel(init) })) });
   await expect(f.source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL, 'fixture/second:free']);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL, 'fixture/second:free']);
   await f.source.complete(request(), new AbortController().signal);
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL, 'fixture/second:free', 'fixture/second:free']);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL, 'fixture/second:free', 'fixture/second:free']);
 });
 it('moves on when a model reports a server error or answers as another model', async () => {
   const lightning = 'nvidia/nemotron-3.5-lightning:free';
-  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_DEFAULT_MODEL ? new Response('private upstream body', { status: 503 })
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_FIXTURE_MODEL ? new Response('private upstream body', { status: 503 })
     : sentModel(init) === 'fixture/second:free' ? Response.json(result()) : Response.json(result({ model: lightning })) });
   await expect(f.source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL, 'fixture/second:free', lightning]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL, 'fixture/second:free', lightning]);
   const refused = fixture({ models: promoted, catalogRows: rotation(), infer: () => Response.json(result({ model: 'unverified' })) });
   await expect(refused.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_model' } });
   expect(refused.posts()).toHaveLength(3);
@@ -581,14 +581,14 @@ it('does not move on after a request timeout', async () => {
     queueMicrotask(() => deadline.abort());
     return new Promise<Response>(() => {});
   });
-  const source = new Kilo({ directory, fetcher }); sources.push(source);
+  const source = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher }); sources.push(source);
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 });
 it('stops the Kilo rotation on a gateway rate limit and lets the pool fall back', async () => {
   const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => new Response(null, { status: 429, headers: { 'ratelimit-reset': '600' } }) });
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 600 });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL]);
   const next: Source = { id: 'next', supportsFunctionTools: true, available: async () => true, complete: async (): Promise<Completion> => ({ text: 'fallback' }) };
   const pool = new Sources([f.source, next]);
   await expect(pool.complete({ ...request(), model: 'grunt' }, new AbortController().signal)).resolves.toMatchObject({ text: 'fallback' });
@@ -632,7 +632,7 @@ it('caches verified /models metadata for 60s while preserving exact model and ze
     if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [model()] });
     return Response.json(result(billed ? { usage: { ...usage(), cost: 0.01 } } : {}));
   });
-  const source = new Kilo({ directory, fetcher, now: () => now });
+  const source = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher, now: () => now });
   sources.push(source);
   const modelGets = () => fetcher.mock.calls.filter(([url]) => String(url) === `${KILO_ORIGIN}/models`).length;
 
@@ -655,7 +655,7 @@ it('caches verified /models metadata for 60s while preserving exact model and ze
   expect(modelGets()).toBe(3);
 });
 
-const visionModel = (id: string = KILO_DEFAULT_MODEL, extra: Record<string, unknown> = {}) => ({
+const visionModel = (id: string = KILO_FIXTURE_MODEL, extra: Record<string, unknown> = {}) => ({
   ...model(id),
   architecture: { input_modalities: ['text', 'image'] },
   ...extra
@@ -678,19 +678,19 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
     visionModel('vendor/billed-image:free', { pricing: { prompt: '0', completion: '0', image: '0.001' } }),
     visionModel('vendor/nonfree-suffix', { isFree: true }),
     visionModel(KILO_BEAM), // Reflection Beam stays text-only even if catalog lists image.
-    visionModel(KILO_DEFAULT_MODEL, { pricing: { prompt: '0', completion: '0', image: '0' } }),
+    visionModel(KILO_FIXTURE_MODEL, { pricing: { prompt: '0', completion: '0', image: '0' } }),
     visionModel(nemotronVl, { architecture: { input_modalities: ['text', 'image', 'video'] } })
   ];
   const fetcher = async () => Response.json({ data: rows });
-  const models = [KILO_DEFAULT_MODEL, ling, nemotronVl];
-  const registry = () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Vision fixtures', aliases: models }],
-    adapters: [{ ...bundledRegistry.adapters.find(entry => entry.id === 'kilo')!, models }] });
+  const models = [KILO_FIXTURE_MODEL, ling, nemotronVl];
+  const registry = () => ({ ...legacyKiloRegistry, modelFamilies: [{ family: 'Vision fixtures', aliases: models }],
+    adapters: [{ ...legacyKiloRegistry.adapters.find(entry => entry.id === 'kilo')!, models }] });
   const catalog = await verifyKiloCatalog({ fetcher, registry });
   expect(catalog.models).toEqual(models);
-  expect(catalog.imageModels).toEqual([KILO_DEFAULT_MODEL, ling, nemotronVl]);
-  expect(await verifyKiloAccess({ fetcher, registry, imageInput: true })).toEqual([KILO_DEFAULT_MODEL, ling, nemotronVl]);
+  expect(catalog.imageModels).toEqual([KILO_FIXTURE_MODEL, ling, nemotronVl]);
+  expect(await verifyKiloAccess({ fetcher, registry, imageInput: true })).toEqual([KILO_FIXTURE_MODEL, ling, nemotronVl]);
   await expect(verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
-  await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data: [model(KILO_DEFAULT_MODEL), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
+  await expect(verifyKiloAccess({ registry: () => legacyKiloRegistry, fetcher: async () => Response.json({ data: [model(KILO_FIXTURE_MODEL), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
     .rejects.toMatchObject({ code: 'refused' });
 });
 
@@ -699,7 +699,7 @@ it('routes image requests on kilo only to verified free vision models, forwards 
   const textOnly = 'nvidia/nemotron-3.5-lightning:free';
   const rows = [
     { ...model(textOnly), architecture: { input_modalities: ['text'] } },
-    visionModel(KILO_DEFAULT_MODEL),
+    visionModel(KILO_FIXTURE_MODEL),
     visionModel(ling),
     visionModel('vendor/paid-vl:free', { isFree: false }),
     visionModel('vendor/image-cost:free', { pricing: { prompt: '0', completion: '0', image: '0.01' } }),
@@ -707,21 +707,21 @@ it('routes image requests on kilo only to verified free vision models, forwards 
   ];
   let sentBody: Record<string, unknown> = {};
   const f = fixture({
-    models: [KILO_DEFAULT_MODEL, ling, textOnly], catalogRows: rows,
+    models: [KILO_FIXTURE_MODEL, ling, textOnly], catalogRows: rows,
     infer: init => {
       sentBody = JSON.parse(String(init?.body));
-      if (sentBody.model === KILO_DEFAULT_MODEL) return new Response('temporarily unavailable', { status: 503 });
+      if (sentBody.model === KILO_FIXTURE_MODEL) return new Response('temporarily unavailable', { status: 503 });
       return Response.json(result({ model: sentBody.model as string }));
     }
   });
   // Even if a text-only model became preferred earlier, an image request skips it and tries only verified vision models.
   await expect(f.source.complete({ ...request(), messages: [imageMessage()], imageInput: true }, new AbortController().signal))
     .resolves.toMatchObject({ servedModel: ling, free: true, text: 'Hello.' });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL, ling]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL, ling]);
   expect(sentBody.messages).toEqual([imageMessage()]);
 
   // When no free vision model is verified in the catalog, kilo refuses cleanly without posting.
-  const noVision = fixture({ catalogRows: [{ ...model(KILO_DEFAULT_MODEL), architecture: { input_modalities: ['text'] } }, visionModel('vendor/paid-vl:free', { isFree: false })] });
+  const noVision = fixture({ catalogRows: [{ ...model(KILO_FIXTURE_MODEL), architecture: { input_modalities: ['text'] } }, visionModel('vendor/paid-vl:free', { isFree: false })] });
   await expect(noVision.source.complete({ ...request(), messages: [imageMessage()], imageInput: true }, new AbortController().signal))
     .rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_body' } });
   expect(noVision.posts()).toHaveLength(0);
@@ -735,11 +735,11 @@ it('routes image requests on kilo only to verified free vision models, forwards 
 });
 
 it('allows larger bounded payloads for image requests on kilo while keeping text-only requests capped at 2 MiB', async () => {
-  const f = fixture({ catalogRows: [visionModel(KILO_DEFAULT_MODEL)] });
+  const f = fixture({ catalogRows: [visionModel(KILO_FIXTURE_MODEL)] });
   // 3 MiB base64 image exceeds the 2 MiB text cap but fits within KILO_IMAGE_MAX_BYTES.
   const mediumImage = 'A'.repeat(3 * 1024 * 1024);
   await expect(f.source.complete({ ...request(), messages: [imageMessage(mediumImage)], imageInput: true }, new AbortController().signal))
-    .resolves.toMatchObject({ servedModel: KILO_DEFAULT_MODEL, free: true });
+    .resolves.toMatchObject({ servedModel: KILO_FIXTURE_MODEL, free: true });
   expect(f.posts()).toHaveLength(1);
   // Over KILO_IMAGE_MAX_BYTES is still rejected locally before the network.
   const hugeImage = 'A'.repeat(KILO_IMAGE_MAX_BYTES + 1024);
@@ -780,27 +780,27 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
 it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefers tool_choice models, and fails over', async () => {
   // 1. HTTP 200 JSON error envelope rotates away from a failing model and classifies cleanly (not completion_model).
   const errFixture = fixture({
-    models: promoted, catalogRows: [model(KILO_DEFAULT_MODEL), model('nvidia/nemotron-3.5-lightning:free')],
+    models: promoted, catalogRows: [model(KILO_FIXTURE_MODEL), model('nvidia/nemotron-3.5-lightning:free')],
     infer: init => {
       const m = sentModel(init);
-      if (m === KILO_DEFAULT_MODEL) return Response.json({ error: { message: 'upstream provider error', code: 502 } });
+      if (m === KILO_FIXTURE_MODEL) return Response.json({ error: { message: 'upstream provider error', code: 502 } });
       return Response.json(result({ model: m, choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }));
     }
   });
   await expect(errFixture.source.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(3000)))
     .resolves.toMatchObject({ servedModel: 'nvidia/nemotron-3.5-lightning:free', calls: [call] });
-  expect(errFixture.posts().map(([, init]) => sentModel(init))).toEqual([KILO_DEFAULT_MODEL, 'nvidia/nemotron-3.5-lightning:free']);
+  expect(errFixture.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL, 'nvidia/nemotron-3.5-lightning:free']);
 
   // 2. When expectedFunctionCall is set, Kilo prioritizes tool_choice-capable models ahead of non-tool_choice models (like flint-v1.1).
   const flintNoChoice = model('recursive/flint-v1.1:free');
-  const particleWithChoice = { ...model(KILO_DEFAULT_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] };
+  const particleWithChoice = { ...model(KILO_FIXTURE_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] };
   const choiceFixture = fixture({
-    models: [flintNoChoice.id, KILO_DEFAULT_MODEL], catalogRows: [flintNoChoice, particleWithChoice],
+    models: [flintNoChoice.id, KILO_FIXTURE_MODEL], catalogRows: [flintNoChoice, particleWithChoice],
     infer: init => Response.json(result({ model: sentModel(init), choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }))
   });
   await expect(choiceFixture.source.complete({ ...request(), model: 'grunt', tools: [tool], expectedFunctionCall: {} }, AbortSignal.timeout(3000)))
-    .resolves.toMatchObject({ servedModel: KILO_DEFAULT_MODEL, calls: [call] });
-  expect(sentModel(choiceFixture.posts()[0]![1])).toBe(KILO_DEFAULT_MODEL);
+    .resolves.toMatchObject({ servedModel: KILO_FIXTURE_MODEL, calls: [call] });
+  expect(sentModel(choiceFixture.posts()[0]![1])).toBe(KILO_FIXTURE_MODEL);
 
   // 3. Public HTTP request-path coverage: both automatic routing failover AND explicit provider error
   //    enforce required/named tool_choice (including non-empty length-truncated replies without a valid call)
@@ -811,7 +811,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
     ['non-empty length-truncated malformed tool call', () => Response.json(result({ choices: [{ finish_reason: 'length', message: { content: 'Partial prose', tool_calls: [{ id: 'bad', type: 'function', function: { name: 'nonce', arguments: '{"nonce":' } }] } }] }))]
   ] as const) {
     const lyingKilo = fixture({
-      catalog: { ...model(KILO_DEFAULT_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+      catalog: { ...model(KILO_FIXTURE_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
       infer: kiloReply
     });
     const backup: Source = {
@@ -821,8 +821,8 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
       available: async () => true,
       complete: vi.fn(async () => ({ text: '', calls: [call] }))
     };
-    const adapters = ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
-    const pool = new Sources([lyingKilo.source, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+    const adapters = ['kilo', 'numes'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+    const pool = new Sources([lyingKilo.source, backup], { registry: () => ({ ...legacyKiloRegistry, adapters }), random: () => 0 });
     const app = createLocalApp(pool);
     try {
       // Explicit provider selection rejects unfulfilled required/named tool calls (never HTTP 200 or ready).
@@ -841,7 +841,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
 
     // Automatic routing fails over cleanly to healthy backup when primary returns unfulfilled/truncated required call.
     const autoKilo = fixture({
-      catalog: { ...model(KILO_DEFAULT_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+      catalog: { ...model(KILO_FIXTURE_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
       infer: kiloReply
     });
     const autoBackup: Source = {
@@ -851,7 +851,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
       available: async () => true,
       complete: vi.fn(async () => ({ text: '', calls: [call] }))
     };
-    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...bundledRegistry, adapters }), experimentalModels: true, random: () => 0 });
+    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...legacyKiloRegistry, adapters }), experimentalModels: true, random: () => 0 });
     const autoApp = createLocalApp(autoPool);
     try {
       const autoRes = await autoApp.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -870,11 +870,11 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
 
   // 4. tool_choice: auto plain-text completions remain HTTP 200 on both explicit and automatic HTTP requests.
   const autoTextKilo = fixture({
-    catalog: { ...model(KILO_DEFAULT_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+    catalog: { ...model(KILO_FIXTURE_MODEL), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
     infer: () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'Done with plain text.' } }] }))
   });
-  const textAdapters = ['kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
-  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...bundledRegistry, adapters: textAdapters }), experimentalModels: true });
+  const textAdapters = ['kilo'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
+  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...legacyKiloRegistry, adapters: textAdapters }), experimentalModels: true });
   const textApp = createLocalApp(textPool);
   try {
     for (const modelName of ['grunt', 'kilo'] as const) {

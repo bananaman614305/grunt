@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { RefusalSource, ROUTING_REFUSAL_MS, classifyRefusalResponse, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { AccountBanError, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, Sources } from './source.js';
-import { bundledRegistry } from '../registry.js';
 import type { ModelRequest, Source } from './source.js';
 
 const directories: string[] = [];
@@ -19,7 +19,7 @@ it('keeps a confirmed account ban local and skips automatic, named and maintenan
     id: 'kilo', available: vi.fn(async () => true),
     complete: vi.fn(async () => { throw new AccountBanError({ httpStatus: 403 }); })
   };
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
   const original = new Sources([new RefusalSource(inner, directory)], { registry: () => registry, experimentalModels: true });
   const feedback = vi.fn();
   original.setFeedback(feedback);
@@ -113,7 +113,7 @@ it('keeps a refusal seen only by an availability read advisory: automatic routin
     complete: vi.fn(async () => ({ text: 'served' }))
   };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
   try {
     await expect(route.available()).rejects.toMatchObject({ code: 'refused' });
     expect(route.refusalRecorded()).toBe(true);
@@ -140,7 +140,7 @@ it('lets one automatic request test a route when a routed refusal expires, throu
   };
   const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
   const route = new RefusalSource(inner, directory, now);
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
   const sources = new Sources([route, other], { registry: () => registry, experimentalModels: true, now, random: () => 0 });
   const ask = (content: string) => sources.complete({ ...request, model: 'grunt', messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
   try {
@@ -173,7 +173,7 @@ it('does not let a reply to an older request remove a refusal recorded for a new
   };
   const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
   const route = new RefusalSource(inner, directory);
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
   const sources = new Sources([route, other], { registry: () => registry, random: () => 0 });
   const ask = (content: string, model = 'grunt') => sources.complete({ ...request, model, messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
   try {
@@ -252,7 +252,7 @@ it.each([{ nested: true }, 42])('treats a marker with a malformed id (%j) as dam
     JSON.stringify({ id: badId, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
   const inner: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'served' })) };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
   try {
     expect(route.accountRefused()).toBe(false);
     expect(route.refusalRecorded()).toBe(true);

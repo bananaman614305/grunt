@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import {
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
-import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 
@@ -28,7 +29,7 @@ afterEach(async () => {
 });
 
 function baseRegistry(): Registry {
-  return structuredClone(publishedRegistry(bundledRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
+  return structuredClone(publishedRegistry(legacyKiloRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
 }
 
 function healthyAdapterCatalog(target: { id?: string; install?: string; model?: string; models?: string[] }, registry?: Registry) {

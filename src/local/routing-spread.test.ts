@@ -1,10 +1,10 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
 import { RoutingHistory } from './routing-history.js';
 import { SourceStatus } from './source-status.js';
@@ -26,7 +26,7 @@ function gate() { let open!: () => void; const promise = new Promise<void>(resol
 function pool(count: number, attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>, extra: Partial<ConstructorParameters<typeof StickyRouter>[1]> = {}) {
   const items = ids.slice(0, count).map(source);
   const router = new StickyRouter(items, {
-    registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
     random: () => 0, attempt, ...extra
   });
   routers.push(router);
@@ -85,7 +85,7 @@ it('spreads concurrent fallbacks in a real pool and git checkout (handoff awaits
     await hold.promise;
     return { text: item.id };
   });
-  const pooled = new Sources(items, { registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }), random: () => 0 });
+  const pooled = new Sources(items, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }), random: () => 0 });
   try {
     const tasks = [1, 2].map(n => pooled.complete({ ...ask(`real ${n}`), cwd: repo }, AbortSignal.timeout(5000)));
     // Checkpoints finish at different times, so which tasks fail first varies; the two that end on a

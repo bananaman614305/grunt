@@ -1,7 +1,7 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
 import { ConsentSource } from './consent-source.js';
 import { Kilo } from './kilo.js';
@@ -20,7 +20,7 @@ const source = (id: string): Source => ({ id, supportsFunctionTools: true, avail
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>, extra: Partial<ConstructorParameters<typeof StickyRouter>[1]> = {}, weights: Record<string, number> = {}) {
   const router = new StickyRouter(items, {
-    registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1, fit: 'possible' as const })) }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1, fit: 'possible' as const })) }),
     random: () => 0, attempt, ...extra
   });
   routers.push(router);

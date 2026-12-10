@@ -1,3 +1,4 @@
+import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { stripVTControlCharacters } from 'node:util';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -136,6 +137,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   // Vitest captures console itself; route it through stdout like Node does.
   vi.spyOn(console, 'log').mockImplementation((line: unknown) => { process.stdout.write(`${String(line)}\n`); });
   const ids = ['kilo', 'pollinations', 'zro', 'nous'];
+  const setupRegistry = withHistoricalKilo(legacyPollinationsRegistry);
   const kiloFrames: string[] = [], smokeFrames: string[] = [];
   const installFrames: string[] = [];
   vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
@@ -167,7 +169,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   await wizard(undefined, {
     preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => 'existing' as const),
     setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: { ...legacyPollinationsRegistry, adapters: legacyPollinationsRegistry.adapters.filter(adapter => ids.includes(adapter.id))
+    loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: setupRegistry.adapters.filter(adapter => ids.includes(adapter.id))
       .map(adapter => ({ ...adapter, status: 'active' as const })) }, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
