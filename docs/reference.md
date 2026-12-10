@@ -1203,6 +1203,20 @@ already alters the prompt prefix. Request-time masks leave the
 recorded previews in the session transcript. Pi's built-in compaction
 continues to operate at its configured window.
 
+#### Pi add-on switches
+
+Pi reads these environment variables at startup. Set one to `0` to disable its
+add-on for new activity in that process. All six add-ons are enabled by default.
+
+| Switch | Add-on disabled with `0` |
+| --- | --- |
+| `GRUNT_PI_CONTEXT_PRUNER` | Grunt's output previews, spill files, read deduplication, working-set notes, and request-time context pruning. |
+| `GRUNT_PI_RECEIPTS` | Execution receipts, the Grunt state note, and receipt-backed completion checks. |
+| `GRUNT_PI_OUTLINE_HASHLINE` | Outline-first reads and hashline edits. Pi uses its built-in `read` and `edit` tools. |
+| `GRUNT_PI_CARRYOVER` | Importing the last completed report into a fresh session. |
+| `GRUNT_PI_RESUME_STEER` | Polling Grunt's route status after an eligible route error and sending the automatic follow-up. |
+| `GRUNT_PI_VERITASERUM` | The Veritaserum turn-end audit and its revision message. |
+
 #### Veritaserum claim checks
 
 Grunt setup installs a Pi extension that checks completed turns with
