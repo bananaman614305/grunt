@@ -448,10 +448,11 @@ export function admittedModels(source: string | Adapter, registry: Registry = bu
   const graded = modelGrades(source, registry);
   const gate = dispatchGate.getStore();
   if (gate) {
-    const eligible = [
+    const ordered = [
       ...graded.filter(entry => entry.verdict.grade === 'admitted'),
       ...(gate.allowExperimental ? graded.filter(entry => entry.verdict.grade === 'trial') : [])
     ].map(entry => entry.model);
+    const eligible = gate.acceptModel ? ordered.filter(gate.acceptModel) : ordered;
     return gate.pickOrder && eligible.length > 1 ? gate.pickOrder(eligible) : eligible;
   }
   return [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);

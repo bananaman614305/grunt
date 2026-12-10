@@ -1,7 +1,7 @@
 import { drawPosterior, type Prior } from './bandit.js';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { setImmediate as metadataTurn } from 'node:timers/promises';
+import { setImmediate as metadataTurn, setTimeout as delay } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
 import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
@@ -10,10 +10,10 @@ import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
-import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
+import { bundledModels, hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { LocalLimit } from './source-status.js';
-import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '../model-gate.js';
+import { describeRouteAdmission, dispatchGate, findModelRecord, type DispatchGateContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
@@ -57,9 +57,10 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
-export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; experimentalModels?: boolean; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; experimentalModels?: boolean; fallback?: 'same-model' | 'any'; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
+  lastSuccessfulModel?: string;
   lastUsedAt: number;
   piSessionScope?: string;
   trial?: { source: string; model: string; served?: string };
@@ -77,6 +78,9 @@ export interface PiTrialPolicy {
 // metadataDenied: an admission read said no and the route has not answered a real request since its last real
 // failure. Such a route stays in the draw with a small share instead of being skipped.
 interface Candidate { source: Source; adapter: Adapter; metadataDenied?: boolean }
+function modelIdentity(model: string, registry: Registry) {
+  return findModelRecord(model, registry.modelFamilies ?? bundledModels)?.family ?? model.toLowerCase();
+}
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
@@ -602,9 +606,17 @@ export class StickyRouter {
     }
     if (piSessionScope) task.piSessionScope = piSessionScope;
     const policy = !explicit && request.piSession ? this.piTrialPolicy(task, request, existing) : undefined;
-    const context = policy ? currentDiagnosticContext() : undefined;
+    const context = currentDiagnosticContext();
+    const registry = this.options.registry();
+    const previousModel = task.lastSuccessfulModel;
+    const previousIdentity = previousModel && modelIdentity(previousModel, registry);
+    const taskContext = context && previousIdentity
+      ? { ...context, modelChanged: (model: string) => modelIdentity(model, registry) !== previousIdentity } : context;
     try {
-      const result = await complete(task, cwd, policy);
+      const run = () => complete(task, cwd, policy);
+      const result = taskContext ? await withDiagnosticContext(taskContext, run) : await run();
+      const served = answeredModel.get(result) ?? result.servedModel;
+      if (served && result.finishReason !== 'length' && result.finishReason !== 'content_filter') task.lastSuccessfulModel = served;
       if (task.exhaustedSince !== undefined) {
         task.exhaustionMs = (task.exhaustionMs ?? 0) + Math.max(0, this.now() - task.exhaustedSince);
         delete task.exhaustedSince;
@@ -616,8 +628,11 @@ export class StickyRouter {
     } finally {
       task.lastUsedAt = this.now();
       task.busy = false;
-      if (context) context.sessionExhaustionMs = (task.exhaustionMs ?? 0)
-        + Math.max(0, task.lastUsedAt - (task.exhaustedSince ?? task.lastUsedAt));
+      if (context && policy) {
+        if (taskContext?.scoredPoolDepth !== undefined) context.scoredPoolDepth = taskContext.scoredPoolDepth;
+        context.sessionExhaustionMs = (task.exhaustionMs ?? 0)
+          + Math.max(0, task.lastUsedAt - (task.exhaustedSince ?? task.lastUsedAt));
+      }
       this.pruneExpiredTasks(task.lastUsedAt, ttlMs);
       if (this.tasks.size > 1024) for (const [oldKey, oldTask] of this.tasks) {
         if (oldKey !== key && !oldTask.busy) { this.tasks.delete(oldKey); break; }
@@ -669,6 +684,12 @@ export class StickyRouter {
       return Number.isFinite(maxInputTokens) && requestTokens(input) > maxInputTokens;
     };
     const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
+    const boundModel = !explicit && this.options.fallback !== 'any' && task.source ? task.lastSuccessfulModel : undefined;
+    let currentSource = task.source;
+    let sameModelWaitEnds: number | undefined;
+    let retriedSameModel = false;
+    const heldSameModel = new Set<string>();
+    const sameModelMisses = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
@@ -681,6 +702,8 @@ export class StickyRouter {
     let hedged = false;
     let failedAttemptMs = 0;
     const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
+    const recoveryBudgetLeft = () => Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
+      ? Math.max(0, failedAttemptBudgetMs - failedAttemptMs) : Infinity;
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
@@ -721,6 +744,11 @@ export class StickyRouter {
       for (;;) {
         signal.throwIfAborted();
         const currentRegistry = this.options.registry();
+        const identity = boundModel && modelIdentity(boundModel, currentRegistry);
+        const sameModel = (model: string) => modelIdentity(model, currentRegistry) === identity;
+        const offersSameModel = (adapter: Adapter, allowTrial = allowExperimental(adapter.id)) => identity !== undefined && !sameModelMisses.has(adapter.id)
+          && modelGrades(adapter, currentRegistry).some(({ model, verdict }) => (verdict.record?.family ?? model.toLowerCase()) === identity
+            && (verdict.grade === 'admitted' || allowTrial && verdict.grade === 'trial'));
         const registered = currentRegistry.adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
         const eligible: Candidate[] = [];
@@ -728,6 +756,13 @@ export class StickyRouter {
         const retryTimes: number[] = [];
         let transient = false;
         let pendingWait: number | undefined;
+        let sameModelRetryAt = Infinity;
+        const canRetry = (id: string) => !retriedSameModel && heldSameModel.has(id) && !refused.has(id);
+        const noteSameModelHold = (adapter: Adapter, until: number) => {
+          if (!Number.isFinite(until) || refused.has(adapter.id) || attempted.has(adapter.id) && retriedSameModel || !offersSameModel(adapter)) return;
+          if (attempted.has(adapter.id)) heldSameModel.add(adapter.id);
+          sameModelRetryAt = Math.min(sameModelRetryAt, until);
+        };
         const counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 };
         // Grunt's own pacing or busy guard: a short local wait, not quota or missing setup.
         const countLocal = (source: Source) => {
@@ -794,6 +829,7 @@ export class StickyRouter {
               transient = true;
               pendingWait = pendingWait === undefined ? wait : Math.min(pendingWait, wait);
             } else counts.limited++;
+            noteSameModelHold(adapter, this.now() + 1000);
             skip(source.id, 'trial_in_progress');
             continue;
           }
@@ -801,6 +837,7 @@ export class StickyRouter {
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
             if (Number.isFinite(until)) { retryTimes.push(until); transient = true; }
+            noteSameModelHold(adapter, until);
             if (cooldown?.code === 'quota' && countLocal(source)) { /* counted as a local wait */ }
             else if (cooldown?.code === 'quota') counts.limited++;
             else counts.errored++;
@@ -809,11 +846,12 @@ export class StickyRouter {
           }
           if (!explicit && source.localLimit?.()) {
             countLocal(source);
+            noteSameModelHold(adapter, retryTimes.at(-1) ?? this.now() + 1000);
             skip(source.id, 'cooldown');
             continue;
           }
-          if (attempted.has(source.id)) {
-            // This call cannot repeat this source. The next call can try it now, unless it refused the request itself.
+          if (attempted.has(source.id) && !canRetry(source.id)) {
+            // A failed source can be retried on this turn only after a short same-model hold.
             if (!refused.has(source.id)) { retryTimes.push(this.now()); transient = true; }
             skip(source.id, refused.has(source.id) ? (sizeRefused.has(source.id) ? 'request_too_large' : 'request_refused') : 'already_attempted');
             continue;
@@ -840,7 +878,7 @@ export class StickyRouter {
           }
           const available = this.availability.peek(source.id);
           const candidate: Candidate = { source, adapter };
-          if (explicit || source.id === task.source || available === true) {
+          if (explicit || source.id === currentSource || available === true) {
             eligible.push(candidate);
             if (available === true) reportEligible(source.id, this.now());
           }
@@ -854,6 +892,7 @@ export class StickyRouter {
             const checked = this.cooldown(source.id);
             const checkedUntil = checked?.until;
             const cause = observation.failureCause(source.id);
+            noteSameModelHold(adapter, checkedUntil ?? observation.activeLocalLimit(source.id)?.retryAt ?? Infinity);
             if (countLocal(source)) { /* counted as a local wait */ }
             else if (checkedUntil !== undefined && checkedUntil > this.now() && Number.isFinite(checkedUntil)) {
               retryTimes.push(checkedUntil);
@@ -881,7 +920,12 @@ export class StickyRouter {
           checking.clear();
           for (const source of unknown) checking.set(source.id, source);
         }
-        const startedChecks = unknown.length ? this.availability.start(unknown) : 0;
+        const boundCandidate = eligible.find(({ source }) => source.id === currentSource && !attempted.has(source.id)
+          && !sameModelMisses.has(source.id));
+        const boundMain = boundCandidate !== undefined;
+        const sameModelChecks = boundMain ? []
+          : unknownCandidates.filter(({ adapter }) => offersSameModel(adapter)).map(({ source }) => source);
+        const startedChecks = this.availability.start(sameModelChecks) + this.availability.start(unknown);
         // Admit already-settled metadata before drawing (including a just-reset
         // quota), without waiting for network or a slow unrelated provider.
         if (eligible.length && startedChecks && !yieldedMetadata) {
@@ -889,6 +933,25 @@ export class StickyRouter {
           observeRequestPhase('checking_routes');
           await metadataTurn(undefined, { signal });
           continue;
+        }
+        const sameModelCandidates = !boundMain && identity !== undefined
+          ? eligible.filter(({ source, adapter, metadataDenied }) => !metadataDenied && !this.busy(source.id) && offersSameModel(adapter)) : [];
+        const readySameModel = sameModelCandidates.filter(({ source }) => !attempted.has(source.id));
+        const sameModelPool = readySameModel.length ? readySameModel : sameModelCandidates;
+        if (!boundMain && !sameModelPool.length && identity !== undefined) {
+          const probing = sameModelChecks.some(source => this.availability.isPending(source.id));
+          const busy = eligible.some(({ source, adapter, metadataDenied }) => !metadataDenied && this.busy(source.id) && offersSameModel(adapter));
+          const retryIn = sameModelRetryAt - this.now();
+          const now = Date.now();
+          const cap = sameModelWaitEnds ?? now + Math.min(FIRST_DRAW_IDLE_WAIT_MS, recoveryBudgetLeft());
+          if (cap > now && (probing || busy || retryIn <= cap - now)) {
+            sameModelWaitEnds = cap;
+            const left = Math.min(cap - now, Math.max(1, Math.min(retryIn, busy ? 1000 : Infinity)));
+            observeRequestPhase('checking_routes');
+            if (probing) await this.availability.changed(signal, left);
+            else await delay(left, undefined, { signal });
+            continue;
+          }
         }
         if (!eligible.length && unknown.length && this.availability.hasPending()) {
           const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
@@ -907,7 +970,8 @@ export class StickyRouter {
         }
         policy?.observeDepth(eligible.filter(({ source, adapter }) => this.availability.peek(source.id) === true
           && modelGrades(adapter, currentRegistry).some(entry => entry.verdict.grade === 'admitted')).length);
-        if (!eligible.length) {
+        const drawable = sameModelPool.length ? sameModelPool : eligible.filter(({ source }) => !attempted.has(source.id));
+        if (!drawable.length) {
           const scoredRequired = policy !== undefined && !this.sources.some(source => allowExperimental(source.id));
           if (task.trial) policy?.failed(task.trial.source);
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
@@ -924,12 +988,10 @@ export class StickyRouter {
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
         }
-        const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
-        const boundMain = boundCandidate !== undefined;
         // When only metadata-denied or just-truncated routes are ready while fresh probes are still in flight,
         // wait briefly so a healthy alternative route can join the draw before falling back to them.
         const avoidingTruncated = !explicit && task.lastTruncatedSource !== undefined;
-        if (!boundMain && eligible.every(candidate => candidate.metadataDenied || (avoidingTruncated && candidate.source.id === task.lastTruncatedSource)) && unknownCandidates.length && this.availability.hasPending()) {
+        if (!boundMain && drawable.every(candidate => candidate.metadataDenied || (avoidingTruncated && candidate.source.id === task.lastTruncatedSource)) && unknownCandidates.length && this.availability.hasPending()) {
           const pending = unknownCandidates.some(candidate => this.availability.isPending(candidate.source.id));
           if (pending) {
             const nowMs = Date.now();
@@ -943,23 +1005,23 @@ export class StickyRouter {
             }
           }
         }
-        const idle = eligible.filter(candidate => !this.busy(candidate.source.id));
+        const idle = drawable.filter(candidate => !this.busy(candidate.source.id));
         // A first draw and a fallback (the bound source failed or is benched) prefer idle capacity. Sources whose
         // admission metadata is still being fetched may be idle, so wait for those checks (each is deadline bounded;
         // a first draw's total wait is FIRST_DRAW_IDLE_WAIT_MS) before sharing a source that is busy with another
         // task. A bound source never waits.
         const joining = unknownCandidates.map(candidate => candidate.source);
         if (!boundMain && !idle.length && joining.length && this.availability.hasPending()) {
-          idleWaitEnds ??= Date.now() + (task.source === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
+          idleWaitEnds ??= Date.now() + (currentSource === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
           const left = idleWaitEnds - Date.now();
           if (left > 0) { observeRequestPhase('checking_routes'); await this.availability.changed(signal, Number.isFinite(left) ? left : undefined); continue; }
         }
-        const ready = boundMain || !idle.length ? eligible : idle;
-        if (ready === idle) for (const candidate of eligible) if (!idle.includes(candidate)) skip(candidate.source.id, 'idle_route_preferred');
+        const ready = boundMain || !idle.length ? drawable : idle;
+        if (ready === idle) for (const candidate of drawable) if (!idle.includes(candidate)) skip(candidate.source.id, 'idle_route_preferred');
         let selected = boundMain ? boundCandidate : undefined;
         // A pinned session keeps its route across turns and switches only on failure,
         // quota/unavailability, idle expiry, or a new session ID.
-        const bound = selected !== undefined && selected.source.id === task.source;
+        const bound = selected !== undefined && selected.source.id === currentSource;
         if (!selected) {
           const random = this.options.random ?? Math.random;
           const alternatives = !explicit && task.lastTruncatedSource
@@ -975,7 +1037,7 @@ export class StickyRouter {
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
         // Reserve the selected source until the attempt ends or the selection is dropped.
         const unreserve = this.reserve(selected.source.id);
-        const previousSource = task.source;
+        const previousSource = currentSource;
         const switched = task.switched || (!bound && task.source !== undefined);
         const endSwitch = switched ? observation.beginSwitch(previousSource, selected.source.id) : () => {};
         let release = () => {};
@@ -1005,15 +1067,20 @@ export class StickyRouter {
           const primaryPayload = payloadFor(selected.source, handoffPrompt);
           if (!primaryPayload) continue;
           if (!explicit) release = this.claimTrial(selected.source.id);
-          task.source = selected.source.id;
+          currentSource = selected.source.id;
+          if (boundModel === undefined) task.source = currentSource;
           task.switched = switched;
+          if (attempted.has(selected.source.id)) retriedSameModel = true;
+          heldSameModel.delete(selected.source.id);
           attempted.add(selected.source.id);
           this.options.observe?.(selected.source.id, request.model === selected.source.id ? 'explicit' : task.switched ? 'fallback' : bound ? 'sticky' : 'weighted');
           const primary = selected.source;
+          const preservingModel = offersSameModel(selected.adapter) && (bound || sameModelPool.length > 0);
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
           const backupEligible = (source: Source) => {
             const adapter = this.adapter(source.id);
             return adapter !== undefined && safeToRace(source) && !this.options.unrouted?.has(source.id)
+              && (!preservingModel || offersSameModel(adapter, policy ? false : this.experimentalModels))
               && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
               && this.gateMissUntil(source.id) === 0
               && this.gateAdmittedAdapter(adapter, currentRegistry, policy ? false : this.experimentalModels, policy !== undefined)
@@ -1060,7 +1127,9 @@ export class StickyRouter {
               primaryAllowed = allowed;
               policy?.dispatched(source.id);
             }
-            return dispatchGate.run(this.gateContext(allowed), async () => {
+            const gate = this.gateContext(allowed);
+            if (preservingModel) gate.acceptModel = sameModel;
+            return dispatchGate.run(gate, async () => {
               const result = await dispatch();
               this.gateMisses.delete(source.id);
               return result;
@@ -1070,6 +1139,12 @@ export class StickyRouter {
             if (failure.code === 'cancelled') return;
             policy?.failed(source.id);
             if (!explicit && failure.diagnostics?.failureReason === 'request_model') {
+              if (preservingModel && canReplay(failure)) {
+                // The live catalog can lose one model while the rest of the route is still usable.
+                sameModelMisses.add(source.id);
+                attempted.delete(source.id);
+                return;
+              }
               if (!policy || !this.experimentalModels || source === primary && primaryAllowed) this.recordGateMiss(source.id);
               skipped.set(source.id, { detail: 'no live model passed the model gate' });
               return;
@@ -1093,10 +1168,14 @@ export class StickyRouter {
             ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs,
                 attemptedCount: () => attempted.size, accepted: () => { acceptanceElapsed ??= elapsed(); } }
             : undefined;
-          const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
+          const result = await this.raceAttempts(primary, signal, backup, run, source => {
+            currentSource = source.id;
+            if (boundModel === undefined) task.source = currentSource;
+          },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
           signal.throwIfAborted();
-          const chosen = task.source!;
+          const chosen = currentSource;
+          task.source = chosen;
           policy?.succeeded(chosen, result, chosen === primary.id && primaryAllowed);
           task.switched = false;
           answeredBy.set(result, chosen);

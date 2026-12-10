@@ -73,6 +73,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   stage?: typeof diagnosticStages[number]; parentId?: string; runtimeVersion?: string;
   workDisposition?: typeof diagnosticWorkDispositions[number];
   replaySafe?: boolean;
+  modelChanged?: boolean;
 }
 export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
 export interface DiagnosticHealth { enabled: true; available: boolean; queued: number; droppedEvents: number; lastWriteAt?: number; error?: 'storage_unavailable' | 'write_failed' | 'queue_full' }
@@ -85,6 +86,7 @@ export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };
   providerAccepted?: () => void;
   attemptModel?: { dispatched?: string; served?: string };
+  modelChanged?: (model: string) => boolean;
   requestId: string;
   kind: typeof diagnosticKinds[number];
   attemptId?: string;
@@ -186,6 +188,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
   if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
   if (result.type === 'attempt.finish') {
+    if (typeof v.modelChanged === 'boolean') result.modelChanged = v.modelChanged;
     if (integer(v.cachedInputTokens) && (result.inputTokens === undefined || v.cachedInputTokens <= result.inputTokens)) {
       result.cachedInputTokens = v.cachedInputTokens;
     }

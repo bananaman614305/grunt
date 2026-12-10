@@ -211,11 +211,20 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
    - the session sits idle past `SESSION_IDLE_TTL_MS` (30 minutes), expiring
      the stale binding so the next request draws fresh; or
    - a new session ID starts.
-4. **Fail over cleanly by Thompson sampling.**
+4. **Keep the session on the same model when possible.**
    When a pinned provider fails before stream commit (replay-safe error), Grunt
-   benches that provider according to its cooldown rules and draws the next
-   eligible idle route via Thompson sampling (`drawPosterior`). A CLI handoff uses
-   the user's request verbatim. Provider policy refusals stop the turn.
+   benches that provider according to its cooldown rules. With
+   `GRUNT_FALLBACK=same-model` (the default), it first draws from eligible idle
+   routes serving the same model, including CLI routes. If none are ready, it
+   gives that model up to 3 seconds to recover within the existing recovery budget
+   before drawing from the full eligible pool. The successful route becomes the
+   new binding. `GRUNT_FALLBACK=any` uses the full eligible pool immediately.
+   Draws use Thompson sampling (`drawPosterior`). A CLI handoff uses the user's
+   request verbatim. Provider policy refusals stop the turn.
+
+   The `attempt.finish` diagnostic records `modelChanged` when both the attempt's
+   model and the session's previous successful model are known. Provider aliases
+   for the same registry model count as the same model.
 
 ### Details
 
@@ -232,7 +241,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   no idle route is eligible. Both wait for pending admission checks of sources
   that would join the draw (each check bounded at five seconds) before sharing
   a busy route; a first draw waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in
-  total. A bound session keeps its route even when it is busy and never waits.
+  total. A bound session keeps its route while that route can accept the request.
   Admission checks are cached for 30 s and start only while a request is routed,
   at most four at a time, ordered most promising first (answered positively most
   recently, then never checked, then last denied), so parallel subagents that

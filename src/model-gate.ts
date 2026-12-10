@@ -190,6 +190,7 @@ export function gradeModel(model: string, records: readonly ModelRecord[], serve
 export interface DispatchGateContext {
   allowExperimental: boolean;
   pickOrder?: (models: string[]) => string[];
+  acceptModel?: (model: string) => boolean;
 }
 export const dispatchGate = new AsyncLocalStorage<DispatchGateContext>();
 
