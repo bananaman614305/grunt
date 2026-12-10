@@ -378,12 +378,18 @@ it.each(['default', 'carry-over disabled', 'Veritaserum disabled'])('Pi starts a
   }
 }, 20000);
 
-it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit', 'verbose test without pruner', 'verbose test without receipts'])('Pi keeps ordinary results whole and checks receipts (%s)', async scenario => {
+it.each([
+  'no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit',
+  'verbose test without pruner', 'verbose test without receipts',
+  'verbose test with saved switches', 'verbose test with environment overrides',
+])('Pi keeps ordinary results whole and checks receipts (%s)', async scenario => {
   const claimPass = scenario !== 'no claim';
   const expectSteer = scenario === 'missing receipt' || scenario === 'test then edit';
   const verbose = scenario.startsWith('verbose test');
-  const prunerOff = scenario === 'verbose test without pruner';
-  const receiptsOff = scenario === 'verbose test without receipts';
+  const savedOff = scenario === 'verbose test with saved switches';
+  const overrideSaved = scenario === 'verbose test with environment overrides';
+  const prunerOff = savedOff || scenario === 'verbose test without pruner';
+  const receiptsOff = savedOff || scenario === 'verbose test without receipts';
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
@@ -408,7 +414,7 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
   const calls = [
     { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
     { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },
-    { name: 'read', arguments: JSON.stringify({ path: 'index.html', full: true }) }
+    { name: 'read', arguments: JSON.stringify({ path: 'index.html', ...(savedOff ? {} : { full: true }) }) }
   ].map((fn, index) => ({ type: 'function' as const, id: `call_incident_${index}`, function: fn }));
   const requests: ModelRequest[] = [];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
@@ -430,9 +436,12 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
     const env = { ...process.env, PI_CODING_AGENT_DIR: dir,
-      ...(prunerOff ? { GRUNT_PI_CONTEXT_PRUNER: '0' } : {}),
-      ...(receiptsOff ? { GRUNT_PI_RECEIPTS: '0' } : {}) };
+      GRUNT_PI_CONTEXT_PRUNER: overrideSaved ? '1' : scenario === 'verbose test without pruner' ? '0' : undefined,
+      GRUNT_PI_RECEIPTS: overrideSaved ? '1' : scenario === 'verbose test without receipts' ? '0' : undefined,
+      GRUNT_PI_OUTLINE_HASHLINE: overrideSaved ? '1' : undefined };
     await configurePi(address.port, { env });
+    if (savedOff || overrideSaved) await writeFile(join(dir, 'extensions', 'grunt-addons.json'),
+      JSON.stringify({ contextPruner: false, receipts: false, outlineHashline: false }));
     await mockPiAudit(join(dir, 'extensions'), `
       const { writeFile } = await import('node:fs/promises');
       await writeFile(input.cwd + '/audit-lengths.json', JSON.stringify(input.messages.filter(m => m.role === 'toolResult')
@@ -459,7 +468,7 @@ it.each(['no claim', 'missing receipt', 'clean test', 'verbose test', 'test then
     const stamped = results.map(message => String(message.content));
     for (const [index, value] of stamped.entries()) {
       expect(/^\[RECEIPT rcpt_\d+ .*?\]\n/.test(value)).toBe(index < 2 && !receiptsOff);
-      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(index === 2 ? expectedTaggedRead : payloads[index]);
+      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(index === 2 && !savedOff ? expectedTaggedRead : payloads[index]);
     }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
     if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);

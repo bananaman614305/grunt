@@ -74,7 +74,7 @@ export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffini
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_MAX_BYTES = 64 * 1024;
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
-import { constants } from 'node:fs';
+import { constants, readFileSync } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -667,10 +667,21 @@ async function carryOverPiReport(pi, event, ctx) {
   }
 }
 
+function readAddonSettings() {
+  try {
+    // Pi room homes copy the extensions directory from the operator's profile.
+    return JSON.parse(readFileSync(new URL('./grunt-addons.json', import.meta.url), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
 export default function gruntSessionExtension(pi) {
-  const contextPruner = process.env.GRUNT_PI_CONTEXT_PRUNER !== '0';
-  const recordReceipts = process.env.GRUNT_PI_RECEIPTS !== '0';
-  const outlineHashline = process.env.GRUNT_PI_OUTLINE_HASHLINE !== '0';
+  const settings = readAddonSettings();
+  const enabled = (name, setting) => process.env[name] === undefined ? setting !== false : process.env[name] !== '0';
+  const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);
+  const recordReceipts = enabled('GRUNT_PI_RECEIPTS', settings?.receipts);
+  const outlineHashline = enabled('GRUNT_PI_OUTLINE_HASHLINE', settings?.outlineHashline);
   const carryOver = process.env.GRUNT_PI_CARRYOVER !== '0';
   const resumeSteer = process.env.GRUNT_PI_RESUME_STEER !== '0';
   const veritaserum = process.env.GRUNT_PI_VERITASERUM !== '0';
