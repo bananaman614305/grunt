@@ -139,6 +139,10 @@ it('Pi managed extension defaults only bash timeouts and works without the conte
   await expect(handleToolCall({ toolName: 'read', input: read }, grunt)).resolves.toBeUndefined();
   await expect(handlers.get('tool_result')!({ toolName: 'read', content: [] }, grunt)).resolves.toBeUndefined();
   await expect(handlers.get('context')!({ messages: [] }, grunt)).resolves.toBeUndefined();
+  const user = { role: 'user', content: 'Read notes.txt' };
+  const note = { role: 'custom', customType: 'grunt-session-carryover', content: 'Previous report' };
+  await expect(handlers.get('context')!({ messages: [user, note] }, grunt)).resolves.toEqual({ messages: [note, user] });
+  await expect(handlers.get('context')!({ messages: [note] }, grunt)).resolves.toEqual({ messages: [] });
 });
 
 it('Pi managed extension leaves the context bundle unloaded on other providers', async () => {
@@ -579,6 +583,41 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   await handlers.get('tool_result')!(bash, ctx);
   await end();
   expect(audit.calls).toHaveLength(2);
+});
+
+it('Pi keeps Grunt notes ahead of the instruction and tool chain after the working set changes following compaction', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-compact-working-set-'));
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+  const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
+  const mod = await import(pathToFileURL(extension).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' } };
+  const summary = { role: 'compactionSummary', summary: 'The task is to read and report the code.', timestamp: 1 };
+  const user = { role: 'user', content: 'Read the code from notes.txt and report it.', timestamp: 2 };
+  const call = { role: 'assistant', timestamp: 3, content: [
+    { type: 'toolCall', id: 'read-notes', name: 'read', arguments: { path: 'notes.txt', offset: 1, limit: 1 } }
+  ] };
+  const result = { role: 'toolResult', timestamp: 4, toolName: 'read', toolCallId: 'read-notes',
+    content: [{ type: 'text', text: 'violet-17' }], details: { gruntContext: { spillIndex: join(dir, 'index.jsonl') } } };
+  const carryover = { role: 'custom', customType: 'grunt-session-carryover', content: 'Previous report', timestamp: 5 };
+  const futureNote = { role: 'custom', customType: 'grunt-future-note', content: 'Additional context', timestamp: 6 };
+  const project = async (messages: unknown[]) => (await handlers.get('context')!({ messages }, ctx) as { messages: unknown[] }).messages;
+  const note = (customType: string, content: RegExp) => expect.objectContaining({ customType, content: expect.stringMatching(content) });
+
+  await handlers.get('session_compact')!({}, ctx);
+  const prompt = [summary, user];
+  const receipt = note('grunt_state', /^\[GRUNT STATE /);
+  expect(await project([summary, carryover, futureNote])).toEqual([receipt, carryover, futureNote, summary]);
+  expect(await project(prompt)).toEqual([summary, receipt, user]);
+
+  const toolRequest = [...prompt, call, result];
+  const spill = note('grunt-spill-index', /index\.jsonl/);
+  const workingSet = note('grunt-working-set', /notes\.txt \(lines 1-1\)/);
+  expect(await project(toolRequest)).toEqual([summary, receipt, user, spill, workingSet, call, result]);
+  expect(await project([...toolRequest, carryover, futureNote])).toEqual([
+    summary, receipt, user, spill, workingSet, carryover, futureNote, call, result
+  ]);
 });
 
 it('Pi retries the user instruction after auto-compaction without appending a receipt state message', async () => {
