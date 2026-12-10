@@ -197,7 +197,8 @@ it('allows only the staged project file and sends the latest user turn verbatim'
     { role: 'assistant', content: 'Previous answer' }, { role: 'developer', content: 'Developer instructions' },
     { role: 'user', content: `# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\n${instructions}\n</INSTRUCTIONS>` }, { role: 'user', content }];
   await source(f.processes).complete(request({ messages }), AbortSignal.timeout(2000));
-  expect(f.projectFiles).toEqual([instructions]);
+  expect(f.projectFiles).toEqual([expect.stringContaining(`Request working directory: ${JSON.stringify(directory)}`)]);
+  expect(f.projectFiles[0]).toEqual(expect.stringContaining(instructions));
   expect(f.requests.find(r => r.method === 'session/prompt')!.params.prompt).toEqual([{ type: 'text', text: content }]);
   const unexpected = fake({ nativeSnapshot: { rows: [row, { lane: 'project_memory', sourcePath: '.perch/PERCH.md', chars: 1 }],
     sectionBreakdown: { project_memory: { chars: 261 }, permanent_memory: { chars: 0 } } } });

@@ -180,8 +180,9 @@ function parseIdentity(result: { stdout: string; code: number | null }): { email
 }
 async function openSession(directory: string, request: Awaited<ReturnType<typeof requestWorkspace>>, signal: AbortSignal, processes: PerchProcesses, modelRequest?: ModelRequest) {
   await verifyPerchStartupIsolation(request.workspace);
-  // Check for external files first, then create only the caller's file without overwriting anything.
-  const hasProjectInstructions = modelRequest ? await stageProjectInstructions(modelRequest, request.workspace) : false;
+  // Check for external files before staging the request's context.
+  const hasProjectInstructions = modelRequest
+    ? await stageProjectInstructions(modelRequest, request.workspace, { includeRequestCwd: true }) : false;
   const p = perchPaths(directory), options: PerchProcessOptions = { cwd: request.workspace, env: request.env, signal, maxOutputBytes: 2 * 1024 * 1024, timeoutMs: PERCH_TIMEOUT_MS };
   const acp = await processes.acp(p.binary, options);
   try {
