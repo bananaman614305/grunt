@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.76 — 2026-12-09
+
+- Mount sandboxed CLI workspaces at the request's working directory so Hermes and other sandboxed CLIs present the real project path instead of /sandbox/work (#488).
+
 ## 0.10.75 — 2026-12-09
 
 - Tell the model the request's real working directory when an isolated CLI route (Mistral Vibe, Hermes, Freebuff CLI, OpenCode, Perch) serves a turn, instead of the CLI's temporary workspace (#486).
