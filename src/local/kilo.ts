@@ -19,6 +19,7 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
+const KILO_PARTICLE_MODEL = 'particle-ai/particle-1:free';
 export const KILO_BEAM = 'reflection/beam-free';
 export const KILO_CATALOG_CACHE_MS = 60000;
 export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
@@ -368,7 +369,7 @@ export class Kilo implements Source {
           : live;
         const first = pickOrder && !pinned && candidates.length > 1
           ? undefined
-          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? current.models[0]!], candidates, this.options.registry?.());
+          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL], candidates, this.options.registry?.());
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;

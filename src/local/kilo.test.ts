@@ -547,6 +547,19 @@ it('forwards reasoning effort on Kilo models supporting reasoning and throttles 
   expect(JSON.parse(String(plain.posts().at(-1)![1]?.body))).not.toHaveProperty('reasoning');
 });
 const promoted = [KILO_FIXTURE_MODEL, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free'];
+it('prefers Particle when an older Kilo registry lists Flint first', async () => {
+  const flint = model('recursive/flint-v1.1:free');
+  const particle = model();
+  const f = fixture({
+    models: [flint.id, particle.id],
+    catalogRows: [flint, particle],
+    infer: init => Response.json(result({ model: sentModel(init) }))
+  });
+  await expect(f.source.complete(request(), AbortSignal.timeout(3000)))
+    .resolves.toMatchObject({ servedModel: particle.id });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([particle.id]);
+});
+
 it('keeps the free Kilo model that answered after a server error on Particle', async () => {
   const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_FIXTURE_MODEL
     ? new Response('private upstream body', { status: 503 }) : Response.json(result({ model: sentModel(init) })) });
