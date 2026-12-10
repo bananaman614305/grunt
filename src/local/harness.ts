@@ -64,9 +64,11 @@ export async function stageProjectInstructions(request: ModelRequest, workspace:
   return true;
 }
 
+export const cliUserMessage = (message: Message) => userText(messageUserTextBlocks(message));
+
 export function userTurns(request: ModelRequest): string[] {
   if (request.userMessages) return request.userMessages;
-  return request.messages.filter(m => m.role === 'user').map(m => userText(messageUserTextBlocks(m))).filter(s => s.length > 0);
+  return request.messages.filter(m => m.role === 'user').map(cliUserMessage).filter(s => s.length > 0);
 }
 export function cliPrompt(request: ModelRequest): string | undefined {
   return request.handoffPrompt ?? userTurns(request).at(-1);

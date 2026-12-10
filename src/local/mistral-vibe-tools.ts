@@ -5,6 +5,7 @@ import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { withCliToolChoice } from './cli-tool-choice.js';
+import type { CliConversation } from './cli-tool-choice.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 
 export const MISTRAL_VIBE_API = 'https://api.mistral.ai/v1';
@@ -18,7 +19,7 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 // agent socket exposes the client's functions directly, even when they have
 // the same names as Vibe's file tools. Use distinct names on Vibe's wire.
 export async function withVibeToolSession<T>(endpoint: NativeToolEndpoint, model: string, signal: AbortSignal,
-  run: (socketPath: string, apiBase: string) => Promise<T>, fetcher = fetch): Promise<T> {
+  run: (socketPath: string, apiBase: string) => Promise<T>, fetcher = fetch, conversation?: CliConversation): Promise<T> {
   const parent = Buffer.byteLength(join(tmpdir(), 'grunt-vibe-XXXXXX', 'agent.sock')) < 104 ? tmpdir() : '/tmp';
   const dir = await mkdtemp(join(parent, 'grunt-vibe-'));
   const path = join(dir, 'agent.sock');
@@ -63,7 +64,8 @@ export async function withVibeToolSession<T>(endpoint: NativeToolEndpoint, model
       upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model,
       toolNames: endpoint.tools.map(tool => tool.name), expectedTool: endpoint.expectedTool,
       ...(endpoint.liveness ? { liveness: endpoint.liveness } : {}),
-      wireName: name => toolPrefix + name
+      wireName: name => toolPrefix + name,
+      conversation
     }, signal, apiBase => run(path, apiBase), fetcher);
   } finally {
     for (const connection of connections) connection.destroy();

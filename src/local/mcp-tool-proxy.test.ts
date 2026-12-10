@@ -26,6 +26,28 @@ describe('blocking MCP calls', () => {
   const proxy = new McpToolProxy();
   afterEach(() => proxy.close());
 
+  it('allows a CLI with conversation replay to start from complete tool results without a paused process', async () => {
+    const call = { id: 'previous-call', type: 'function' as const, function: { name: 'read_file', arguments: '{}' } };
+    const continuation: ModelRequest = { ...request, messages: [...request.messages,
+      { role: 'assistant', content: '', tool_calls: [call] },
+      { role: 'tool', content: 'previous result', tool_call_id: call.id }] };
+    expect(proxy.resume(continuation, signal, { replayHistory: true })).toBeUndefined();
+    const wrong = { ...continuation, messages: [...continuation.messages.slice(0, -1),
+      { role: 'tool', content: 'wrong result', tool_call_id: 'unrelated-call' }] };
+    expect(() => proxy.resume(wrong, signal, { replayHistory: true })).toThrow(/match/);
+    expect(() => proxy.resume(continuation, signal)).toThrow(/match/);
+
+    const paused = await proxy.start(request, signal, 30, async endpoint => {
+      await client(endpoint)('tools/call', { name: 'read_file', arguments: {} });
+      return { text: 'unreachable' };
+    });
+    const expired = paused.calls![0]!;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(proxy.resume({ ...request, messages: [...request.messages,
+      { role: 'assistant', content: '', tool_calls: [expired] },
+      { role: 'tool', content: 'late result', tool_call_id: expired.id }] }, signal, { replayHistory: true })).toBeUndefined();
+  });
+
   it('lists caller schemas, batches parallel calls and resolves out-of-order results by ID', async () => {
     const first = await proxy.start(request, signal, 2000, async config => {
       const rpc = client(config);

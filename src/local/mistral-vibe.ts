@@ -4,6 +4,7 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { nativeMcpToolProxy } from '../registry.js';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
+import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
@@ -226,7 +227,8 @@ export class MistralVibe implements Source {
   async complete(request: ModelRequest, caller: AbortSignal) {
     caller.throwIfAborted();
     if (request.imageInput) throw new SourceError('refused', 'Mistral Vibe does not support image inputs through this route');
-    if (!this.supportsFunctionTools && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
+    const supportsTools = this.supportsFunctionTools;
+    if (!supportsTools && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
       if (request.model === this.id) throw new RequestError('Mistral Vibe supports text only', { failureReason: 'request_tools' });
       throw requestRefusal('Mistral Vibe supports text only');
     }
@@ -235,7 +237,7 @@ export class MistralVibe implements Source {
     const run = async (lifetime: AbortSignal, endpoint?: NativeToolEndpoint) => this.rejectEmptyTruncation(request,
       request.maxTokens === 0 ? { text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 }
         : await this.completeText(request, lifetime, endpoint));
-    const task = (this.supportsFunctionTools ? this.proxy.resume(request, signal) : undefined)
+    const task = (supportsTools ? this.proxy.resume(request, signal, { replayHistory: true }) : undefined)
       ?? (request.tools.length ? this.proxy.startNative(request, signal, timeout, (endpoint, lifetime) => run(lifetime, endpoint)) : run(signal));
     this.pending.add(task);
     try { return await task; }
@@ -263,9 +265,10 @@ export class MistralVibe implements Source {
       await chmod(work, 0o700);
       const prompt = cliPrompt(request);
       if (!prompt?.trim()) throw new SourceError('upstream', 'No text in the Mistral Vibe request');
+      const conversation = cliConversation(request, prompt);
       const promptFile = join(temporary, 'prompt.txt'), output = join(temporary, 'export');
       const hasProjectInstructions = await stageProjectInstructions(request, temporary, { includeRequestCwd: true });
-      await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
+      await writeFile(promptFile, conversation?.marker ?? prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
       const mcpTools = endpoint?.tools.map(tool => 'grunt_' + tool.name) ?? [];
       if (endpoint) {
@@ -306,7 +309,12 @@ export class MistralVibe implements Source {
           onStdout: () => (endpoint?.liveness ?? providerLiveness)()?.activity() });
         return { result, apiBase };
       };
-      const { result, apiBase } = endpoint ? await withVibeToolSession(endpoint, MISTRAL_VIBE_WIRE_MODEL, signal, run) : await run();
+      const { result, apiBase } = endpoint
+        ? await withVibeToolSession(endpoint, MISTRAL_VIBE_WIRE_MODEL, signal, run, fetch, conversation)
+        : conversation
+          ? await withCliToolChoice({ upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model: MISTRAL_VIBE_WIRE_MODEL,
+            toolNames: [], expectedTool: () => undefined, wireName: name => name, conversation }, signal, base => run(undefined, base))
+          : await run();
       signal.throwIfAborted();
       let exported: unknown;
       try {

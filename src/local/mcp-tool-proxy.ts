@@ -77,10 +77,12 @@ export async function withMcpConfigFile<T>(workDir: string, path: string, endpoi
   return withWatchedMcpConfig(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), signal, run);
 }
 
-export async function withHermesMcpConfig<T>(profile: string, baseConfig: string, endpoint: McpToolEndpoint, signal: AbortSignal,
-  run: (signal: AbortSignal) => Promise<T>) {
-  const server = { url: endpoint.url, headers: endpoint.headers, skip_preflight: true, timeout: Math.ceil(endpoint.timeoutMs / 1000) };
-  return withWatchedMcpConfig(join(profile, 'config.yaml'), `${baseConfig.trimEnd()}\nmcp_servers: ${JSON.stringify({ grunt: server })}\n`, signal, run);
+export function withHermesProfileConfig<T>(profile: string, baseConfig: string, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>, endpoint?: McpToolEndpoint) {
+  const servers = endpoint
+    ? { grunt: { url: endpoint.url, headers: endpoint.headers, skip_preflight: true, timeout: Math.ceil(endpoint.timeoutMs / 1000) } }
+    : {};
+  return withWatchedMcpConfig(join(profile, 'config.yaml'), `${baseConfig.trimEnd()}\nmcp_servers: ${JSON.stringify(servers)}\n`, signal, run);
 }
 
 async function withWatchedMcpConfig<T>(file: string, content: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
@@ -381,12 +383,12 @@ export class McpToolProxy {
   private sessions = new Map<Session, Promise<void>>();
   constructor(private readonly options?: McpToolProxyOptions) {}
 
-  resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
+  resume(request: ModelRequest, signal: AbortSignal, options?: { replayHistory: boolean }): Promise<Completion> | undefined {
     const key = conversationKey(request);
     const messages = request.messages;
     const last = messages.findLastIndex(m => m.role !== 'tool');
     const results = messages.slice(last + 1);
-    const candidates = [...this.sessions.keys()].filter(s => s.key === key);
+    const candidates = [...this.sessions.keys()].filter(s => s.key === key && !s.lifetime.signal.aborted);
     const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
     if (session) {
@@ -395,6 +397,14 @@ export class McpToolProxy {
     }
     if (request.sessionId) {
       for (const stale of candidates) if (stale.issued.length) stale.close(mismatch());
+    }
+    if (results.length && options?.replayHistory) {
+      const assistant = messages[last];
+      const calls = assistant?.tool_calls ?? [];
+      const returned = new Set(results.map(message => message.tool_call_id));
+      if (assistant?.role === 'assistant' && calls.length === results.length && returned.size === results.length
+        && calls.every(call => call.id && returned.delete(call.id))) return;
+      throw mismatch();
     }
     if (results.length && !request.handoffPrompt) {
       // Stateless harnesses can rewind and replace both the assistant and result
