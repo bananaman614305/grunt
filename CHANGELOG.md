@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.83 — 2026-12-10
+
+- Mistral Vibe and Hermes resume a valid tool continuation from the caller's conversation instead of refusing it as text-only, and Hermes passes prompts containing CR/control characters safely (#505).
+
 ## 0.10.82 — 2026-12-10
 
 - Add one switch per managed Pi add-on (context pruner, receipts/state note, outline and hashline tools, carry-over, resume steer, Veritaserum hook) so each can be evaluated on its own; defaults are unchanged (#502).
