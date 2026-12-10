@@ -14,6 +14,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "vitest run",
+    "eval": "node scripts/eval/run.mjs",
     "benchmark:efficiency": "tsx src/local/efficiency-benchmark.ts",
     "benchmark:workload": "tsx src/local/workload-benchmark.ts",
     "benchmark:metadata": "tsx scripts/metadata-benchmark.ts",
