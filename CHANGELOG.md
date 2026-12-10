@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.79 — 2026-12-10
+
+- Pi's context pruner budgets masking on tool-result text only (mask above 256 KiB, stop at 192 KiB), so a long assistant history no longer masks every older tool result and forces re-reads (#494).
+
 ## 0.10.78 — 2026-12-10
 
 - Stop resending completed turns' thinking in managed Pi requests and compaction summaries; thinking in an active tool-call chain is kept for providers that need it (#492).
