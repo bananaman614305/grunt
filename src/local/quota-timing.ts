@@ -95,6 +95,11 @@ export function quotaBodyDelay(body: Record<string, unknown>, now = Date.now()):
   return delay || undefined;
 }
 
+export function upstreamBusyDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
+  const error = [quotaObject(body.error), body].find(scope => scope.code === 'upstream_busy');
+  if (error) return httpRetryDelay(headers, 503, now) ?? quotaSeconds(error.retry_after_s) ?? quotaSeconds(body.retry_after_s);
+}
+
 export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
   return Math.max(quotaRetryAfter(headers.get('Retry-After'), now) ?? 0,
     quotaSeconds(headers.get('x-ratelimit-reset-requests-1h')) ?? 0, quotaSeconds(headers.get('x-ratelimit-reset-requests')) ?? 0,

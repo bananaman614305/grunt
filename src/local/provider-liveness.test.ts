@@ -144,7 +144,7 @@ it.each(['hedge', 'budget', 'client'] as const)('records %s cancellation without
   }
 });
 
-it('uses the global timing windows for all sources', () => {
+it('reports the default timing windows', () => {
   expect(PROVIDER_TIMING).toEqual({ acceptanceMs: 30000, silenceMs: 90000 });
   expect(HEDGE_AFTER_MS).toBe(10000);
   expect(MAX_FAILED_ATTEMPT_BUDGET_MS).toBe(45000);
@@ -154,6 +154,35 @@ it('uses the global timing windows for all sources', () => {
     providerSilenceMs: 90000,
     configuredSources: [{ id: 'opencode' }]
   });
+});
+
+it.each([
+  { id: 'millionseek', acceptanceMs: 120_000 },
+  { id: 'opencode', acceptanceMs: 30_000 }
+])('$id allows $acceptanceMs ms to accept without extending the silence deadline', async ({ id, acceptanceMs }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const started = Promise.withResolvers<void>();
+  let accept: (() => void) | undefined;
+  const primary: Source = { id, available: async () => true, complete: async () => {
+    const liveness = providerLiveness()!;
+    liveness.awaitAcceptance();
+    accept = liveness.accept;
+    started.resolve();
+    return new Promise<Completion>(() => {});
+  } };
+  const pool = new Sources([primary]);
+  const pending = pool.complete({ ...request, model: id }, new AbortController().signal).catch(error => error);
+  await started.promise;
+  await vi.advanceTimersByTimeAsync(acceptanceMs - 1);
+  if (id === 'millionseek') {
+    accept!();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await pending).toMatchObject({ code: 'timeout', message: 'millionseek was silent for 90 seconds' });
+  } else {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ code: 'timeout', message: 'opencode did not accept the request for 30 seconds' });
+  }
 });
 
 it.each([false, true])('requires a matching ACP update, then treats raw stdout as activity (accepted=%s)', async accepted => {

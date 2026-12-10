@@ -3,7 +3,7 @@ import { observeServedModel } from './diagnostic-types.js';
 import { classifyCompletionQuotaNotice, completionQuotaError, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
-import { httpRetryDelay, quotaBodyDelay } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, upstreamBusyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -197,9 +197,11 @@ export async function readPromotionalStream(response: Response, model: string | 
     if (hasStreamError(chunk.error)) {
       if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
       const errObj = object(chunk.error);
-      if (isStreamQuotaError(errObj)) {
-        const retry = httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
-        throw rateLimit(new SourceError('quota', 'Provider rate limited the stream', retry, undefined,
+      const busyDelay = upstreamBusyDelay(response.headers, chunk);
+      if (busyDelay !== undefined || isStreamQuotaError(errObj)) {
+        const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
+        const message = busyDelay === undefined ? 'Provider rate limited the stream' : 'Provider upstream is busy';
+        throw rateLimit(new SourceError('quota', message, retry, undefined,
           { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format', streamCause: 'error_event' }));
       }
       throw invalid('stream_format', 'Stream failed', 'error_event');
