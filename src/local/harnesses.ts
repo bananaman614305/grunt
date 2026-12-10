@@ -675,6 +675,7 @@ export default function gruntSessionExtension(pi) {
     .then(({ createPiContext }) => createPiContext())
     .catch(() => undefined);
   let receipts;
+  let compactedState;
   function receiptHooks(ctx) {
     if (ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
     return receipts ??= import('./${PI_RECEIPTS_MODULE_FILE}').then(module => ({
@@ -706,6 +707,7 @@ export default function gruntSessionExtension(pi) {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     piContext = undefined;
     receipts = undefined;
+    compactedState = undefined;
     syncGruntTools(ctx?.model);
     return carryOverPiReport(pi, event, ctx);
   });
@@ -745,12 +747,14 @@ export default function gruntSessionExtension(pi) {
     if (ctx?.model?.provider !== 'grunt') return;
     const { messages } = event;
     const stateStart = messages.findLastIndex(message => message.role !== 'custom' || message.customType !== 'grunt_state') + 1;
+    const state = compactedState ? [compactedState] : messages.slice(stateStart);
     const context = await loadPiContext();
-    if (stateStart === messages.length) return context?.context(event, ctx);
-    // Compaction and older sessions can leave receipt notes at the end of the transcript.
+    if (!state.length) return context?.context(event, ctx);
+    // Refresh receipt state in the request only, before the user or the compaction summary.
+    // Older sessions may still contain trailing receipt notes.
     const promptIndex = Math.max(0, messages.findLastIndex(message => message.role === 'user'));
     const projected = stateStart === 0 ? [] : [
-      ...messages.slice(0, promptIndex), ...messages.slice(stateStart), ...messages.slice(promptIndex, stateStart)
+      ...messages.slice(0, promptIndex), ...state, ...messages.slice(promptIndex, stateStart)
     ];
     return context ? context.context({ ...event, messages: projected }, ctx) : { messages: projected };
   });
@@ -762,10 +766,11 @@ export default function gruntSessionExtension(pi) {
   });
 
   async function stateMessage(hooks, cwd) {
-    return { customType: 'grunt_state', display: false, content: await hooks.state.state(cwd) };
+    return { role: 'custom', customType: 'grunt_state', display: false, timestamp: Date.now(), content: await hooks.state.state(cwd) };
   }
 
   pi.on('before_agent_start', async (event, ctx) => {
+    compactedState = undefined;
     const hooks = await receiptHooks(ctx);
     if (!hooks) return;
     if (!hooks.state.baseline) await hooks.state.beginPrompt(ctx.cwd);
@@ -774,14 +779,12 @@ export default function gruntSessionExtension(pi) {
 
   pi.on('session_before_compact', async (event, ctx) => {
     const hooks = await receiptHooks(ctx);
-    if (hooks) event.preparation.messagesToSummarize.push({
-      role: 'custom', timestamp: Date.now(), ...await stateMessage(hooks, ctx.cwd)
-    });
+    if (hooks) event.preparation.messagesToSummarize.push(await stateMessage(hooks, ctx.cwd));
   });
 
   pi.on('session_compact', async (_event, ctx) => {
     const hooks = await receiptHooks(ctx);
-    if (hooks) pi.sendMessage(await stateMessage(hooks, ctx.cwd), { triggerTurn: false });
+    if (hooks) compactedState = await stateMessage(hooks, ctx.cwd);
   });
 
   pi.on('before_provider_headers', (event, ctx) => {

@@ -530,13 +530,15 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   await handlers.get('session_before_compact')!({ preparation }, ctx);
   expect(preparation.messagesToSummarize).toEqual([expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })]);
   await handlers.get('session_compact')!({}, ctx);
-  expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') }), { triggerTurn: false });
+  expect(sendMessage).not.toHaveBeenCalled();
+  const summary = { role: 'compactionSummary', summary: 'Continue reading notes.txt.', timestamp: 1 };
   const userMessage = { role: 'user', content: 'Read notes.txt and report its first line.', timestamp: 1 };
-  const receiptMessage = { role: 'custom', ...sendMessage.mock.calls[0]![0], timestamp: 2 };
-  const beforeRetry = { messages: [userMessage, receiptMessage] };
-  const projected = await handlers.get('context')!(beforeRetry, ctx) as typeof beforeRetry;
-  expect(projected.messages.slice(-2)).toEqual([receiptMessage, userMessage]);
-  expect(beforeRetry.messages).toEqual([userMessage, receiptMessage]);
+  for (const messages of [[summary], [summary, userMessage]]) {
+    const projected = await handlers.get('context')!({ messages }, ctx) as { messages: unknown[] };
+    expect(projected.messages.slice(-2)).toEqual([
+      expect.objectContaining({ customType: 'grunt_state', content: expect.stringContaining('rcpt_1 (FRESH)') }), messages.at(-1)
+    ]);
+  }
   await handlers.get('tool_result')!({
     toolName: 'write', toolCallId: 'write', input: { path: 'notes.txt', content: 'updated' },
     content: [{ type: 'text', text: 'Saved notes.txt' }], isError: false
@@ -545,6 +547,11 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   expect(await handlers.get('before_agent_start')!({ systemPrompt }, ctx)).toEqual({
     systemPrompt: expect.stringMatching(/^Original Pi system prompt\n\n\[GRUNT STATE .*rcpt_1 \(STALE\)/)
   });
+  const legacyReceipt = { role: 'custom', customType: 'grunt_state', content: '[GRUNT STATE | ...]', timestamp: 2 };
+  const beforeRetry = { messages: [userMessage, legacyReceipt] };
+  const projected = await handlers.get('context')!(beforeRetry, ctx) as typeof beforeRetry;
+  expect(projected.messages.slice(-2)).toEqual([legacyReceipt, userMessage]);
+  expect(beforeRetry.messages).toEqual([userMessage, legacyReceipt]);
   const end = () => handlers.get('agent_end')!({ messages: [{ role: 'assistant', stopReason: 'stop', content: 'All tests passed.' }] }, ctx);
   await end();
   await handlers.get('input')!({ source: 'extension' }, ctx);
@@ -560,6 +567,64 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   await end();
   expect(audit.calls).toHaveLength(2);
 });
+
+it('Pi retries the user instruction after auto-compaction without appending a receipt state message', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-compact-state-'));
+  const instruction = 'Report the code from the previous turn.';
+  const summary = 'The code from the previous turn is violet-17.';
+  const requests: Array<Array<{ role: string; text: string }>> = [];
+  const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
+    complete: async request => {
+      const last = String(request.messages.at(-1)?.content);
+      return { text: last.includes('structured context checkpoint summary') ? summary : 'violet-17' };
+    } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
+    if (new URL(request.url).pathname === '/v1/chat/completions') {
+      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> | null }> };
+      requests.push(messages.map(({ role, content }) => ({ role, text: typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('') })));
+      if (requests.length === 2) return Response.json({ error: { message: 'Input exceeds the context window.' } }, { status: 400 });
+    }
+    return app.fetch(request, env);
+  } });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false },
+      compaction: { modelOverrides: { 'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE, keepRecentTokens: 1 } } }
+    }));
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+    const sessionDir = join(dir, 'sessions');
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--thinking', 'off',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir, '--mode', 'json',
+        'Remember this code for my next request: violet-17.', instruction
+      ], { cwd: dir, env, timeout: 12_000 }, (error, output, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${stderr}\n${output.slice(-2000)}`));
+        else resolve(output);
+      });
+      child.stdin?.end();
+    });
+    const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+    expect(events.find(event => event.type === 'compaction_end')).toMatchObject({ willRetry: true,
+      result: { summary: expect.stringContaining(summary) } });
+    const retry = requests.at(-1)!;
+    expect(retry.map(message => message.text)).toContainEqual(expect.stringContaining(summary));
+    expect(retry).toContainEqual({ role: 'user', text: expect.stringMatching(/^\[GRUNT STATE /) });
+    expect(retry.at(-1)?.text).not.toMatch(/^\[GRUNT STATE /);
+    const [file] = await readdir(sessionDir);
+    const entries = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(entries).not.toContainEqual(expect.objectContaining({ type: 'custom_message', customType: 'grunt_state' }));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 15_000);
 
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
