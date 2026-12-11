@@ -190,6 +190,65 @@ it('checks an optional consent without toggling an accepted or paid choice', asy
   await squire.close();
 });
 
+it.each(['low_confidence', 'budget'])('recovers consent shown after an unfinished %s drive', async status => {
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry, background: true });
+  let accepted = false;
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name === 'operate_observe') return {
+      url: 'https://kilo.test/terms',
+      safe_table: [['new-consent', 'c', '@agree-to-optional-model-training|s=u']]
+    };
+    if (name === 'operate_click') {
+      expect(args).toEqual({ session_id: 'terms-tab', ref: 'new-consent' });
+      accepted = true;
+      return {};
+    }
+    if (name !== 'operate_drive') return {};
+    if (accepted) return { status: 'complete', captured: true, session_id: 'terms-tab' };
+    return {
+      status, session_id: 'terms-tab',
+      observation: { url: 'https://kilo.test/sign-in', safe_table: [] }
+    };
+  });
+  try {
+    await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
+    expect(call.mock.calls.filter(([name]) => name === 'operate_click')).toHaveLength(1);
+    expect(call).toHaveBeenCalledWith('operate_finish', { session_id: 'terms-tab', outcome: 'result', summary: expect.any(String) });
+  } finally {
+    await squire.close();
+  }
+});
+
+it('uses the current OAuth control in a background signup that started without an operator', async () => {
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry, background: true });
+  let clicked = false;
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name === 'operate_observe') return {
+      url: 'https://zro.moonmath.ai/sign-in',
+      safe_table: [['current-google', 'b', '@continue-with-google|a=login']]
+    };
+    if (name === 'operate_click') {
+      expect(args).toEqual({ session_id: 'oauth-tab', ref: 'current-google' });
+      clicked = true;
+      return {};
+    }
+    if (name !== 'operate_drive') return {};
+    expect(args.answer).toBeUndefined();
+    if (clicked) return { status: 'complete', captured: true, session_id: 'oauth-tab' };
+    return {
+      status: 'low_confidence', session_id: 'oauth-tab',
+      observation: { url: 'https://zro.moonmath.ai/overview', safe_table: [] },
+      options: { 'previous-google': 'Sign in with Google' }
+    };
+  });
+  try {
+    await expect(squire.runs.start({ ...input, service: 'zro' })).resolves.toMatchObject({ run: { state: 'completed' } });
+    expect(call.mock.calls.filter(([name]) => name === 'operate_click')).toHaveLength(1);
+  } finally {
+    await squire.close();
+  }
+});
+
 it('closes a refused browser without obscuring the refusal reason', async () => {
   const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'

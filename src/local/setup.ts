@@ -1471,11 +1471,25 @@ export class BrowserSquire implements SetupSquire {
       // drive turn. Without an operator (which observes the page itself),
       // observe once after each unfinished turn so a gated submit (an
       // invisible Turnstile, for example) can receive its token.
-      if (active && !agent) await this.serviceCall(provider, 'operate_observe', { session_id: active }).catch(() => undefined);
-      const offeredConsent = Object.entries(object(result.options)).find(([key, label]) => typeof label === 'string' && acceptsSignupConsent(label) && guardedSignupChoice(key, label));
+      const fresh = active && !agent
+        ? await this.serviceCall(provider, 'operate_observe', { session_id: active }).catch(() => undefined)
+        : undefined;
+      signal.throwIfAborted();
+      const prior = object(result.observation);
+      const observed = fresh && (typeof fresh.url === 'string' || Array.isArray(fresh.safe_table)) ? fresh : prior;
+      if (observed !== prior) {
+        last = { ...result, observation: observed };
+        await stopOnAccountRefusal(last);
+      }
+      // A decision offered by the driver belongs to the page it saw. OAuth
+      // redirects and consent dialogs can change that page before we recover.
+      const priorUrl = prior.url ?? result.url;
+      const observedUrl = observed.url ?? priorUrl;
+      const options = priorUrl === observedUrl ? object(result.options) : {};
+      const offeredConsent = Object.entries(options).find(([key, label]) => typeof label === 'string' && acceptsSignupConsent(label) && guardedSignupChoice(key, label));
       const usedChoices = this.recoveryChoices.get(provider) ?? new Set<string>();
       this.recoveryChoices.set(provider, usedChoices);
-      const controls = object(result.observation).safe_table;
+      const controls = observed.safe_table;
       const consentControl = !agent && active && Array.isArray(controls) && controls.find(row => {
         if (!Array.isArray(row) || typeof row[0] !== 'string' || usedChoices.has(row[0])) return false;
         const [label, ...facts] = String(row[2]).split('|');
@@ -1512,15 +1526,14 @@ export class BrowserSquire implements SetupSquire {
       if (retry) { await delay(3000, undefined, { signal }); answer = 'WAIT'; continue; }
       // Recovery requires an observed key-name field, even when a fact is offered.
       const keyName = this.signupFacts.get(provider)?.key_name;
-      const observed = object(result.observation);
-      const pageUrl = observed.url ?? result.url;
+      const pageUrl = observedUrl;
       if (keyName && result.status === 'needs_value' && typeof result.field === 'string' && keyNameField(result.field, pageUrl)) {
         const fieldName = result.field.trim();
         if (!usedChoices.has(`field:${fieldName}`)) {
           usedChoices.add(`field:${fieldName}`);
           facts[fieldName] = keyName;
           this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [fieldName]: keyName });
-          answer = Object.hasOwn(object(result.options), 'key_name') ? 'key_name' : keyName;
+          answer = Object.hasOwn(options, 'key_name') ? 'key_name' : keyName;
           continue;
         }
       }
@@ -1528,12 +1541,12 @@ export class BrowserSquire implements SetupSquire {
       const nameRow = keyName && result.status === 'low_confidence' && Array.isArray(observed.safe_table)
         ? observed.safe_table.find((row): row is unknown[] => Array.isArray(row) && row[1] === 't'
           && keyNameField(fieldLabel(row), observed.url) && !usedChoices.has(`field:${fieldLabel(row)}`)) : undefined;
-      if (nameRow && Object.hasOwn(object(result.options), 'key_name') && !usedChoices.has('fact:key_name')) {
+      if (nameRow && Object.hasOwn(options, 'key_name') && !usedChoices.has('fact:key_name')) {
         usedChoices.add('fact:key_name');
         answer = 'key_name';
         continue;
       }
-      const nameTarget = nameRow && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
+      const nameTarget = nameRow && Object.entries(options).find(([, label]) => typeof label === 'string'
         && label.trim().toLowerCase() === fieldLabel(nameRow).toLowerCase());
       if (keyName && nameRow && nameTarget) {
         usedChoices.add(`field:${fieldLabel(nameRow)}`);
@@ -1545,7 +1558,7 @@ export class BrowserSquire implements SetupSquire {
       }
       if (keyName && result.status === 'low_confidence' && !Array.isArray(observed.safe_table)) {
         if (typeof result.field === 'string' && keyNameField(result.field, pageUrl)
-          && Object.hasOwn(object(result.options), 'key_name') && !usedChoices.has('fact:key_name')) {
+          && Object.hasOwn(options, 'key_name') && !usedChoices.has('fact:key_name')) {
           const fieldName = result.field.trim();
           usedChoices.add('fact:key_name');
           facts[fieldName] = keyName;
@@ -1553,7 +1566,7 @@ export class BrowserSquire implements SetupSquire {
           answer = 'key_name';
           continue;
         }
-        const embeddedNameTarget = Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
+        const embeddedNameTarget = Object.entries(options).find(([, label]) => typeof label === 'string'
           && keyNameField(label, pageUrl) && !usedChoices.has(`field:${label.trim()}`));
         if (embeddedNameTarget) {
           const fieldName = String(embeddedNameTarget[1]).trim();
@@ -1582,7 +1595,7 @@ export class BrowserSquire implements SetupSquire {
       }
       const suppliedEmail = this.signupFacts.get(provider)?.email;
       const emailTarget = suppliedEmail && result.status === 'low_confidence' && !usedChoices.has('fact:email')
-        && Object.entries(object(result.options)).find(([key, label]) => /^k/.test(key) && typeof label === 'string'
+        && Object.entries(options).find(([key, label]) => /^k/.test(key) && typeof label === 'string'
           && /^e-?mail(?: address)?\b/i.test(label.trim()));
       if (emailTarget) {
         usedChoices.add('fact:email');
@@ -1638,8 +1651,9 @@ export class BrowserSquire implements SetupSquire {
         answer = offeredConsent[0];
         continue;
       }
+      const recoverOAuth = !agent && (recoverSignIn || this.options.background);
       const oauthProvider = compatible?.setup?.oauth === 'github' || /use GitHub OAuth/i.test(instruction) ? 'GitHub' : 'Google';
-      const oauth = recoverSignIn && !agent && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
+      const oauth = recoverOAuth && Object.entries(options).find(([, label]) => typeof label === 'string'
         && new RegExp(`^(?:sign in|sign up|continue|log in|login) with ${oauthProvider}$`, 'i').test(label.trim())
         && !used.has(label.trim().toLowerCase()));
       if (oauth) {
@@ -1648,10 +1662,9 @@ export class BrowserSquire implements SetupSquire {
         answer = oauth[0];
         continue;
       }
-      if (recoverSignIn && !agent && url && !used.has(oauthProvider)) {
-        const observation = object(result.observation);
-        const current = typeof observation.url === 'string' && URL.canParse(observation.url) ? new URL(observation.url) : undefined;
-        const controls = Array.isArray(observation.safe_table) ? observation.safe_table : [];
+      if (recoverOAuth && url && !used.has(oauthProvider)) {
+        const current = typeof observed.url === 'string' && URL.canParse(observed.url) ? new URL(observed.url) : undefined;
+        const controls = Array.isArray(observed.safe_table) ? observed.safe_table : [];
         const alias = new RegExp(`^@(?:sign-in|sign-up|log-in|login|continue)-with-${oauthProvider}(?:-${oauthProvider})?$`, 'i');
         const login = current && new URL(current).origin === new URL(url).origin && controls.find(row =>
           Array.isArray(row) && typeof row[0] === 'string' && ['b', 'l'].includes(row[1])
