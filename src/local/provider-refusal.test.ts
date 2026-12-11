@@ -1,16 +1,87 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RefusalSource, ROUTING_REFUSAL_MS, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { RefusalSource, ROUTING_REFUSAL_MS, classifyRefusalResponse, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { AccountBanError, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, Sources } from './source.js';
-import { bundledRegistry } from '../registry.js';
 import type { ModelRequest, Source } from './source.js';
 
 const directories: string[] = [];
 afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 const request: ModelRequest = { model: 'beatapi', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false };
+
+it('keeps a confirmed account ban local and skips automatic, named and maintenance requests after a restart', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const inner: Source = {
+    id: 'kilo', available: vi.fn(async () => true),
+    complete: vi.fn(async () => { throw new AccountBanError({ httpStatus: 403 }); })
+  };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
+  const original = new Sources([new RefusalSource(inner, directory)], { registry: () => registry, experimentalModels: true });
+  const feedback = vi.fn();
+  original.setFeedback(feedback);
+  try {
+    await expect(original.complete({ ...request, model: 'kilo' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(feedback).not.toHaveBeenCalled();
+    expect(inner.complete).toHaveBeenCalledOnce();
+    await expect(readProviderRefusal(directory, 'kilo')).resolves.toMatchObject({ account_banned: true, reason: 'account banned' });
+    await recordProviderRefusal(directory, 'kilo', new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 }), true);
+  } finally { await original.close(); }
+  const tomorrow = () => Date.now() + 24 * 60 * 60_000;
+  const restored = new Sources([new RefusalSource(inner, directory, tomorrow)], { registry: () => registry, experimentalModels: true, now: tomorrow });
+  try {
+    expect(restored.retired('kilo')).toBe(false);
+    expect(restored.status().sources[0]).toMatchObject({ state: 'unavailable', routable: false, accountBanned: true, failureCause: 'banned' });
+    await expect(restored.complete({ ...request, model: 'grunt' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(restored.complete({ ...request, model: 'kilo' }, AbortSignal.timeout(2000))).rejects.toBeInstanceOf(AccountBanError);
+    const response = await createLocalApp(restored).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'kilo', messages: request.messages })
+    });
+    expect(response.status).toBe(403);
+    expect(response.headers.get('Retry-After')).toBeNull();
+    await expect(response.json()).resolves.toMatchObject({ error: { code: 'refused', message: 'provider banned this account' } });
+    await expect(restored.check('kilo', AbortSignal.timeout(2000))).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
+    expect(inner.complete).toHaveBeenCalledOnce();
+  } finally { await restored.close(); }
+});
+
+it.each([
+  new SourceError('quota', 'account banned', undefined, undefined, { httpStatus: 429 }),
+  new PromptPolicyRefusal('prompt includes a banned term', { httpStatus: 403 }),
+  new SourceError('upstream', 'account banned', undefined, undefined, { httpStatus: 503 })
+])('leaves a rate limit, prompt refusal or upstream error unrecorded (%s)', async failure => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const source = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => { throw failure; } }, directory);
+  await expect(source.complete(request, AbortSignal.timeout(2000))).rejects.toBe(failure);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+});
+
+it('requires a definite account signal in a rejected provider response', async () => {
+  await expect(classifyRefusalResponse(Response.json({ error: { code: 'account_suspended' } }, { status: 403 }))).resolves.toBe('account_banned');
+  await expect(classifyRefusalResponse(new Response('Your account has been banned', { status: 429 }))).resolves.toBeUndefined();
+  await expect(classifyRefusalResponse(Response.json({ error: { code: 'content_policy_violation', message: 'The prompt contains a banned word' } }, { status: 403 }))).resolves.toBe('prompt_refused');
+  await expect(classifyRefusalResponse(new Response('Forbidden', { status: 403 }))).resolves.toBeUndefined();
+});
+
+it('does not record a ban-shaped error from a cancelled request', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const controller = new AbortController();
+  const reason = new Error('request cancelled');
+  const source = new RefusalSource({
+    id: 'kilo', available: async () => true,
+    complete: async () => {
+      controller.abort(reason);
+      throw new AccountBanError({ httpStatus: 403 });
+    }
+  }, directory);
+
+  await expect(source.complete(request, controller.signal)).rejects.toBe(reason);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  expect(source.accountParked()).toBeUndefined();
+});
 
 it('treats one provider refusal as a short routing bench, still sends a named request, and clears it on success', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
@@ -42,7 +113,7 @@ it('keeps a refusal seen only by an availability read advisory: automatic routin
     complete: vi.fn(async () => ({ text: 'served' }))
   };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
   try {
     await expect(route.available()).rejects.toMatchObject({ code: 'refused' });
     expect(route.refusalRecorded()).toBe(true);
@@ -69,7 +140,7 @@ it('lets one automatic request test a route when a routed refusal expires, throu
   };
   const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
   const route = new RefusalSource(inner, directory, now);
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
   const sources = new Sources([route, other], { registry: () => registry, experimentalModels: true, now, random: () => 0 });
   const ask = (content: string) => sources.complete({ ...request, model: 'grunt', messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
   try {
@@ -102,7 +173,7 @@ it('does not let a reply to an older request remove a refusal recorded for a new
   };
   const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
   const route = new RefusalSource(inner, directory);
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
   const sources = new Sources([route, other], { registry: () => registry, random: () => 0 });
   const ask = (content: string, model = 'grunt') => sources.complete({ ...request, model, messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
   try {
@@ -181,7 +252,7 @@ it.each([{ nested: true }, 42])('treats a marker with a malformed id (%j) as dam
     JSON.stringify({ id: badId, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
   const inner: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'served' })) };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
   try {
     expect(route.accountRefused()).toBe(false);
     expect(route.refusalRecorded()).toBe(true);

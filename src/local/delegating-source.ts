@@ -20,13 +20,12 @@ export class DelegatingSource implements Source {
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }
-  get firstOutputMs() { return this.source.firstOutputMs; }
-  get idleMs() { return this.source.idleMs; }
   get availabilityTimeoutMs() { return this.source.availabilityTimeoutMs; }
   get slowUpstream() { return this.source.slowUpstream; }
   get maxRequestBytes() { return this.source.maxRequestBytes; }
   get maxInputTokens() { return this.source.maxInputTokens; }
   accountRefused() { return this.source.accountRefused?.() ?? false; }
+  accountParked() { return this.source.accountParked?.(); }
   signInRejected() { return this.source.signInRejected?.() ?? false; }
   refusalRecorded() { return this.source.refusalRecorded?.() ?? false; }
   refusalDeadline() { return this.source.refusalDeadline?.(); }
@@ -36,6 +35,7 @@ export class DelegatingSource implements Source {
     signal?.throwIfAborted();
     return this.source.available(signal);
   }
+  localLimit() { return this.source.localLimit?.(); }
   quotaWindow() { return this.source.quotaWindow?.(); }
   quotaObserved() { return this.source.quotaObserved?.(); }
   sellerQuota() { return this.source.sellerQuota?.(); }

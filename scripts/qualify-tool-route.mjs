@@ -88,6 +88,8 @@ function check(condition, detail) {
 // Grunt's own failures (an exhausted pool, a skipped route) carry its error code; a provider failure
 // relayed through Grunt carries the provider's. Keep both and a short body excerpt so they differ.
 const BODY_EXCERPT_BYTES = 600;
+const errorIdentifier = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+
 async function recordHttpFailure(response, sample) {
   sample.httpStatus = response.status;
   let text = '';
@@ -122,7 +124,13 @@ async function readTurn(response, startedAt, source, sample) {
     if (data === '[DONE]') break;
     let frame;
     try { frame = JSON.parse(data); } catch { throw new Error('Malformed JSON in provider stream'); }
-    check(!frame.error, 'Provider returned a stream error');
+    if (frame.error) {
+      sample.httpStatus = response.status;
+      const { code, type } = frame.error;
+      if (typeof code === 'string' && errorIdentifier.test(code)) sample.errorCode = code;
+      if (typeof type === 'string' && errorIdentifier.test(type)) sample.errorType = type;
+      throw new Error('Provider returned a stream error');
+    }
     const choice = frame.choices?.find(choice => choice.index === 0);
     if (!choice) continue;
     const delta = choice.delta ?? {};

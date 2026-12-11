@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { mkdtemp, realpath, rm, stat, chmod, symlink, writeFile } from 'node:fs/promises';
@@ -13,7 +14,6 @@ import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
 import { createLocalApp } from './api.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-import { bundledRegistry } from '../registry.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 
 const directories: string[] = [], stores: DiagnosticsStore[] = [];
@@ -34,6 +34,8 @@ it('projects only allowed metadata and rejects credential-bearing model and endp
   expect(sanitizeSafeDiagnosticMetadata({ httpStatus: 429, source: 'attacker', requestId: randomUUID(), headers: { authorization: 'SECRET' }, networkCode: 'SECRET' })).toEqual({ httpStatus: 429 });
   expect(sanitizeDiagnosticEvent({ ...base, outcome: 'failed', failureReason: 'SECRET_UPSTREAM_MESSAGE' })).toEqual({ ...base, outcome: 'failed' });
   expect(sanitizeSafeDiagnosticMetadata({ failureReason: 'completion_usage', rawBody: 'SECRET_UPSTREAM_MESSAGE' })).toEqual({ failureReason: 'completion_usage' });
+  expect(sanitizeSafeDiagnosticMetadata({ failureReason: 'stream_format', streamCause: 'error_event' })).toEqual({ failureReason: 'stream_format', streamCause: 'error_event' });
+  expect(sanitizeDiagnosticEvent({ ...base, outcome: 'failed', failureReason: 'stream_format', streamCause: 'SECRET_UPSTREAM_MESSAGE' as never })).toEqual({ ...base, outcome: 'failed', failureReason: 'stream_format' });
   for (const invalid of [1e20, Infinity, NaN]) expect(sanitizeDiagnosticEvent({ ...base, retryAfterSeconds: invalid, durationMs: invalid })).toEqual(base);
 });
 
@@ -218,14 +220,14 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
 
   const requestId = randomUUID(), attemptId = randomUUID();
   const start = event({ at: at + 1, requestId, type: 'request.start' });
+  const selection = event({ at: at + 1, requestId, type: 'route.selection' });
   const dispatch = event({ at: at + 2, requestId, attemptId, type: 'attempt.start' });
   const failure = event({ at: at + 3, requestId, attemptId, type: 'attempt.failure', failureReason: 'response_empty' });
   const attemptFinish = event({ at: at + 4, requestId, attemptId, outcome: 'failed' });
   const finish = event({ at: at + 5, requestId, type: 'request.finish', outcome: 'failed', durationMs: 4 });
-  value.record(start);
-  value.record(dispatch);
+  for (const row of [start, selection, dispatch]) value.record(row);
   await value.flush();
-  expect((await value.trace(requestId)).events.map(row => row.id)).toEqual([start.id]);
+  expect((await value.trace(requestId)).events.map(row => row.id)).toEqual([start.id, dispatch.id]);
   expect((await value.list()).events).toHaveLength(50);
 
   for (const row of [failure, attemptFinish, finish]) value.record(row);
@@ -233,7 +235,7 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
   const events = (await value.list()).events;
   expect(events).toHaveLength(50);
   expect(events.filter(row => row.requestId === requestId).map(row => row.id))
-    .toEqual([start.id, dispatch.id, failure.id, attemptFinish.id, finish.id]);
+    .toEqual([start.id, selection.id, dispatch.id, failure.id, attemptFinish.id, finish.id]);
   now = window.until;
   const metrics = await value.metrics(window);
   expect(metrics.buckets.filter(bucket => bucket.dimensions.type === 'request.start' || bucket.dimensions.type === 'attempt.start')
@@ -244,7 +246,7 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
   });
 });
 
-it.each([false, true])('restores a trace under incident pressure only when it needs a second attempt (%s)', async retry => {
+it.each([false, true])('restores evicted route details under incident pressure only when it needs a second attempt (%s)', async retry => {
   const value = await store(undefined, { maxEvents: 50 });
   const older = Array.from({ length: 50 }, () => event({ type: 'request.finish', outcome: 'failed' }));
   for (const row of older) value.record(row);
@@ -252,11 +254,12 @@ it.each([false, true])('restores a trace under incident pressure only when it ne
 
   const requestId = randomUUID(), attemptId = randomUUID();
   const start = event({ requestId, type: 'request.start' });
+  const selection = event({ requestId, type: 'route.selection' });
   const dispatch = event({ requestId, attemptId, type: 'attempt.start' });
   const attemptFinish = event({ requestId, attemptId, outcome: retry ? 'cancelled' : 'passed' });
-  for (const row of [start, dispatch, attemptFinish]) value.record(row);
+  for (const row of [start, selection, dispatch, attemptFinish]) value.record(row);
   await value.flush();
-  expect((await value.list()).events.map(row => row.id)).toEqual([...older.slice(1), start].map(row => row.id));
+  expect((await value.list()).events.map(row => row.id)).toEqual([...older.slice(3), start, dispatch, attemptFinish].map(row => row.id));
 
   const next = { requestId, attemptId: randomUUID() };
   const fallback = retry ? [event({ ...next, type: 'attempt.start' }), event(next)] : [];
@@ -264,8 +267,8 @@ it.each([false, true])('restores a trace under incident pressure only when it ne
   for (const row of [...fallback, finish]) value.record(row);
   const rows = (await value.list()).events;
   expect(rows.map(row => row.id)).toEqual((retry
-    ? [...older.slice(6), start, dispatch, attemptFinish, ...fallback, finish]
-    : [...older.slice(2), start, finish]).map(row => row.id));
+    ? [...older.slice(7), start, selection, dispatch, attemptFinish, ...fallback, finish]
+    : [...older.slice(4), start, dispatch, attemptFinish, finish]).map(row => row.id));
   if (retry) expect(buildRecoveryAudit(rows, { since: finish.at, until: finish.at + 1 })).toMatchObject({ passed: 1, classified: 1 });
 });
 
@@ -315,7 +318,7 @@ it('records known eligibility, replayable failure, backup dispatch and accepted 
     throw new SourceError('upstream', 'PRIVATE', undefined, undefined, metadata);
   });
   const backup = source('livekit');
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   try {
@@ -365,7 +368,7 @@ it.each([false, true])('timestamps a backup probe during the primary attempt whe
     throw new SourceError('upstream', 'provider rejected the response');
   });
   const backup = { ...source('livekit'), available: vi.fn(() => admitBackup.promise) };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   await pool.available(primary);
@@ -460,6 +463,50 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   expect((await value.summary()).requests).toMatchObject({ total: 1, succeeded: 1 });
 });
 
+it('retains attempts and counts the UTF-8 payload of a streamed tool-only reply at the journal cap', async () => {
+  const maxEvents = 50, value = await store(undefined, { maxEvents });
+  for (let i = 0; i < maxEvents; i++) value.record(event({ kind: 'maintenance', outcome: 'failed' }));
+  await value.flush();
+
+  const call = { id: 'call_read', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"café.txt"}' } };
+  const provider = source('good', async () => {
+    // Flush the start before the finish, as happens during a real provider call.
+    await value.flush();
+    return { text: '', calls: [call], finishReason: 'tool_calls' };
+  });
+  provider.supportsFunctionTools = true;
+  const sources = new Sources([provider]);
+  sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-grunt-session-id': 'stream-test' },
+    body: JSON.stringify({
+      model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'Read the file.' }], stream: true,
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
+    })
+  });
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).toContain('data: [DONE]');
+  const chunks = body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const streamedCall = chunks.flatMap(chunk => chunk.choices[0].delta.tool_calls ?? [])[0].function;
+  expect(streamedCall).toEqual(call.function);
+  const responseBytes = Buffer.byteLength(streamedCall.name) + Buffer.byteLength(streamedCall.arguments);
+  const requestId = response.headers.get('X-Grunt-Request-Id')!;
+  const { events } = await value.trace(requestId);
+  const lifecycle = events.filter(row => ['request.start', 'attempt.start', 'attempt.finish', 'request.finish'].includes(row.type));
+  expect(lifecycle).toMatchObject([
+    { type: 'request.start' },
+    { type: 'attempt.start', source: 'good' },
+    { type: 'attempt.finish', source: 'good', outcome: 'passed', responseBytes },
+    { type: 'request.finish', source: 'good', outcome: 'passed', httpStatus: 200, responseBytes }
+  ]);
+  expect(lifecycle[1]!.attemptId).toBeTruthy();
+  expect(lifecycle[2]!.attemptId).toBe(lifecycle[1]!.attemptId);
+  expect((await value.list()).events).toHaveLength(maxEvents);
+});
+
 it('records malformed JSON, rejected content types and local housekeeping with actual final HTTP status', async () => {
   const value = await store(), provider = source('good'), sources = new Sources([provider]); sources.setDiagnostics(value); const app = createLocalApp(sources);
   const cases = [
@@ -471,6 +518,7 @@ it('records malformed JSON, rejected content types and local housekeeping with a
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': item.contentType }, body: item.body });
     expect(response.status).toBe(item.status); const requestId = response.headers.get('X-Grunt-Request-Id'); expect(requestId).toMatch(/^[a-f0-9-]{36}$/);
     const trace = await value.trace(requestId!); expect(trace.events.map(row => row.type)).toEqual(['request.start', 'request.finish']);
+    expect(trace.events[0]?.requestComposition !== undefined).toBe(item.status === 200);
     expect(trace.events[1]).toMatchObject({ httpStatus: item.status, outcome: item.status === 200 ? 'passed' : 'failed' });
     if (item.status === 200) expect(trace.events[1]).toMatchObject({ reason: 'local' });
     expect(JSON.stringify(trace)).not.toMatch(/SECRET/);
@@ -478,6 +526,61 @@ it('records malformed JSON, rejected content types and local housekeeping with a
   expect(provider.available).not.toHaveBeenCalled(); expect(provider.complete).not.toHaveBeenCalled();
   expect((await value.summary()).requests).toMatchObject({ total: 3, succeeded: 1, failed: 2 });
   expect((await value.summary()).attempts.total).toBe(0);
+});
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const system = { role: 'system', content: 'SECRET système' };
+const developer = { role: 'developer', content: 'SECRET instructions' };
+const user = { role: 'user', content: 'SECRET 你好' };
+const call = { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"query":"café"}' } };
+const assistant = { role: 'assistant', content: null, tool_calls: [call] };
+const tool = { role: 'tool', content: 'SECRET résumé', tool_call_id: call.id };
+const chatTools = [{ type: 'function', function: { name: 'lookup', description: 'SECRET café', parameters: { type: 'object' } } }];
+const messagesSystem = [{ type: 'text', text: system.content, cache_control: { type: 'ephemeral' } }];
+const messagesUser = { role: 'user', content: [{ type: 'text', text: user.content }] };
+const messagesResult = { type: 'tool_result', tool_use_id: call.id, content: tool.content };
+const messagesAssistant = { role: 'assistant', content: [{ type: 'tool_use', id: call.id, name: 'lookup', input: { query: 'café' } }] };
+const responsesCall = { type: 'function_call', name: 'lookup', call_id: call.id, arguments: call.function.arguments };
+const responsesResult = { type: 'function_call_output', call_id: call.id, output: tool.content };
+const responsesTools = [{ type: 'namespace', name: 'test', tools: [{ type: 'function', name: 'lookup' }, { type: 'function', name: 'other' }] }];
+const responsesOther = { type: 'item_reference', id: 'SECRET_reference' };
+
+it.each([
+  {
+    path: 'chat/completions', body: { messages: [system, developer, user, assistant, tool], tools: chatTools },
+    composition: { systemBytes: jsonBytes(system) + jsonBytes(developer), userBytes: jsonBytes(user), assistantBytes: jsonBytes(assistant), toolResultBytes: jsonBytes(tool), otherMessageBytes: 0, toolDefinitionBytes: jsonBytes(chatTools), toolCount: 1 }
+  }, {
+    path: 'messages', body: { system: messagesSystem, messages: [messagesAssistant, { ...messagesUser, content: [messagesResult, ...messagesUser.content] }] },
+    composition: { systemBytes: jsonBytes(messagesSystem), userBytes: jsonBytes(messagesUser), assistantBytes: jsonBytes(messagesAssistant), toolResultBytes: jsonBytes(messagesResult), otherMessageBytes: 0, toolDefinitionBytes: 0, toolCount: 0 }
+  }, {
+    path: 'responses', body: { instructions: system.content, input: [developer, user, responsesCall, responsesResult, responsesOther], tools: responsesTools },
+    composition: { systemBytes: jsonBytes(system.content) + jsonBytes(developer), userBytes: jsonBytes(user), assistantBytes: jsonBytes(responsesCall), toolResultBytes: jsonBytes(responsesResult), otherMessageBytes: jsonBytes(responsesOther), toolDefinitionBytes: jsonBytes(responsesTools), toolCount: 2 }
+  }, {
+    path: 'responses', body: { input: user.content },
+    composition: { systemBytes: 0, userBytes: jsonBytes(user.content), assistantBytes: 0, toolResultBytes: 0, otherMessageBytes: 0, toolDefinitionBytes: 0, toolCount: 0 }
+  }
+])('records only UTF-8 composition counts at request.start for $path', async ({ path, body, composition }) => {
+  const value = await store(), provider = source('good', async () => {
+    const { events } = await value.list();
+    expect(events.find(row => row.type === 'request.start')).toMatchObject({ requestComposition: composition });
+    return { text: 'ok' };
+  });
+  provider.supportsFunctionTools = true;
+  const sources = new Sources([provider]); sources.setDiagnostics(value);
+  const response = await createLocalApp(sources).request(`http://127.0.0.1:8788/v1/${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-grunt-caller': 'pi' },
+    body: JSON.stringify({ model: 'grunt', cwd: '/tmp', ...body }, null, 2)
+  });
+  expect(response.status).toBe(200);
+  expect(provider.complete).toHaveBeenCalledOnce();
+  const { events } = await value.trace(response.headers.get('X-Grunt-Request-Id')!);
+  const starts = events.filter(row => row.type === 'request.start');
+  expect(starts).toHaveLength(1);
+  expect(starts[0]).toMatchObject({ caller: 'pi', requestComposition: composition });
+  expect(JSON.stringify(events)).not.toContain('SECRET');
+  const forged = { ...starts[0], requestComposition: { ...composition, extra: 'SECRET' } };
+  expect(sanitizeDiagnosticEvent(forged)).toEqual(starts[0]);
+  expect(sanitizeDiagnosticEvent({ ...forged, requestComposition: { ...composition, toolCount: -1 } })?.requestComposition).toBeUndefined();
 });
 
 it('keeps upstream HTTP failure distinct from final API failure and rejects metadata envelope overrides', async () => {
@@ -515,7 +618,7 @@ it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose 
     return false;
   }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
   const good = source('livekit', async () => ({ text: 'answered' }));
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
   const sources = new Sources([paced, good], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   try {
@@ -536,7 +639,7 @@ it.each([
     observeAvailabilityFailure(new SourceError('quota', 'local wait', wait, undefined, { failureReason }));
     return false;
   }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
   const sources = new Sources([paced], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   try {
@@ -593,8 +696,8 @@ it('persists only matching request attribution and does not leak it to unrelated
 
 it('returns the currently configured routing tiers to the audit after a registry refresh', async () => {
   const value = await store(), pool = new Sources([source('kilo')]);
-  const adapter = { ...bundledRegistry.adapters[0]!, id: 'live-only' };
-  let registry = admitListed({ ...bundledRegistry, adapters: [adapter] });
+  const adapter = { ...legacyKiloRegistry.adapters[0]!, id: 'live-only' };
+  let registry = admitListed({ ...legacyKiloRegistry, adapters: [adapter] });
   pool.setChainRegistry(() => registry);
   pool.setDiagnostics(value);
   const app = createLocalApp(pool);

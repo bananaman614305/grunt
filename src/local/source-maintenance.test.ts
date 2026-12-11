@@ -1,10 +1,12 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
+import { createLocalApp } from './api.js';
 import { ConsentSource } from './consent-source.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 import { Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -16,7 +18,7 @@ const request = (model: string): ModelRequest => ({ model, messages: [{ role: 'u
 const signal = () => new AbortController().signal;
 
 it('performs exactly one bounded source reply in a private empty directory and cleans it up', async () => {
-  const source = fake(), sources = new Sources([source], { registry: () => bundledRegistry });
+  const source = fake(), sources = new Sources([source], { registry: () => legacyKiloRegistry });
   let scratch = '';
   vi.mocked(source.complete).mockImplementation(async (request, caller) => {
     scratch = request.cwd;
@@ -37,7 +39,7 @@ it('performs exactly one bounded source reply in a private empty directory and c
 it('does not substitute another healthy provider when a maintenance route is limited', async () => {
   const limited = fake(), other = fake('opencode');
   vi.mocked(limited.complete).mockRejectedValue(new SourceError('quota', 'Synthetic private upstream body', 120, 'Synthetic private output'));
-  const sources = new Sources([limited, other], { registry: () => bundledRegistry });
+  const sources = new Sources([limited, other], { registry: () => legacyKiloRegistry });
   const result = await sources.check('kilo', signal());
   expect(result).toMatchObject({ outcome: 'failed', code: 'quota' });
   expect(result.retryAt).toBeGreaterThan(Date.now());
@@ -53,7 +55,7 @@ it.each([120, undefined])('shows a maintenance quota in status without benching 
   const limited = fake('zro'), fallback = fake('livekit');
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', retryAfter));
   vi.mocked(fallback.complete).mockResolvedValue({ text: 'fallback' });
-  const sources = new Sources([limited, fallback], { registry: () => bundledRegistry, now: () => now, random: () => 0 });
+  const sources = new Sources([limited, fallback], { registry: () => legacyKiloRegistry, now: () => now, random: () => 0 });
   const retryAt = retryAfter === undefined ? undefined : now + retryAfter * 1000;
   expect(await sources.check('zro', signal())).toEqual({ outcome: 'failed', code: 'quota', ...(retryAt === undefined ? {} : { retryAt }) });
   expect(sources.status().sources[0]).toMatchObject({ state: 'limited', errorCode: 'quota' });
@@ -67,7 +69,7 @@ it.each([120, undefined])('shows a maintenance quota in status without benching 
 it('lets the next real request reach a route whose maintenance check hit a quota', async () => {
   const limited = fake('zro');
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', 120));
-  const sources = new Sources([limited], { registry: () => bundledRegistry, now: () => 1000 });
+  const sources = new Sources([limited], { registry: () => legacyKiloRegistry, now: () => 1000 });
   await sources.check('zro', signal());
   await expect(sources.complete(request('grunt'), signal())).resolves.toEqual({ text: 'hello' });
   expect(limited.complete).toHaveBeenCalledTimes(2);
@@ -81,7 +83,7 @@ it('does not bench a source when maintenance observes quota during a pending ava
   vi.mocked(fallback.available).mockImplementationOnce(() => new Promise(resolve => { finishFallback = resolve; }));
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', 120));
   vi.mocked(fallback.complete).mockResolvedValue({ text: 'fallback' });
-  const sources = new Sources([limited, fallback], { registry: () => bundledRegistry, now: () => 1000, random: () => 0 });
+  const sources = new Sources([limited, fallback], { registry: () => legacyKiloRegistry, now: () => 1000, random: () => 0 });
   const pending = sources.complete(request('grunt'), signal());
   await vi.waitFor(() => expect(limited.available).toHaveBeenCalledOnce());
   try {
@@ -96,7 +98,7 @@ it('does not bench a source when maintenance observes quota during a pending ava
 
 it('counts a recent real user reply without generating more inference, even if another source is busy', async () => {
   let now = 100000000;
-  const source = fake(), other = fake('opencode'), sources = new Sources([source, other], { registry: () => bundledRegistry, now: () => now });
+  const source = fake(), other = fake('opencode'), sources = new Sources([source, other], { registry: () => legacyKiloRegistry, now: () => now });
   await sources.complete(request('kilo'), signal());
   now += 1000;
   let finish!: (reply: Completion) => void;
@@ -128,14 +130,14 @@ it.each(['pending', 'verifying'] as const)('defers foreground %s without touchin
 
 it('never probes retired, missing or registry-removed sources', async () => {
   const source = fake(), retired = fake('apinex');
-  const sources = new Sources([source, retired], { registry: () => ({ ...bundledRegistry, adapters: [] }) }, new Set(['apinex']));
+  const sources = new Sources([source, retired], { registry: () => ({ ...legacyKiloRegistry, adapters: [] }) }, new Set(['apinex']));
   for (const id of ['apinex', 'kilo', 'missing']) expect(await sources.check(id, signal())).toEqual({ outcome: 'deferred', code: 'not_installed' });
   expect(source.complete).not.toHaveBeenCalled(); expect(retired.complete).not.toHaveBeenCalled();
 });
 
 it.each(['removed', 'foreground'] as const)('rechecks %s eligibility after asynchronous scratch-directory creation', async change => {
   const source = fake();
-  let registry = structuredClone(bundledRegistry);
+  let registry = structuredClone(legacyKiloRegistry);
   const sources = new Sources([source], { registry: () => registry });
   const checked = sources.check('kilo', signal());
   // This runs while check() is awaiting its first filesystem operation.
@@ -156,7 +158,7 @@ it('honors the setup opt-out through the same source wrapper without signup or f
 
 it('does not reuse a success older than one day or a success superseded by a failure', async () => {
   let now = 100000000;
-  const source = fake(), sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  const source = fake(), sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
   await sources.complete(request('kilo'), signal());
   now += 86400001;
   expect(await sources.check('kilo', signal())).toMatchObject({ outcome: 'passed', evidence: 'reply' });
@@ -204,7 +206,7 @@ it('does not let a caller mutate maintenance metadata through a cached snapshot'
 });
 
 it('does not let an earlier accepted maintenance reply clear a newer user quota cooldown', async () => {
-  const source = fake(), sources = new Sources([source], { registry: () => bundledRegistry });
+  const source = fake(), sources = new Sources([source], { registry: () => legacyKiloRegistry });
   let finish!: (reply: Completion) => void;
   vi.mocked(source.complete).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
     .mockRejectedValueOnce(new SourceError('quota', 'Synthetic newer quota failure', 120));
@@ -219,7 +221,7 @@ it('does not let an earlier accepted maintenance reply clear a newer user quota 
 });
 
 it('does not let an older maintenance failure erase a newer actual user success', async () => {
-  const source = fake(), sources = new Sources([source], { registry: () => bundledRegistry });
+  const source = fake(), sources = new Sources([source], { registry: () => legacyKiloRegistry });
   let reject!: (error: unknown) => void;
   vi.mocked(source.complete).mockImplementationOnce(() => new Promise((_resolve, failed) => { reject = failed; }));
   const checked = sources.check('kilo', signal());
@@ -246,10 +248,81 @@ it('does not let a late maintenance success erase a newer failed availability ob
 it('checks Free-Pi metadata without issuing inference calls', async () => {
   const now = Date.now();
   const source = { ...fake('freepi'), supportsFunctionTools: true };
-  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
   try {
     expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'metadata' });
     expect(source.healthCheck).toHaveBeenCalledOnce();
     expect(source.complete).not.toHaveBeenCalled();
   } finally { await sources.close(); }
+});
+
+it('uses a recent user reply from a wrapped metadata-only route during local pacing', async () => {
+  const lastSuccessAt = 100_000_000;
+  const retryAt = lastSuccessAt + 60_000;
+  let now = lastSuccessAt;
+  const source = {
+    ...fake('beatapi'), metadataOnlyMaintenance: true,
+    localLimit: () => now > lastSuccessAt && now < retryAt ? { reason: 'local_pacing' as const, retryAt } : undefined
+  };
+  vi.mocked(source.healthCheck).mockImplementation(async () => !source.localLimit());
+  const sources = new Sources([new ConsentSource(source, tmpdir())], { registry: () => legacyKiloRegistry, now: () => now });
+  const app = createLocalApp(sources);
+  try {
+    const reply = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request('beatapi'))
+    });
+    expect(reply.status).toBe(200);
+    now += 25_000;
+    expect(sources.status().sources[0]).toMatchObject({ state: 'limited', lastSuccessAt, retryAt });
+    expect.soft(await sources.check('beatapi', signal())).toEqual({ outcome: 'passed', evidence: 'reply', lastSuccessAt });
+    const observe = await app.request('http://127.0.0.1:8788/v1/observe?limit=0');
+    const { routes } = await observe.json();
+    expect.soft(routes[0]).toMatchObject({ id: 'beatapi', state: 'limited', retryAt });
+    expect.soft(routes[0]).not.toHaveProperty('errorCode');
+    expect.soft(source.healthCheck).not.toHaveBeenCalled();
+    expect(source.complete).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
+});
+
+it.each([
+  { reason: 'local_pacing', retryAt: 61_000, code: 'quota' },
+  { reason: 'local_busy', retryAt: undefined, code: 'busy' },
+  { reason: 'local_busy', retryAt: 1_000, code: 'busy' }
+] as const)('defers a metadata-only route without a reply while it is $reason (deadline: $retryAt)', async ({ reason, retryAt, code }) => {
+  const now = 1_000;
+  const source = { ...fake('beatapi'), metadataOnlyMaintenance: true, localLimit: () => ({ reason, ...(retryAt === undefined ? {} : { retryAt }) }) };
+  vi.mocked(source.healthCheck).mockResolvedValue(false);
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'deferred', code, ...(retryAt !== undefined && retryAt > now ? { retryAt } : {}) });
+  expect(source.healthCheck).not.toHaveBeenCalled();
+  expect(sources.status().sources[0]).not.toHaveProperty('errorCode');
+});
+
+it.each([
+  { reason: 'local_pacing', retryAfter: 35, code: 'quota', retryAt: 36_000 },
+  { reason: 'local_busy', retryAfter: undefined, code: 'busy', retryAt: undefined }
+] as const)('defers when metadata availability races with $reason', async ({ reason, retryAfter, code, retryAt }) => {
+  const source: Source = {
+    id: 'beatapi', metadataOnlyMaintenance: true, complete: vi.fn(),
+    available: vi.fn(async () => {
+      observeAvailabilityFailure(new SourceError('quota', 'Synthetic local limit', retryAfter, undefined, { failureReason: reason }));
+      return false;
+    })
+  };
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => 1_000 });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'deferred', code, ...(retryAt === undefined ? {} : { retryAt }) });
+  expect(source.available).toHaveBeenCalledOnce();
+  expect(sources.status().sources[0]).toMatchObject({ state: 'unknown' });
+  expect(sources.status().sources[0]).not.toHaveProperty('errorCode');
+});
+
+it('preserves an authentication failure reported by a metadata-only health check', async () => {
+  const source = { ...fake('beatapi'), metadataOnlyMaintenance: true };
+  vi.mocked(source.healthCheck).mockImplementation(async () => {
+    observeAvailabilityFailure(new SourceError('logged_out', 'Synthetic expired login', undefined, undefined, { httpStatus: 401 }));
+    return false;
+  });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'failed', code: 'logged_out' });
+  expect(sources.status().sources[0]).toMatchObject({ state: 'unavailable', errorCode: 'logged_out', failureCause: 'auth_invalid', httpStatus: 401 });
 });

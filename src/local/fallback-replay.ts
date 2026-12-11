@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { performance } from 'node:perf_hooks';
 import { SourceError, Sources } from './source.js';
 import type { Completion, ErrorCode, ModelRequest, Source } from './source-contract.js';
@@ -68,6 +69,8 @@ export function createReplaySource(id: string, attempts: readonly ReplayAttempt[
         return Promise.reject(new ErrorType('upstream', 'Replay attempts exhausted.'));
       }
       const started = performance.now(), signal = AbortSignal.any([caller, shutdown.signal]);
+      const liveness = providerLiveness();
+      if (options.reportsProgress) liveness?.accept();
       observation.activeAttempts++;
       const task = new Promise<Completion>((resolve, reject) => {
         const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -97,6 +100,7 @@ export function createReplaySource(id: string, attempts: readonly ReplayAttempt[
         };
         signal.addEventListener('abort', abort, { once: true });
         for (const event of fixture.progress ?? []) schedule(event.atMs, () => {
+          liveness?.activity();
           if (event.kind === 'meaningful') { observation.meaningfulProgressEvents++; output?.(); }
           // A heartbeat is observable transport activity, never useful model progress.
           else observation.heartbeatEvents++;
@@ -199,7 +203,7 @@ export const fallbackReplayScenarios: readonly FallbackReplayScenario[] = [
   { id: 'incorrect-fast-answer', firstOutputMs: 20, deadlineMs: 500, expectedText: 'verified', sources: [
     { id: 'runcrate', attempts: [{ durationMs: 2, outcome: 'passed', completion: { text: 'wrong' } }] }
   ] },
-  { id: 'deadline-kept-in-denominator', firstOutputMs: 20, deadlineMs: 30, expectedText: 'verified', sources: [
+  { id: 'deadline-kept-in-denominator', firstOutputMs: 40, deadlineMs: 30, expectedText: 'verified', sources: [
     { id: 'pollinations', attempts: [{ durationMs: 100, outcome: 'passed', completion: { text: 'verified' } }] }
   ] }
 ];

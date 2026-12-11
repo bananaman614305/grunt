@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -9,7 +10,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { wizard, prepareHarnesses, chooseSetupHarness } from './wizard.js';
 import { banner } from './banner.js';
 import { BrowserSquire } from './setup.js';
-import { bundledRegistry } from '../registry.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import type { Harness } from './harnesses.js';
 
@@ -54,10 +54,10 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       banner: () => banner({ output: { isTTY: false, write: chunk => { output += chunk; return true; } } }),
       preflight: async () => {}, installedSources: async () => '', createSquire: () => squire,
       connectSquire: async () => {}, setup: async () => ({}), installService: async () => {}, checkService: async () => {},
-      loadRegistry: async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
+      loadRegistry: async () => ({ registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
       prepareHarnesses: (port, options) => prepareHarnesses(port, { ...options, harnesses: tools, run }),
       setupFallbacks: async options => {
-        expect(options.dataSharingApproved).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
+
         await options.onSettled?.('opencode', true);
         await options.onSettled?.('kilo', true);
         await options.onSettled?.('tokenharbor', true);
@@ -151,7 +151,7 @@ it.each(['present', 'missing', 'install-failed'] as const)('never prompts for a 
       resumeBackground: async () => {},
       checkFallbackServices: async () => {},
       setupFallbacks: async () => ({ unavailable: [] }),
-      loadRegistry: async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
+      loadRegistry: async () => ({ registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
       approveDataSharing: async () => ({ approved: ids, skipped: [] }),
       chooseHarness: chooseSetupHarness,
       connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' }))

@@ -1,15 +1,17 @@
 import { evidence, posterior, type Speed } from './bandit.js';
+import { admittedModels, bundledRegistry, selectableModels, type Registry } from '../registry.js';
+import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import { freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
+import { AccountParkingError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
@@ -47,6 +49,8 @@ export interface SourceSnapshot {
   // whether its cached admission probe is still fresh enough to skip a new check.
   checkedAgoSeconds?: number;
   routable?: boolean;
+  accountBanned?: boolean;
+  accountNoCredit?: boolean;
   toolRoutable?: boolean;
   acceptsPrivateContext?: boolean;
   probeFresh?: boolean;
@@ -117,6 +121,21 @@ const detail: Record<SourceState, string> = {
   unavailable: 'Not currently available; run usegrunt setup'
 };
 
+export function inputLimitModel(id: string, registry: Registry = bundledRegistry, allowExperimental = false, modelOverride?: string) {
+  const adapter = registry.adapters.find(entry => entry.id === id);
+  const configured = [...new Set(selectableModels(adapter))].sort();
+  // Use the pool's admission policy even for named calls. Sampling and per-request
+  // trial restrictions can vary between recording and reading the same ceiling.
+  const eligible = adapter ? dispatchGate.run({ allowExperimental }, () => admittedModels(adapter, registry)) : [];
+  const admitted = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
+  const aliases = [...new Set(adapter?.declarative?.compatibleApi?.servedModelAliases)].sort();
+  return JSON.stringify({ configured, admitted, aliases, attestation: adapter?.declarative?.compatibleApi?.modelAttestation, modelOverride });
+}
+
+function matchingLimit(limit: InputLimit | undefined, model: string, now: number) {
+  return limit?.model === model && freshInputLimitAt(limit.at, now) ? limit : undefined;
+}
+
 // This observer records only events the runtime already performs. Reading a
 // snapshot never calls a provider, reads credentials, or stores request content.
 export class SourceStatus {
@@ -175,7 +194,9 @@ export class SourceStatus {
   private report(id: string, outcome: 'ok' | ErrorCode, latencyMs?: number, tool?: boolean, ttftMs?: number, tps?: number, toolWorkload?: boolean, anomaly?: boolean) {
     try { this.feedback?.(id, outcome, latencyMs, tool, ttftMs, tps, toolWorkload, anomaly); } catch { /* Feedback must never affect routing. */ }
   }
-  constructor(ids: readonly string[], private now: () => number = Date.now, private routes?: { open: (id: string) => boolean; dropped: (id: string) => void }) {
+  constructor(ids: readonly string[], private now: () => number = Date.now, private routes?: {
+    open: (id: string) => boolean; dropped: (id: string) => void; limitModel?: (id: string) => string;
+  }) {
     for (const id of ids) this.observations.set(id, { state: 'unknown', active: 0, revision: 0 });
   }
   private entry(id: string) {
@@ -369,33 +390,45 @@ export class SourceStatus {
   inputLimit(source: Source) {
     return Math.min(source.maxInputTokens ?? Infinity, this.learnedInputLimit(source.id) ?? Infinity);
   }
-  learnedInputLimit(id: string) { return this.effectiveLimit(id)?.ceiling; }
+  learnedInputLimit(id: string) {
+    if (!this.inputLimits.has(id) && !this.pendingLimits.has(id)) return;
+    return this.effectiveLimit(id, this.limitModel(id), this.now())?.ceiling;
+  }
+  private limitModel(id: string) {
+    return this.routes?.limitModel?.(id) ?? inputLimitModel(id);
+  }
   private serializeLimits<T>(work: () => Promise<T>) {
     const operation = this.limitWrites.then(work);
     this.limitWrites = operation.then(() => {}, () => {});
     return operation;
   }
-  private effectiveLimit(id: string) {
-    const stored = this.inputLimits.get(id), pending = this.pendingLimits.get(id);
+  private effectiveLimit(id: string, model: string, now: number) {
+    const stored = matchingLimit(this.inputLimits.get(id), model, now), pending = this.pendingLimits.get(id);
     const retained = stored && stored.revision !== pending?.clearRevision ? stored : undefined;
-    if (!pending?.refusal) return retained;
-    return { ...pending.refusal, ceiling: Math.min(retained?.ceiling ?? Infinity, pending.refusal.ceiling) };
+    const refusal = matchingLimit(pending?.refusal, model, now);
+    if (!refusal) return retained;
+    return { ...refusal, ceiling: Math.min(retained?.ceiling ?? Infinity, refusal.ceiling), at: Math.max(retained?.at ?? 0, refusal.at) };
   }
   private acknowledgeLimit(id: string) {
-    const effective = this.effectiveLimit(id);
+    const effective = this.effectiveLimit(id, this.limitModel(id), this.now());
     if (effective) this.inputLimits.set(id, effective);
     else this.inputLimits.delete(id);
     this.pendingLimits.delete(id);
   }
-  private observeLimit<T>(id: string, observation: { accepted: number } | { refused: number }, persist: (change: InputLimitChange) => Promise<T>) {
+  private observeLimit<T>(id: string, model: string, at: number, observation: { accepted: number } | { refused: number }, persist: (change?: InputLimitChange) => Promise<T>) {
     return this.serializeLimits(async () => {
+      const now = this.now();
+      // An in-flight call can finish after the route has already switched models.
+      if (model !== this.limitModel(id) || !freshInputLimitAt(at, now)) return persist();
       const pending = { ...this.pendingLimits.get(id) };
+      const refusal = matchingLimit(pending.refusal, model, now);
+      if (!refusal) delete pending.refusal;
       if ('accepted' in observation) {
-        const stored = this.inputLimits.get(id);
+        const stored = matchingLimit(this.inputLimits.get(id), model, now);
         if (stored && stored.ceiling < observation.accepted) pending.clearRevision = stored.revision;
-        if (pending.refusal && pending.refusal.ceiling < observation.accepted) delete pending.refusal;
+        if (refusal && refusal.ceiling < observation.accepted) delete pending.refusal;
       } else {
-        pending.refusal = inputRefusal(Math.min(observation.refused - 1, pending.refusal?.ceiling ?? Infinity));
+        pending.refusal = inputRefusal(Math.min(observation.refused - 1, refusal?.ceiling ?? Infinity), model, Math.max(refusal?.at ?? 0, at));
       }
       this.pendingLimits.set(id, pending);
       const value = await persist(pending);
@@ -406,7 +439,9 @@ export class SourceStatus {
   private async retryLimits(history: RoutingHistory) {
     for (const [id, change] of this.pendingLimits) {
       try {
-        await history.updateInputLimit(id, change);
+        const now = this.now(), pending = { ...change };
+        if (!matchingLimit(pending.refusal, this.limitModel(id), now)) delete pending.refusal;
+        await history.updateInputLimit(id, pending, now);
         this.acknowledgeLimit(id);
       } catch { /* The pending change stays authoritative until a later retry. */ }
     }
@@ -502,7 +537,7 @@ export class SourceStatus {
     const sample = workload ? entry.profiles?.[workload] : entry.performance;
     return evidence(sample?.bandit, this.now() - (sample?.at ?? this.now()));
   }
-  private async performance(id: string, success: boolean, request: ModelRequest, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number, startedAt?: number) {
+  private async performance(id: string, success: boolean, request: ModelRequest, speed?: Speed, input?: { accepted: number; model: string }, startedSequence?: number, startedAt?: number) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
     const backoff = this.backoffs.get(id);
     // Recovery is ordered by when the successful request started, not when its reply arrived.
@@ -515,7 +550,7 @@ export class SourceStatus {
     else if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
       const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, at, speed, change, successAt);
-      const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
+      const rows = input === undefined ? await record() : await this.observeLimit(id, input.model, at, input, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
       if (newerThanHold) await this.history?.recoverHolds(id, successAt, true);
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
@@ -627,7 +662,9 @@ export class SourceStatus {
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
       ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
     const toolChoiceEvidence: { allConstrained?: boolean } = {};
-    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
+    let acceptedMs: number | undefined;
+    const providerAccepted = () => { acceptedMs ??= Math.max(0, performance.now() - startedMono); };
+    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, providerAccepted, sink: this.diagnostics! }, async () => {
       const codingToolTurn = needsFunctionTools(request) && toolCapable(source) && !request.publicContext;
       let firstProgressAt: number | undefined;
       let lastProgressAt: number | undefined, settled = false;
@@ -644,12 +681,13 @@ export class SourceStatus {
         const model = answeredModel.get(result);
         const cachedInputTokens = validCachedInputTokens(result.cachedInputTokens, result.inputTokens);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
+          ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: !!result.calls?.some(call =>
             request.expectedFunctionCall?.name ? call.function.name === request.expectedFunctionCall.name
               : request.tools.some(tool => tool.type === 'function' && (tool.function as { name?: string })?.name === call.function.name)) } : {}),
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
-          responseBytes: Buffer.byteLength(result.text),
+          responseBytes: completionResponseBytes(result),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
           ...(model ? { model } : {}),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
@@ -664,22 +702,26 @@ export class SourceStatus {
         return result;
       } catch (error) {
         const value = error && typeof error === 'object' ? error as { diagnostics?: object; retryAfter?: unknown } : {};
-        const metadata = isOutputDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
-        if (!signal.aborted && error instanceof SourceError && error.replay !== undefined) {
+        const code = failureCode(error);
+        const cancelled = signal.aborted || code === 'cancelled';
+        const metadata = cancelled ? {} : isProviderDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
+        if (!cancelled && error instanceof SourceError && error.replay !== undefined) {
           recordAttemptFailure(source.id, metadata, error.replay === 'safe');
         }
         this.diagnostics!.record({ ...metadata, ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
+          ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: false } : {}),
-          outcome: signal.aborted ? 'cancelled' : 'failed', errorCode: signal.aborted ? 'cancelled' : failureCode(error),
+          outcome: cancelled ? 'cancelled' : 'failed', errorCode: cancelled ? 'cancelled' : code,
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          durationMs: Math.max(0, performance.now() - startedMono), ...(typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
+          durationMs: Math.max(0, performance.now() - startedMono), ...(!cancelled && typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
         throw error;
       } finally { settled = true; }
     });
   }
   private async observedComplete(source: Source, request: ModelRequest, signal: AbortSignal, guard?: ObservationGuard, output?: () => void): Promise<Completion> {
     const entry = this.entry(source.id), started = this.now(), startedSequence = ++this.sequence;
+    const limitModel = this.limitModel(source.id);
     entry.active++;
     const wasOpenBefore = this.routeOpen(source.id);
     try {
@@ -688,8 +730,9 @@ export class SourceStatus {
       const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
       const reply = await source.complete(request, signal, progress);
       // An empty truncation also takes precedence over required tool choice.
-      const result = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim() ? reply : guardToolCalls(reply, request);
-      if (!result.calls?.length && !result.text.trim()) {
+      const emptyTruncation = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim();
+      const result = emptyTruncation ? reply : guardToolCalls(reply, request);
+      if (!result.calls?.length && !result.text.trim() && !(emptyTruncation && preservePiLengthStop(request))) {
         throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, {
           failureReason: result.finishReason === 'length' ? 'length' : 'response_empty', httpStatus: 200
         });
@@ -715,7 +758,8 @@ export class SourceStatus {
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), result.finishReason === 'length');
         if (result.finishReason !== 'length') {
           const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
-          await this.performance(source.id, true, request, speed, acceptedTokens, startedSequence, started);
+          const input = acceptedTokens === undefined ? undefined : { accepted: acceptedTokens, model: limitModel };
+          await this.performance(source.id, true, request, speed, input, startedSequence, started);
         }
       }
       return result;
@@ -725,11 +769,12 @@ export class SourceStatus {
       if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && inputSizeRefusal(error)) {
         const tokens = estimatedInputTokens(request);
         try {
-          await this.observeLimit(source.id, { refused: tokens }, async change => this.history?.updateInputLimit(source.id, change));
+          await this.observeLimit(source.id, limitModel, this.now(), { refused: tokens }, async change =>
+            change && this.history?.updateInputLimit(source.id, change, this.now()));
         } catch { /* A failed write leaves the local observation pending. */ }
       }
-      const local = error instanceof SourceError && localRequestRefusal(error);
-      if (!signal.aborted && code !== 'cancelled' && !local && (!guard || entry.revision === guard.revision)) {
+      const requestScopedFailure = error instanceof SourceError && (localRequestRefusal(error) || outputTruncation(error));
+      if (!signal.aborted && code !== 'cancelled' && !requestScopedFailure && (!guard || entry.revision === guard.revision)) {
         const retry = error && typeof error === 'object' && 'retryAfter' in error ? error.retryAfter : undefined;
         const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
         const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';
@@ -740,7 +785,9 @@ export class SourceStatus {
         const local = code === 'quota' ? localLimitOf(error) : undefined;
         if (local) this.markLocal(entry, local, error);
         if (guard) guard.acceptedRevision = entry.revision;
-        this.report(source.id, code, this.now() - started, toolFault, undefined, undefined, needsFunctionTools(request));
+        if (!(error instanceof AccountParkingError)) {
+          this.report(source.id, code, this.now() - started, toolFault, undefined, undefined, needsFunctionTools(request));
+        }
         if (code !== 'quota') await this.performance(source.id, false, request);
       }
       throw error;

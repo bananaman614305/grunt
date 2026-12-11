@@ -8,12 +8,23 @@ import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rena
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
-import { signupMcp } from './signup-mcp.js';
+import { SIGNUP_CONSENTS, signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
-import { SourceError } from './source-contract.js';
+import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
+import { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } from './pi-receipts-bundle.js';
 import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { bundlePiContext, PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
+import {
+  buildPiGrammarsLicenseNotice,
+  bundlePiTools,
+  PI_GRAMMAR_SPECS,
+  PI_GRAMMARS_DIR,
+  PI_GRAMMARS_LICENSE_FILE,
+  PI_TOOLS_MODULE_FILE,
+  resolvePiGrammarSource
+} from './pi-tools-bundle.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -47,11 +58,13 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 65536;
+export const PI_WORKING_CONTEXT_TOKENS = 262144;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
-export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 16384, keepRecentTokens: 14336 } as const;
+export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 65536, keepRecentTokens: 28672 } as const;
+const PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE = { reserveTokens: 32768, keepRecentTokens: 28672 } as const;
+const PI_SMALL_CONTEXT_COMPACTION_OVERRIDE = { reserveTokens: 16384, keepRecentTokens: 14336 } as const;
 export const PI_DEFAULT_RETRY_SETTINGS = { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } as const;
-const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 128000] as const;
+const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 65536, 128000, 131072] as const;
 // Coding-sized output budget so multi-turn Pi sessions keep headroom instead of
 // hitting context_length_exceeded from reserving 65536 output tokens.
 export const PI_MAX_OUTPUT_TOKENS = 12288;
@@ -61,10 +74,10 @@ export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffini
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_MAX_BYTES = 64 * 1024;
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
-import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { constants, readFileSync } from 'node:fs';
+import { lstat, open, readdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -81,7 +94,8 @@ const DEFAULT_SEARCH_RESULTS = 5;
 const DEFAULT_FETCH_CHARS = 6000;
 const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
 const RESUME_BACKOFF_BASE_MS = 5000;
-const MAX_CONSECUTIVE_RESUME_NUDGES = 3;
+const RESUME_BACKOFF_MAX_MS = 45000;
+const ROUTE_RECHECK_MS = 30000;
 
 function sleepMs(ms, signal) {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -453,17 +467,33 @@ function resolveGruntBaseUrl(ctx) {
 }
 
 function gruntRouteError(message) {
-  const prefix = /^(402|429)[: ]/.exec(message ?? '');
+  // Pi can report the structured error or flatten it to the message alone.
+  // The local status endpoint still has the route deadlines.
+  const text = message ?? '';
+  const detail = text.replace(/^Server requested \\d+s retry delay \\(max: \\d+s\\)\\. /, '');
+  const prefix = /^(402|429|504)(?:: *| +)/.exec(detail);
   if (!prefix) return null;
+  const status = prefix[1];
+  const bodyText = detail.slice(prefix[0].length);
+  const recoveryTimeout = /^Failed-attempt recovery budget \\(\\d+s\\) exhausted after \\d+ routes?$/;
   try {
-    const body = JSON.parse(message.slice(prefix[0].length));
+    const body = JSON.parse(bodyText);
     const error = body?.error ?? body;
-    // Grunt answers an exhausted pool with 429 (older versions sent 402).
-    const unavailable = error?.type === 'pool_exhausted'
-      || prefix[1] === '429' && error?.type === 'server_error' && error.code === 'quota';
+    const unavailable = status === '504'
+      ? error?.type === 'server_error' && error.code === 'timeout' && recoveryTimeout.test(error.message)
+      : error?.type === 'pool_exhausted'
+        || status === '429' && error?.type === 'server_error' && error.code === 'quota';
     return unavailable ? error : null;
   } catch {
-    return null;
+    if (status === '504' && recoveryTimeout.test(bodyText)) return {};
+    if (status !== '429') return null;
+    const unavailable = detail !== text
+      || bodyText.startsWith('Grunt pool globally exhausted:')
+      || bodyText.startsWith(${JSON.stringify(NO_TOOL_SOURCE)})
+      || bodyText.startsWith('No eligible adapter is available; finish setup or retry after quota resets')
+      || /^Every eligible (?:tool-capable )?adapter is paced or busy in Grunt /.test(bodyText)
+      || /; the other (?:eligible|tool-capable) adapters are cooling down or limited; retry after the reset/.test(bodyText);
+    return unavailable ? {} : null;
   }
 }
 
@@ -562,76 +592,116 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
       .filter(source => !isSizeIncompatible(source, minPromptTokens, minPromptBytes))
       .flatMap(source => [source?.retryAt, source?.toolRetryAt])
       .filter(time => Number.isFinite(time) && time > now));
-    // Node timers cannot represent waits above this limit. Split long waits without polling.
+    // A cooldown only predicts when that route can recover. Another route can
+    // become ready without publishing a deadline, including after a daemon restart.
     const nextCheck = ready
       ? minResumeAt
-      : Math.max(Number.isFinite(retryAt) ? retryAt : now + 30000, minResumeAt);
-    while (!signal.aborted && Date.now() < nextCheck) {
-      await sleepMs(Math.min(nextCheck - Date.now(), 2147483647), signal);
-    }
+      : Math.max(Math.min(retryAt, now + ROUTE_RECHECK_MS), minResumeAt);
+    await sleepMs(nextCheck - now, signal);
   }
   return false;
 }
-
-const TOOL_PREVIEW_BYTES = 4096;
 
 function utf8Head(bytes, end) {
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end).toString('utf8');
 }
 
-function utf8Tail(bytes, length) {
-  let start = bytes.length - length;
-  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
-  return bytes.subarray(start).toString('utf8');
+const PI_CARRYOVER_TYPE = 'grunt-session-carryover';
+const PI_CARRYOVER_BYTES = 4096;
+
+async function readSessionReport(path, cwd) {
+  const file = await open(path, OPEN_READ_FLAGS);
+  try {
+    let header = true;
+    let report = '';
+    for await (const line of file.readLines()) {
+      let entry;
+      try { entry = JSON.parse(line); } catch { /* Pi can leave a partial line after an interrupted write. */ }
+      if (header) {
+        if (entry?.type !== 'session' || typeof entry.cwd !== 'string' || !entry.cwd || resolve(entry.cwd) !== cwd) return;
+        header = false;
+        continue;
+      }
+      const message = entry?.type === 'message' ? entry.message : undefined;
+      if (message?.role !== 'assistant' || message.stopReason !== 'stop' || !Array.isArray(message.content)) continue;
+      const text = message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
+        .map(part => part.text).join('\\n').trim();
+      if (text) report = text;
+    }
+    if (!header) return report;
+  } finally {
+    await file.close();
+  }
 }
 
-function toolPreview(result, call, entryId) {
-  if (result.isError || !Array.isArray(result.content) || !result.content.length
-    || result.structuredContent !== undefined || result.details?.structuredContent !== undefined
-    || result.content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return;
-  const name = result.toolName;
-  const read = name === 'read';
-  const bash = name === 'bash';
-  // Pi MCP bridges export names such as beeline-agent__mcp and mcp__server__tool.
-  if (!read && !bash && !/^mcp(?:__|_)|__mcp(?:__|$)/.test(name)) return;
-  if (read && result.content.length !== 1) return;
-  const bytes = Buffer.from(result.content.map(part => part.text).join('\\n'), 'utf8');
-  if (bytes.length <= TOOL_PREVIEW_BYTES) return;
-  const transcript = 'Full result in Pi transcript entry ' + entryId + '.';
-  if (read) {
-    const path = call?.arguments?.path;
-    const requestedOffset = call?.arguments?.offset ?? 1;
-    if (typeof path !== 'string' || !path || !Number.isSafeInteger(requestedOffset)) return;
-    const offset = Math.max(1, requestedOffset);
-    const quotedPath = JSON.stringify(path);
-    const pathFits = Buffer.byteLength(quotedPath) < TOOL_PREVIEW_BYTES / 2;
-    const rangedHint = next => pathFits ? 'Continue with read ' + JSON.stringify({ path, offset: next, limit: 40 }) + '.'
-      : 'Continue with the same read path, offset=' + next + ', limit=40.';
-    // Reserve room for both the hint and its line number, then keep only complete lines.
-    const hintBytes = Buffer.byteLength(rangedHint(Number.MAX_SAFE_INTEGER)) + 4;
-    const head = utf8Head(bytes, Math.max(0, TOOL_PREVIEW_BYTES - hintBytes));
-    const lastNewline = head.lastIndexOf('\\n');
-    if (lastNewline >= 0) {
-      const lines = head.slice(0, lastNewline + 1).split('\\n').length - 1;
-      return head.slice(0, lastNewline) + '\\n\\n[' + rangedHint(offset + lines) + ']';
+async function carryOverPiReport(pi, event, ctx) {
+  if (event.reason && event.reason !== 'startup' && event.reason !== 'new') return;
+  const session = ctx?.sessionManager;
+  const directory = session?.getSessionDir?.();
+  if (typeof pi.sendMessage !== 'function' || !directory || !ctx.cwd) return;
+  if (session.getEntries?.().some(entry => entry.type === 'message' || entry.customType === PI_CARRYOVER_TYPE)) return;
+
+  const currentFile = session.getSessionFile?.();
+  const names = await readdir(directory).catch(() => []);
+  const files = await Promise.all(names.filter(name => name.endsWith('.jsonl')).map(async name => {
+    const path = join(directory, name);
+    if (currentFile && resolve(path) === resolve(currentFile)) return;
+    const info = await lstat(path).catch(() => undefined);
+    if (info?.isFile()) return { path, modified: info.mtimeMs };
+  }));
+  const cwd = resolve(ctx.cwd);
+  for (const { path } of files.filter(Boolean).sort((a, b) => b.modified - a.modified || b.path.localeCompare(a.path))) {
+    const report = await readSessionReport(path, cwd).catch(() => undefined);
+    // An empty report still means this is the most recent session for this cwd.
+    if (report === undefined) continue;
+    if (report) {
+      const label = 'Previous Pi session — final assistant report\\n\\n';
+      const suffix = '\\n[Report clipped]';
+      const bytes = Buffer.from(report);
+      const remaining = PI_CARRYOVER_BYTES - Buffer.byteLength(label);
+      const content = label + (bytes.length <= remaining ? report : utf8Head(bytes, remaining - Buffer.byteLength(suffix)) + suffix);
+      pi.sendMessage({ customType: PI_CARRYOVER_TYPE, content, display: false });
     }
-    const byteHint = next => '\\n\\n[Line ' + offset + ' of ' + (pathFits ? quotedPath : 'the same read path')
-      + '. Continue at byte ' + next + ' within that line (1-indexed), reading at most 4096 bytes at a time.]';
-    const preview = utf8Head(bytes, TOOL_PREVIEW_BYTES - Buffer.byteLength(byteHint(TOOL_PREVIEW_BYTES)));
-    return preview + byteHint(Buffer.byteLength(preview) + 1);
+    break;
   }
-  const path = bash && result.details?.fullOutputPath;
-  const fullOutput = typeof path === 'string' && path && Buffer.byteLength(path) < TOOL_PREVIEW_BYTES / 2
-    ? 'Full output at ' + JSON.stringify(path) + '.' : transcript;
-  const note = '\\n\\n[Output clipped. ' + fullOutput + ']\\n\\n';
-  const budget = TOOL_PREVIEW_BYTES - Buffer.byteLength(note);
-  const headBytes = Math.floor(budget / 2);
-  return utf8Head(bytes, headBytes) + note + utf8Tail(bytes, budget - headBytes);
+}
+
+function readAddonSettings() {
+  try {
+    // Pi room homes copy the extensions directory from the operator's profile.
+    return JSON.parse(readFileSync(new URL('./grunt-addons.json', import.meta.url), 'utf8'));
+  } catch {
+    return undefined;
+  }
 }
 
 export default function gruntSessionExtension(pi) {
-  let consecutiveResumeNudges = 0;
+  const settings = readAddonSettings();
+  const enabled = (name, setting) => process.env[name] === undefined ? setting !== false : process.env[name] !== '0';
+  const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);
+  const recordReceipts = enabled('GRUNT_PI_RECEIPTS', settings?.receipts);
+  const outlineHashline = enabled('GRUNT_PI_OUTLINE_HASHLINE', settings?.outlineHashline);
+  const carryOver = enabled('GRUNT_PI_CARRYOVER', settings?.carryOver);
+  const resumeSteer = enabled('GRUNT_PI_RESUME_STEER', settings?.resumeSteer);
+  const veritaserum = enabled('GRUNT_PI_VERITASERUM', settings?.veritaserum);
+  let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+  let managedRead = false;
+  let piContext;
+  function loadPiContext() {
+    if (contextPruner) return piContext ??= import('./${PI_CONTEXT_MODULE_FILE}')
+      .then(({ createPiContext }) => createPiContext())
+      .catch(() => undefined);
+  }
+  let receipts;
+  let compactedState;
+  function receiptHooks(ctx) {
+    if (!recordReceipts || ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
+    return receipts ??= import('./${PI_RECEIPTS_MODULE_FILE}').then(module => ({
+      state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
+      gate: module.evaluatePiCompletionGate
+    })).catch(() => undefined);
+  }
   const hiddenTools = new Set();
   const syncGruntTools = (model) => {
     if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
@@ -652,32 +722,120 @@ export default function gruntSessionExtension(pi) {
     }
   };
 
-  pi.on('session_start', (_event, ctx) => {
-    consecutiveResumeNudges = 0;
+  pi.on('session_start', (event, ctx) => {
+    resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+    piContext = undefined;
+    receipts = undefined;
+    compactedState = undefined;
     syncGruntTools(ctx?.model);
+    if (carryOver) return carryOverPiReport(pi, event, ctx);
   });
 
-  pi.on('tool_call', (event) => {
-    consecutiveResumeNudges = 0;
+  pi.on('tool_call', async (event, ctx) => {
+    resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
       event.input.timeout = 120;
     }
+    const hooks = await receiptHooks(ctx);
+    await hooks?.state.toolCall(event, ctx.cwd);
+    if (ctx?.model?.provider === 'grunt' && event.toolName === 'read') {
+      return (await loadPiContext())?.toolCall(event, ctx, managedRead);
+    }
   });
 
-  pi.on('turn_end', (event, ctx) => {
-    if (ctx?.model?.provider !== 'grunt' || !Array.isArray(event.context?.contextEntries)
-      || !event.toolResultEntryIds?.length) return;
-    const fresh = new Set(event.toolResultEntryIds);
-    const calls = event.message?.content?.filter?.(part => part.type === 'toolCall') ?? [];
-    const entries = [];
-    for (const projected of event.context.contextEntries) {
-      const { id, message } = projected.sourceEntry;
-      if (!fresh.has(id) || message?.role !== 'toolResult' || projected.messages[0] !== message) continue;
-      const call = calls.find(part => part.id === message.toolCallId);
-      const preview = toolPreview(message, call, id);
-      if (preview !== undefined) entries.push({ type: 'context_edit', targetId: id, replacement: { content: preview } });
+  pi.on('tool_result', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt') return;
+    const [hooks, context] = await Promise.all([receiptHooks(ctx), loadPiContext()]);
+    if (hooks) {
+      const preview = context && event.toolName === 'bash'
+        ? reservedBytes => context.toolResult(event, ctx, reservedBytes) : undefined;
+      const receipt = await hooks.state.toolResult(event, ctx.cwd, (kind, data) => pi.appendEntry?.(kind, data), preview,
+        context?.toolOutputBudget?.(event));
+      if (receipt) return receipt;
     }
-    if (entries.length) return { entries };
+    return context?.toolResult(event, ctx);
+  });
+
+  pi.on('message_end', async (event, ctx) => {
+    if (ctx?.model?.provider === 'grunt' && event.message.role === 'assistant') {
+      (await loadPiContext())?.messageEnd?.(event, ctx);
+    }
+  });
+
+  pi.on('context', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt') return;
+    const { messages } = event;
+    const stateStart = messages.findLastIndex(message => message.role !== 'custom' || message.customType !== 'grunt_state') + 1;
+    const state = compactedState ? [compactedState] : messages.slice(stateStart);
+    // Refresh receipt state in the request only, before the user or the compaction summary.
+    // Older sessions may still contain trailing receipt notes.
+    const promptIndex = Math.max(0, messages.findLastIndex(message => message.role === 'user'));
+    const withState = state.length ? [
+      ...messages.slice(0, promptIndex), ...state, ...messages.slice(promptIndex, stateStart)
+    ] : messages;
+    const context = await loadPiContext();
+    const projected = (await context?.context({ ...event, messages: withState }, ctx))?.messages ?? withState;
+
+    // Pi sends custom messages as user messages. Move Grunt's context ahead of
+    // the active tool chain or instruction after all note sources have run.
+    const isNote = message => message.role === 'custom' && /^grunt(?:[-_]|$)/.test(message.customType);
+    if (!context && !state.length && !messages.some(isNote)) return;
+    const instruction = projected.findLastIndex(message => ['user', 'compactionSummary', 'branchSummary'].includes(message.role));
+    const turnStart = Math.max(instruction, projected.findLastIndex(message => message.role === 'assistant' && message.stopReason === 'stop'));
+    const toolChain = projected.findIndex((message, index) => index > turnStart && message.role === 'assistant'
+      && Array.isArray(message.content) && message.content.some(part => part.type === 'toolCall'));
+    const anchor = toolChain >= 0 ? toolChain : instruction >= 0 ? instruction : projected.findIndex(message => !isNote(message));
+    if (anchor < 0) return { messages: [] };
+    const suffix = projected.slice(anchor);
+    return { messages: [...projected.slice(0, anchor), ...suffix.filter(isNote), ...suffix.filter(message => !isNote(message))] };
+  });
+
+  pi.on('input', async (event, ctx) => {
+    if (event.source === 'extension') return;
+    const hooks = await receiptHooks(ctx);
+    if (hooks) await hooks.state.beginPrompt(ctx.cwd);
+  });
+
+  async function stateMessage(hooks, cwd) {
+    return { role: 'custom', customType: 'grunt_state', display: false, timestamp: Date.now(), content: await hooks.state.state(cwd) };
+  }
+
+  pi.on('before_agent_start', async (event, ctx) => {
+    compactedState = undefined;
+    const hooks = await receiptHooks(ctx);
+    if (!hooks) return;
+    if (!hooks.state.baseline) await hooks.state.beginPrompt(ctx.cwd);
+    return { systemPrompt: event.systemPrompt + '\\n\\n' + await hooks.state.state(ctx.cwd) };
+  });
+
+  pi.on('session_before_compact', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt') return;
+    const context = await loadPiContext();
+    if (context) {
+      // Pi serializes these outbound copies into a summarization prompt.
+      const { preparation } = event;
+      preparation.messagesToSummarize = preparation.messagesToSummarize.map(context.withoutThinking);
+      if (preparation.turnPrefixMessages) preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(context.withoutThinking);
+    }
+    const hooks = await receiptHooks(ctx);
+    if (hooks) event.preparation.messagesToSummarize.push(await stateMessage(hooks, ctx.cwd));
+  });
+
+  pi.on('session_before_tree', async (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt' || !event.preparation.userWantsSummary) return;
+    const context = await loadPiContext();
+    if (!context) return;
+    const entries = event.preparation.entriesToSummarize;
+    for (const [index, entry] of entries.entries()) {
+      if (entry.type !== 'message') continue;
+      const message = context.withoutThinking(entry.message);
+      if (message !== entry.message) entries[index] = { ...entry, message };
+    }
+  });
+
+  pi.on('session_compact', async (_event, ctx) => {
+    const hooks = await receiptHooks(ctx);
+    if (hooks) compactedState = await stateMessage(hooks, ctx.cwd);
   });
 
   pi.on('before_provider_headers', (event, ctx) => {
@@ -693,23 +851,35 @@ export default function gruntSessionExtension(pi) {
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
       ? gruntRouteError(last.errorMessage) : null;
     if (!error) {
-      consecutiveResumeNudges = 0;
+      resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
       try {
         const sessionId = ctx.sessionManager?.getSessionId?.();
         if (!sessionId || !ctx.cwd) return;
-        const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
-        const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
-        if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+        if (last?.role === 'assistant' && last.stopReason !== 'error' && last.stopReason !== 'aborted') {
+          const hooks = await receiptHooks(ctx);
+          if (hooks) {
+            const text = typeof last.content === 'string' ? last.content :
+              last.content?.filter(part => part.type === 'text').map(part => part.text).join('\\n');
+            const feedback = await hooks.gate(hooks.state, ctx.cwd, text).catch(() => undefined);
+            if (feedback) {
+              pi.sendUserMessage(feedback, { deliverAs: 'steer' });
+              return;
+            }
+          }
+        }
+        if (veritaserum) {
+          const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
+          const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
+          if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+        }
       } catch { /* An unavailable audit must let the turn end. */ }
       return;
     }
-    if (consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
+    if (!resumeSteer) return;
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
-    const nextNudge = consecutiveResumeNudges + 1;
-    const floorMs = RESUME_BACKOFF_BASE_MS * (3 ** (nextNudge - 1));
-    const minResumeAt = Date.now() + floorMs;
+    const minResumeAt = Date.now() + resumeBackoffMs;
     const bounds = estimatePromptBounds(event.messages, activeToolDefinitions(pi));
     const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
     const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
@@ -720,9 +890,8 @@ export default function gruntSessionExtension(pi) {
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
     if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens, minPromptBytes, minResumeAt)
-      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()
-      || consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
-    consecutiveResumeNudges += 1;
+      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()) return;
+    resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
     // Deliver the follow-up before the next request, including when Pi retries
     // the failed request automatically based on the provider's error text.
     pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
@@ -941,6 +1110,21 @@ export default function gruntSessionExtension(pi) {
       return textResult(WEB_FETCH_UNAVAILABLE);
     }
   });
+
+  if (!outlineHashline) return;
+  return Promise.all([
+    import('./${PI_TOOLS_MODULE_FILE}'),
+    import('@earendil-works/pi-coding-agent').catch(() => undefined)
+  ])
+    .then(([mod, nativePi]) => {
+      if (typeof mod?.registerGruntPiTools !== 'function') return;
+      mod.registerGruntPiTools(pi, {
+        nativePi,
+        captureReadSource: async (...args) => (await loadPiContext())?.captureReadSource?.(...args)
+      });
+      managedRead = true;
+    })
+    .catch(() => {});
 }
 `;
 const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
@@ -954,8 +1138,8 @@ const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
   const setting = explicit ?? (env.GRUNT_WORKING_CONTEXT_TOKENS === undefined ? PI_WORKING_CONTEXT_TOKENS
     : /^\d+$/.test(env.GRUNT_WORKING_CONTEXT_TOKENS) ? Number(env.GRUNT_WORKING_CONTEXT_TOKENS) : NaN);
-  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > 200000) {
-    throw new Error(`GRUNT_WORKING_CONTEXT_TOKENS must be an integer from ${PI_MIN_WORKING_CONTEXT_TOKENS} to 200000`);
+  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > PI_WORKING_CONTEXT_TOKENS) {
+    throw new Error(`GRUNT_WORKING_CONTEXT_TOKENS must be an integer from ${PI_MIN_WORKING_CONTEXT_TOKENS} to ${PI_WORKING_CONTEXT_TOKENS}`);
   }
   return setting;
 }
@@ -1085,20 +1269,85 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
   } finally { await rm(temporary, { force: true }); }
 }
 let developmentPiAuditBundle: Promise<string> | undefined;
+let developmentPiContextBundle: Promise<string> | undefined;
+let developmentPiReceiptsBundle: Promise<string> | undefined;
+let developmentPiToolsBundle: Promise<string> | undefined;
+async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
+  let file;
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${label} is a symbolic link`);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) throw piFailure(`Pi ${label} is not a file`);
+    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${label} is owned by another user`);
+    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${label} is writable by every user`);
+    return await file.readFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if (error instanceof SetupRefusal) throw error;
+    throw piFailure(`Pi ${label} is unreadable`);
+  } finally { await file?.close(); }
+}
+async function writePiGrammarFiles(directory: string): Promise<Change> {
+  const grammarsDir = join(directory, 'extensions', PI_GRAMMARS_DIR);
+  await piDirectory(grammarsDir, true);
+  let changed = false;
+  const files = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
+  for (const fileName of files) {
+    const targetPath = join(grammarsDir, fileName);
+    const existing = await readPiBinaryFile(targetPath, `${PI_GRAMMARS_DIR}/${fileName}`);
+    const source = await readFile(new URL(`./${PI_GRAMMARS_DIR}/${fileName}`, import.meta.url)).catch(async error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (fileName === PI_GRAMMARS_LICENSE_FILE) return Buffer.from(await buildPiGrammarsLicenseNotice(), 'utf8');
+      return readFile(resolvePiGrammarSource(fileName));
+    });
+    if (existing && existing.equals(source)) continue;
+    const temporary = `${targetPath}.${process.pid}-${randomInt(100000, 1000000)}.tmp`;
+    try {
+      await writeFile(temporary, source, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, targetPath);
+      changed = true;
+    } finally { await rm(temporary, { force: true }); }
+  }
+  return changed ? { changed: true, backup: undefined } : { changed: false };
+}
 async function writePiSessionExtension(directory: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   // A custom Pi extension with the same name owns its stop hook.
   if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+  const receipts = await readPiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE);
+  if (receipts.text !== undefined && !receipts.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_RECEIPTS_MODULE_FILE} is not managed by Grunt`);
+  const receiptsSource = await readFile(new URL(`./${PI_RECEIPTS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // Source checkout setup and tests can run before building the npm package.
+    return developmentPiReceiptsBundle ??= bundlePiReceipts();
+  });
   const audit = await readPiExtensionFile(directory, PI_AUDIT_MODULE_FILE);
   if (audit.text !== undefined && !audit.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_AUDIT_MODULE_FILE} is not managed by Grunt`);
+  const context = await readPiExtensionFile(directory, PI_CONTEXT_MODULE_FILE);
+  if (context.text !== undefined && !context.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_CONTEXT_MODULE_FILE} is not managed by Grunt`);
   const auditSource = await readFile(new URL(`./${PI_AUDIT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     // Source checkout setup and tests can run before building the npm package.
     return developmentPiAuditBundle ??= bundlePiAudit();
   });
+  const contextSource = await readFile(new URL(`./${PI_CONTEXT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return developmentPiContextBundle ??= bundlePiContext();
+  });
+  const tools = await readPiExtensionFile(directory, PI_TOOLS_MODULE_FILE);
+  if (tools.text !== undefined && !tools.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
+  const toolsSource = await readFile(new URL(`./${PI_TOOLS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return developmentPiToolsBundle ??= bundlePiTools();
+  });
+  const receiptsChange = await writePiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE, receipts, receiptsSource);
   const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
+  const contextChange = await writePiExtensionFile(directory, PI_CONTEXT_MODULE_FILE, context, contextSource);
+  const toolsChange = await writePiExtensionFile(directory, PI_TOOLS_MODULE_FILE, tools, toolsSource);
+  const grammarsChange = await writePiGrammarFiles(directory);
   const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
-  return combine(auditChange, extensionChange);
+  return combine(receiptsChange, auditChange, contextChange, toolsChange, grammarsChange, extensionChange);
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
@@ -1132,7 +1381,10 @@ async function readPiSettings(directory: string) {
     throw piSettingsFailure(error instanceof SyntaxError ? 'Pi settings.json is not valid JSON' : 'Pi settings.json is unreadable or not a JSON object');
   } finally { await file?.close(); }
 }
-async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>): Promise<Change> {
+async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown): Promise<Change> {
+  let override: { reserveTokens: number; keepRecentTokens: number } = PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
+  if (typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS) override = PI_COMPACTION_MODEL_OVERRIDE;
+  else if (typeof contextWindow === 'number' && contextWindow >= 131072) override = PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE;
   const rawCompaction = current.saved.compaction;
   if (rawCompaction !== undefined && (!rawCompaction || typeof rawCompaction !== 'object' || Array.isArray(rawCompaction))) {
     throw piSettingsFailure('Pi settings.json has invalid compaction config');
@@ -1146,8 +1398,8 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
   const existingOverride = modelOverrides['grunt/grunt'];
   const overrideMatches = Boolean(
     existingOverride && typeof existingOverride === 'object' && !Array.isArray(existingOverride)
-    && (existingOverride as Record<string, unknown>).reserveTokens === PI_COMPACTION_MODEL_OVERRIDE.reserveTokens
-    && (existingOverride as Record<string, unknown>).keepRecentTokens === PI_COMPACTION_MODEL_OVERRIDE.keepRecentTokens
+    && (existingOverride as Record<string, unknown>).reserveTokens === override.reserveTokens
+    && (existingOverride as Record<string, unknown>).keepRecentTokens === override.keepRecentTokens
     && Object.keys(existingOverride as Record<string, unknown>).length === 2
   );
   if (overrideMatches && current.saved.retry !== undefined) return { changed: false };
@@ -1157,7 +1409,7 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
       ...compaction,
       modelOverrides: {
         ...modelOverrides,
-        'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE }
+        'grunt/grunt': { ...override }
       }
     },
     ...(current.saved.retry === undefined ? { retry: { ...PI_DEFAULT_RETRY_SETTINGS, provider: { ...PI_DEFAULT_RETRY_SETTINGS.provider } } } : {})
@@ -1203,7 +1455,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   });
   if (!primary.length) merged.push(generated.models[0]!);
   const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
-  const settingsChange = await writePiSettings(currentSettings);
+  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow);
   const extensionChange = await writePiSessionExtension(current.directory);
   return combine(configChange, settingsChange, extensionChange);
 }
@@ -1224,7 +1476,7 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
     ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
       models: models.map(item => item === model ? { ...item, reasoning: true, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
     : { changed: false };
-  const settingsChange = await writePiSettings(currentSettings);
+  const settingsChange = await writePiSettings(currentSettings, contextWindow);
   const extensionChange = await writePiSessionExtension(current.directory);
   const combined = combine(configChange, settingsChange, extensionChange);
   return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
@@ -1591,7 +1843,7 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
       'Call Squire operate_drive first. If Jev is unsure or needs a value, observe the current page and choose an offered answer or take one observed browser step. Resume operate_drive.',
       'On OAuth not_attempted or Retry oauth_login, wait and retry. Never repeat a dispatched OAuth click.',
       'Use only the existing Squire-connected identity. Never type secrets or select payment, an upgrade or billing changes.',
-      'Accept required provider Terms of Service for this free signup. Stop if a terms control also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.',
+      SIGNUP_CONSENTS,
       'Stop on refusal, and stop when a step needs the person (SMS, passkey or another verification Squire cannot do): no one is watching this browser.',
       'Capture any requested key directly into the Squire vault with operate_extract store. If no value is found, pass capture {store, source: {role: "textbox" or "code", name}} for the revealed key field; if storage is unresolved, retry with the returned capture write_id. Never read or return a raw secret. Report only whether Squire completed.',
       'When operate_drive returns status complete, Squire has already stored any requested key in the vault: stop calling tools and report completion. Use operate_extract only when Squire says a key was not stored.'

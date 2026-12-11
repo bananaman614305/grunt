@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -11,13 +12,12 @@ import { createRequire } from 'node:module';
 import { inputRefusal, quotaHintSeconds, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { posterior } from './bandit.js';
-import { SourceStatus } from './source-status.js';
+import { inputLimitModel, SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import type { Client } from '@libsql/client';
 import type * as LibsqlClient from '@libsql/client';
-import { bundledRegistry } from '../registry.js';
 
 // Lets a test make a sibling process's lock refuse one exact statement on the store's own
 // connection, fail the next connection attempts, and records each refused COMMIT. A statement left attached to the connection can be
@@ -54,8 +54,9 @@ async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-ro
 async function open(path: string) { const store = await RoutingHistory.open(path); stores.push(store); return store; }
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'PRIVATE_PROMPT' }], tools: [], cwd: '/tmp', stream: false };
 const source = (id: string): Source & { complete: ReturnType<typeof vi.fn> } => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'PRIVATE_ANSWER' })) });
+const modelKey = (id: string) => inputLimitModel(id);
 function router(sources: Source[], status: SourceStatus, now: () => number) {
-  const value = new StickyRouter(sources, { registry: () => admitListed({ ...bundledRegistry, adapters: sources.map(s => ({ ...bundledRegistry.adapters.find(a => a.id === s.id)!, weight: 1, fit: 'possible' as const })) }), observation: status, now, random: () => 0 }); routers.push(value); return value;
+  const value = new StickyRouter(sources, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: sources.map(s => ({ ...legacyKiloRegistry.adapters.find(a => a.id === s.id)!, weight: 1, fit: 'possible' as const })) }), observation: status, now, random: () => 0 }); routers.push(value); return value;
 }
 afterEach(async () => { await Promise.all(routers.splice(0).map(r => r.close())); await Promise.all(stores.splice(0).map(s => s.close())); await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); vi.restoreAllMocks(); });
 
@@ -85,27 +86,23 @@ it('skips a repeat oversized request when the first limit write fails and retrie
     expect(primary.complete).toHaveBeenCalledOnce();
   }
   expect(backup.complete).toHaveBeenCalledTimes(2);
-  expect((await store.snapshot()).inputLimits).toContainEqual({ source: primary.id, ceiling: expect.any(Number), revision: expect.any(String) });
+  expect((await store.snapshot()).inputLimits).toContainEqual({
+    source: primary.id, ceiling: expect.any(Number), revision: expect.any(String), model: modelKey(primary.id), at: expect.any(Number)
+  });
 });
 
 it.each([19, 15])('preserves a sibling refusal at %i when retrying an older pinned success', async ceiling => {
-  const path = await directory(), file = join(path, 'routing-history.db');
-  const { createClient } = await import('@libsql/client');
-  await writeFile(file, '', { mode: 0o600 });
-  const legacy = createClient({ url: pathToFileURL(file).href });
-  try {
-    await legacy.batch(['CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL)',
-      "INSERT INTO routing_input_limit VALUES ('opencode',19)"], 'write');
-  } finally { legacy.close(); }
+  const path = await directory();
   const first = await open(path), sibling = await open(path);
   const primary = source('opencode'), backup = source('kilo');
+  await first.updateInputLimit(primary.id, { refusal: inputRefusal(19, modelKey(primary.id), Date.now()) });
   const status = new SourceStatus([primary.id, backup.id]);
   await status.setRoutingHistory(first);
   const dispatch = router([primary, backup], status, Date.now);
   const large = { ...request, messages: [{ role: 'user', content: 'abc'.repeat(40) }] };
   vi.spyOn(first, 'record').mockRejectedValueOnce(new Error('disk busy'));
   await dispatch.complete({ ...large, model: primary.id }, AbortSignal.timeout(2000));
-  await sibling.updateInputLimit(primary.id, { refusal: inputRefusal(ceiling) });
+  await sibling.updateInputLimit(primary.id, { refusal: inputRefusal(ceiling, modelKey(primary.id), Date.now()) });
   vi.spyOn(first, 'updateInputLimit').mockRejectedValueOnce(new Error('still busy'));
   await dispatch.complete({ ...large, sessionId: 'during-retry' }, AbortSignal.timeout(2000));
   await dispatch.complete({ ...large, sessionId: 'after-retry' }, AbortSignal.timeout(2000));
@@ -114,29 +111,50 @@ it.each([19, 15])('preserves a sibling refusal at %i when retrying an older pinn
   expect((await sibling.snapshot()).inputLimits).toContainEqual(expect.objectContaining({ source: primary.id, ceiling }));
 });
 
-it('drops input limits learned by older versions once and keeps limits learned afterwards', async () => {
+it.each(['before revisions', 'after the previous reset', 'zero timestamp'])('drops legacy input limits (%s) and keeps limits learned afterwards', async schema => {
   const path = await directory(), file = join(path, 'routing-history.db');
   const { createClient } = await import('@libsql/client');
   await writeFile(file, '', { mode: 0o600 });
   const legacy = createClient({ url: pathToFileURL(file).href });
+  const model = modelKey('kilo'), now = Date.now();
   try {
-    await legacy.batch(["CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')",
-      "INSERT INTO routing_input_limit VALUES ('kilo',7,'old')"], 'write');
+    const revisions = schema === 'before revisions' ? '' : ', revision TEXT NOT NULL';
+    const scope = schema === 'zero timestamp' ? ', model TEXT NOT NULL, at REAL NOT NULL' : '';
+    const args = ['kilo', 7, ...(revisions ? ['old'] : []), ...(scope ? [model, 0] : [])];
+    await legacy.batch([
+      `CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL${revisions}${scope})`,
+      { sql: `INSERT INTO routing_input_limit VALUES (${args.map(() => '?').join(',')})`, args },
+      'CREATE TABLE routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+      "INSERT INTO routing_meta VALUES ('input_limit_reset_1','1')"
+    ], 'write');
   } finally { legacy.close(); }
   const store = await open(path);
-  expect((await store.snapshot()).inputLimits).toBeUndefined();
-  await store.updateInputLimit('kilo', { refusal: inputRefusal(4000) });
+  expect((await store.snapshot(now)).inputLimits).toBeUndefined();
+  await store.updateInputLimit('kilo', { refusal: inputRefusal(4000, model, now) }, now);
   await store.close();
-  expect((await (await open(path)).snapshot()).inputLimits).toEqual([{ source: 'kilo', ceiling: 4000, revision: expect.any(String) }]);
+  expect((await (await open(path)).snapshot(now)).inputLimits).toEqual([{ source: 'kilo', ceiling: 4000, revision: expect.any(String), model, at: now }]);
+});
+
+it.each(['different model', 'expired', 'future dated'])('replaces a tighter persisted limit when it is %s', async previous => {
+  const store = await open(await directory());
+  const now = Date.now(), model = modelKey('kilo');
+  const oldAt = previous === 'expired' ? now - ROUTING_HISTORY_TTL_MS - 1 : previous === 'future dated' ? now + 1 : now;
+  const old = inputRefusal(7, previous === 'different model' ? 'prior-model' : model, oldAt);
+  await store.updateInputLimit('kilo', { refusal: old }, oldAt);
+  expect((await store.snapshot(now)).inputLimits).toEqual(previous === 'different model' ? [{ source: 'kilo', ...old }] : undefined);
+  const replacement = inputRefusal(40, model, now);
+  await store.updateInputLimit('kilo', { refusal: replacement }, now);
+  expect((await store.snapshot(now)).inputLimits).toEqual([{ source: 'kilo', ...replacement }]);
 });
 
 it('persists the tightest refusal until a larger input succeeds', async () => {
   const path = await directory(), store = await open(path);
-  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { refusal: inputRefusal(tokens - 1) })));
+  const model = modelKey('kilo'), at = Date.now();
+  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { refusal: inputRefusal(tokens - 1, model, at) })));
   await store.close();
 
   const restarted = await open(path);
-  const limit = [{ source: 'kilo', ceiling: 19, revision: expect.any(String) }];
+  const limit = [{ source: 'kilo', ceiling: 19, revision: expect.any(String), model, at }];
   expect((await restarted.snapshot()).inputLimits).toEqual(limit);
   const status = new SourceStatus(['kilo']);
   await status.setRoutingHistory(restarted);
@@ -417,7 +435,7 @@ it('commits after startup schema DDL is refused by a sibling lock', async () => 
   const path = await directory();
   await (await open(path)).close();
   const Database = createRequire(createRequire(import.meta.url).resolve('@libsql/client'))('libsql') as new (path: string) => { exec(sql: string): void, close(): void };
-  libsql.refuse = { sql: "CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')", lock: () => {
+  libsql.refuse = { sql: "CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0)", lock: () => {
     const sibling = new Database(join(path, 'routing-history.db'));
     sibling.exec('BEGIN EXCLUSIVE');
     return () => { sibling.exec('ROLLBACK'); sibling.close(); };

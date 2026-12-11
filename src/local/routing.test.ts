@@ -1,3 +1,4 @@
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
@@ -11,7 +12,7 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
-import { admittedModels, bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { admittedModels, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
@@ -19,12 +20,12 @@ import { observeAttemptDispatch, withDiagnosticContext } from './diagnostic-type
 import type { DiagnosticContext } from './diagnostic-types.js';
 import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
-const launchRegistry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
-  ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
+const launchRegistry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({
+  ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
 })) });
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
@@ -34,8 +35,8 @@ const piTools = [{ type: 'function' as const, function: { name: 'read', paramete
 
 it.each(['routed', 'fixed'] as const)('keeps a healthy Pi trial and replaces it only with a scored model in the %s pool', async mode => {
   let scoredReady = false;
-  const registry = { ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari'),
-    bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' },
+    legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
   const trial = { ...source('kenari'), supportsFunctionTools: true };
   const scored = { ...source('zro'), supportsFunctionTools: true, available: async () => scoredReady };
   vi.mocked(trial.complete).mockImplementation(async () => ({ text: String(dispatchGate.getStore()?.allowExperimental) }));
@@ -61,7 +62,7 @@ it.each(['routed', 'fixed'] as const)('keeps a healthy Pi trial and replaces it 
 
 it('keeps an allowance-specific live model miss out of the global gate bench and measures recovery', async () => {
   let now = 1000;
-  const registry = { ...bundledRegistry, retired: [], adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
   const mixed = { ...source('opencode'), supportsFunctionTools: true };
   let scoredReady = false;
   vi.mocked(mixed.complete).mockImplementation(async () => {
@@ -174,7 +175,7 @@ it.each([false, true])('honors an explicitly named native-tool agent with Pi too
   const sources = new Sources([fallback, nativeAgent], sticky ? { registry: () => launchRegistry, random: () => 0 } : undefined);
   const input = { ...request, model: 'opencode', tools: piTools };
   expect(await sources.complete(input, AbortSignal.timeout(1000))).toEqual({ text: 'opencode done' });
-  expect(nativeAgent.complete).toHaveBeenCalledWith(input, expect.any(AbortSignal));
+  expect(nativeAgent.complete).toHaveBeenCalledWith(input, expect.any(AbortSignal), expect.any(Function), expect.any(Function));
   expect(fallback.complete).not.toHaveBeenCalled();
 });
 // Automatic selection with Pi tools only picks sources that return Pi's tool calls.
@@ -294,7 +295,7 @@ it('fails over from a RunCrate 529 and honors its four-second retry hint on late
   let now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
-  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(legacyKiloRegistry), random: () => 0, now: () => now });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', errorCode: 'upstream', state: 'error', retryAt: 5000 });
   now = 4999;
@@ -311,7 +312,7 @@ it('never returns to a failed source in the same request after its short cooldow
     now += 5000;
     throw new SourceError('upstream', 'Fallback failed');
   });
-  const sources = new Sources([runcrate, zro, livekit], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, zro, livekit], { registry: () => legacyKiloRegistry, random: () => 0, now: () => now });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'livekit done' });
   expect(runcrate.complete).toHaveBeenCalledOnce();
   expect(zro.complete).toHaveBeenCalledOnce();
@@ -329,7 +330,7 @@ it.each([
   const now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', hint, undefined, { httpStatus }));
-  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(legacyKiloRegistry), random: () => 0, now: () => now });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + expectedSeconds * 1000 });
 });
@@ -337,7 +338,7 @@ it('benches a source only briefly when its reply held an invalid function call',
   const now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Invalid function calls', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(legacyKiloRegistry), random: () => 0, now: () => now });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + 30 * 1000 });
 });
@@ -345,13 +346,13 @@ it('does not report another source cooldown and reaches an explicitly named sour
   const runcrate = source('runcrate'), kilo = source('kilo'), opencode = source('opencode');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
   vi.mocked(opencode.available).mockResolvedValue(false);
-  const sources = new Sources([runcrate, kilo, opencode], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => 1000 });
+  const sources = new Sources([runcrate, kilo, opencode], { registry: () => admitListed(legacyKiloRegistry), random: () => 0, now: () => 1000 });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['explicit task'] }, AbortSignal.timeout(1000)))
     .resolves.toEqual({ text: 'opencode done' });
   expect(runcrate.complete).toHaveBeenCalledOnce();
 });
-it.each([[false, '4'], [true, null]] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
+it.each([[false, '4'], [true, '1']] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
   let now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
@@ -360,7 +361,7 @@ it.each([[false, '4'], [true, null]] as const)('reports the actionable retry aft
     throw new SourceError('upstream', 'Fallback failed');
   });
   const sources = new Sources(slowFallback ? [runcrate, kilo] : [runcrate],
-    { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
+    { registry: () => admitListed(legacyKiloRegistry), random: () => 0, now: () => now });
   const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
   });
@@ -418,7 +419,7 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
   expect(b.complete).toHaveBeenCalledTimes(2);
 
   const textOnly = source('opencode'), textOnly2 = source('goedel');
-  const textSources = new Sources([textOnly, textOnly2], { registry: () => bundledRegistry, random: () => 0 });
+  const textSources = new Sources([textOnly, textOnly2], { registry: () => legacyKiloRegistry, random: () => 0 });
   try {
     const userOk = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
     expect(userOk.status).toBe(200);
@@ -500,7 +501,7 @@ it('does not hand off a turn with partial output and an unsafe-replay quota fail
 
 it('includes vetted Kilo in experimental automatic routing and falls through after its quota', async () => {
   const kilo = source('kilo'), opencode = source('opencode');
-  const sources = new Sources([opencode, kilo], { registry: () => bundledRegistry, experimentalModels: true, random: () => 0.99 });
+  const sources = new Sources([opencode, kilo], { registry: () => legacyKiloRegistry, experimentalModels: true, random: () => 0.99 });
   const input = { ...request, model: 'grunt' };
   expect(await sources.complete(input, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   expect(await sources.models()).toContain('kilo');
@@ -592,7 +593,7 @@ it.each(['backup wins', 'primary fails', 'primary wins', 'backup fails'] as cons
     backupSignal = signal;
     return new Promise((resolve, reject) => { failBackup = reject; finishBackup = () => resolve({ text: 'backup' }); });
   });
-  const pool = new Sources([primary, backup], { registry: () => bundledRegistry, random: () => 0, hedgeAfterMs: 10 });
+  const pool = new Sources([primary, backup], { registry: () => legacyKiloRegistry, random: () => 0, hedgeAfterMs: 10 });
   try {
     const reply = pool.complete(request, AbortSignal.timeout(2000));
     await vi.waitFor(() => expect(backup.complete).toHaveBeenCalledOnce());
@@ -639,7 +640,7 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
       finish.set(provider.id, () => resolve({ text: provider.id }));
     });
   });
-  const pool = new Sources([a, b], { registry: () => bundledRegistry, random: () => 0, hedgeAfterMs: 10 });
+  const pool = new Sources([a, b], { registry: () => legacyKiloRegistry, random: () => 0, hedgeAfterMs: 10 });
   const seen: string[] = [];
   try {
     const reply = pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (id, text) => { seen.push(id + '/' + text); });
@@ -659,7 +660,7 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
 it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
   const kilo = source('kilo'), legacy = source('legacy');
   vi.mocked(kilo.complete).mockRejectedValue(new SourceError(code, 'kilo retryable failure', code === 'quota' ? 60 : undefined));
-  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     imageInput: true,
@@ -694,20 +695,20 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
       return Response.json({ data: [{
-        id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' },
+        id: KILO_FIXTURE_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' },
         context_length: 1048576, supported_parameters: ['tools', 'max_tokens'],
         architecture: { input_modalities: ['text'] }
       }] });
     }
     return Response.json({
-      model: KILO_PARTICLE,
+      model: KILO_FIXTURE_MODEL,
       choices: [{ message: { role: 'assistant', content: 'text still works' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 4, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } }
     });
   });
-  const kilo = new Kilo({ directory, fetcher, anonymous: () => true });
+  const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher, anonymous: () => true });
   const legacy = source('legacy');
-  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     cwd: directory,
@@ -729,13 +730,13 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
     expect(route.errorCode).toBeUndefined();
 
     // A subsequent text request immediately reaches Kilo and succeeds.
-    await expect(pool.complete({ ...request, cwd: directory }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'text still works', servedModel: KILO_PARTICLE });
+    await expect(pool.complete({ ...request, cwd: directory }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'text still works', servedModel: KILO_FIXTURE_MODEL });
     expect(legacy.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 it('recognizes registered declarative:app adapters as registered and listed routes', () => {
-  const router = new StickyRouter([source('omi')], { registry: () => ({ ...bundledRegistry, adapters: [historicalAdapter('omi')], retired: [] }) });
+  const router = new StickyRouter([source('omi')], { registry: () => ({ ...legacyKiloRegistry, adapters: [historicalAdapter('omi')], retired: [] }) });
   expect(router.registered('omi')).toBe(true);
   expect(router.listed('omi')).toBe(true);
   expect(router.supportsInput('omi', false)).toBe(true);
@@ -767,9 +768,9 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   const second = asyncToolSource('runcrate');
   const third = asyncToolSource('kilo');
   const threeRouteRegistry = admitListed({
-    ...bundledRegistry,
+    ...legacyKiloRegistry,
     adapters: ['tokenharbor', 'runcrate', 'kilo'].map((id, index) => ({
-      ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+      ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!,
       weight: 3 - index
     }))
   });
@@ -891,7 +892,7 @@ it('learns a route input ceiling after a context-length refusal and clears it on
   } finally { await router.close(); }
 });
 
-it.each(['output cut', 'body size'] as const)('does not learn an input ceiling from a %s rejection', async mode => {
+it.each(['output cut', 'body size'] as const)('does not learn an input ceiling from a %s rejection and reports the actual cause', async mode => {
   // A reasoning model given a tiny max_tokens can spend it all before any text. A byte cap or
   // HTTP 413 rejects the serialized body. Neither says how many input tokens fit.
   const primary = source('opencode'), backup = source('kilo');
@@ -901,12 +902,15 @@ it.each(['output cut', 'body size'] as const)('does not learn an input ceiling f
     if (mode === 'body size') throw requestRefusal('body too large', 'request_size');
     return { text: '', finishReason: 'length' };
   });
-  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0 });
+  const observe = vi.fn();
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
   const send = (sessionId: string, model = 'grunt') => router.complete({
-    ...request, model, sessionId, messages: [{ role: 'user', content: 'say hi' }]
+    ...request, model, sessionId, maxTokens: 1, messages: [{ role: 'user', content: 'say hi' }]
   }, AbortSignal.timeout(2000));
   try {
     expect(await send('first')).toEqual({ text: 'kilo done' });
+    expect(observe.mock.calls.some(([id, reason]) => id === primary.id && reason === 'request_too_large')).toBe(mode === 'body size');
+    expect(router.cooldown(primary.id)).toBeUndefined();
     truncate = false;
     expect(await send('second')).toEqual({ text: 'primary' });
     expect(primary.complete).toHaveBeenCalledTimes(2);
@@ -919,8 +923,8 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
   const full: Source = { ...source('beatapi'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
-    ...bundledRegistry,
-    adapters: ['runcrate', 'beatapi'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    ...legacyKiloRegistry,
+    adapters: ['runcrate', 'beatapi'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
   const router = new StickyRouter([catalogLimited, full], {
     registry: () => poolRegistry,
@@ -978,8 +982,8 @@ it('fails over when a tool-capable route reports invalid tool calls and records 
     } : { text: 'numes text ok' })
   };
   const routeRegistry = admitListed({
-    ...bundledRegistry,
-    adapters: ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+    ...legacyKiloRegistry,
+    adapters: ['kilo', 'numes'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
   });
   const sources = new Sources([refusingRoute, healthyRoute], {
     registry: () => routeRegistry,
@@ -1028,8 +1032,8 @@ it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedEr
   vi.mocked(cooling.complete).mockRejectedValue(new SourceError('quota', 'zro quota exhausted', 60));
   const router = new StickyRouter([byteCapped, cooling], {
     registry: () => ({
-      ...bundledRegistry,
-      adapters: ['kilo', 'zro'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+      ...legacyKiloRegistry,
+      adapters: ['kilo', 'zro'].map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!)
     }),
     random: () => 0
   });
@@ -1058,8 +1062,11 @@ it('gates vanilla automatic routing to admitted models while explicit named requ
   const admitted = { ...source('zro'), supportsFunctionTools: true };
   const trial = { ...source('kilo'), supportsFunctionTools: true };
   const registry = {
-    ...bundledRegistry,
-    adapters: ['zro', 'kilo'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    ...legacyKiloRegistry,
+    adapters: [
+      legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!,
+      { ...legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!, model: 'kilo-fixture-unscored:free' }
+    ]
   };
   const pool = new Sources([admitted, trial], { registry: () => registry, random: () => 0.99 });
   try {
@@ -1091,10 +1098,10 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
   const established = timed('tokenharbor');
   const experimental = timed('kenari');
   const registry = {
-    ...bundledRegistry,
+    ...legacyKiloRegistry,
     adapters: [
-      { ...bundledRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
-      { ...historicalAdapter('kenari'), tier: 'experimental' as const, weight: 0.009 }
+      { ...legacyKiloRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
+      { ...historicalAdapter('kenari'), model: 'kenari-fixture-auto', tier: 'experimental' as const, weight: 0.009 }
     ]
   };
   // Interleave low and high draws so Thompson doesn't snowball on one side from a monotonic RNG;
@@ -1126,9 +1133,9 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
 
 it('samples experimental models inside mixed routes like OpenCode when experimentalModels is enabled', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-routing-'));
-  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === 'opencode');
+  const adapter = resolveRegistryMigrations(legacyKiloRegistry).adapters.find(entry => entry.id === 'opencode');
   if (!isDeclarativeAppAdapter(adapter)) throw new Error('Missing OpenCode app migration');
-  const registry = () => ({ ...bundledRegistry, adapters: [adapter] });
+  const registry = () => ({ ...legacyKiloRegistry, adapters: [adapter] });
   const catalog = {
     opencode: {
       id: 'opencode',
@@ -1200,8 +1207,8 @@ it('combines Option A failure cooldowns with Thompson sampling once cooldowns ex
   const flaky = { ...source('zro'), supportsFunctionTools: true };
   const steady = { ...source('runcrate'), supportsFunctionTools: true };
   const registry = {
-    ...bundledRegistry,
-    adapters: ['zro', 'runcrate'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    ...legacyKiloRegistry,
+    adapters: ['zro', 'runcrate'].map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!)
   };
   const pool = new Sources([flaky, steady], {
     registry: () => registry,
@@ -1267,8 +1274,8 @@ it('rereads a below-floor catalog once its reading is stale and admits the route
   let clock = start;
   vi.spyOn(Date, 'now').mockImplementation(() => clock);
   const model = 'deepseek/deepseek-v4.1-flash-free';
-  const zro = { ...bundledRegistry.adapters.find(entry => entry.id === 'zro')!, model, models: [model] };
-  const registry = { ...bundledRegistry, adapters: [zro] };
+  const zro = { ...legacyKiloRegistry.adapters.find(entry => entry.id === 'zro')!, model, models: [model] };
+  const registry = { ...legacyKiloRegistry, adapters: [zro] };
   const catalogRoute: Source = {
     id: 'zro',
     inferenceOnly: true,
@@ -1326,8 +1333,8 @@ it('clears a bad-tool-reply hold over HTTP once a newer text request succeeds on
     })
   };
   const registry = {
-    ...bundledRegistry,
-    adapters: ['zro', 'runcrate'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    ...legacyKiloRegistry,
+    adapters: ['zro', 'runcrate'].map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!)
   };
   // Favor zro via deterministic draw once not held.
   const pool = new Sources([zro, runcrate], { registry: () => registry, now: () => clock, random: () => 0.01 });
@@ -1406,8 +1413,8 @@ it('selects among eligible idle hedge backups with Thompson posterior rather tha
     complete: vi.fn(async () => ({ text: 'livekit' }))
   };
   const registry = {
-    ...bundledRegistry,
-    adapters: ['zro', 'runcrate', 'livekit'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    ...legacyKiloRegistry,
+    adapters: ['zro', 'runcrate', 'livekit'].map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!)
   };
   // Seed strong posterior for livekit (second backup in source order) and weak posterior for runcrate (first backup in source order).
   const pool = new Sources([primary, weakFirst, strongSecond], {

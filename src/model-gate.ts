@@ -2,15 +2,18 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Model admission by measured quality (docs/router.md, "Model gate").
 // Vanilla automatic routing admits only models scored by a public coding
-// leaderboard within BENCHMARK_MARGIN points of DeepSeek V4.1 Flash with at
+// leaderboard at or above BENCHMARK_SCORE_RATIO of DeepSeek V4.1 Flash with at
 // least MIN_SERVED_CONTEXT tokens of served context. Setting
 // GRUNT_EXPERIMENTAL_MODELS=1 also admits unbenchmarked/trial models while
 // keeping rejected models blocked and explicit named requests unaffected.
 
 export const MIN_SERVED_CONTEXT = 128_000;
-export const BENCHMARK_MARGIN = 10;
+// Preserve the Terminal-Bench 4.1 cutoff of 28.5 at a reference score of 38.5.
+const BENCHMARK_SCORE_RATIO = 28.5 / 38.5;
 export const SCORE_STALE_DAYS = 60;
-export const BENCHMARK_BOARDS = ['terminal-bench', 'swe-bench-verified'] as const;
+// The unversioned Terminal-Bench key is the legacy name for 4.1.
+export const LEGACY_BENCHMARK_BOARDS = ['terminal-bench', 'swe-bench-verified'] as const;
+export const BENCHMARK_BOARDS = [...LEGACY_BENCHMARK_BOARDS, 'terminal-bench-2.1', 'terminal-bench-4.0'] as const;
 export const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
 const DAY = /^\d{4}-\d\d-\d\d$/;
@@ -126,13 +129,14 @@ export function findModelRecord(model: string, records: readonly ModelRecord[]):
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-// A score more than BENCHMARK_MARGIN points below DeepSeek V4.1 Flash rejects a
+// A score below the required share of DeepSeek V4.1 Flash's same-board score rejects a
 // model whatever its context. Registry validation uses only this check, because
 // the served context is known only once a provider's model list is read.
 export function benchmarkRejects(model: string, records: readonly ModelRecord[]): string | undefined {
   const benchmark = findModelRecord(model, records)?.benchmark;
-  return benchmark && benchmark.score < benchmark.reference - BENCHMARK_MARGIN
-    ? `${benchmark.board} ${benchmark.score} is more than ${BENCHMARK_MARGIN} points below DeepSeek V4.1 Flash (${benchmark.reference})` : undefined;
+  if (!benchmark || benchmark.score >= benchmark.reference * BENCHMARK_SCORE_RATIO) return undefined;
+  const requiredPercent = (BENCHMARK_SCORE_RATIO * 100).toFixed(2);
+  return `${benchmark.board} ${benchmark.score} is below the required share (about ${requiredPercent}%) of DeepSeek V4.1 Flash (${benchmark.reference})`;
 }
 
 // Context sizes providers publish in their own model lists, by route and model.

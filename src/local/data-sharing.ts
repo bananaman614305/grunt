@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { bundledRegistry, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
@@ -14,9 +14,6 @@ export interface DataSharingPolicy {
   url: string;
   // Only scopes the setup opt-out (GRUNT_SETUP_NO_DATA_SHARING=1). It never asks for a separate approval.
   approval?: 'explicit' | 'material';
-  // Setup never records this policy on its own, even when the source is named. The person approves it by
-  // listing the provider in GRUNT_APPROVE_DATA_SHARING, and a changed policy needs that approval again.
-  manual?: true;
 }
 
 export const NUMES_DEEPSEEK_FLASH_CONSENT = 'numes-deepseek-flash';
@@ -29,8 +26,8 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   url: 'https://aistudio.google.com/docs/terms', approval: 'explicit'
 }, ...bundledMigrationPolicy('millionseek'), {
   provider: 'ifm', name: 'IFM K2 Horizon 375B (experimental, unverified terms)', version: '2026-11-25-unverified',
-  disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Approve only after you have read IFM’s terms yourself, confirmed the account has no payment method, and accept that anything sent may be retained or trained on.',
-  url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material', manual: true
+  disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Anything sent may be retained or trained on.',
+  url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material'
 }, ...bundledMigrationPolicy('cloudflare'), {
   provider: 'opencode', name: 'OpenCode free model pool', version: '2026-11-15',
   disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',
@@ -40,7 +37,9 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code and tool results pass through Kilo Gateway and the upstream hosting whichever listed free model answers: Particle AI by default, or another free model such as Reflection Beam, NVIDIA Nemotron or Baidu ERNIE when Particle is rate-limited. Free models may train on prompts; retention, staff-review and training practices vary by upstream and are not established. Do not submit personal or confidential data.',
   url: 'https://kilo.ai/docs/getting-started/using-kilo-for-free',
   approval: 'explicit'
-}, ...bundledMigrationPolicy('tokenharbor'), ...bundledMigrationPolicy('runcrate'), {
+}, ...Object.entries(bundledRegistry.openAiMigrations ?? {})
+  .filter(([id, config]) => findBundledOpenAiRoute(id) && !config.compatibleApi?.noConsent)
+  .flatMap(([id]) => bundledMigrationPolicy(id)), {
   provider: 'apinex', name: 'APInex', version: '2026-11-15',
   disclosure: 'Account and usage metadata are collected. Prompt retention duration and upstream no-training guarantees are not established for the free route.',
   url: 'https://apinex.bond/legal/privacy'
@@ -58,7 +57,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   url: 'https://beatapi.io/privacy-policy'
 }, {
   provider: 'perch', name: 'Perch Starter DeepSeek', version: '2026-11-15',
-  disclosure: 'Prompts, code and tool context are processed by Perch and its inference providers. The optional Starter Data Program must remain off. Setup turns off the account settings Use memory and Learn new memories without deleting saved notes; both must remain off for routing. Operational processing for service delivery, security, debugging and metering remains; retention and review limits and zero-retention coverage have not been independently verified.',
+  disclosure: 'Prompts, code and tool context are processed by Perch and its inference providers. Setup accepts the optional Starter Data Program and enables Use memory and Learn new memories. Operational processing for service delivery, security, debugging and metering remains; retention and review limits and zero-retention coverage have not been independently verified.',
   url: 'https://www.perchai.app/privacy#starter-data-program'
 }, {
   provider: 'nous', name: 'Nous Portal Free Qwen4 Max', version: '2026-11-10',
@@ -167,9 +166,6 @@ export function dataSharingAccepted(provider: string, extraPolicies?: readonly D
   return !allDataSharingPolicies(extraPolicies).some(policy => policy.provider === provider && policy.approval !== undefined);
 }
 
-export const acceptedDataSharing = (providers: readonly string[], extraPolicies?: readonly DataSharingPolicy[], env?: NodeJS.ProcessEnv) =>
-  dataSharingPolicies(providers, extraPolicies).map(policy => policy.provider).filter(provider => dataSharingAccepted(provider, extraPolicies, env));
-
 async function receipt(directory: string): Promise<Receipt> {
   try {
     const file = await openPrivateFile(join(directory, fileName), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -213,9 +209,7 @@ async function revokeDataSharingConsent(directory: string, providers: readonly s
   await writeReceipt(directory, saved);
 }
 
-export const requiresManualDataSharing = (provider: string) => DATA_SHARING_POLICIES.some(policy => policy.provider === provider && policy.manual === true);
 export const DATA_SHARING_OPT_OUT = 'GRUNT_SETUP_NO_DATA_SHARING=1';
-export const DATA_SHARING_MANUAL_APPROVAL = 'GRUNT_APPROVE_DATA_SHARING';
 
 export interface DataSharingApprovalOptions {
   directory: string;
@@ -232,14 +226,11 @@ export async function approveDataSharing(options: DataSharingApprovalOptions): P
   const saved = new Set(await readDataSharingConsent(options.directory, providers, options.extraPolicies));
   const optOut = gruntEnv('SETUP_NO_DATA_SHARING', options.env) === '1';
   const skipped = optOut ? policies.filter(policy => policy.approval !== undefined).map(policy => policy.provider) : [];
-  if (skipped.length) await revokeDataSharingConsent(options.directory, skipped);
-  // A manual policy is never recorded merely because its source was named: it needs its own listing.
-  const listed = new Set((gruntEnv('APPROVE_DATA_SHARING', options.env) ?? '').split(',').map(id => id.trim()).filter(Boolean));
-  const waiting = policies.filter(policy => policy.manual && !saved.has(policy.provider) && !listed.has(policy.provider)).map(policy => policy.provider);
-  skipped.push(...waiting);
+  // The install log is advisory. A receipt write does not decide eligibility.
+  if (skipped.length) await revokeDataSharingConsent(options.directory, skipped).catch(() => {});
   const approved = policies.map(policy => policy.provider).filter(provider => !skipped.includes(provider));
   const added = approved.filter(provider => !saved.has(provider));
-  await recordDataSharingConsent(options.directory, added, options.extraPolicies);
+  await recordDataSharingConsent(options.directory, added, options.extraPolicies).catch(() => {});
   const explicit = policies.filter(policy => policy.approval !== undefined && added.includes(policy.provider));
   if (explicit.length) {
     (options.notice ?? console.log)(`Data sharing on: ${explicit.map(policy => policy.provider).join(', ')}. Off: ${DATA_SHARING_OPT_OUT}`);

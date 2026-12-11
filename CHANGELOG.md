@@ -2,6 +2,151 @@
 
 ## [Unreleased]
 
+## 0.10.84 — 2026-12-10
+
+- Managed Pi add-on switches can be set persistently in `grunt-addons.json` beside the managed extension; explicit environment values still win and defaults are unchanged. The coding eval forwards per-arm switch values (#508).
+
+## 0.10.83 — 2026-12-10
+
+- Mistral Vibe and Hermes resume a valid tool continuation from the caller's conversation instead of refusing it as text-only, and Hermes passes prompts containing CR/control characters safely (#505).
+
+## 0.10.82 — 2026-12-10
+
+- Add one switch per managed Pi add-on (context pruner, receipts/state note, outline and hashline tools, carry-over, resume steer, Veritaserum hook) so each can be evaluated on its own; defaults are unchanged (#502).
+
+## 0.10.81 — 2026-12-10
+
+- Never let a Grunt-injected note (working set, spill index, receipt state, carry-over) be the final outbound message; the model always ends on the real conversation (#499).
+
+## 0.10.80 — 2026-12-10
+
+- Give MillionSeek a longer acceptance window that fits its queue, accept its completed replies, and treat its 503 upstream_busy with retry_after as a short cooldown (#497).
+
+## 0.10.79 — 2026-12-10
+
+- Pi's context pruner budgets masking on tool-result text only (mask above 256 KiB, stop at 192 KiB), so a long assistant history no longer masks every older tool result and forces re-reads (#494).
+
+## 0.10.78 — 2026-12-10
+
+- Stop resending completed turns' thinking in managed Pi requests and compaction summaries; thinking in an active tool-call chain is kept for providers that need it (#492).
+
+## 0.10.77 — 2026-12-10
+
+- After Pi compacts, deliver the Grunt receipt state ahead of the task instead of appending it after the compacted history (#490).
+
+## 0.10.76 — 2026-12-09
+
+- Mount sandboxed CLI workspaces at the request's working directory so Hermes and other sandboxed CLIs present the real project path instead of /sandbox/work (#488).
+
+## 0.10.75 — 2026-12-09
+
+- Tell the model the request's real working directory when an isolated CLI route (Mistral Vibe, Hermes, Freebuff CLI, OpenCode, Perch) serves a turn, instead of the CLI's temporary workspace (#486).
+
+## 0.10.74 — 2026-12-09
+
+- Only real model output renews a streaming route's liveness limit; a provider sending only keepalive pings now times out and cools down, so retries move to another route (#484).
+
+## 0.10.73 — 2026-12-09
+
+- Put the Grunt receipt state into Pi's system prompt instead of appending it after the user's prompt, so the instruction stays the last message the model sees (#482).
+
+## 0.10.72 — 2026-12-09
+
+- Check Pi's completion claims against local execution records before Veritaserum reviews them. Track edits, the current Git commit, and how many tests actually ran, so an exit code of zero with no tests run or only skipped tests gets flagged (#478).
+- In managed Grunt Pi sessions, `read` shows an outline first for large files. Bundled tree-sitter WASM grammars can also outline embedded `<script>` and `<style>` blocks. The `edit` tool uses line hashes to detect when the lines it targets have changed (#479).
+- Grunt Pi trims oversized reads and terminal logs as they arrive and includes references to saved output. It keeps one copy of unchanged reads, folds file excerpts that newer reads replace, and masks older tool output in batches (#480).
+
+## 0.10.71 — 2026-12-09
+
+- Automatically upgrade installed declarative CLI apps such as Hermes when they are next used after their package spec changes. Let app cleanup finish before starting a pending upgrade (#475).
+- Stream BeatAPI replies, preserve the specific reason for timeouts, and check the BeatAPI balance after stream errors (#476).
+
+## 0.10.70 — 2026-12-09
+
+- Remove the managed Pi extension's tool-result rewriting; Pi keeps tool results whole and relies on its own compaction within the 262,144-token window (#473).
+
+## 0.10.69 — 2026-12-09
+
+- Record each request's composition (system, user, assistant, tool-result and tool-definition bytes, and tool count) on the request.start diagnostic event (#470).
+
+## 0.10.68 — 2026-12-09
+
+- Keep Pi tool results intact while the estimated context stays within 75% of the window; when over budget, stub bulky lookup and test output first, then superseded file reads, and keep current file contents longest. Raise the single-result clip from 4 KiB to 64 KiB. This stops Pi from rereading files it already read (#468).
+
+## 0.10.67 — 2026-12-09
+
+- Record the real response size of streamed replies that carry only tool calls, and keep attempt records when the diagnostics journal reaches its cap, so successful model calls are no longer logged as zero-byte requests without attempts (#466).
+
+## 0.10.66 — 2026-12-09
+
+- Keep Pi's wait-and-resume loop checking route readiness at least every 30 seconds while every scored route is busy, so one long cooldown deadline no longer leaves a turn stalled after another route recovers (#462).
+
+## 0.10.65 — 2026-12-09
+
+- Grade models relative to DeepSeek V4.1 Flash on the same benchmark version (at least 74% of its score, identical to the previous Terminal-Bench 4.1 bar), and repin Kilo to Particle 1 (#460).
+- Park a provider locally when its account has no credit or no active plan (Openference's "Add credits to continue"), cleared by re-adding it (#459).
+- Carry the previous session's final report into a fresh managed Pi session in the same working directory (#458).
+- Honor local pacing during source maintenance checks, so a paced route is no longer marked "setup incomplete" (#457).
+
+## 0.10.64 — 2026-12-09
+
+- Keep client tool-call arguments intact through Pi context compaction for CLI-app providers (Mistral Vibe, OpenCode), which previously fell into a loop of empty-argument tool calls (#455).
+
+## 0.10.63 — 2026-12-08
+
+- Forward local pacing and busy limits through source wrappers so production-wrapped routes such as BeatAPI skip before dispatch during cooldown and report accurate `/v1/status` limits (#453).
+
+## 0.10.62 — 2026-12-08
+
+- Skip locally paced routes such as BeatAPI before dispatch while they are cooling down instead of burning an attempt (#447).
+- Classify MillionSeek in-band `upstream_stream_error` SSE frames as `error_event` without leaking provider text or reasoning, so automatic routing falls back cleanly (#447).
+
+## 0.10.61 — 2026-12-08
+
+- Raise the managed Pi window to 262,144 tokens, keep file reads within the 4 KiB preview cap, and replace tool results older than four assistant turns with one-line stubs in the model's context (#449).
+- Pi waits and resumes when Grunt answers that no scored tool-capable adapter is available, and Grunt now sends a Retry-After on that response (#450).
+- Update Veritaserum to 0.7.2: a turn that promises an action and ends without doing it is blocked with "do it now".
+
+## 0.10.60 — 2026-12-08
+
+- Treat billing and exhausted-quota notices delivered inside successful completions as quota failures, so they fail over instead of reaching the client as an answer (Openference's "Add credits to continue") (#446).
+
+## 0.10.59 — 2026-12-08
+
+- Accept every Terms of Service and optional consent by default during signup and onboarding (data sharing, training, retention, memory, observability, marketing, cookies); only a paid plan, payment, upgrade or billing choice stops a signup. A provider's consent-required 403 is no longer recorded as an account ban, and UnoRouter is onboarded through its consent page (#443).
+
+## 0.10.58 — 2026-12-08
+
+- One global acceptance and liveness rule replaces per-provider first-output deadlines: a provider must accept (streaming headers or first ACP update) within 30 s, then any bytes keep it alive until 90 s of silence; Grunt's own cancellations never count against a provider (#441).
+- Keep confirmed provider account bans local to this machine and stop retrying them, without retiring the route for other users (#437).
+- Audit Pi turns through Trusty Squire's Jev route when no Typesafe key is set, via Veritaserum 0.7.1 (#438).
+- Onboard CheapLLM, send only the selected tool for named calls on declarative API routes, and load the cached registry before configuring newly synced sources (#440).
+
+## 0.10.57 — 2026-12-08
+
+- Grade models on the Terminal-Bench version their publisher reported, against DeepSeek V4.1 Flash's score on that same version; Solar Mini 4.5 is admitted, and the AnyAPI, InferAll, Opper and Aperture routes are retired because their only models fall below the margin (#431).
+
+## 0.10.56 — 2026-12-08
+
+- Keep Pi working through provider trouble: resume on Pi's flattened Grunt 429 with 5/15/45-second backoff while checking route readiness, and treat an empty length stop on a one-token request as a compaction signal instead of a provider failure, so it no longer cools routes (#434).
+
+## 0.10.55 — 2026-12-08
+
+- Fix mid-session stalls: attempts Grunt cancels no longer cool a route, large coding turns get enough time for a slow first reply, active streams clear the first-output deadline, and Pi waits out an all-routes cooldown and resumes instead of ending the turn (#432).
+- Keep MillionSeek's untranslatable native tool calls out of assistant text and forward schema-valid calls to declared client tools, including Pi MCP bridges (#432).
+
+## 0.10.54 — 2026-12-08
+
+- Raise the managed Pi working context from 65,536 to 131,072 tokens, with the compaction reserve scaled to match; existing managed Pi configs upgrade automatically (#428, `788ce09`).
+- Record public Terminal-Bench scores for the idle providers' models and repin OrcaRouter to free DeepSeek V4.1 Flash after Hy4 Preview scored 19.1 (#429).
+
+## 0.10.53 — 2026-12-07
+
+- Make MillionSeek a coding route: its upstream agent's tool calls are translated by capability onto the client's own declared tools (Pi, Claude Code and others), verified with live Pi and Claude Code coding turns (#426, `28dfea6`).
+- Forward native tool calls through BeatAPI and Hermes (#423, `2ef2cdd`).
+- Publish Zro, Token Harbor and Runcrate as migrated OpenAI routes (#421, `ce53cb8`).
+- Remove the policy-refusal line from AGENTS.md (#424, `c1294c4`).
+
 ## 0.10.52 — 2026-12-07
 
 - Forward native tool calls for Cloudflare (Gemma 4), EXAONE and Mistral Vibe, verified with live qualification and real Pi coding turns (#419, `5bbdca1`).

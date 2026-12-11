@@ -1,16 +1,17 @@
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { DeclarativeApi } from './declarative-api.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { serve } from '@hono/node-server';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FreeApi } from './free-api.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { RoutingHistory } from './routing-history.js';
 import { Sources, SourceError, emitStreamText } from './source.js';
 import type { Completion, Source } from './source.js';
@@ -164,7 +165,7 @@ it.each([
     }
     return { text: '  Recovered' };
   });
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
   const pool = new Sources([primary, { id: 'runcrate', supportsFunctionTools: true, available: async () => true, complete }],
     stream || finish === 'length' ? { registry: () => registry, random: () => 0 } : undefined);
   const directory = await mkdtemp(join(tmpdir(), 'grunt-empty-length-'));
@@ -219,7 +220,7 @@ it('reports an output-limit cut on a named model as an output limit, not a conte
   const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
   vi.spyOn(primary, 'available').mockResolvedValue(true);
   const complete = vi.fn(async () => ({ text: 'other route' }));
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
   const pool = new Sources([primary, { id: 'runcrate', supportsFunctionTools: true, available: async () => true, complete }],
     { registry: () => registry, random: () => 0 });
   const local = await startLocal(pool);
@@ -287,20 +288,20 @@ it('streams incremental tokens from Kilo while still verifying model identity an
   const gate = new Promise<void>(resolve => { releaseSecond = resolve; });
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
-      return Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+      return Response.json({ data: [{ id: KILO_FIXTURE_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     }
     return new Response(new ReadableStream<Uint8Array>({
       async start(controller) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Kilo ' }, finish_reason: null }] })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: 'Kilo ' }, finish_reason: null }] })}\n\n`));
         await gate;
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'streams!' }, finish_reason: 'stop' }] })}\n\n`));
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: 'streams!' }, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_FIXTURE_MODEL, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } })}\n\n`));
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
         controller.close();
       }
     }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
   });
-  const kilo = new Kilo({ directory: dir, fetcher });
+  const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory: dir, fetcher });
   const local = await startLocal(new Sources([kilo]));
   const response = await fetch(local.url('chat/completions'), {
     method: 'POST',
@@ -392,8 +393,8 @@ async function kiloWithStream(reply: () => Response) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-stream-recovery-'));
   dirs.push(directory);
   await recordDataSharingConsent(directory, ['kilo']);
-  return new Kilo({ directory, anonymous: () => true, fetcher: async url => String(url) === `${KILO_ORIGIN}/models`
-    ? Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] })
+  return new Kilo({ registry: () => legacyKiloRegistry, directory, anonymous: () => true, fetcher: async url => String(url) === `${KILO_ORIGIN}/models`
+    ? Response.json({ data: [{ id: KILO_FIXTURE_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] })
     : reply() });
 }
 
@@ -403,8 +404,8 @@ it('discards the rejected Kilo sample before buffering the retry preamble', asyn
   const kilo = await kiloWithStream(() => {
     const first = ++samples === 1;
     return sse([
-      JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: first ? rejected : accepted }, finish_reason: first ? 'tool_calls' : 'stop' }] }),
-      JSON.stringify({ model: KILO_PARTICLE, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } }),
+      JSON.stringify({ model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: first ? rejected : accepted }, finish_reason: first ? 'tool_calls' : 'stop' }] }),
+      JSON.stringify({ model: KILO_FIXTURE_MODEL, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } }),
       '[DONE]'
     ]);
   });
@@ -424,7 +425,7 @@ it('discards the rejected Kilo sample before buffering the retry preamble', asyn
 it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token', async id => {
   const reply = () => new Response(new ReadableStream<Uint8Array>({
     start(controller) {
-      const frame = { model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }] };
+      const frame = { model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }] };
       controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
     }
   }), { headers: { 'Content-Type': 'text/event-stream' } });
@@ -442,6 +443,64 @@ it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token'
   expect(wire).not.toContain('data: [DONE]');
 });
 
+it('fails over from an SSE stream sending only keepalives and skips it on client retries', async () => {
+  const adapter = legacyKiloRegistry.adapters.find(entry => entry.id === 'cheapllm')!;
+  const model = adapter.model!;
+  const registry = admitListed({
+    ...legacyKiloRegistry,
+    adapters: [adapter, legacyKiloRegistry.adapters.find(entry => entry.id === 'opencode')!]
+  });
+  const encoder = new TextEncoder();
+  const closeStalledStream = vi.fn();
+  const stall = vi.fn(() => {
+    let heartbeat: NodeJS.Timeout;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const role = { model, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] };
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(role)}\n\n`));
+        heartbeat = setInterval(() => controller.enqueue(encoder.encode(': keepalive\n\n')), 10);
+      },
+      cancel() {
+        clearInterval(heartbeat);
+        closeStalledStream();
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const primary = new DeclarativeApi(adapter.id, {
+    registry: () => registry,
+    now: () => Date.parse('2026-12-09T00:00:00Z'),
+    loadGrant: async () => ({ base_url: 'https://cheapllm.shop', token: 'fixture-token' }),
+    fetcher: async (_url, init) => init?.method === 'POST' ? stall()
+      : Response.json({ data: [{ id: model, context_length: 262144 }] })
+  });
+  const backup: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'fallback answer' }) };
+  const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0, hedgeAfterMs: 3000 },
+    new Set(), { acceptanceMs: 300, silenceMs: 150 });
+  const local = await startLocal(pool);
+  expect(await pool.available(primary)).toBe(true);
+  expect(await pool.available(backup)).toBe(true);
+
+  const complete = (session: string) => fetch(local.url('chat/completions'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': session },
+    signal: AbortSignal.timeout(1000),
+    body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'Finish the task' }] })
+  });
+  const first = await complete('retry-session');
+  expect(first.status).toBe(200);
+  expect(first.headers.get('x-grunt-source')).toBe('opencode');
+  expect(await first.text()).toContain('fallback answer');
+  expect(closeStalledStream).toHaveBeenCalledOnce();
+  expect(pool.observationRoutes().find(route => route.id === primary.id)?.cooldown).toMatchObject({ reason: 'timeout' });
+
+  for (const session of ['retry-session', 'retry-session', 'fresh-session']) {
+    const retry = await complete(session);
+    expect(retry.headers.get('x-grunt-source')).toBe('opencode');
+    expect(await retry.text()).toContain('fallback answer');
+  }
+  expect(stall).toHaveBeenCalledOnce();
+});
+
 it.each([
   ['cost', { cost: 0.01 }, 'first'],
   ['total_cost', { total_cost: 0.02 }, 'first'],
@@ -455,16 +514,16 @@ it.each([
   await recordDataSharingConsent(dir, ['kilo']);
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
-      return Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+      return Response.json({ data: [{ id: KILO_FIXTURE_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     }
     const zeroUsage = { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } };
     return sse([
-      JSON.stringify({ ...(position === 'first' ? billingPatch : {}), model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Charged?' }, finish_reason: 'stop' }] }),
-      JSON.stringify({ ...(position === 'trailing' ? billingPatch : {}), model: KILO_PARTICLE, choices: [], usage: zeroUsage }),
+      JSON.stringify({ ...(position === 'first' ? billingPatch : {}), model: KILO_FIXTURE_MODEL, choices: [{ index: 0, delta: { content: 'Charged?' }, finish_reason: 'stop' }] }),
+      JSON.stringify({ ...(position === 'trailing' ? billingPatch : {}), model: KILO_FIXTURE_MODEL, choices: [], usage: zeroUsage }),
       '[DONE]'
     ]);
   });
-  const kilo = new Kilo({ directory: dir, fetcher });
+  const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory: dir, fetcher });
   await expect(kilo.complete({ model: 'kilo', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: dir, stream: true }, AbortSignal.timeout(5000)))
     .rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_billing' } });
   await kilo.close();

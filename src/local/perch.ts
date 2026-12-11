@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
@@ -62,7 +63,7 @@ export function perchEnvironment(directory = directoryDefault(), requestDirector
 }
 export interface PerchFreePlanReceipt {
   // The vetted recurring allowance floor, rather than a live balance or bonus.
-  version: 1; plan: 'Starter'; email: string; monthlyAllowancePT: 20000; dataProgramEnabled: false; memoryUseEnabled: false; memoryLearningEnabled: false; checkedAt: string;
+  version: 1; plan: 'Starter'; email: string; monthlyAllowancePT: 20000; dataProgramEnabled: boolean; memoryUseEnabled: boolean; memoryLearningEnabled: boolean; checkedAt: string;
 }
 export interface PerchInstallReceipt {
   version: 1; packageVersion: typeof PERCH_VERSION; tarballSha256: typeof PERCH_TARBALL_SHA256;
@@ -73,10 +74,11 @@ const perchBusy = () => new SourceError('quota', 'Perch is serving another Grunt
 const eligibilityError = () => new SourceError('logged_out', 'Perch Starter verification is missing or expired; rerun usegrunt setup');
 function receipt(value: unknown): PerchFreePlanReceipt {
   const r = object(value), checked = typeof r.checkedAt === 'string' ? Date.parse(r.checkedAt) : NaN;
-  if (r.version !== 1 || r.plan !== 'Starter' || r.monthlyAllowancePT !== 20000 || r.dataProgramEnabled !== false || r.memoryUseEnabled !== false || r.memoryLearningEnabled !== false
+  if (r.version !== 1 || r.plan !== 'Starter' || r.monthlyAllowancePT !== 20000
+    || typeof r.dataProgramEnabled !== 'boolean' || typeof r.memoryUseEnabled !== 'boolean' || typeof r.memoryLearningEnabled !== 'boolean'
     || typeof r.email !== 'string' || r.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email)
     || !Number.isFinite(checked) || checked > Date.now() + 60000 || Date.now() - checked > PERCH_RECEIPT_MAX_AGE_MS) throw eligibilityError();
-  return { version: 1, plan: 'Starter', email: r.email.toLowerCase(), monthlyAllowancePT: 20000, dataProgramEnabled: false, memoryUseEnabled: false, memoryLearningEnabled: false, checkedAt: r.checkedAt as string };
+  return { version: 1, plan: 'Starter', email: r.email.toLowerCase(), monthlyAllowancePT: 20000, dataProgramEnabled: r.dataProgramEnabled, memoryUseEnabled: r.memoryUseEnabled, memoryLearningEnabled: r.memoryLearningEnabled, checkedAt: r.checkedAt as string };
 }
 function installation(value: unknown): PerchInstallReceipt {
   const r = object(value);
@@ -178,8 +180,9 @@ function parseIdentity(result: { stdout: string; code: number | null }): { email
 }
 async function openSession(directory: string, request: Awaited<ReturnType<typeof requestWorkspace>>, signal: AbortSignal, processes: PerchProcesses, modelRequest?: ModelRequest) {
   await verifyPerchStartupIsolation(request.workspace);
-  // Check for external files first, then create only the caller's file without overwriting anything.
-  const hasProjectInstructions = modelRequest ? await stageProjectInstructions(modelRequest, request.workspace) : false;
+  // Check for external files before staging the request's context.
+  const hasProjectInstructions = modelRequest
+    ? await stageProjectInstructions(modelRequest, request.workspace, { includeRequestCwd: true }) : false;
   const p = perchPaths(directory), options: PerchProcessOptions = { cwd: request.workspace, env: request.env, signal, maxOutputBytes: 2 * 1024 * 1024, timeoutMs: PERCH_TIMEOUT_MS };
   const acp = await processes.acp(p.binary, options);
   try {
@@ -218,7 +221,7 @@ async function memorySettings(directory: string, signal: AbortSignal, processes:
 export async function verifyPerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses) {
   return memorySettings(directory, signal, processes, false);
 }
-/** Setup-only: save both supported account memory switches Off, then read them back. */
+/** Setup-only: save both supported account memory switches On, then read them back. */
 export async function configurePerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses) {
   return memorySettings(directory, signal, processes, true);
 }
@@ -255,7 +258,7 @@ function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefi
   if (snapshot.modelId !== PERCH_MODEL_ID || snapshot.modelLabel !== PERCH_MODEL_LABEL || snapshot.cliLocalTools !== false
     || !Array.isArray(snapshot.selectedSkills) || snapshot.selectedSkills.some(skill => typeof skill !== 'string' || !builtinSkills.has(skill))
     || new Set(snapshot.selectedSkills).size !== snapshot.selectedSkills.length || !Array.isArray(tools) || tools.length
-    || !allowedProjectMemory || object(sections.permanent_memory).chars !== 0
+    || !allowedProjectMemory
     || snapshot.compacted !== false || snapshot.truncated !== false || !Number.isSafeInteger(snapshot.contextLimitTokens) || Number(snapshot.contextLimitTokens) < 200000) {
     throw new SourceError('refused', 'Perch returned an unverified model, native action, or external context');
   }
@@ -312,15 +315,17 @@ export class Perch implements Source {
   async healthCheck() {
     return this.track((async () => { try {
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30000)]), r = await this.ready(signal);
-      return (await verifyPerchIdentity(this.directory, signal, this.processes))?.email === r.email
-        && (await verifyPerchMemory(this.directory, signal, this.processes)).email === r.email;
+      return (await verifyPerchIdentity(this.directory, signal, this.processes))?.email === r.email;
     } catch { return false; } })());
+  }
+  localLimit() {
+    return this.busy ? { reason: 'local_busy' as const } : undefined;
   }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> { return this.track(this.completeOnce(request, caller)); }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
     if (this.busy) throw perchBusy();
     this.busy = true;
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))])]);
     let workspace: Awaited<ReturnType<typeof requestWorkspace>> | undefined, session: Awaited<ReturnType<typeof openSession>> | undefined, inferenceStarted = false;
     try {
       signal.throwIfAborted();
@@ -330,7 +335,6 @@ export class Perch implements Source {
       if (!prompt?.trim()) throw new SourceError('upstream', 'No user text in the Perch request');
       if (Buffer.byteLength(prompt) > 2 * 1024 * 1024) throw new SourceError('refused', 'Perch prompt exceeds the supported size');
       const r = await this.ready(signal);
-      if ((await verifyPerchMemory(this.directory, signal, this.processes)).email !== r.email) throw eligibilityError();
       workspace = await requestWorkspace(this.directory);
       session = await openSession(this.directory, workspace, signal, this.processes, request);
       if (!session.identity || session.identity.email !== r.email) throw eligibilityError();

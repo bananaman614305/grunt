@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { bundledRegistry, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
@@ -14,9 +14,9 @@ import type { ObservationRuntime } from './observe.js';
 import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
-import { readProviderRefusal } from './provider-refusal.js';
+import { accountParkedLocally, readProviderRefusal } from './provider-refusal.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { RegistrySync } from './registry.js';
+import { readEffectiveRegistry, RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
@@ -36,9 +36,9 @@ function positive(value: string | undefined, fallback: number): number {
 }
 export function start(env = process.env) {
   const startedAt = Date.now();
-  let registry = structuredClone(bundledRegistry);
-  let anonymousKilo = false;
   const directory = configDir(env);
+  let registry = structuredClone(readEffectiveRegistry(directory));
+  let anonymousKilo = false;
   const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
     postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
   // A custom registry can define its own route IDs and fleet overlay.
@@ -54,6 +54,7 @@ export function start(env = process.env) {
     stats: () => ({ openRoutes: sources.sources.filter(source => routable(source.id) && sources.openRoute(source.id)).length, enabledSources: sources.sources.length }),
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
   sources.setFeedback((id, outcome, elapsed, tool, ttft, tps, toolWorkload, anomaly) => {
+    if (accountParkedLocally(directory, id)) return;
     telemetry.record(id, outcome, elapsed, tool, ttft);
     if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });
@@ -103,7 +104,7 @@ export function start(env = process.env) {
     const adapter = registry.adapters.find(adapter => adapter.id === id);
     return !!adapter && isSupportedAdapter(adapter) && !scoutRetired(adapter) && !sources.retired(id);
   };
-  const routable = (id: string) => listedAndSupported(id) && !sources.pending.has(id);
+  const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);
   const configuredAccess = async (source: Source) => {
     if (!routable(source.id)) return false;
     try { return await sources.available(source); }
@@ -147,7 +148,7 @@ export function start(env = process.env) {
       return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
-    signedUp: (id, ok) => telemetry.signup(id, ok),
+    signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
     settled: (id, reason) => sources.setSetupFailure(id, reason),
     notify: console.error });
   // Account acquisition is distinct from registry refresh, dispatch and daily

@@ -1,3 +1,5 @@
+import { providerLiveness } from './provider-liveness.js';
+import type { ProviderLiveness } from './provider-liveness.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,7 +12,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { safeRelFilePath } from '../registry.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
-import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
@@ -28,6 +30,7 @@ export interface McpToolEndpoint {
   timeoutMs: number;
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
+  liveness(): ProviderLiveness | undefined;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -41,6 +44,7 @@ export interface NativeToolEndpoint {
   timeoutMs: number;
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
+  liveness?(): ProviderLiveness | undefined;
   callTool(name: string, args: unknown): Promise<string>;
 }
 type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -73,10 +77,12 @@ export async function withMcpConfigFile<T>(workDir: string, path: string, endpoi
   return withWatchedMcpConfig(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), signal, run);
 }
 
-export async function withHermesMcpConfig<T>(profile: string, baseConfig: string, endpoint: McpToolEndpoint, signal: AbortSignal,
-  run: (signal: AbortSignal) => Promise<T>) {
-  const server = { url: endpoint.url, headers: endpoint.headers, skip_preflight: true, timeout: Math.ceil(endpoint.timeoutMs / 1000) };
-  return withWatchedMcpConfig(join(profile, 'config.yaml'), `${baseConfig.trimEnd()}\nmcp_servers: ${JSON.stringify({ grunt: server })}\n`, signal, run);
+export function withHermesProfileConfig<T>(profile: string, baseConfig: string, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>, endpoint?: McpToolEndpoint) {
+  const servers = endpoint
+    ? { grunt: { url: endpoint.url, headers: endpoint.headers, skip_preflight: true, timeout: Math.ceil(endpoint.timeoutMs / 1000) } }
+    : {};
+  return withWatchedMcpConfig(join(profile, 'config.yaml'), `${baseConfig.trimEnd()}\nmcp_servers: ${JSON.stringify(servers)}\n`, signal, run);
 }
 
 async function withWatchedMcpConfig<T>(file: string, content: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
@@ -109,9 +115,11 @@ function mcpInputSchema(schema: Record<string, unknown>) {
   return { ...input, properties };
 }
 
-const historyKey = (messages: ModelRequest['messages']) => createHash('sha256')
-  .update(canonicalJson(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
+const historyKey = (messages: ModelRequest['messages'], content = (message: Message) => message.content) => createHash('sha256')
+  .update(canonicalJson(messages.map(m => [m.role, content(m), m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
 const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
+// Older Pi sessions can still replay archived tool results from their transcripts.
+const piToolStub = /^\[Earlier tool result: (\S+) .* \(\d+ bytes\)\. See Pi transcript entry [\w-]+ or rerun \1 with the original arguments if needed\.\]$/;
 
 export interface McpToolProxyOptions {
   // Restrict exposed MCP names to JS identifiers ([A-Za-z_][A-Za-z0-9_]*) so CLIs
@@ -126,9 +134,11 @@ export interface McpToolProxyOptions {
 
 class Session {
   readonly lifetime = new AbortController();
+  private liveness = providerLiveness();
   readonly key: string;
   readonly scope: string;
   history: string;
+  private readonly piToolResults?: Map<string, string>;
   private readonly pending = new Map<string, ReturnType<typeof deferred<string>>>();
   private queued: ToolCall[] = [];
   issued: ToolCall[] = [];
@@ -150,7 +160,8 @@ class Session {
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
-    this.history = historyKey(request.messages);
+    if (request.piSession) this.piToolResults = new Map();
+    this.history = this.historyFor(request.messages, true);
     this.expected = request.expectedFunctionCall;
     this.strictToolChoice = options?.strictToolChoice === true;
     this.providerSelectsTools = options?.providerSelectsTools === true;
@@ -201,6 +212,23 @@ class Session {
     this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
   }
 
+  private historyFor(messages: ModelRequest['messages'], remember = false) {
+    const results = this.piToolResults;
+    if (!results) return historyKey(messages);
+    if (remember) results.clear();
+    return historyKey(messages, message => {
+      const id = message.tool_call_id;
+      if (message.role !== 'tool' || !id) return message.content;
+      // Pi can replace an older result with a transcript reference. The CLI
+      // already received that result, so compare against its last known hash.
+      const previous = results.get(id);
+      if (!remember && previous && piToolStub.test(messageText(message.content))) return previous;
+      const hash = createHash('sha256').update(canonicalJson(message.content)).digest('hex');
+      if (remember) results.set(id, hash);
+      return hash;
+    });
+  }
+
   private async callTool(alias: string, args: unknown): Promise<string> {
     const name = this.names.get(alias);
     if (!name || !this.validators.get(name)?.(args) || this.pending.size >= 16) throw new Error('Invalid MCP tool call');
@@ -220,6 +248,7 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
+      liveness: () => this.liveness,
       callTool: (name, args) => this.callTool(name, args)
     }, this.lifetime.signal);
     this.finish(result);
@@ -260,7 +289,8 @@ class Session {
       tools: [...this.names.keys()],
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
-      expectedTool: () => this.expectedTool()
+      expectedTool: () => this.expectedTool(),
+      liveness: () => this.liveness
     }, this.lifetime.signal);
     this.finish(result);
   }
@@ -302,7 +332,7 @@ class Session {
     const assistant = messages[assistantIndex];
     const results = messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (this.history !== historyKey(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+    if (this.history !== this.historyFor(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
       || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
       || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
       this.close(mismatch());
@@ -323,10 +353,12 @@ class Session {
       this.expected = request.expectedFunctionCall;
       this.turnHadCalls = false;
     }
-    this.history = historyKey(messages);
+    this.history = this.historyFor(messages, true);
     this.turn = deferred<Completion>();
     this.issued = [];
     this.completedToolTurns++;
+    this.liveness = providerLiveness();
+    this.liveness?.accept();
     clearTimeout(this.idle);
     for (const result of results) {
       this.pending.get(result.tool_call_id!)!.resolve(messageText(result.content));
@@ -351,12 +383,12 @@ export class McpToolProxy {
   private sessions = new Map<Session, Promise<void>>();
   constructor(private readonly options?: McpToolProxyOptions) {}
 
-  resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
+  resume(request: ModelRequest, signal: AbortSignal, options?: { replayHistory: boolean }): Promise<Completion> | undefined {
     const key = conversationKey(request);
     const messages = request.messages;
     const last = messages.findLastIndex(m => m.role !== 'tool');
     const results = messages.slice(last + 1);
-    const candidates = [...this.sessions.keys()].filter(s => s.key === key);
+    const candidates = [...this.sessions.keys()].filter(s => s.key === key && !s.lifetime.signal.aborted);
     const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
     if (session) {
@@ -365,6 +397,14 @@ export class McpToolProxy {
     }
     if (request.sessionId) {
       for (const stale of candidates) if (stale.issued.length) stale.close(mismatch());
+    }
+    if (results.length && options?.replayHistory) {
+      const assistant = messages[last];
+      const calls = assistant?.tool_calls ?? [];
+      const returned = new Set(results.map(message => message.tool_call_id));
+      if (assistant?.role === 'assistant' && calls.length === results.length && returned.size === results.length
+        && calls.every(call => call.id && returned.delete(call.id))) return;
+      throw mismatch();
     }
     if (results.length && !request.handoffPrompt) {
       // Stateless harnesses can rewind and replace both the assistant and result

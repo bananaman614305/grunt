@@ -8,18 +8,18 @@ import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
-import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
+import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import { hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
+import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
-export { KILO_PARTICLE };
+const KILO_PARTICLE_MODEL = 'particle-ai/particle-1:free';
 export const KILO_BEAM = 'reflection/beam-free';
 export const KILO_CATALOG_CACHE_MS = 60000;
 export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
@@ -84,6 +84,7 @@ async function checkStatus(response: Response) {
   if (response.ok) return;
   if (response.status === 403) {
     const text = await readBoundedErrorText(response);
+    if (hasAccountBanSignal(text, response.status)) throw new AccountBanError({ httpStatus: 403, transport: 'http' });
     if (!isAccountRefusalText(text) && isAuthRejectionText(text)) {
       const error = new SourceError('logged_out', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
       error.failureCause = 'auth_invalid';
@@ -301,7 +302,7 @@ export class Kilo implements Source {
   }
   async healthCheck() { return this.available(); }
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> { return this.track(this.retryBadCalls(request, caller, output)); }
-  // Particle sometimes samples one function call that fails the tool schema.
+  // An upstream model can sample a function call that fails the tool schema.
   // Ask once more before reporting the failure, so one bad sample does not
   // end a coding-tool turn.
   private async retryBadCalls(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
@@ -368,7 +369,7 @@ export class Kilo implements Source {
           : live;
         const first = pickOrder && !pinned && candidates.length > 1
           ? undefined
-          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates, this.options.registry?.());
+          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL], candidates, this.options.registry?.());
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;
@@ -448,7 +449,7 @@ export class Kilo implements Source {
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
-    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(endpoint, { method: 'POST', redirect: 'error', signal,
+    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(endpoint, { method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal);
     try { await checkStatus(response); } catch (error) {
       if (grant && error instanceof Error) attachCredentialFingerprint(error, grant);
@@ -485,6 +486,7 @@ export class Kilo implements Source {
     if (response.headers.get('content-type')?.includes('text/event-stream')) {
       let streamUsage: Record<string, unknown> = {};
       let streamFailure: SafeDiagnosticMetadata['failureReason'];
+      let streamCause: SafeDiagnosticMetadata['streamCause'];
       let reply: Completion;
       const checkBillingContainer = (container: Record<string, unknown>) => {
         const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
@@ -508,7 +510,7 @@ export class Kilo implements Source {
           ...(output ? { progress: output } : {}),
           ...(request.stream ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
           result: u => { streamUsage = u; },
-          failure: reason => { streamFailure ??= reason; },
+          failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; },
           cleanup: () => {}
         });
       } catch (error) {
@@ -520,7 +522,9 @@ export class Kilo implements Source {
           throw error;
         }
         if (streamFailure === 'completion_model') throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
-        throw fail('upstream', 'Kilo request failed', streamFailure ?? 'response_body');
+        const streamError = fail('upstream', 'Kilo request failed', streamFailure ?? 'response_body');
+        if (streamCause && streamError.diagnostics) streamError.diagnostics.streamCause = streamCause;
+        throw streamError;
       }
       validateUsage(streamUsage);
       const ended = endingOf(reply);

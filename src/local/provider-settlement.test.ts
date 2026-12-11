@@ -1,12 +1,13 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { setupFallbacks } from './fallback-setup.js';
 import { BrowserSquire } from './setup.js';
-import { DATA_SHARING_POLICIES, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { SETUP_CONCURRENCY } from './parallel.js';
-import { bundledRegistry, publishedRegistry } from '../registry.js';
+import { publishedRegistry } from '../registry.js';
 import { recordProviderRefusal } from './provider-refusal.js';
 
 type Options = Parameters<typeof setupFallbacks>[0];
@@ -23,9 +24,8 @@ async function fixture(overrides: Partial<Options> = {}): Promise<Options> {
   await recordDataSharingConsent(directory, ['kilo']);
   return {
     directory, run: async () => {}, notify: () => {}, verify: async () => {},
-    dataSharingApproved: DATA_SHARING_POLICIES.map(policy => policy.provider),
     squire: { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } },
-    setupProvider: async () => ({}), ...overrides
+    setupProvider: async () => ({}), registry: () => legacyKiloRegistry, ...overrides
   };
 }
 afterEach(async () => {
@@ -34,7 +34,7 @@ afterEach(async () => {
 });
 
 it('skips expired offers and refused accounts before starting any setup work', async () => {
-  const registry = publishedRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter =>
+  const registry = publishedRegistry({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.map(adapter =>
     adapter.id === 'zro' ? { ...adapter, expires: '2000-01-01' } : adapter) });
   const setupProvider = vi.fn(async () => ({})), connect = vi.fn(), onStarted = vi.fn();
   const options = await fixture({ adapters: ['zro', 'beatapi'], registry: () => registry, setupProvider, connect, onStarted });
@@ -119,7 +119,7 @@ it('settles retired and failed providers once without claiming readiness', async
     return {};
   });
   const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'clixad', 'apinex', 'beatapi', 'opencode'],
-    dataSharingApproved: ['kilo'], setupProvider, onSettled: (id, available) => { events.push([id, available]); }
+    setupProvider, onSettled: (id, available) => { events.push([id, available]); }
   });
   await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'clixad', 'apinex'] });
   expect(events.sort()).toEqual([

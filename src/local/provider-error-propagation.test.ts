@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, BeatAPI, writeBeatAPIGrant } from './beatapi.js';
@@ -9,7 +10,6 @@ import { classifyHttpFailure } from './provider-error.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { SourceStatus } from './source-status.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import { withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { Sources, SourceError, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
@@ -31,9 +31,9 @@ const make = (id: string, supportsFunctionTools = true): Source => ({
   complete: vi.fn(async () => ({ text: `${id} ok` }))
 });
 const twoRouteRegistry = admitListed({
-  ...bundledRegistry,
+  ...legacyKiloRegistry,
   adapters: ['opencode', 'kilo'].map(id => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+    ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!,
     weight: 0.5
   }))
 });
@@ -123,7 +123,7 @@ it('keeps HTTP 429 with Retry-After and transient_error state for short rate-lim
 
 it('bounds cold-pool admission probing and then tries a route whose check hangs', async () => {
   const ids = ['opencode', 'kilo', 'zro', 'livekit', 'darus', 'runcrate'];
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 1 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 1 }));
   const hanging = ids.map(id => ({
     ...make(id),
     available: vi.fn((signal?: AbortSignal) => new Promise<boolean>((_resolve, reject) => {
@@ -131,7 +131,7 @@ it('bounds cold-pool admission probing and then tries a route whose check hangs'
     }))
   }));
   const sources = new Sources(hanging, {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     coldProbeBudgetMs: 40
   });
   pools.push(sources);
@@ -368,8 +368,8 @@ it('enforces the 60s cutoff on image requests and bounds pending setup', async (
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
   const kiloOnly = admitListed({
-    ...bundledRegistry,
-    adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!]
+    ...legacyKiloRegistry,
+    adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!]
   });
   const img = make('kilo');
   vi.mocked(img.complete).mockRejectedValue(new SourceError('quota', 'image quota', 120));
@@ -453,8 +453,8 @@ it('preserves HTTP 400 when the only configured route refuses the request shape 
   vi.mocked(configured.complete).mockRejectedValue(requestRefusal('bad tool schema'));
   vi.mocked(unconfigured.available).mockResolvedValue(false);
   const registry = admitListed({
-    ...bundledRegistry,
-    adapters: ['kilo', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }))
+    ...legacyKiloRegistry,
+    adapters: ['kilo', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }))
   });
   const sources = new Sources([configured, unconfigured], { registry: () => registry, random: () => 0 });
   pools.push(sources);

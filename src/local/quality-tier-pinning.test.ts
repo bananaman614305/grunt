@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createServer } from 'node:http';
@@ -5,7 +6,6 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bundledRegistry } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
@@ -38,7 +38,7 @@ function makeSource(id: string, opts: { available?: Source['available']; complet
 }
 
 function adapterOf(id: string, patch: Partial<Adapter> = {}): Adapter {
-  return { ...bundledRegistry.adapters.find(a => a.id === id)!, ...patch };
+  return { ...legacyKiloRegistry.adapters.find(a => a.id === id)!, ...patch };
 }
 
 function ask(content: string, patch: Partial<ModelRequest> = {}): ModelRequest {
@@ -49,7 +49,7 @@ it('does not hedge a healthy already-pinned session continuation onto another pr
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const router = new StickyRouter([a, b], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => 0,
     hedgeAfterMs: 10
   });
@@ -85,7 +85,7 @@ it('pins multi-turn sessions across Claude Code (/v1/messages), Codex (/v1/respo
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -190,7 +190,7 @@ it('preserves scratch cwd and session pin under daemon defaults (no cwd option) 
   const a = makeSource('zro', { complete: async req => { observedCwds.push(req.cwd); return { text: 'zro' }; } });
   const b = makeSource('kilo', { complete: async req => { observedCwds.push(req.cwd); return { text: 'kilo' }; } });
   const pool = new Sources([a, b], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -269,7 +269,7 @@ it('pins multi-turn HTTP conversations by X-Grunt-Session-Id and native headers,
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw,
     now: () => now
   });
@@ -350,7 +350,7 @@ it('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and
   const a = makeSource('zro', { complete: async () => ({ text: 'reply-from-zro' }) });
   const b = makeSource('kilo', { complete: async () => ({ text: 'reply-from-kilo' }) });
   const pool = new Sources([a, b], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);

@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { execFile } from 'node:child_process';
 import { readFile, readdir, readlink, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -174,7 +175,10 @@ export class LocalHttpApp {
         } : {})
       });
       options.dispatch();
+      const liveness = providerLiveness();
+      if (request.stream) liveness?.awaitAcceptance();
       const response = await server.request(origin, transport.apiPath, active, body);
+      if (response.status === 200) liveness?.accept();
       let result;
       if (!response.ok) {
         const payload = await readBoundedJson(response, active, MAX_BYTES).catch(() => ({}));

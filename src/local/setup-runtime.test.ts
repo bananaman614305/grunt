@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,8 +23,12 @@ vi.mock('./maintenance.js', async importOriginal => ({ ...await importOriginal<t
 vi.mock('./registry.js', async importOriginal => {
   const actual = await importOriginal<typeof RegistryModule>();
   const { bundledRegistry } = await import('../registry.js');
-  return { ...actual, RegistrySync: class {
-    enabled = bundledRegistry.adapters.filter(adapter => ['kilo', 'perch'].includes(adapter.id));
+  const { legacyKiloRegistry } = await import('./fixtures/kilo-registry.js');
+  return { ...actual, readEffectiveRegistry: (directory: string) => {
+    const cached = actual.readEffectiveRegistry(directory);
+    return cached === bundledRegistry ? legacyKiloRegistry : cached;
+  }, RegistrySync: class {
+    enabled = legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'perch'].includes(adapter.id));
     constructor(options: { ensure?: unknown; afterEnsure?: unknown; changed?: (registry: Registry) => void }) {
       if (options.ensure || options.afterEnsure) throw new Error('Daemon registry sync must not provision providers');
       daemon.changed = options.changed;
@@ -50,6 +55,25 @@ afterEach(async () => {
 });
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-setup-runtime-')); directories.push(path); return path; }
 const request = (cwd: string, model = 'grunt'): ModelRequest => ({ model, cwd, messages: [{ role: 'user', content: 'Hello while setup continues' }], tools: [], stream: false });
+
+it('starts with an explicitly selected source from the cached registry', async () => {
+  const path = await directory();
+  const original = bundledRegistry.adapters.find(adapter => adapter.id === 'exaone')!;
+  const source = { ...original, id: 'synced-promo', expires: '2099-01-01' };
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString().replace('.000Z', 'Z');
+  const registry = { ...bundledRegistry, published, adapters: bundledRegistry.adapters.map(adapter => adapter === original ? source : adapter) };
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry }), { mode: 0o600 });
+  daemon.serve.mockReturnValue({ close: daemon.close });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const previous = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const runtime = start({ GRUNT_CONFIG_DIR: path, GRUNT_SOURCES: source.id, GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+  try {
+    expect(daemon.serve).toHaveBeenCalledOnce();
+  } finally {
+    await runtime.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) if (!previous.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+  }
+});
 
 it('defers maintenance during an updater lease while allowing existing routes to answer', async () => {
   const path = await directory();
@@ -82,7 +106,7 @@ it.each([false, true])('omits unresolved providers before availability or comple
   const cwd = await directory();
   const pending: Source = { id: 'opencode', available: vi.fn(() => new Promise<boolean>(() => {})), complete: vi.fn(() => new Promise(() => {})) };
   const ready: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'ready route' })) };
-  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry, experimentalModels: true } : undefined);
+  const sources = new Sources([pending, ready], weighted ? { registry: () => legacyKiloRegistry, experimentalModels: true } : undefined);
   sources.pending.add('opencode'); sources.preparing.add('opencode');
   try {
     expect(await sources.models()).toContain('kilo');
@@ -97,7 +121,7 @@ it.each([false, true])('allows only exact-ID verification while keeping automati
   const cwd = await directory();
   const pending: Source = { id: 'opencode', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'verification only' })) };
   const ready: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'ready route' })) };
-  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry, experimentalModels: true } : undefined);
+  const sources = new Sources([pending, ready], weighted ? { registry: () => legacyKiloRegistry, experimentalModels: true } : undefined);
   sources.pending.add('opencode'); sources.verifying.add('opencode');
   try {
     expect(await sources.models()).not.toContain('opencode');
@@ -113,7 +137,7 @@ it('makes a failed verification only once without falling through to a ready pro
   const cwd = await directory();
   const failed: Source = { id: 'opencode', available: vi.fn(async () => true), complete: vi.fn(async () => { throw new SourceError('refused', 'Provider refused this probe'); }) };
   const ready: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'must not answer the probe' })) };
-  const sources = new Sources([failed, ready], { registry: () => bundledRegistry });
+  const sources = new Sources([failed, ready], { registry: () => legacyKiloRegistry });
   sources.pending.add('opencode'); sources.verifying.add('opencode');
   try {
     await expect(sources.complete(request(cwd, 'opencode'), AbortSignal.timeout(1000))).rejects.toThrow('Provider refused this probe');
@@ -125,7 +149,7 @@ it('makes a failed verification only once without falling through to a ready pro
 it('refuses a pending verification when the provider has been removed from the current registry', async () => {
   const cwd = await directory();
   const source: Source = { id: 'opencode', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'must not dispatch' })) };
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
+  const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
   const sources = new Sources([source], { registry: () => registry });
   sources.pending.add('opencode'); sources.verifying.add('opencode');
   try {
@@ -137,7 +161,7 @@ it('refuses a pending verification when the provider has been removed from the c
 it('preserves registry modality restrictions for an exact pending verification', async () => {
   const cwd = await directory();
   const source: Source = { id: 'opencode', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'must not dispatch' })) };
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry });
   sources.pending.add('opencode'); sources.verifying.add('opencode');
   try {
     await expect(sources.complete({ ...request(cwd, 'opencode'), imageInput: true }, AbortSignal.timeout(1000))).rejects.toThrow('does not support this input modality');
@@ -148,7 +172,7 @@ it('preserves registry modality restrictions for an exact pending verification',
 it('admits a repaired source immediately after a successful exact-source probe despite an older router bar', async () => {
   const cwd = await directory();
   const source: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'repaired' })).mockRejectedValueOnce(new SourceError('logged_out', 'Old login expired')) };
-  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, experimentalModels: true });
   try {
     await expect(sources.complete(request(cwd), AbortSignal.timeout(1000))).rejects.toThrow('No eligible adapter');
     sources.pending.add('kilo'); sources.verifying.add('kilo');
@@ -161,7 +185,7 @@ it('admits a repaired source immediately after a successful exact-source probe d
 it('routine background preparation does not displace an already usable coding route', async () => {
   const cwd = await directory();
   const source: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'same route' })) };
-  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
+  const sources = new Sources([source], { registry: () => legacyKiloRegistry, experimentalModels: true });
   try {
     await expect(sources.complete(request(cwd), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'same route' });
     sources.preparing.add('kilo');

@@ -346,7 +346,7 @@ it('verifies Runcrate billing invariants on embedded capture and deletes unsafe 
   const unsafeSquire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
   try {
     await unsafeSquire.connect();
-    await expect(setup(() => {}, ['runcrate'], { squire: unsafeSquire, directory, dataSharingApproved: ['runcrate'] }))
+    await expect(setup(() => {}, ['runcrate'], { squire: unsafeSquire, directory }))
       .rejects.toBeInstanceOf(RuncrateVerificationError);
   } finally {
     await unsafeSquire.close();
@@ -361,7 +361,7 @@ it('verifies Runcrate billing invariants on embedded capture and deletes unsafe 
   const safeSquire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
   try {
     await safeSquire.connect();
-    await setup(() => {}, ['runcrate'], { squire: safeSquire, directory, dataSharingApproved: ['runcrate'] });
+    await setup(() => {}, ['runcrate'], { squire: safeSquire, directory });
   } finally {
     await safeSquire.close();
   }
@@ -441,7 +441,7 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
         ? Response.json({ data: BEATAPI_MODELS.map(id => ({ id })) })
         : Response.json({ data: { object: 'usage', credit_balance: 0, credits_settled: 0 } });
     });
-    await setupBeatAPI({ directory, squire, fetcher: beatFetcher, dataSharingApproved: ['beatapi'] });
+    await setupBeatAPI({ directory, squire, fetcher: beatFetcher });
     expect(await readVaultEntry('beatapi', directory)).toMatchObject({ api_key: keys.beatapi, origin: BEATAPI_ORIGIN });
     expect(await readFile(beatapiGrantPath(directory), 'utf8')).not.toContain(keys.beatapi);
     expect(await readBeatAPIGrant(directory, {})).toMatchObject({ base_url: BEATAPI_ORIGIN, token: keys.beatapi, version: 2 });
@@ -456,7 +456,7 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
       if (route === '/account/balance') return Response.json({ balance: 0, accountBalance: { total: 0.25, tier: 0.25, paid: 0 } });
       return Response.json({ id: POLLINATIONS_MODEL, object: 'model', owned_by: 'OSAII', category: 'text', community: true, paid_only: false, pricing: { currency: 'pollen' }, supported_endpoints: ['/v1/chat/completions'] });
     });
-    await setupPollinations({ directory, squire, fetcher: pollFetcher, dataSharingApproved: ['pollinations'] });
+    await setupPollinations({ directory, squire, fetcher: pollFetcher });
     expect(await readVaultEntry('pollinations', directory)).toMatchObject({ api_key: keys.pollinations, origin: POLLINATIONS_ORIGIN });
     expect(await readFile(pollinationsGrantPath(directory), 'utf8')).not.toContain(keys.pollinations);
     expect(await readPollinationsGrant(directory, {})).toMatchObject({ base_url: POLLINATIONS_ORIGIN, token: keys.pollinations });

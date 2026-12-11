@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { chmod, lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { setImmediate, setTimeout as realDelay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
@@ -7,7 +8,6 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
 import { createSourceMaintenance } from './runtime-maintenance.js';
@@ -333,7 +333,7 @@ it('rechecks a recently verified provider at its recovery deadline after the qui
 it('probes a failed live route at its deadline, and a failed probe does not extend the bench', async () => {
   const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
   const complete = vi.fn(async () => ({ text: 'healthy' }));
-  const sources = new Sources([{ id: 'livekit', available: async () => true, complete }], { registry: () => bundledRegistry });
+  const sources = new Sources([{ id: 'livekit', available: async () => true, complete }], { registry: () => legacyKiloRegistry });
   const maintenance = createSourceMaintenance(sources, { directory: await directory(), refreshSession: async () => undefined });
   queues.push(maintenance);
   try {
@@ -365,7 +365,7 @@ it('recovers a tool hold only after the provider returns the requested probe cal
     if (returnsCall && name) return { text: '', calls: [{ id: 'probe', type: 'function' as const, function: { name, arguments: '{}' } }] };
     return { text: 'hello' };
   });
-  const sources = new Sources([{ id: 'kilo', supportsFunctionTools: true, available: async () => true, complete }], { registry: () => bundledRegistry });
+  const sources = new Sources([{ id: 'kilo', supportsFunctionTools: true, available: async () => true, complete }], { registry: () => legacyKiloRegistry });
   const signal = new AbortController().signal;
   try {
     await expect(sources.complete({ model: 'kilo', messages: [], tools: [{ type: 'function', function: { name: 'user_tool', parameters: {} } }], cwd: tmpdir(), stream: false }, signal)).rejects.toThrow();
@@ -390,7 +390,7 @@ it('reopens both general and bad-tool-reply holds when the maintenance check suc
     const name = (request.tools[0] as { function?: { name: string } } | undefined)?.function?.name;
     return name ? { text: '', calls: [{ id: 'ok', type: 'function' as const, function: { name, arguments: '{}' } }] } : { text: 'ok' };
   });
-  const sources = new Sources([{ id: 'livekit', supportsFunctionTools: true, available: async () => true, complete }], { registry: () => bundledRegistry });
+  const sources = new Sources([{ id: 'livekit', supportsFunctionTools: true, available: async () => true, complete }], { registry: () => legacyKiloRegistry });
   const queue = createSourceMaintenance(sources, { directory: path, refreshSession: async () => undefined });
   queues.push(queue);
   const schedule = vi.spyOn(queue, 'scheduleRecovery');

@@ -1,24 +1,10 @@
-import { isDeclarativeAppAdapter } from '../registry.js';
+import { findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
+import type { QuotaPolicy } from '../quota-policy-schema.js';
 
 // Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
 // Longer waits or pools with zero recoverable routes fail fast as global exhaustion (HTTP 402).
 export const TRANSIENT_RETRY_WINDOW_SECONDS = 60;
-
-type Refill = 'rolling' | 'account-window' | 'daily' | 'utc-daily' | 'monday' | 'monthly' | 'utc-monthly' | 'earned' | 'provider-reported' | 'unpublished' | 'disabled';
-type QuotaLimit = {
-  amount: number;
-  unit: 'requests' | 'tokens' | 'credits' | 'PT';
-  period: 'minute' | 'hour' | 'day' | 'month';
-  scope: 'account' | 'workspace' | 'ip' | 'free projects';
-  tokenScope?: 'input' | 'combined';
-};
-interface QuotaPolicy {
-  refill: Refill;
-  limits?: readonly QuotaLimit[];
-  detail: string;
-  documentation: string;
-}
 
 // Public policy for the exact free route. Numeric limits describe documented
 // scopes, not a local counter or a promise about live upstream capacity.
@@ -30,14 +16,6 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   kilo: { refill: 'provider-reported', limits: [kiloFreeLimit],
     detail: 'The free gateway limit is shared by IP. Upstreams can throttle independently. Kilo does not publish an exact reset clock.',
     documentation: 'https://kilo.ai/docs/gateway/usage-and-billing' },
-  zro: { refill: 'daily', detail: 'DeepSeek free usage resets daily. The public policy does not give the hour or allowance size. An HTTP 402 can also be a per-key spending cap.',
-    documentation: 'https://zro.moonmath.ai/' },
-  tokenharbor: { refill: 'account-window', limits: [{ amount: 60, unit: 'requests', period: 'minute', scope: 'account' },
-    { amount: 1800, unit: 'requests', period: 'hour', scope: 'account' }, { amount: 100, unit: 'requests', period: 'minute', scope: 'ip' },
-    { amount: 3000, unit: 'requests', period: 'hour', scope: 'ip' }], detail: 'The free allowance runs in account-specific seven-day windows. Grunt reads the current start and reset from the allowance API.',
-    documentation: 'https://status.tokenharbor.ai/docs/api/allowance' },
-  runcrate: { refill: 'monday', detail: 'The workspace’s weekly free allowance renews each Monday. The API keys page shows current usage and exact resets for the workspace.',
-    documentation: 'https://www.runcrate.ai/inference/free' },
   'mistral-vibe': { refill: 'unpublished', detail: 'Vibe CLI limits depend on the account plan. The provider does not publish a fixed free CLI quota or reset for this route.',
     documentation: 'https://docs.mistral.ai/vibe/code/cli/install-setup' },
   omi: { refill: 'rolling', detail: 'Omi CLI Free ($0/mo) enforces rolling 5-hour and weekly usage windows with no fixed published token or request cap. The CLI reports remaining usage and reset timing when a window is exhausted.',
@@ -70,7 +48,10 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   fikra: { refill: 'provider-reported', limits: [{ amount: 1000, unit: 'requests', period: 'minute', scope: 'account' }, { amount: 100000, unit: 'requests', period: 'day', scope: 'account' }],
     detail: 'Temporary shared free window, not recurring tokens. The live gate can expire earlier than the public November 25 date or close when its shared budget is exhausted. No TPM/TPD cap is advertised for the exact free alias.', documentation: 'https://fikraapi.co.ke/free-deepseek-api' },
   openference: { refill: 'provider-reported', detail: 'Temporary DeepSeek free alias through December 31, 2026 UTC. Numeric daily and concurrency allowances are unpublished. Daily exhaustion reports resets_at; concurrent-request limits clear when a request finishes. No paid fallback.', documentation: 'https://openference.com/free-ai-api' },
-  crowllm: { refill: 'provider-reported', detail: 'The pinned GLM free route has zero model pricing in the live catalog. Request caps and reset schedules are unpublished. Welcome account credit is separate and is not used by this route.',
+  cheapllm: { refill: 'rolling', limits: [{ amount: 25000, unit: 'tokens', period: 'hour', scope: 'account', tokenScope: 'input' }],
+    detail: 'The personal Free tier currently advertises 25,000 input and 5,000 output tokens per rolling hour per account. An HTTP 429 can also indicate that the account already has a request running.',
+    documentation: 'https://cheapllm.shop/docs#limits' },
+  crowllm: { refill: 'provider-reported', detail: 'Grunt requires zero pricing for the pinned GLM route in the live catalog. Request caps and reset schedules are unpublished. Grunt does not rely on welcome account credit.',
     documentation: 'https://crowllm.com/models/glm-5.3-flash:free' },
   goedel: { refill: 'utc-daily', limits: [{ amount: 600000, unit: 'tokens', period: 'day', scope: 'account', tokenScope: 'input' },
     { amount: 150000, unit: 'tokens', period: 'day', scope: 'account' }],
@@ -119,7 +100,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
 };
 
 export function providerQuotaPolicy(id: string): QuotaPolicy | undefined {
-  return Object.hasOwn(policies, id) ? policies[id] : undefined;
+  return Object.hasOwn(policies, id) ? policies[id] : findBundledOpenAiRoute(id)?.quotaPolicy;
 }
 
 // Default for a registry CLI app without its own entry: no published schedule, and the
@@ -135,20 +116,13 @@ export function declarativeAppQuotaPolicy(adapter: Adapter | undefined): QuotaPo
 }
 
 export function quotaPolicyFor(id: string, registry?: Pick<Registry, 'adapters'>): QuotaPolicy | undefined {
-  return providerQuotaPolicy(id) ?? declarativeAppQuotaPolicy(registry?.adapters.find(adapter => adapter.id === id));
+  const adapter = registry?.adapters.find(adapter => adapter.id === id);
+  const configured = isDeclarativeAdapter(adapter) ? adapter.declarative.quotaPolicy : undefined;
+  return configured ?? providerQuotaPolicy(id) ?? declarativeAppQuotaPolicy(adapter);
 }
 
-// Accepts a quota policy reported by a local daemon in the default app shape.
-export function reportedAppQuotaPolicy(value: unknown): QuotaPolicy | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const { refill, detail, documentation, ...rest } = value as Record<string, unknown>;
-  if (Object.keys(rest).length || refill !== 'unpublished' || typeof detail !== 'string' || detail.length > 500
-    || typeof documentation !== 'string' || !/^https:\/\/[^\s]{1,300}$/.test(documentation)) return undefined;
-  return { refill, detail, documentation };
-}
-
-export function scheduledQuotaRefill(id: string, now = Date.now()): number | undefined {
-  const refill = providerQuotaPolicy(id)?.refill;
+export function scheduledQuotaRefill(id: string, now = Date.now(), policy = providerQuotaPolicy(id)): number | undefined {
+  const refill = policy?.refill;
   const date = new Date(now);
   const next = refill === 'utc-daily' ? date.setUTCHours(24, 0, 0, 0)
     : refill === 'utc-monthly' ? Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) : NaN;

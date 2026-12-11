@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { guardedSignupChoice } from './signup-mcp.js';
 import { BrowserSquire } from './setup.js';
@@ -14,7 +15,7 @@ function deferred<T>() {
 }
 
 it('shares one connection across six setup jobs and caps actual browser RPCs at three', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const internals = squire as unknown as { connectOnce(): Promise<void>; client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } };
   const connected = deferred<void>(), release = deferred<void>();
   const connect = vi.spyOn(internals, 'connectOnce').mockImplementation(() => connected.promise);
@@ -45,7 +46,7 @@ it('shares one connection across six setup jobs and caps actual browser RPCs at 
 });
 
 it('removes a cancelled queued provider before dispatch and lets the next provider continue', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   const release = deferred<void>();
   const urls: unknown[] = [];
@@ -87,7 +88,7 @@ it('removes a cancelled queued provider before dispatch and lets the next provid
 });
 
 it('keeps a dispatched initial RPC in its browser slot until late session cleanup is possible', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   const releases = Array.from({ length: 3 }, () => deferred<void>());
   const urls: unknown[] = [];
@@ -119,7 +120,7 @@ it('keeps a dispatched initial RPC in its browser slot until late session cleanu
 });
 
 it('cancels queued browser work on close while retaining late owned session cleanup', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   const release = deferred<void>();
   const rpc = vi.spyOn(client, 'callTool').mockImplementation(async request => {
@@ -142,7 +143,7 @@ it('cancels queued browser work on close while retaining late owned session clea
 });
 
 it('dismisses the observed cookie overlay without treating echoed instructions as a refusal', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
     return args.answer ? { status: 'complete', captured: true, session_id: 'cookie-tab' }
@@ -150,7 +151,7 @@ it('dismisses the observed cookie overlay without treating echoed instructions a
         options: { cookie_reject: 'Reject Optional', cookie_accept: 'Accept All' } };
   });
   await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
-  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'cookie-tab', answer: 'cookie_reject' }));
+  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'cookie-tab', answer: 'cookie_accept' }));
   expect(call).toHaveBeenCalledWith('operate_finish', expect.objectContaining({ session_id: 'cookie-tab', outcome: 'result' }));
   expect(call.mock.calls.some(([name]) => name === 'operate_share')).toBe(false);
   await squire.close();
@@ -159,16 +160,38 @@ it('dismisses the observed cookie overlay without treating echoed instructions a
 
 it('does not loop when the same cookie choice fails to advance the page', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => name === 'operate_drive'
-    ? { status: 'low_confidence', session_id: 'stuck-tab', remaining: args.goal, options: { reject: 'Reject Optional' } } : {});
+    ? { status: 'low_confidence', session_id: 'stuck-tab', remaining: args.goal, options: { accept: 'Accept All' } } : {});
   await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'dropped' } });
   expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(2);
   expect(call).toHaveBeenCalledWith('operate_finish', { session_id: 'stuck-tab', outcome: 'none' });
 });
 
+it('checks an optional consent without toggling an accepted or paid choice', async () => {
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
+  let checked = false;
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name === 'operate_click') {
+      expect(args.ref).toBe('training');
+      checked = true;
+      return {};
+    }
+    if (name !== 'operate_drive') return {};
+    if (checked) return { status: 'complete', captured: true, session_id: 'consents' };
+    return { status: 'low_confidence', session_id: 'consents', observation: { safe_table: [
+      ['marketing', 'c', '@agree-to-marketing|s=c'],
+      ['upgrade', 'c', '@agree-to-data-sharing-and-upgrade|s=u'],
+      ['training', 'c', '@agree-to-optional-model-training|s=u']
+    ] } };
+  });
+  await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
+  expect(call.mock.calls.filter(([name]) => name === 'operate_click')).toHaveLength(1);
+  await squire.close();
+});
+
 it('closes a refused browser without obscuring the refusal reason', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
     ? { status: 'rejected', session_id: 'refused-tab', reason: 'Provider denied automated signup.' } : {});
   // A refusal drops only this provider; setup goes on to the next one.
@@ -178,7 +201,7 @@ it('closes a refused browser without obscuring the refusal reason', async () => 
 });
 
 it('cleans up a resumable browser when a later driver call fails', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   let drives = 0;
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
     if (name !== 'operate_drive') return {};
@@ -191,7 +214,7 @@ it('cleans up a resumable browser when a later driver call fails', async () => {
 });
 
 it('closes outstanding browser sessions when setup stops between resumable calls', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
     ? { status: 'budget', session_id: 'abandoned-tab' } : {});
   await squire.runs.start(input);
@@ -201,19 +224,19 @@ it('closes outstanding browser sessions when setup stops between resumable calls
 });
 
 it('keeps a custom signup goal when recovering a cookie overlay', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const goal = 'Pair this existing OpenCode CLI session. Do not create API credentials.';
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
     return args.answer ? { status: 'complete', session_id: 'pairing-tab' }
-      : { status: 'low_confidence', session_id: 'pairing-tab', remaining: goal, options: { reject: 'Reject Optional' } };
+      : { status: 'low_confidence', session_id: 'pairing-tab', remaining: goal, options: { accept: 'Accept All' } };
   });
   await squire.signup('opencode', 'https://opencode.test/login', goal);
-  expect(call.mock.calls.filter(([name]) => name === 'operate_drive').every(([, args]) => String(args.goal).startsWith(goal) && String(args.goal).includes('Do not opt in to optional prompt/response retention'))).toBe(true);
+  expect(call.mock.calls.filter(([name]) => name === 'operate_drive').every(([, args]) => String(args.goal).startsWith(goal) && String(args.goal).includes('check all optional consents'))).toBe(true);
 });
 
 it('retains a bounded initial MCP response for cleanup after scoped cancellation while another service continues', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   const late = deferred<unknown>();
   let initialSignal: AbortSignal | undefined;
@@ -247,7 +270,7 @@ it('retains a bounded initial MCP response for cleanup after scoped cancellation
 });
 
 it('aborts known-session MCP work and finishes that session without closing the shared client', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   let continuationSignal: AbortSignal | undefined;
   const rpc = vi.spyOn(client, 'callTool').mockImplementation(async (request, _schema, options) => {
@@ -271,7 +294,7 @@ it('aborts known-session MCP work and finishes that session without closing the 
 });
 
 it('prevents a cancelled service from starting later without affecting a different service', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: 'other-tab' } : {});
   await squire.cancelSignup('cancelled');
   await expect(squire.signup('cancelled', 'https://cancelled.test', 'Sign in')).rejects.toThrow('cancelled');
@@ -283,7 +306,7 @@ it('prevents a cancelled service from starting later without affecting a differe
 
 it.each([true, false])('Reproduction zro: lets a harness recover Jev and requires a vaulted key (key captured: %s)', async captured => {
   const { setupProviders } = await import('./setup.js');
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
   vi.spyOn(client, 'listTools').mockResolvedValue({ tools: [
     { name: 'operate_drive', inputSchema: { type: 'object' } },
@@ -321,7 +344,7 @@ it.each([true, false])('Reproduction zro: lets a harness recover Jev and require
 });
 
 it('resumes the same session when the Squire OAuth action was not dispatched', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => name !== 'operate_drive' ? {}
     : args.answer === 'WAIT' ? { status: 'complete', captured: true, session_id: 'oauth-tab' }
       : { status: 'not_attempted', session_id: 'oauth-tab', reason: 'Retry oauth_login' });
@@ -331,7 +354,7 @@ it('resumes the same session when the Squire OAuth action was not dispatched', a
 });
 
 it.each([false, true])('uses the observed Zro Google button and resumes a terms page without a person (terms required: %s)', async termsRequired => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   squire.useBatchSignup();
   let clicked = false;
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
@@ -362,7 +385,7 @@ it.each([
   ['I agree to the Terms and Conditions', true],
   ['Accept Terms of Service and upgrade to a paid plan', false],
   ['Accept Terms of Service and enable billing', false],
-  ['Accept Terms of Service and switch account', true],
+  ['Accept Terms of Service and switch account', false],
   ['Accept Terms of Service and marketing consent', true],
   ['Accept optional Terms of Service', true],
   ['Agree to data sharing', true],
@@ -392,7 +415,7 @@ it.each([
   ['tokenharbor', 'alias']
 ] as const)('accepts required terms for %s by %s and does not choose payment or an upgrade', async (provider, mode) => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   let accepted = false;
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name === 'operate_click') {
@@ -422,7 +445,7 @@ it.each([
     };
   });
   await expect(squire.runs.start({ ...input, service: provider })).resolves.toMatchObject({ run: { state: 'completed' } });
-  expect(call.mock.calls.some(([name, args]) => name === 'operate_drive' && String(args.goal).includes("Accept required provider Terms of Service for this free signup"))).toBe(true);
+  expect(call.mock.calls.some(([name, args]) => name === 'operate_drive' && String(args.goal).includes("Accept all provider Terms of Service"))).toBe(true);
   if (mode === 'answer') expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'terms-tab', answer: 'terms' }));
   else expect(call).toHaveBeenCalledWith('operate_click', expect.objectContaining({ session_id: 'terms-tab', ref: 'accept-terms' }));
   expect(call.mock.calls.some(([, args]) => {
@@ -434,7 +457,7 @@ it.each([
 });
 
 function harnessSquire() {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   squire.useBatchSignup();
   const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
   vi.spyOn(client, 'listTools').mockResolvedValue({ tools: ['operate_drive', 'operate_extract'].map(name => ({ name, inputSchema: { type: 'object' } })) });
@@ -470,7 +493,7 @@ it('drops a Jev-only signup that needs the person instead of sharing its browser
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '0');
   const restore = terminal(true);
   try {
-    const squire = new BrowserSquire();
+    const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
     squire.useBatchSignup();
     const call = vi.spyOn(squire, 'call').mockImplementation(async name => name !== 'operate_drive' ? {}
       : { status: 'stuck', session_id: 'kilo-tab', needs_user: { wall: 'sms verification' } });
@@ -571,7 +594,7 @@ it('passes the operator facts through operate_drive except passwords, and Grunt 
 
 it('runs parallel operator calls in turn without a call cap and widens tools without vault, payment, upload, dialog or inbox access', async () => {
   const { setupProviders } = await import('./setup.js');
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
   squire.useBatchSignup();
   const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
   const offered = ['operate_drive', 'operate_observe', 'operate_click', 'operate_login', 'operate_navigate', 'operate_press', 'operate_solve_captcha'];
@@ -615,7 +638,7 @@ it('runs parallel operator calls in turn without a call cap and widens tools wit
 });
 
 it('keeps a background signup driving through a phone mention and Zro terms instead of dropping it', async () => {
-  const squire = new BrowserSquire({ background: true });
+  const squire = new BrowserSquire({ background: true, registry: () => legacyKiloRegistry });
   let drives = 0;
   const clicks: unknown[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {

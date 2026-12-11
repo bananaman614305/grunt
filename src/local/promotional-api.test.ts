@@ -9,11 +9,12 @@ import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fix
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
-import { withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
+import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
+import { readProviderRefusal } from './provider-refusal.js';
 
 const openference = migratedAdapter('openference');
 const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
@@ -41,6 +42,17 @@ const frames = () => [
   { choices: [], usage: { prompt_tokens: 200123, completion_tokens: 2 } }
 ];
 const streamResponse = (body = sse(frames())) => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+// The incident journal kept HTTP 200 and the model, while the chat kept the notice.
+// Reconstruct the SSE envelope around the available notice excerpt.
+const billingNotice = '# Add credits to continue — Openference.com\n\n'
+  + "Requests with this API key can't be completed right now: the account has no available credit balance or active plan.\n\n"
+  + 'Free and pay-as-you-go models need a credit balance of at least $1';
+const billingStream = () => streamResponse(sse([
+  ...[billingNotice.slice(0, 9), billingNotice.slice(9, 80), billingNotice.slice(80)].map(content => ({
+    model: openference.model, choices: [{ index: 0, delta: { content }, finish_reason: null }]
+  })),
+  { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+]));
 function transport(id: PromotionalProvider, catalog = offer(id), status = gate()) {
   return vi.fn<typeof fetch>(async url => {
     if (String(url).endsWith('/status.json')) return Response.json(status);
@@ -199,7 +211,7 @@ it('falls back from an Openference stream that starts reasoning then stalls, can
   } finally { vi.useRealTimers(); await sources.close(); }
 });
 
-it('retains a healthy Openference reasoning stream longer than the first-output deadline', async () => {
+it('retains a healthy Openference stream while reasoning continues', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const normal = transport('openference');
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
@@ -220,7 +232,7 @@ it('retains a healthy Openference reasoning stream longer than the first-output 
   } finally { await sources.close(); }
 });
 
-it('does not let transport heartbeats or role-only events postpone the first-output deadline', async () => {
+it('times out an accepted stream that sends heartbeats and a role-only event', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const normal = transport('openference');
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -238,7 +250,10 @@ it('does not let transport heartbeats or role-only events postpone the first-out
   try {
     const completion = sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(4000));
     await reading.promise;
-    await vi.advanceTimersByTimeAsync(51);
+    await vi.advanceTimersByTimeAsync(49);
+    expect(fallback.complete).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2);
     await expect(completion).resolves.toEqual({ text: 'fallback' });
     expect(fallback.complete).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
@@ -321,7 +336,15 @@ it('Openference streams native tools through Grunt HTTP and automatic selection'
   } finally { await sources.close(); }
 });
 
-it('falls back from an Openference upstream rejection to free Fikra automatically', async () => {
+it.each([
+  { kind: 'HTTP rejection', stream: false, upstream: () => Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 }) },
+  { kind: 'HTTP 200 billing notice', stream: true, upstream: billingStream },
+  { kind: 'HTTP 402 account billing notice', stream: true, upstream: () => new Response(billingNotice, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 minimum balance', stream: false, upstream: () => Response.json({ error: { message: 'Free models require credit balance over $1' } }, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 plan required', stream: false, upstream: () => Response.json({ error: { code: 'plan_required' } }, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 prompt quota', stream: false, upstream: () => Response.json({ error: { code: 'insufficient_credits', message: 'This request requires more credits' } }, { status: 402 }) },
+  { kind: 'HTTP 429 rate limit', stream: false, upstream: () => new Response(billingNotice, { status: 429 }) }
+])('falls back from an Openference $kind to free Fikra automatically', async ({ stream, upstream, parked }) => {
   await recordDataSharingConsent(directory, ['fikra', 'openference']);
   for (const id of ['fikra', 'openference'] as const) await writePrivateProviderGrant(id, grant(id), directory);
   vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -331,24 +354,82 @@ it('falls back from an Openference upstream rejection to free Fikra automaticall
     if (String(url).endsWith('/status.json')) return Response.json(gate());
     if (String(url).endsWith('/models')) return Response.json({ data: [offer(id)] });
     const body = JSON.parse(String(init?.body)); sent.push(body.model);
-    return id === 'openference' ? Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 })
+    return id === 'openference' ? upstream()
       : Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: 'Hello' } }] });
   });
   vi.stubGlobal('fetch', configuredFetch);
   mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
+  const feedback = vi.fn();
+  sources.setFeedback(feedback);
+  const options = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+  const endpoint = 'http://127.0.0.1:8788/v1/chat/completions';
   try {
     // Routing may use the first ready source without waiting for slower metadata.
     // Admit both offers before draw 0 so this fixture exercises Openference's
     // upstream rejection and actual Fikra failover, not admission completion order.
     for (const source of sources.sources) expect(await sources.observation.available(source)).toBe(true);
-    const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request('fikra'), model: 'grunt' })
+    const response = await createLocalApp(sources, { cwd: directory }).request(endpoint, {
+      ...options, body: JSON.stringify({ ...request('fikra'), model: 'grunt', stream })
     });
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe('fikra');
     expect(sent).toEqual([PROMOTIONAL_PROVIDERS.openference.model, PROMOTIONAL_PROVIDERS.fikra.model]);
+    const body = await response.text();
+    expect(body).toContain('Hello');
+    expect(body).not.toContain('credits to continue');
+    if (parked) {
+      await expect(readProviderRefusal(directory, 'openference')).resolves.toMatchObject({ reason: 'no credit on this account', http_status: 402 });
+      expect(feedback.mock.calls.map(([id]) => id)).toEqual(['fikra']);
+    } else {
+      await expect(readProviderRefusal(directory, 'openference')).resolves.toBeUndefined();
+      if (stream) expect(sources.status().sources.find(row => row.id === 'openference')).toMatchObject({ errorCode: 'quota' });
+    }
   } finally { await sources.close(); }
+  if (!parked) return;
+
+  const restored = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
+  const app = createLocalApp(restored, { cwd: directory });
+  const priorCalls = configuredFetch.mock.calls.length;
+  try {
+    expect(restored.retired('openference')).toBe(false);
+    expect(restored.status().sources.find(row => row.id === 'openference')).toMatchObject({
+      state: 'unavailable', routable: false, detail: 'no credit on this account. Run usegrunt add openference to retry'
+    });
+    const named = await app.request(endpoint, { ...options, body: JSON.stringify(request('openference')) });
+    expect(named.status).toBe(403);
+    expect(named.headers.get('Retry-After')).toBeNull();
+    await expect(named.json()).resolves.toMatchObject({ error: { message: 'no credit on this account' } });
+    await expect(restored.check('openference', AbortSignal.timeout(2000))).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
+    const automatic = await app.request(endpoint, { ...options, body: JSON.stringify({ ...request('fikra'), model: 'grunt' }) });
+    expect(automatic.headers.get('x-grunt-source')).toBe('fikra');
+    expect(configuredFetch.mock.calls.slice(priorCalls).some(([url]) => String(url).includes('openference'))).toBe(false);
+  } finally { await restored.close(); }
+});
+
+it.each([
+  ['the Openference wording', billingNotice],
+  ['another quota notice', '# Quota exceeded\n\nYour API key has exhausted its quota.']
+])('classifies %s in a JSON completion as quota', async (_kind, content) => {
+  await recordDataSharingConsent(directory, ['fikra']);
+  const normal = transport('fikra');
+  const fetcher: typeof fetch = (url, init) => String(url).endsWith('/chat/completions')
+    ? Promise.resolve(Response.json({ model: fikra.model, choices: [{ message: { content }, finish_reason: 'stop' }] }))
+    : normal(url, init);
+  await expect(source('fikra', fetcher).complete(request('fikra'), AbortSignal.timeout(2000)))
+    .rejects.toMatchObject({ code: 'quota', diagnostics: { httpStatus: 200, failureReason: 'completion_billing' } });
+});
+
+it('preserves streamed prose with a billing heading and no account notice', async () => {
+  const text = '# Add credits to continue\n\nTo top up, open the billing settings.';
+  const response = streamResponse(sse([
+    { model: openference.model, choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] }
+  ]));
+  const onText = vi.fn();
+  await expect(readPromotionalStream(response, openference.model, AbortSignal.timeout(1000), {
+    text: onText, failure: vi.fn(), cleanup: vi.fn()
+  })).resolves.toMatchObject({ text });
+  expect(onText).toHaveBeenCalledExactlyOnceWith(text);
 });
 
 // These fixtures never contact a provider. HTTP headers can succeed before a
@@ -426,7 +507,83 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 
-it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-safe deadline timeout and fails over', async () => {
+it('reports safe streamCause sub-causes for non-SSE headers, post-DONE payloads, upstream error events and invalid terminal finishes', async () => {
+  const model = PROMOTIONAL_PROVIDERS.openference.model;
+  const captureCause = async (response: Response, allowAnyFinishReason = false) => {
+    const failure = vi.fn();
+    await expect(readPromotionalStream(response, model, AbortSignal.timeout(2000), {
+      failure, cleanup: () => {}, allowAnyFinishReason
+    })).rejects.toBeDefined();
+    return failure.mock.calls[0];
+  };
+
+  expect(await captureCause(new Response('not sse', { headers: { 'Content-Type': 'application/json' } })))
+    .toEqual(['stream_format', 'expected_sse']);
+
+  for (const postDone of [
+    { model, choices: [{ index: 0, delta: { content: 'late' }, finish_reason: null }] },
+    [1, 2, 3],
+    { model, choices: [{ index: 0, delta: { reasoning_content: 'late thought' }, finish_reason: null }] },
+    { model, choices: [{ index: 0, delta: {}, finish_reason: 1 }] },
+    { model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }
+  ]) {
+    expect(await captureCause(streamResponse(
+      sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }])
+      + `data: ${JSON.stringify(postDone)}\n\n`
+    ))).toEqual(['stream_format', 'post_done_event']);
+  }
+
+  expect(await captureCause(streamResponse(
+    sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] }, { error: { message: 'PRIVATE_ERROR' } }])
+  ))).toEqual(['stream_format', 'error_event']);
+
+  for (const badFinish of ['error', 'cancelled', 'canceled', '', '   ', { bad: true }, 1, true]) {
+    expect(await captureCause(streamResponse(
+      sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: badFinish }] }])
+    ), true)).toEqual(['stream_format', 'invalid_finish_reason']);
+  }
+});
+
+it.each([
+  ['JSON array after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + 'data: [1,2,3]\n\n', 'post_done_event'],
+  ['reasoning delta after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { reasoning_content: 'late' }, finish_reason: null }] })}\n\n`, 'post_done_event'],
+  ['numeric finish_reason after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: {}, finish_reason: 1 }] })}\n\n`, 'post_done_event'],
+  ['post-DONE usage metadata scoped away from shared providers', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\n`, 'post_done_event'],
+  ['empty intermediate finish_reason scoped away from shared providers', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: '' }] }, { model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]), 'invalid_finish_reason'],
+  ['object-valued finish_reason', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: { bad: true } }] }]), 'invalid_finish_reason']
+] as const)('rejects malformed shared-parser SSE through HTTP on Openference: %s', async (_label, bodyFactory, expectedCause) => {
+  await recordDataSharingConsent(directory, ['openference']);
+  const model = PROMOTIONAL_PROVIDERS.openference.model;
+  const normal = transport('openference');
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => String(url).endsWith('/chat/completions')
+    ? streamResponse(bodyFactory(model))
+    : normal(url, init));
+  const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics-openference'), now: () => now });
+  const pool = new Sources([source('openference', fetcher)]);
+  pool.setDiagnostics(store);
+  try {
+    const failed = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'openference', cwd: directory, messages: request('openference').messages })
+    });
+    expect(failed.status).toBe(503);
+    const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'openference',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: expectedCause
+    }));
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+});
+
+it('leaves a steady reasoning stream alive past the legacy reasoning cap', async () => {
   expect(MAX_REASONING_ONLY_MS).toBe(60000);
   await recordDataSharingConsent(directory, ['openference']);
   let tick: ReturnType<typeof setInterval> | undefined;
@@ -435,28 +592,25 @@ it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-saf
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
     ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
       let step = 0;
+      const encoder = new TextEncoder();
       tick = setInterval(() => {
         step++;
         const delta = step % 3 === 0 ? { reasoning_content: `step ${step}`, content: '\n' } : { reasoning_content: `step ${step}` };
-        controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+        controller.enqueue(encoder.encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
           choices: [{ index: 0, delta, finish_reason: null }] }], false)));
+        if (step === 10) {
+          clearInterval(tick);
+          controller.enqueue(encoder.encode(sse(frames())));
+          controller.close();
+        }
       }, 15);
     }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
   const primary = new DeclarativeApi('openference', { directory, fetcher, now: () => now, loadGrant: async () => grant('openference'), adapter: () => openference, maxReasoningOnlyMs: 80 });
-  const failed = vi.fn();
-  const observedPrimary = Object.assign(primary, { failed });
   const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
-  // Idle timeout (250ms) is much larger than reasoning-only cap (80ms) so continuous reasoning only stops because of the reasoning cap.
-  const sources = new Sources([observedPrimary, fallback], undefined, new Set(), 250);
+  const sources = new Sources([primary, fallback], undefined, new Set(), 250);
   try {
-    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'fallback' });
-    expect(fallback.complete).toHaveBeenCalledOnce();
-    expect(cancel).toHaveBeenCalledOnce();
-    expect(failed).toHaveBeenCalledOnce();
-    const error = failed.mock.calls[0]![0] as SourceError;
-    expect(error).toBeInstanceOf(SourceError);
-    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
-    expect(canReplay(error)).toBe(true);
+    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: expect.stringContaining('Hello') });
+    expect(fallback.complete).not.toHaveBeenCalled();
   } finally { clearInterval(tick); await sources.close(); }
 });
 

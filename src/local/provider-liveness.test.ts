@@ -1,26 +1,39 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import type { ChildProcess } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
+import { Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
 import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
 import { createLocalApp } from './api.js';
+import { openAcpClient } from './acp-client.js';
+import { DiagnosticsStore } from './diagnostics.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 
-const opencode = bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
-const registry = { ...bundledRegistry, adapters: [{ ...opencode, id: 'kilo', install: 'builtin:kilo', weight: 0.5 }, { ...opencode, weight: 0.5 }] };
+const opencode = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+const registry = { ...legacyKiloRegistry, adapters: [{ ...opencode, id: 'kilo', install: 'builtin:kilo', weight: 0.5 }, { ...opencode, weight: 0.5 }] };
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
 const chain = (sources: Source[], sticky: boolean, deadline: number) =>
   new Sources(sources, sticky ? { registry: () => registry, random: () => 0 } : undefined, new Set(), deadline);
 const next = () => ({ id: 'opencode', available: async () => true, complete: vi.fn(async () => ({ text: 'next answer' })) });
 let log: ReturnType<typeof vi.spyOn>;
-afterEach(() => { log?.mockRestore(); vi.unstubAllEnvs(); });
+afterEach(() => { log?.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
-it.each([false, true])('a source with no first output falls through to the next source at the deadline (sticky=%s)', async sticky => {
+it.each([false, true])('an unaccepted source falls through to the next source at the deadline (sticky=%s)', async sticky => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   let seen: AbortSignal | undefined;
   const failed = vi.fn();
   const hang: Source = { id: 'kilo', reportsOutput: true, available: async () => true, failed,
-    complete: (_request, signal) => { seen = signal; return new Promise<Completion>(() => {}); } };
+    complete: (_request, signal) => {
+      providerLiveness()?.awaitAcceptance();
+      seen = signal;
+      return new Promise<Completion>(() => {});
+    } };
   const after = next();
   const started = Date.now();
   expect(await chain([hang, after], sticky, 100).complete(request, new AbortController().signal)).toEqual({ text: 'next answer' });
@@ -28,31 +41,21 @@ it.each([false, true])('a source with no first output falls through to the next 
   expect(seen?.aborted).toBe(true);
   expect(after.complete).toHaveBeenCalledOnce();
   expect(failed).toHaveBeenCalledOnce();
-  expect(failed.mock.calls[0]![0]).toMatchObject({ code: 'timeout', message: 'kilo produced no output within 0.1 seconds' });
+  expect(failed.mock.calls[0]![0]).toMatchObject({ code: 'timeout', message: 'kilo did not accept the request for 0.1 seconds' });
   expect(log.mock.calls.flat().join('\n')).toMatch(/grunt source: kilo failed \(timeout\)/);
 });
 
-it.each([false, true])('a source that produces first output before the deadline is not cut off (sticky=%s)', async sticky => {
-  log = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const failed = vi.fn();
-  const slow: Source = { id: 'kilo', reportsOutput: true, available: async () => true, failed,
-    complete: async (_request, signal, output) => {
-      await new Promise(resolve => setTimeout(resolve, 20)); output!();
-      await new Promise(resolve => setTimeout(resolve, 300));
-      signal.throwIfAborted();
-      return { text: 'slow but healthy' };
-    } };
+it.each([false, true])('an accepted source may answer after the acceptance deadline (sticky=%s)', async sticky => {
   const after = next();
-  expect(await chain([slow, after], sticky, 100).complete(request, new AbortController().signal)).toEqual({ text: 'slow but healthy' });
-  expect(after.complete).not.toHaveBeenCalled();
-  expect(failed).not.toHaveBeenCalled();
-});
-
-it('a source that does not report output keeps only its own timeouts', async () => {
-  const quiet: Source = { id: 'kilo', available: async () => true,
-    complete: async () => { await new Promise(resolve => setTimeout(resolve, 300)); return { text: 'own timeout only' }; } };
-  const after = next();
-  expect(await chain([quiet, after], false, 100).complete(request, new AbortController().signal)).toEqual({ text: 'own timeout only' });
+  const slow: Source = { id: 'kilo', available: async () => true, complete: async () => {
+    providerLiveness()?.awaitAcceptance();
+    providerLiveness()?.accept();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return { text: 'slow but healthy' };
+  } };
+  const pool = new Sources([slow, after], sticky ? { registry: () => registry, random: () => 0 } : undefined,
+    new Set(), { acceptanceMs: 20, silenceMs: 200 });
+  expect(await pool.complete(request, new AbortController().signal)).toEqual({ text: 'slow but healthy' });
   expect(after.complete).not.toHaveBeenCalled();
 });
 
@@ -70,50 +73,22 @@ it('caller cancellation is not a source failure', async () => {
   expect(after.complete).not.toHaveBeenCalled();
 });
 
-it('arms the deadline before synchronous first output and preserves legacy first-output-only sources', async () => {
-  const after = next();
-  const complete = vi.fn<Source['complete']>(async (_request, signal, output) => {
-    output!();
-    await new Promise(resolve => setTimeout(resolve, 100));
-    signal.throwIfAborted();
-    return { text: 'synchronous start, healthy finish' };
-  });
-  const source: Source = { id: 'kilo', reportsOutput: true, available: async () => true, complete };
-  expect(await chain([source, after], false, 30).complete(request, AbortSignal.timeout(1000)))
-    .toEqual({ text: 'synchronous start, healthy finish' });
-  expect(complete).toHaveBeenCalledOnce();
-  expect(after.complete).not.toHaveBeenCalled();
-});
-
-it('falls back once when a progress-reporting source starts output then stalls', async () => {
+it('fails over once after a provider accepts and then stays silent', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const after = next(), failed = vi.fn();
   let seen: AbortSignal | undefined;
-  const complete = vi.fn<Source['complete']>((_request, signal, output) => {
-    seen = signal; output!();
+  const complete = vi.fn<Source['complete']>((_request, signal) => {
+    providerLiveness()?.accept();
+    seen = signal;
     return new Promise<Completion>(() => {});
   });
-  const source = { id: 'kilo', reportsOutput: true, reportsProgress: true, available: async () => true, complete, failed };
-  expect(await chain([source, after], false, 30).complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'next answer' });
+  const primary = { id: 'kilo', available: async () => true, complete, failed };
+  expect(await chain([primary, after], false, 30).complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'next answer' });
   expect(seen?.aborted).toBe(true);
-  expect(complete).toHaveBeenCalledOnce();
   expect(after.complete).toHaveBeenCalledOnce();
-  expect(failed.mock.calls[0]![0]).toMatchObject({ code: 'timeout', message: 'kilo produced no further output within 0.03 seconds' });
-});
-
-it('keeps a slow reasoning stream alive while meaningful progress continues', async () => {
-  const after = next();
-  const complete = vi.fn<Source['complete']>(async (_request, signal, output) => {
-    for (let i = 0; i < 5; i++) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-      signal.throwIfAborted(); output!();
-    }
-    return { text: 'reasoned answer' };
-  });
-  const source = { id: 'kilo', reportsOutput: true, reportsProgress: true, available: async () => true, complete };
-  expect(await chain([source, after], false, 60).complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'reasoned answer' });
-  expect(complete).toHaveBeenCalledOnce();
-  expect(after.complete).not.toHaveBeenCalled();
+  expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    code: 'timeout', message: 'kilo was silent for 0.03 seconds'
+  }));
 });
 
 it('caller cancellation promptly settles a progress source that ignores its signal without retrying', async () => {
@@ -128,55 +103,176 @@ it('caller cancellation promptly settles a progress source that ignores its sign
   expect(after.complete).not.toHaveBeenCalled();
 });
 
-it('awaits legacy native-adapter cancellation cleanup before settling without fallback', async () => {
-  const after = next(), failed = vi.fn(), controller = new AbortController();
-  let finishCleanup!: () => void, cleaned = false, settled = false;
-  const cleanup = new Promise<void>(resolve => { finishCleanup = resolve; });
-  const complete = vi.fn<Source['complete']>((_request, signal) => new Promise<Completion>((_resolve, reject) => {
-    signal.addEventListener('abort', () => { void cleanup.then(() => { cleaned = true; reject(signal.reason); }); }, { once: true });
-  }));
-  const source: Source = { id: 'kilo', reportsOutput: true, available: async () => true, complete, failed };
-  const pending = chain([source, after], false, 1000).complete(request, controller.signal).catch(error => { settled = true; return error; });
-  await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce());
-  const reason = new Error('caller stopped'); controller.abort(reason);
-  await new Promise(resolve => setTimeout(resolve, 20));
-  expect(settled).toBe(false); expect(cleaned).toBe(false);
-  finishCleanup();
-  expect(await pending).toBe(reason); expect(cleaned).toBe(true);
-  expect(failed).not.toHaveBeenCalled();
-  expect(after.complete).not.toHaveBeenCalled();
+it.each(['hedge', 'budget', 'client'] as const)('records %s cancellation without counting a provider failure', async kind => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-cancel-'));
+  const diagnostics = await DiagnosticsStore.open({ directory });
+  const started = Promise.withResolvers<void>();
+  const failed = vi.fn();
+  const primary = { id: 'kilo', inferenceOnly: true, available: async () => true, failed,
+    complete: (_request: ModelRequest, signal: AbortSignal) => new Promise<Completion>((_, reject) => {
+      // A transport may surface a generic HTTP failure during cancellation.
+      signal.addEventListener('abort', () => reject(new SourceError('upstream', 'late HTTP error',
+        undefined, undefined, { httpStatus: 502 })), { once: true });
+      started.resolve();
+    }) };
+  const backup = { ...next(), inferenceOnly: true };
+  const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0,
+    hedgeAfterMs: kind === 'hedge' ? 30 : 1000, failedAttemptBudgetMs: kind === 'budget' ? 60 : 1000 });
+  pool.setDiagnostics(diagnostics);
+  const controller = new AbortController();
+  try {
+    // Warm up backup availability so the hedge can dispatch.
+    await pool.available(backup);
+    const result = pool.complete(request, controller.signal).catch(error => error);
+    await started.promise;
+    if (kind === 'client') controller.abort();
+    expect(await result).toMatchObject(kind === 'hedge' ? { text: 'next answer' }
+      : kind === 'budget' ? { code: 'timeout' } : { name: 'AbortError' });
+    await vi.waitFor(async () => {
+      const { events } = await diagnostics.list({ source: primary.id });
+      const attempt = events.find(event => event.type === 'attempt.finish');
+      expect(attempt).toMatchObject({ outcome: 'cancelled', errorCode: 'cancelled' });
+      expect(attempt).not.toHaveProperty('httpStatus');
+      expect(events.some(event => event.type === 'attempt.failure')).toBe(false);
+    });
+    expect(failed).not.toHaveBeenCalled();
+    expect(pool.status(false).sources.find(source => source.id === primary.id)).not.toHaveProperty('retryAt');
+  } finally {
+    await pool.close();
+    await diagnostics.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
-it('retains the initial watchdog when a legacy adapter ignores caller cancellation before output', async () => {
-  const after = next(), failed = vi.fn(), controller = new AbortController();
-  const complete = vi.fn<Source['complete']>(() => new Promise<Completion>(() => {}));
-  const source: Source = { id: 'kilo', reportsOutput: true, available: async () => true, complete, failed };
-  const pending = chain([source, after], false, 80).complete(request, controller.signal);
-  const rejection = expect(pending).rejects.toThrow();
-  await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce());
-  controller.abort();
-  await rejection;
-  expect(failed).not.toHaveBeenCalled();
-  expect(after.complete).not.toHaveBeenCalled();
-});
-
-it('uses coding-safe default first-output, idle, hedge, and recovery-budget deadlines', () => {
-  expect(FIRST_OUTPUT_MS).toBe(25000);
-  expect(DEFAULT_IDLE_MS).toBe(22000);
+it('reports the default timing windows', () => {
+  expect(PROVIDER_TIMING).toEqual({ acceptanceMs: 30000, silenceMs: 90000 });
   expect(HEDGE_AFTER_MS).toBe(10000);
   expect(MAX_FAILED_ATTEMPT_BUDGET_MS).toBe(45000);
-  const progress: Source = { id: 'kilo', reportsOutput: true, reportsProgress: true, available: async () => true, complete: async () => ({ text: 'ok' }) };
-  const sources = new Sources([progress]);
+  const sources = new Sources([next()]);
   expect(sources.observationConfig()).toMatchObject({
-    defaultFirstOutputMs: 25000,
-    configuredSources: [{ id: 'kilo', firstOutputMs: 25000, idleMs: 22000 }]
+    providerAcceptanceMs: 30000,
+    providerSilenceMs: 90000,
+    configuredSources: [{ id: 'opencode' }]
   });
+});
+
+it.each([
+  { id: 'millionseek', acceptanceMs: 120_000 },
+  { id: 'opencode', acceptanceMs: 30_000 }
+])('$id allows $acceptanceMs ms to accept without extending the silence deadline', async ({ id, acceptanceMs }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const started = Promise.withResolvers<void>();
+  let accept: (() => void) | undefined;
+  const primary: Source = { id, available: async () => true, complete: async () => {
+    const liveness = providerLiveness()!;
+    liveness.awaitAcceptance();
+    accept = liveness.accept;
+    started.resolve();
+    return new Promise<Completion>(() => {});
+  } };
+  const pool = new Sources([primary]);
+  const pending = pool.complete({ ...request, model: id }, new AbortController().signal).catch(error => error);
+  await started.promise;
+  await vi.advanceTimersByTimeAsync(acceptanceMs - 1);
+  if (id === 'millionseek') {
+    accept!();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(await pending).toMatchObject({ code: 'timeout', message: 'millionseek was silent for 90 seconds' });
+  } else {
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ code: 'timeout', message: 'opencode did not accept the request for 30 seconds' });
+  }
+});
+
+it.each([false, true])('requires a matching ACP update, then treats raw stdout as activity (accepted=%s)', async accepted => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  child.stdin.once('finish', () => child.emit('close', 0));
+  const frame = (message: object) => JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n';
+  const update = (sessionId: string) => frame({ method: 'session/update', params: {
+    sessionId, update: { sessionUpdate: 'agent_thought_chunk' }
+  } });
+  const sent = Promise.withResolvers<number>();
+  child.stdin.on('data', part => sent.resolve(JSON.parse(String(part)).id));
+  const primary: Source = { id: 'kilo', inferenceOnly: true, available: async () => true,
+    complete: async (_request, signal) => {
+      const acp = await openAcpClient('fixture', [], {
+        source: 'kilo', cwd: '/tmp', env: {}, signal, timeoutMs: false, spawnChild: () => child as unknown as ChildProcess
+      });
+      try {
+        await acp.request('session/prompt', { sessionId: 'session' });
+        return { text: 'ACP answer' };
+      } finally { await acp.close(); }
+    } };
+  const after = next();
+  const pool = new Sources([primary, after], undefined, new Set(), { acceptanceMs: 15, silenceMs: 90 });
+  try {
+    const result = pool.complete(request, new AbortController().signal);
+    const id = await sent.promise;
+    await vi.advanceTimersByTimeAsync(10);
+    child.stdout.write(update(accepted ? 'session' : 'other'));
+    if (accepted) {
+      await vi.advanceTimersByTimeAsync(80);
+      const answer = frame({ id, result: { stopReason: 'end_turn' } });
+      child.stdout.write(answer.slice(0, 10));
+      await vi.advanceTimersByTimeAsync(80);
+      child.stdout.write(answer.slice(10));
+      await expect(result).resolves.toEqual({ text: 'ACP answer' });
+      expect(after.complete).not.toHaveBeenCalled();
+    } else {
+      await vi.advanceTimersByTimeAsync(6);
+      await expect(result).resolves.toEqual({ text: 'next answer' });
+    }
+  } finally { await pool.close(); }
+});
+
+it('allows a large coding request to finish on its fallback at the observed provider latencies', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const firstStarted = Promise.withResolvers<void>(), fallbackStarted = Promise.withResolvers<void>();
+  const failed = vi.fn();
+  const primary: Source = {
+    id: 'kilo', inferenceOnly: true, supportsFunctionTools: true, available: async () => true, failed,
+    complete: async () => {
+      firstStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 26_000));
+      throw new SourceError('upstream', 'temporary provider error', undefined, undefined, { httpStatus: 503 });
+    }
+  };
+  const fallback: Source = {
+    id: 'opencode', inferenceOnly: true, supportsFunctionTools: true, available: async () => true,
+    complete: async () => {
+      providerLiveness()?.accept();
+      fallbackStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 38_000));
+      return { text: 'continued coding' };
+    }
+  };
+  const pool = new Sources([primary, fallback], {
+    registry: () => registry, random: () => 0, hedgeAfterMs: 120_000
+  });
+  const result = pool.complete({
+    ...request, messages: [{ role: 'user', content: 'x'.repeat(102_748) }],
+    tools: [{ type: 'function', function: { name: 'read' } }]
+  }, new AbortController().signal).catch(error => error);
+  try {
+    await firstStarted.promise;
+    await vi.advanceTimersByTimeAsync(26_000);
+    await fallbackStarted.promise;
+    await vi.advanceTimersByTimeAsync(38_000);
+    expect(await result).toEqual({ text: 'continued coding' });
+    expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 'upstream', diagnostics: { httpStatus: 503 } }));
+  } finally {
+    await pool.close();
+  }
 });
 
 it('bounds repeated deadline failover chains to failedAttemptBudgetMs while preserving fast quota failovers and replay safety', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro', 'runcrate', 'kilo'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
   const calls: string[] = [];
   const hang = (id: string): Source => ({
     id,
@@ -191,7 +287,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     })
   });
   const pool = new Sources(ids.map(hang), {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 90
@@ -224,7 +320,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     complete: vi.fn(async () => ({ text: 'kilo answered' }))
   };
   const fastPool = new Sources([quotaFail('beatapi'), quotaFail('zro'), quotaFail('runcrate'), tail], {
-    registry: () => admitListed({ ...bundledRegistry, adapters }),
+    registry: () => admitListed({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     failedAttemptBudgetMs: 1000
   });
@@ -239,20 +335,20 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
 it('enforces the recovery time ceiling live while a first or follow-up attempt hangs and retains the stream replay guard', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro', 'runcrate'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 1 / 3 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 1 / 3 }));
 
-  // 1. First attempt hangs with a huge per-source firstOutputMs (5000ms) while failedAttemptBudgetMs is 70ms:
-  //    aborted live at ~70ms without waiting for 5000ms or dispatching a second route.
+  // 1. First attempt hangs with the 90s silence window while failedAttemptBudgetMs is 70ms:
+  //    aborted live at ~70ms without waiting for 90s or dispatching a second route.
   let firstAborted = false;
   const firstHang: Source = {
-    id: 'beatapi', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    id: 'beatapi', inferenceOnly: true, reportsOutput: true, available: async () => true,
     complete: vi.fn((_req, signal) => new Promise<Completion>((_resolve, reject) => {
       signal.addEventListener('abort', () => { firstAborted = true; reject(signal.reason); }, { once: true });
     }))
   };
   const neverCalled: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'ok' })) };
   const firstPool = new Sources([firstHang, neverCalled], {
-    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 70
@@ -265,29 +361,30 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(400);
     expect(firstAborted).toBe(true);
     expect(neverCalled.complete).not.toHaveBeenCalled();
+    expect(firstPool.status(false).sources.find(source => source.id === 'beatapi')).not.toHaveProperty('retryAt');
   } finally {
     await firstPool.close();
   }
 
   // 2. Follow-up attempt hangs across remaining budget: attempt 1 burns 60ms of a 110ms budget, leaving 50ms;
-  //    attempt 2 has a 5000ms timeout and hangs -> cut off live at ~50ms remaining (never burning 5000ms or trying attempt 3).
+  //    attempt 2 has a 90s timeout and hangs -> cut off live at ~50ms remaining (never burning 90s or trying attempt 3).
   let secondAborted = false;
   const slowFail1: Source = {
-    id: 'beatapi', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    id: 'beatapi', inferenceOnly: true, reportsOutput: true, available: async () => true,
     complete: vi.fn(async () => {
       await new Promise(resolve => setTimeout(resolve, 60));
       throw new SourceError('upstream', 'slow 503', undefined, undefined, { httpStatus: 503 });
     })
   };
   const hang2: Source = {
-    id: 'zro', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    id: 'zro', inferenceOnly: true, reportsOutput: true, available: async () => true,
     complete: vi.fn((_req, signal) => new Promise<Completion>((_resolve, reject) => {
       signal.addEventListener('abort', () => { secondAborted = true; reject(signal.reason); }, { once: true });
     }))
   };
   const third: Source = { id: 'runcrate', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'third' })) };
   const followPool = new Sources([slowFail1, hang2, third], {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 110
@@ -300,6 +397,8 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(450);
     expect(secondAborted).toBe(true);
     expect(third.complete).not.toHaveBeenCalled();
+    expect(followPool.status(false).sources.find(source => source.id === 'beatapi')?.retryAt).toBeGreaterThan(Date.now());
+    expect(followPool.status(false).sources.find(source => source.id === 'zro')).not.toHaveProperty('retryAt');
   } finally {
     await followPool.close();
   }
@@ -318,7 +417,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   };
   const streamBackup: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'must not replay' })) };
   const streamPool = new Sources([streamFail, streamBackup], {
-    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
     hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 40
@@ -338,7 +437,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
 it('keeps the recovery timer armed over HTTP through progress-only and buffered-preamble stalls until a visible chunk is accepted or completion validates', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro'] as const;
-  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
+  const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
   const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
 
   const runHttpCase = async (options: {
@@ -351,8 +450,6 @@ it('keeps the recovery timer armed over HTTP through progress-only and buffered-
       inferenceOnly: true,
       reportsOutput: true,
       reportsProgress: true,
-      firstOutputMs: 800,
-      idleMs: 800,
       available: async () => true,
       complete: vi.fn((_req, signal, output) => new Promise<Completion>((resolve, reject) => {
         const onAbort = () => {
@@ -387,7 +484,7 @@ it('keeps the recovery timer armed over HTTP through progress-only and buffered-
       complete: vi.fn(async () => ({ text: 'backup' }))
     };
     const pool = new Sources([primary, backup], {
-      registry: () => ({ ...bundledRegistry, adapters }),
+      registry: () => ({ ...legacyKiloRegistry, adapters }),
       random: () => 0,
       hedgeAfterMs: 10_000,
       failedAttemptBudgetMs: 45

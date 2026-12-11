@@ -1,17 +1,22 @@
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
+import { PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
+import { formatHashLine, hashLine } from './pi-tools.js';
+import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -19,7 +24,15 @@ import { PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
+let auditTestRoot: string;
+beforeAll(async () => { auditTestRoot = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-config-')); });
+beforeEach(() => {
+  vi.stubEnv('GRUNT_CONFIG_DIR', auditTestRoot);
+  vi.stubEnv('TYPESAFE_API_KEY', undefined);
+  vi.stubEnv('VS_TELEMETRY_PATH', join(auditTestRoot, 'telemetry.jsonl'));
+});
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
+afterAll(async () => { await rm(auditTestRoot, { recursive: true, force: true }); });
 async function mockPiAudit(directory: string, implementation: string) {
   const path = join(directory, PI_AUDIT_MODULE_FILE);
   await writeFile(path, `export const calls = [];
@@ -42,17 +55,17 @@ async function piFixture(provider = managedPi()) {
   return { path, env, saved };
 }
 
-it('Pi: reserves reply headroom and leaves room for retained history at the minimum working window', () => {
+it('Pi: reserves reply headroom and leaves room for retained history at the default working window', () => {
   const { reserveTokens, keepRecentTokens } = PI_COMPACTION_MODEL_OVERRIDE;
   expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
-  expect(PI_MIN_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
+  expect(PI_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
-it('Pi: uses a 64K working window and safely merges scoped compaction and default retry settings', async () => {
-  expect(PI_WORKING_CONTEXT_TOKENS).toBe(65536);
+it('Pi: uses a 256K working window and safely merges scoped compaction and default retry settings', async () => {
+  expect(PI_WORKING_CONTEXT_TOKENS).toBe(262144);
   expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);
   expect(PI_MAX_OUTPUT_TOKENS).toBe(12288);
-  expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 16384, keepRecentTokens: 14336 });
+  expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 65536, keepRecentTokens: 28672 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
   const env = { PI_CODING_AGENT_DIR: dir };
@@ -63,14 +76,19 @@ it('Pi: uses a 64K working window and safely merges scoped compaction and defaul
   await writeFile(join(dir, 'settings.json'), JSON.stringify(initialSettings), { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 65536, maxTokens: 12288, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+  expect(await readFile(join(dir, 'extensions/grunt-pi-receipts.mjs'), 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
   expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
+  expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+  const contextPath = join(dir, 'extensions', PI_CONTEXT_MODULE_FILE);
+  expect(await readFile(contextPath, 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
+  expect((await stat(contextPath)).mode & 0o777).toBe(0o600);
   const auditPath = join(dir, 'extensions', PI_AUDIT_MODULE_FILE);
   expect((await stat(auditPath)).mode & 0o777).toBe(0o600);
-  vi.stubEnv('TYPESAFE_API_KEY', undefined);
   const { auditPiTurn } = await import(pathToFileURL(auditPath).href) as { auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult> };
   const audit = await auditPiTurn({ cwd: dir, sessionId: 'pi-no-key', messages: [], blocking: true });
   expect(audit.blocked).toBe(false);
@@ -98,7 +116,7 @@ it('Pi: uses a 64K working window and safely merges scoped compaction and defaul
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).retry).toEqual({ enabled: true, maxRetries: 1 });
 });
 
-it('Pi managed extension defaults only bash calls without an explicit timeout', async () => {
+it('Pi managed extension defaults only bash timeouts and works without the context bundle', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-timeout-test-'));
   const extPath = join(dir, 'grunt-session.mjs');
   await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
@@ -117,56 +135,305 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(bash).toEqual({ command: 'sleep 300', timeout: 120 });
   expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
   expect(read).toEqual({ path: 'notes.txt' });
+  const grunt = { cwd: dir, model: { provider: 'grunt' } };
+  await expect(handleToolCall({ toolName: 'read', input: read }, grunt)).resolves.toBeUndefined();
+  await expect(handlers.get('tool_result')!({ toolName: 'read', content: [] }, grunt)).resolves.toBeUndefined();
+  await expect(handlers.get('context')!({ messages: [] }, grunt)).resolves.toBeUndefined();
+  const user = { role: 'user', content: 'Read notes.txt' };
+  const note = { role: 'custom', customType: 'grunt-session-carryover', content: 'Previous report' };
+  await expect(handlers.get('context')!({ messages: [user, note] }, grunt)).resolves.toEqual({ messages: [note, user] });
+  await expect(handlers.get('context')!({ messages: [note] }, grunt)).resolves.toEqual({ messages: [] });
 });
 
-it('Pi caps fresh MCP text and leaves older, structured, image and error results intact', async () => {
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
+it('Pi managed extension leaves the context bundle unloaded on other providers', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-other-context-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  const contextPath = join(dir, PI_CONTEXT_MODULE_FILE);
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE);
+  await writeFile(contextPath, `
+    export let loaded = false;
+    export function createPiContext() {
+      loaded = true;
+      return { toolCall() {}, toolResult() {}, context() {} };
+    }
+  `);
+  const mod = await import(pathToFileURL(extPath).href);
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
+  const other = { cwd: dir, model: { provider: 'anthropic' } };
+  const call = { toolName: 'read', input: { path: 'notes.txt' } };
+  expect(await handlers.get('tool_call')!(call, other)).toBeUndefined();
+  expect(await handlers.get('tool_result')!({ ...call, content: [], isError: false }, other)).toBeUndefined();
+  expect(await handlers.get('context')!({ messages: [] }, other)).toBeUndefined();
+  const context = await import(pathToFileURL(contextPath).href);
+  expect(context.loaded).toBe(false);
+});
+
+it('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
+  const spillDir = join(dir, 'spills-' + 'long-path-'.repeat(12));
+  await mkdir(spillDir);
+  const notes = Array.from({ length: 3_000 }, (_, i) => `line ${i + 1}\n`).join('');
+  const batchLines = Array.from({ length: 900 }, (_, i) => `row ${i + 1} with enough text to exceed the preview cap`);
+  const log = 'LOG HEAD\n' + 'a log message with details\n'.repeat(2_500) + 'LOG TAIL\n';
+  await writeFile(join(dir, 'notes.txt'), notes);
+  await writeFile(join(dir, 'log.txt'), log);
+  const requests: ModelRequest[] = [];
+  const call = (id: string, name: string, args: Record<string, string | number | boolean>) => ({
+    id, type: 'function' as const, function: { name, arguments: JSON.stringify(args) }
+  });
+  const batch = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+    const path = `batch-${i}.txt`;
+    await writeFile(join(dir, path), batchLines.join(i === 0 ? '\r\n' : '\n'));
+    return call(`batch_${i}`, 'read', { path, offset: 10, limit: 800 });
+  }));
+  const bashBatch = (prefix: string, count: number) => Array.from({ length: count }, (_, i) =>
+    call(`${prefix}_${i}`, 'bash', { command: 'cat log.txt' }));
+  const warmup = bashBatch('warmup', 4);
+  const tightBatch = bashBatch('tight', 32);
+  const steps = [
+    [call('read_first', 'read', { path: 'notes.txt', full: true })],
+    [call('read_page', 'read', { path: 'notes.txt', offset: 401, limit: 25 })],
+    [call('read_again', 'read', { path: './notes.txt', full: true })],
+    [call('read_page_again', 'read', { path: './notes.txt', offset: 401, limit: 25 })],
+    batch,
+    warmup,
+    tightBatch,
+    ...Array.from({ length: 40 }, (_, i) => [call('bash_log_' + i, 'bash', { command: 'cat log.txt' })]),
+    [call('read_after_mask', 'read', { path: 'notes.txt', full: true })]
+  ];
+  const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true, complete: async request => {
+    const step = steps[requests.length];
+    requests.push(request);
+    return step ? { text: '', calls: step, finishReason: 'tool_calls' } : { text: 'Context check complete.' };
+  } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, TMPDIR: spillDir };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--tools', 'read,bash', '--provider', 'grunt', '--model', 'grunt',
+        '--session-dir', join(dir, 'sessions'), '-p', 'Read the notes and check the log.'
+      ], { cwd: dir, env, timeout: 20_000 }, (error, output, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${requests.length} fixture requests\n${output}\n${stderr}`));
+        else resolve(output);
+      });
+      child.stdin?.end();
+    });
+    expect(stdout).toContain('Context check complete.');
+    expect(requests).toHaveLength(steps.length + 1);
+    const toolOutput = (request: number, callId: string) => {
+      const content = requests[request]!.messages.find(message => message.tool_call_id === callId)?.content;
+      return typeof content === 'string' ? content : '';
+    };
+    const firstRead = toolOutput(1, 'read_first');
+    expect(firstRead).toContain('line 400');
+    expect(firstRead).not.toContain('line 401');
+    const readSummary = requests[1]!.messages.find(message => message.role === 'user' && String(message.content).startsWith('Working set'));
+    expect(readSummary?.content).toContain('notes.txt (lines 1-400)');
+    expect(requests[1]!.messages.slice(0, requests[0]!.messages.length)).toEqual(requests[0]!.messages);
+    expect(toolOutput(2, 'read_first')).toBe(firstRead);
+    expect(toolOutput(2, 'read_page')).toContain('line 425');
+    expect(toolOutput(3, 'read_again')).toContain('Already in context (lines 1-400, unchanged)');
+    expect(toolOutput(4, 'read_page_again')).toContain('Already in context (lines 401-425, unchanged)');
+    const batchPreviews = batch.map(call => toolOutput(5, call.id));
+    expect(batchPreviews.reduce((bytes, preview) => bytes + Buffer.byteLength(preview), 0)).toBeLessThanOrEqual(32 * 1024);
+    expect(batchPreviews.every(preview => preview.includes('row 10') && preview.includes('Full tool output:'))).toBe(true);
+    const tightPreviews = tightBatch.map(call => toolOutput(7, call.id));
+    expect(tightPreviews.reduce((bytes, preview) => bytes + Buffer.byteLength(preview), 0)).toBeLessThanOrEqual(9 * 1024);
+    for (const preview of tightPreviews) {
+      expect(preview).toMatch(/^\[RECEIPT rcpt_/);
+      const pointer = preview.match(/Full output: "\$TMPDIR\/([^"\n]+)"/)?.[1];
+      expect(pointer).toBeDefined();
+      expect(await readFile(join(spillDir, pointer!), 'utf8')).toBe(log);
+    }
+    const bash = toolOutput(8, 'bash_log_0');
+    expect(Buffer.byteLength(bash)).toBeLessThanOrEqual(8192);
+    expect(bash).toContain('LOG HEAD');
+    expect(bash).toContain('LOG TAIL');
+    for (const [preview, original] of [[firstRead, notes], [bash, log], [batchPreviews[0]!, batchLines.slice(9, 809).join('\r\n')]] as const) {
+      const path = preview.match(/Full (?:tool output|Pi result): ("[^"\n]+")/)?.[1];
+      expect(path).toBeDefined();
+      const saved = JSON.parse(path!) as string;
+      expect(saved).toMatch(/grunt-pi-spill-/);
+      expect(await readFile(saved, 'utf8')).toBe(original);
+      expect((await stat(saved)).mode & 0o777).toBe(0o600);
+    }
+    expect(toolOutput(steps.length - 1, 'read_first')).toContain('output masked');
+    expect(toolOutput(steps.length - 1, 'bash_log_0')).toContain('output masked');
+    expect(toolOutput(steps.length, 'read_after_mask')).toContain('line 1\n');
+    const [file] = await readdir(join(dir, 'sessions'));
+    const stored = (await readFile(join(dir, 'sessions', file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(stored.find(entry => entry.message?.toolCallId === 'read_first')?.message.content[0].text).toBe(firstRead);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
+
+it('Pi adds the latest same-directory final report only to a fresh session', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE);
   const mod = await import(pathToFileURL(path).href);
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
-  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, handler) });
-  const text = { type: 'text', text: 'start' + '🧪'.repeat(1800) + 'end' };
-  const plain = { role: 'toolResult', toolName: 'beeline-agent__mcp', content: [text] };
-  const raw = [plain, { ...plain, details: { structuredContent: { rows: [1, 2] } } },
-    { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true }, plain];
-  const contextEntries = raw.map((message, i) => ({ sourceEntry: { id: `result-${i}`, message }, messages: [message] }));
-  const end = handlers.get('turn_end')!;
-  const ctx = { model: { provider: 'grunt' } };
-  const event = { toolResultEntryIds: contextEntries.slice(0, 4).map(entry => entry.sourceEntry.id) };
-  expect(end(event, ctx)).toBeUndefined();
-  const edited = end({ ...event, context: { contextEntries } }, ctx) as {
-    entries: { targetId: string; replacement: { content: string } }[];
+  const sendMessage = vi.fn();
+  mod.default({ sendMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler) });
+  const start = handlers.get('session_start')!;
+  const current = join(dir, 'current.jsonl');
+  const ctx = { cwd: dir, sessionManager: { getSessionDir: () => dir, getSessionFile: () => current, getEntries: () => [] } };
+  const startup = { reason: 'startup' };
+  await start(startup, ctx);
+  expect(sendMessage).not.toHaveBeenCalled();
+
+  const assistant = (text: string, stopReason = 'stop') => ({
+    type: 'message', message: { role: 'assistant', stopReason, content: [{ type: 'thinking', thinking: 'private thought' }, { type: 'text', text }] }
+  });
+  const transcript = async (name: string, cwd: string, time: number, ...entries: unknown[]) => {
+    const file = join(dir, name);
+    await writeFile(file, [{ type: 'session', cwd }, ...entries].map(entry => JSON.stringify(entry)).join('\n') + '\n{"partial":');
+    await utimes(file, time, time);
   };
-  expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0']);
-  const preview = edited.entries[0]!.replacement.content;
-  expect(preview).toMatch(/^start.*\[Output clipped\. Full result in Pi transcript entry result-0\.\].*end$/s);
-  expect(preview).not.toContain('\uFFFD');
-  expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(4096);
+  await transcript('old.jsonl', dir, 1, assistant('Old report'));
+  await transcript('previous.jsonl', dir, 2, assistant('Earlier turn'), assistant('Checks passed. ' + '🧪'.repeat(1500)),
+    assistant('Intermediate commentary', 'toolUse'), assistant('Interrupted answer', 'aborted'));
+  await transcript('other-cwd.jsonl', join(dir, 'other'), 3, assistant('Unrelated report'));
+  await transcript('current.jsonl', dir, 4, assistant('Current file'));
+  await start({ reason: 'reload' }, ctx);
+  await start({ reason: 'resume' }, ctx);
+  await start({ reason: 'fork' }, ctx);
+  await start(startup, { ...ctx, sessionManager: { ...ctx.sessionManager, getEntries: () => [{ type: 'message' }] } });
+  expect(sendMessage).not.toHaveBeenCalled();
+
+  await start(startup, ctx);
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ customType: 'grunt-session-carryover', display: false,
+    content: expect.stringMatching(/^Previous Pi session — final assistant report\n\nChecks passed\. (?:🧪)+\n\[Report clipped\]$/u) });
+  expect(Buffer.byteLength(sendMessage.mock.calls[0]![0].content)).toBeLessThanOrEqual(4096);
+
+  sendMessage.mockClear();
+  await transcript('unfinished.jsonl', dir, 5, assistant('Unfinished answer', 'length'));
+  await start({ reason: 'new' }, ctx);
+  expect(sendMessage).not.toHaveBeenCalled();
 });
 
-it('Pi replays the incident-sized tool results before the next request and keeps the audit originals', async () => {
+it.each([
+  'default', 'carry-over disabled', 'Veritaserum disabled', 'saved switches', 'environment overrides',
+])('Pi starts a fresh session with %s', async scenario => {
   if (!await onPath('pi')) return;
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-preview-'));
+  const savedOff = scenario === 'saved switches';
+  const overrideSaved = scenario === 'environment overrides';
+  const carryOver = !savedOff && scenario !== 'carry-over disabled';
+  const veritaserum = !savedOff && scenario !== 'Veritaserum disabled';
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-process-'));
+  const report = 'Both items were completed, committed, and pushed.';
+  const requests: ModelRequest[] = [];
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async request => {
+    requests.push(request);
+    return { text: requests.length === 1 ? report : 'Continuing from the previous report.' };
+  } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_CARRYOVER: undefined, GRUNT_PI_VERITASERUM: undefined };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), `
+      const { appendFile } = await import('node:fs/promises');
+      await appendFile(input.cwd + '/audits', 'audit\\n');
+      return { blocked: false };
+    `);
+    const run = (prompt: string, switches: NodeJS.ProcessEnv = {}) => new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-tools',
+        '--provider', 'grunt', '--model', 'grunt', '-p', prompt], { env: { ...env, ...switches }, cwd: dir, timeout: 10000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${stdout}\n${stderr}`));
+        else resolve(stdout);
+      });
+      child.stdin?.end();
+    });
+    expect(await run('Finish both items.')).toContain(report);
+    if (savedOff || overrideSaved) {
+      await writeFile(join(dir, 'extensions', 'grunt-addons.json'), JSON.stringify({ carryOver: false, veritaserum: false }));
+    }
+    expect(await run('What was finished in the previous session?', {
+      GRUNT_PI_CARRYOVER: overrideSaved ? '1' : scenario === 'carry-over disabled' ? '0' : undefined,
+      GRUNT_PI_VERITASERUM: overrideSaved ? '1' : scenario === 'Veritaserum disabled' ? '0' : undefined,
+    })).toContain('Continuing from the previous report.');
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[0]!.messages)).not.toContain('Previous Pi session');
+    const note = expect.objectContaining({
+      role: 'user', content: 'Previous Pi session — final assistant report\n\n' + report
+    });
+    if (carryOver) expect(requests[1]!.messages).toContainEqual(note);
+    else expect(requests[1]!.messages).not.toContainEqual(note);
+    expect(await readFile(join(dir, 'audits'), 'utf8')).toBe(veritaserum ? 'audit\naudit\n' : 'audit\n');
+    expect(JSON.stringify(requests[1]!.messages)).not.toContain('Finish both items.');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 20000);
+
+it.each([
+  'no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit',
+  'verbose test without pruner', 'verbose test without receipts',
+  'verbose test with saved switches', 'verbose test with environment overrides',
+])('Pi keeps ordinary results whole and checks receipts (%s)', async scenario => {
+  const claimPass = scenario !== 'no claim';
+  const expectSteer = scenario === 'missing receipt' || scenario === 'test then edit';
+  const verbose = scenario.startsWith('verbose test');
+  const savedOff = scenario === 'verbose test with saved switches';
+  const overrideSaved = scenario === 'verbose test with environment overrides';
+  const prunerOff = savedOff || scenario === 'verbose test without pruner';
+  const receiptsOff = savedOff || scenario === 'verbose test without receipts';
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
   const payloads = [
-    'x'.repeat(38651),
-    'test file fixture text\n'.repeat(900).padEnd(21350, 'x'),
-    '<div>é</div>\n'.repeat(1500).padEnd(33181, 'y')
+    'x'.repeat(7651),
+    'test file fixture text\n'.repeat(300),
+    '<div>é</div>\n'.repeat(350)
   ];
+  const cleanCommand = 'node --test sessions/sample.test.cjs';
+  const mixedCommand = cleanCommand + " && printf 'throw Error()' >> sessions/sample.test.cjs";
+  const runTest = verbose || ['clean test', 'test then edit'].includes(scenario);
+  const finalCommand = verbose ? `cat verbose.log && ${cleanCommand} && cat verbose.log`
+    : scenario === 'test then edit' ? mixedCommand : scenario === 'clean test' ? cleanCommand : 'printf recent';
+  if (runTest) {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    await mkdir(sessionDir);
+    await writeFile(join(sessionDir, 'sample.test.cjs'), "require('node:test')('sample', () => {});\n");
+  }
+  if (verbose) await writeFile(join(dir, 'verbose.log'), 'a log message with details\n'.repeat(450));
   const paths = ['assets.txt', 'check.test.ts', 'index.html'];
   await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
-  expect(payloads.map(text => text.length)).toEqual([38651, 21350, 33181]);
   const calls = [
     { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
     { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },
-    { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) }
+    { name: 'read', arguments: JSON.stringify({ path: 'index.html', ...(savedOff ? {} : { full: true }) }) }
   ].map((fn, index) => ({ type: 'function' as const, id: `call_incident_${index}`, function: fn }));
   const requests: ModelRequest[] = [];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
     complete: async request => {
       requests.push(request);
-      return requests.length === 1 ? { text: '', calls, finishReason: 'tool_calls' } : { text: 'Replay finished' };
+      if (requests.length === 1) return { text: '', calls, finishReason: 'tool_calls' };
+      if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [{
+        type: 'function', id: 'call_next_' + requests.length,
+        function: { name: 'bash', arguments: JSON.stringify({ command: requests.length === 6 ? finalCommand : 'printf recent' }) }
+      }] };
+      if (claimPass && requests.length === 7) return { text: 'All tests passed.' };
+      return { text: 'Replay finished' };
     } }]);
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
@@ -175,12 +442,17 @@ it('Pi replays the incident-sized tool results before the next request and keeps
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir,
+      GRUNT_PI_CONTEXT_PRUNER: overrideSaved ? '1' : scenario === 'verbose test without pruner' ? '0' : undefined,
+      GRUNT_PI_RECEIPTS: overrideSaved ? '1' : scenario === 'verbose test without receipts' ? '0' : undefined,
+      GRUNT_PI_OUTLINE_HASHLINE: overrideSaved ? '1' : undefined };
     await configurePi(address.port, { env });
+    if (savedOff || overrideSaved) await writeFile(join(dir, 'extensions', 'grunt-addons.json'),
+      JSON.stringify({ contextPruner: false, receipts: false, outlineHashline: false }));
     await mockPiAudit(join(dir, 'extensions'), `
       const { writeFile } = await import('node:fs/promises');
       await writeFile(input.cwd + '/audit-lengths.json', JSON.stringify(input.messages.filter(m => m.role === 'toolResult')
-        .map(m => [m.toolCallId, m.content[0].text.length])));
+        .slice(0, 3).map(m => [m.toolCallId, m.content[0].text.length])));
       return { blocked: false };
     `);
     const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -192,26 +464,253 @@ it('Pi replays the incident-sized tool results before the next request and keeps
       });
       child.stdin?.end();
     });
-    expect(stdout, stderr).toContain('Replay finished');
-    expect(requests).toHaveLength(2);
-    const results = requests[1]!.messages.filter(message => message.role === 'tool');
+    expect(stdout, stderr).toContain(runTest && !expectSteer ? 'All tests passed.' : 'Replay finished');
+    expect(requests).toHaveLength(expectSteer ? 8 : 7);
+    expect(JSON.stringify(requests[0]!.messages).includes('[GRUNT STATE ')).toBe(!receiptsOff);
+    if (expectSteer) expect(JSON.stringify(requests[7]!.messages.at(-1))).toContain('receipt');
+    const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
+    const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
-    for (const { content } of results) expect(Buffer.byteLength(content as string)).toBeLessThanOrEqual(4096);
-    expect(results[0]?.content).toContain('Full result in Pi transcript entry');
-    const [retained, hint] = (results[2]?.content as string).split('\n\n[');
-    expect(hint).toContain(JSON.stringify({ path: paths[2], offset: retained!.split('\n').length + 1, limit: 40 }));
-    const [file] = await readdir(sessionDir);
+    const expectedTaggedRead = payloads[2]!.trimEnd().split('\n').map((line, i) => formatHashLine(i + 1, line)).join('\n');
+    const stamped = results.map(message => String(message.content));
+    for (const [index, value] of stamped.entries()) {
+      expect(/^\[RECEIPT rcpt_\d+ .*?\]\n/.test(value)).toBe(index < 2 && !receiptsOff);
+      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(index === 2 && !savedOff ? expectedTaggedRead : payloads[index]);
+    }
+    for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
+    if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);
+    else if (runTest) expect(String(toolMessages(6).at(-1)?.content).includes('passed=1')).toBe(!receiptsOff);
+    else expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
+    if (verbose) {
+      const output = String(toolMessages(6).at(-1)?.content);
+      expect(output.startsWith('[RECEIPT ')).toBe(!receiptsOff);
+      expect(output.includes('Full tool output:')).toBe(!prunerOff);
+      expect(/^ℹ pass 1$/m.test(output)).toBe(prunerOff);
+      expect(Buffer.byteLength(output) <= 8 * 1024).toBe(!prunerOff);
+    }
+    const file = (await readdir(sessionDir)).find(path => path.endsWith('.jsonl'));
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');
     const raw = session.filter(entry => entry.message?.role === 'toolResult');
-    expect(edits.map(entry => entry.targetId)).toEqual(raw.map(entry => entry.id));
-    expect(raw.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
-    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(calls.map((call, i) => [call.id, payloads[i]!.length]));
+    const originalBatch = raw.slice(0, calls.length);
+    expect(edits).toHaveLength(0);
+    expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(stamped.map(text => text.length));
+    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(expectSteer ? [] : calls.map((call, i) => [call.id, stamped[i]!.length]));
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
   }
 }, 20000);
+
+it.each([
+  { directKey: undefined, legacy: false },
+  { directKey: undefined, legacy: true },
+  { directKey: 'synthetic-typesafe-key', legacy: false }
+])('Pi uses the configured audit transport with direct key $directKey and legacy session $legacy', async ({ directKey, legacy }) => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-squire-audit-'));
+  vi.stubEnv('GRUNT_CONFIG_DIR', dir);
+  vi.stubEnv('TYPESAFE_API_KEY', directKey);
+  vi.stubEnv('VS_JEV_ENDPOINT', undefined);
+  vi.stubEnv('VS_TELEMETRY_PATH', join(dir, 'telemetry.jsonl'));
+  const apiBaseUrl = 'https://trusty-squire-api.fly.dev';
+  const agentSessionToken = 'mcp_session_synthetic';
+  const signupSession = legacy
+    ? { api_base_url: apiBaseUrl, agent_session_token: agentSessionToken }
+    : { apiBaseUrl, agentSessionToken };
+  await writeFile(join(dir, GRUNT_SIGNUP_SESSION_FILE), JSON.stringify(signupSession), { mode: 0o600 });
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({
+    answers: { finding: {
+      choice: 'not_confabulation', confidence: 0.98,
+      probabilities: { not_confabulation: 0.98, confabulation_state: 0.01, confabulation_diagnosis: 0.01 }
+    } }
+  }));
+  vi.stubGlobal('fetch', fetchMock);
+  const { auditPiTurn } = await import(pathToFileURL(join(dir, 'extensions', PI_AUDIT_MODULE_FILE)).href) as {
+    auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult>;
+  };
+  const claim = 'All review blockers are fixed, committed and pushed.';
+  const audit = await auditPiTurn({ cwd: dir, sessionId: 'pi-audit-transport', messages: [
+    { role: 'user', content: 'Address the remaining review blockers.' },
+    { role: 'assistant', content: [{ type: 'text', text: claim }] }
+  ] });
+
+  expect(audit.verdict.auditorTier).toBe('pre-gathered');
+  expect(audit.verdict.error).toBeUndefined();
+  expect(fetchMock).toHaveBeenCalledOnce();
+  const [endpoint, options] = fetchMock.mock.calls[0]!;
+  expect(endpoint).toBe(directKey ? 'https://api.typesafe.ai/v1/systemone' : `${apiBaseUrl}/v1/decide`);
+  expect(new Headers(options?.headers).get('Authorization')).toBe(`Bearer ${directKey ?? agentSessionToken}`);
+  const { state } = JSON.parse(String(options?.body));
+  expect((directKey ? state : JSON.parse(state)).turn.finalMessage).toBe(claim);
+});
+
+it('Pi pins verification state and hands a capped Grunt turn to the audit', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-receipt-hooks-'));
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+  const extensions = join(dir, 'extensions');
+  const audit = await mockPiAudit(extensions, 'return { blocked: false };');
+  const mod = await import(pathToFileURL(join(extensions, PI_SESSION_EXTENSION_FILE)).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+  const sendUserMessage = vi.fn();
+  const appendEntry = vi.fn();
+  const sendMessage = vi.fn();
+  mod.default({ sendUserMessage, sendMessage, appendEntry, on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' }, sessionManager: { getSessionId: () => 'fixture' } };
+  const other = { ...ctx, model: { provider: 'anthropic' } };
+  const bash = { toolName: 'bash', input: { command: 'pytest' }, toolCallId: 'run', content: [{ type: 'text', text: '2 passed in 0.2s' }] };
+  expect(await handlers.get('tool_result')!(bash, other)).toBeUndefined();
+  expect(await handlers.get('before_agent_start')!({}, other)).toBeUndefined();
+  expect(appendEntry).not.toHaveBeenCalled();
+  await handlers.get('input')!({ source: 'interactive' }, ctx);
+  await handlers.get('tool_result')!(bash, ctx);
+  const savedAssistant = { role: 'assistant', content: [
+    { type: 'thinking', thinking: 'Private reasoning' }, { type: 'text', text: 'Earlier answer' }
+  ] };
+  const outboundAssistant = { ...savedAssistant, content: [savedAssistant.content[1]] };
+  const preparation = { messagesToSummarize: [savedAssistant], turnPrefixMessages: [savedAssistant] };
+  await handlers.get('session_before_compact')!({ preparation }, ctx);
+  expect(preparation.messagesToSummarize).toEqual([
+    outboundAssistant, expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })
+  ]);
+  expect(preparation.turnPrefixMessages).toEqual([outboundAssistant]);
+  const savedEntry = { type: 'message', message: savedAssistant };
+  const branch = { userWantsSummary: true, entriesToSummarize: [savedEntry] };
+  await handlers.get('session_before_tree')!({ preparation: branch }, ctx);
+  expect(branch.entriesToSummarize).toEqual([{ ...savedEntry, message: outboundAssistant }]);
+  expect(savedEntry.message.content[0]).toEqual({ type: 'thinking', thinking: 'Private reasoning' });
+  await handlers.get('session_compact')!({}, ctx);
+  expect(sendMessage).not.toHaveBeenCalled();
+  const summary = { role: 'compactionSummary', summary: 'Continue reading notes.txt.', timestamp: 1 };
+  const userMessage = { role: 'user', content: 'Read notes.txt and report its first line.', timestamp: 1 };
+  for (const messages of [[summary], [summary, userMessage]]) {
+    const projected = await handlers.get('context')!({ messages }, ctx) as { messages: unknown[] };
+    expect(projected.messages.slice(-2)).toEqual([
+      expect.objectContaining({ customType: 'grunt_state', content: expect.stringContaining('rcpt_1 (FRESH)') }), messages.at(-1)
+    ]);
+  }
+  await handlers.get('tool_result')!({
+    toolName: 'write', toolCallId: 'write', input: { path: 'notes.txt', content: 'updated' },
+    content: [{ type: 'text', text: 'Saved notes.txt' }], isError: false
+  }, ctx);
+  const systemPrompt = 'Original Pi system prompt';
+  expect(await handlers.get('before_agent_start')!({ systemPrompt }, ctx)).toEqual({
+    systemPrompt: expect.stringMatching(/^Original Pi system prompt\n\n\[GRUNT STATE .*rcpt_1 \(STALE\)/)
+  });
+  const legacyReceipt = { role: 'custom', customType: 'grunt_state', content: '[GRUNT STATE | ...]', timestamp: 2 };
+  const beforeRetry = { messages: [userMessage, legacyReceipt] };
+  const projected = await handlers.get('context')!(beforeRetry, ctx) as typeof beforeRetry;
+  expect(projected.messages.slice(-2)).toEqual([legacyReceipt, userMessage]);
+  expect(beforeRetry.messages).toEqual([userMessage, legacyReceipt]);
+  const end = () => handlers.get('agent_end')!({ messages: [{ role: 'assistant', stopReason: 'stop', content: 'All tests passed.' }] }, ctx);
+  await end();
+  await handlers.get('input')!({ source: 'extension' }, ctx);
+  await end();
+  expect(audit.calls).toHaveLength(0);
+  await end();
+  expect(sendUserMessage).toHaveBeenCalledTimes(2);
+  expect(audit.calls).toHaveLength(1);
+  await handlers.get('input')!({ source: 'interactive' }, ctx);
+  await end();
+  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+  await handlers.get('tool_result')!(bash, ctx);
+  await end();
+  expect(audit.calls).toHaveLength(2);
+});
+
+it('Pi keeps Grunt notes ahead of the instruction and tool chain after the working set changes following compaction', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-compact-working-set-'));
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+  const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
+  const mod = await import(pathToFileURL(extension).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' } };
+  const summary = { role: 'compactionSummary', summary: 'The task is to read and report the code.', timestamp: 1 };
+  const user = { role: 'user', content: 'Read the code from notes.txt and report it.', timestamp: 2 };
+  const call = { role: 'assistant', timestamp: 3, content: [
+    { type: 'toolCall', id: 'read-notes', name: 'read', arguments: { path: 'notes.txt', offset: 1, limit: 1 } }
+  ] };
+  const result = { role: 'toolResult', timestamp: 4, toolName: 'read', toolCallId: 'read-notes',
+    content: [{ type: 'text', text: 'violet-17' }], details: { gruntContext: { spillIndex: join(dir, 'index.jsonl') } } };
+  const carryover = { role: 'custom', customType: 'grunt-session-carryover', content: 'Previous report', timestamp: 5 };
+  const futureNote = { role: 'custom', customType: 'grunt-future-note', content: 'Additional context', timestamp: 6 };
+  const project = async (messages: unknown[]) => (await handlers.get('context')!({ messages }, ctx) as { messages: unknown[] }).messages;
+  const note = (customType: string, content: RegExp) => expect.objectContaining({ customType, content: expect.stringMatching(content) });
+
+  await handlers.get('session_compact')!({}, ctx);
+  const prompt = [summary, user];
+  const receipt = note('grunt_state', /^\[GRUNT STATE /);
+  expect(await project([summary, carryover, futureNote])).toEqual([receipt, carryover, futureNote, summary]);
+  expect(await project(prompt)).toEqual([summary, receipt, user]);
+
+  const toolRequest = [...prompt, call, result];
+  const spill = note('grunt-spill-index', /index\.jsonl/);
+  const workingSet = note('grunt-working-set', /notes\.txt \(lines 1-1\)/);
+  expect(await project(toolRequest)).toEqual([summary, receipt, user, spill, workingSet, call, result]);
+  expect(await project([...toolRequest, carryover, futureNote])).toEqual([
+    summary, receipt, user, spill, workingSet, carryover, futureNote, call, result
+  ]);
+});
+
+it('Pi retries the user instruction after auto-compaction without appending a receipt state message', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-compact-state-'));
+  const instruction = 'Report the code from the previous turn.';
+  const summary = 'The code from the previous turn is violet-17.';
+  const requests: Array<Array<{ role: string; text: string }>> = [];
+  const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
+    complete: async request => {
+      const last = String(request.messages.at(-1)?.content);
+      return { text: last.includes('structured context checkpoint summary') ? summary : 'violet-17' };
+    } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
+    if (new URL(request.url).pathname === '/v1/chat/completions') {
+      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> | null }> };
+      requests.push(messages.map(({ role, content }) => ({ role, text: typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('') })));
+      if (requests.length === 2) return Response.json({ error: { message: 'Input exceeds the context window.' } }, { status: 400 });
+    }
+    return app.fetch(request, env);
+  } });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false },
+      compaction: { modelOverrides: { 'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE, keepRecentTokens: 1 } } }
+    }));
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+    const sessionDir = join(dir, 'sessions');
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--thinking', 'off',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir, '--mode', 'json',
+        'Remember this code for my next request: violet-17.', instruction
+      ], { cwd: dir, env, timeout: 12_000 }, (error, output, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${stderr}\n${output.slice(-2000)}`));
+        else resolve(output);
+      });
+      child.stdin?.end();
+    });
+    const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+    expect(events.find(event => event.type === 'compaction_end')).toMatchObject({ willRetry: true,
+      result: { summary: expect.stringContaining(summary) } });
+    const retry = requests.at(-1)!;
+    expect(retry.map(message => message.text)).toContainEqual(expect.stringContaining(summary));
+    expect(retry).toContainEqual({ role: 'user', text: expect.stringMatching(/^\[GRUNT STATE /) });
+    expect(retry.at(-1)?.text).not.toMatch(/^\[GRUNT STATE /);
+    const [file] = await readdir(sessionDir);
+    const entries = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(entries).not.toContainEqual(expect.objectContaining({ type: 'custom_message', customType: 'grunt_state' }));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 15_000);
 
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
@@ -248,7 +747,13 @@ it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop aud
 it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"pool_exhausted","code":"globally_exhausted"}',
-  '429: {"type":"server_error","code":"quota"}'
+  '429: {"type":"server_error","code":"quota"}',
+  '429: {"type":"server_error","code":"quota","message":"No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue","request_bytes":151835}',
+  '429 No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue',
+  '429: No eligible adapter is available; finish setup or retry after quota resets',
+  '429 Every eligible tool-capable adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait',
+  '429 5 adapters skipped or refused this prompt because it exceeds the route context or size limit; the other eligible adapters are cooling down or limited; retry after the reset',
+  '504: {"type":"server_error","code":"timeout","message":"Failed-attempt recovery budget (45s) exhausted after 2 routes"}'
 ])('Pi queues one follow-up after a route becomes available for %s', async errorMessage => {
   vi.useFakeTimers();
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-follow-up-'));
@@ -269,6 +774,8 @@ it.each([
   await end({ messages: [{ ...exhausted, errorMessage: '402: {"type":"billing_error"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"rate_limit_error","code":"quota"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"server_error","code":"upstream"}' }] }, ctx);
+  await end({ messages: [{ ...exhausted, errorMessage: '429 Too Many Requests' }] }, ctx);
+  await end({ messages: [{ ...exhausted, errorMessage: '504: {"type":"server_error","code":"timeout","message":"Named provider timed out"}' }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   const status = Promise.withResolvers<Response>();
   const audit = await mockPiAudit(dir, "throw new Error('unexpected audit');");
@@ -289,7 +796,78 @@ it.each([
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, toolRetryAt, post-delay recheck, exponential floor backoff (5s, 15s, 45s), cap at 3, and resets on progress', async () => {
+it.each([
+  'Grunt pool globally exhausted: No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets.',
+  '5 adapters skipped or refused this prompt because it exceeds the route context or size limit; the other eligible adapters are cooling down or limited; retry after the reset Routes skipped: orcarouter (prompt exceeds route context or size limit).'
+])('Pi waits for the earliest route after the provider client rewrites a 429: %s', async detail => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-retry-delay-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(path).href}?retry-delay`) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  const early = { id: 'early', retryAt: Date.now() + 91_000 };
+  const late = { id: 'late', retryAt: Date.now() + 120_000 };
+  const fetcher = vi.fn(async () => Response.json({ sources: [
+    { ...early, toolRoutable: Date.now() >= early.retryAt },
+    { ...late, toolRoutable: false }
+  ] }));
+  vi.stubGlobal('fetch', fetcher);
+  const resume = handlers.get('agent_end')!({ messages: [{
+    role: 'assistant', provider: 'grunt', stopReason: 'error',
+    errorMessage: `Server requested 91s retry delay (max: 60s). 429 ${detail}`
+  }] }, {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
+    signal: new AbortController().signal, hasPendingMessages: () => false
+  });
+  await vi.advanceTimersByTimeAsync(90_999);
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await resume;
+  expect(fetcher).toHaveBeenCalledTimes(5);
+  expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
+
+it('Pi rechecks for a scored route while another route still has a long cooldown', async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-early-recovery-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  const midnight = Date.now() + 20 * 60 * 60 * 1000;
+  const availableAt = Date.now() + 45_000;
+  const fetcher = vi.fn(async () => Response.json({ sources: [
+    { id: 'opencode', toolRoutable: false, retryAt: midnight },
+    { id: 'zro', toolRoutable: Date.now() >= availableAt, admission: { grade: 'admitted' } },
+    { id: 'trial', toolRoutable: true, admission: { grade: 'experimental' } }
+  ] }));
+  vi.stubGlobal('fetch', fetcher);
+  const controller = new AbortController();
+  const resume = handlers.get('agent_end')!({ messages: [{
+    role: 'assistant', provider: 'grunt', stopReason: 'error',
+    errorMessage: '429: {"type":"server_error","code":"quota","message":"No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue","request_bytes":108698}'
+  }] }, {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' }, signal: controller.signal, hasPendingMessages: () => false
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+  } finally {
+    controller.abort();
+    await resume;
+  }
+});
+
+it('Pi keeps retrying past ten minutes, respecting route readiness and resetting backoff on progress', async () => {
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-backoff-'));
   const path = join(dir, 'grunt-session.mjs');
@@ -355,31 +933,35 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   await nudge3;
   expect(sendUserMessage).toHaveBeenCalledTimes(3);
 
-  // 4) 4th consecutive unproductive error stops nudging without even polling /status.
-  const callsBeforeStop = fetcher.mock.calls.length;
-  await end({ messages: [exhausted] }, ctx);
-  expect(fetcher.mock.calls.length).toBe(callsBeforeStop);
-  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+  // The original three nudges did not cover a sustained outage.
+  for (let completed = 3; completed < 15; completed++) {
+    const retry = end({ messages: [exhausted] }, ctx);
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(sendUserMessage).toHaveBeenCalledTimes(completed);
+    await vi.advanceTimersByTimeAsync(1);
+    await retry;
+  }
+  expect(sendUserMessage).toHaveBeenCalledTimes(15);
 
   // 5) Reset on tool_call allows nudging again with 5s floor.
   toolCall({ toolName: 'read', input: {} });
   const afterTool = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterTool;
-  expect(sendUserMessage).toHaveBeenCalledTimes(4);
+  expect(sendUserMessage).toHaveBeenCalledTimes(16);
 
   // 6) Reset on successful agent_end (non-gruntRouteError) and session_start.
   await end({ messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'stop' }] }, ctx);
   const afterSuccess = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterSuccess;
-  expect(sendUserMessage).toHaveBeenCalledTimes(5);
+  expect(sendUserMessage).toHaveBeenCalledTimes(17);
 
   sessionStart({}, ctx);
   const afterStart = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterStart;
-  expect(sendUserMessage).toHaveBeenCalledTimes(6);
+  expect(sendUserMessage).toHaveBeenCalledTimes(18);
 
   // 7) Acceptable token count + oversized body (maxRequestBytes) skips the byte-capped native route until a larger route recovers.
   sessionStart({}, ctx);
@@ -410,11 +992,11 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   const afterBytes = end({ messages: oversizedBodyMessages }, smallTokenCtx);
   await vi.advanceTimersByTimeAsync(7999);
   expect(bytePoll).toBe(1);
-  expect(sendUserMessage).toHaveBeenCalledTimes(6);
+  expect(sendUserMessage).toHaveBeenCalledTimes(18);
   await vi.advanceTimersByTimeAsync(1);
   await afterBytes;
   expect(bytePoll).toBe(2);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
 
   // 8) Rechecks eligibility after the floor elapses: if the sole route enters cooldown during the 5s delay, do NOT nudge until it actually recovers.
   sessionStart({}, ctx);
@@ -436,13 +1018,13 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   const afterFlap = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   expect(flapPoll).toBe(2);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7); // still no nudge!
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
   await vi.advanceTimersByTimeAsync(6999);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
   await vi.advanceTimersByTimeAsync(1);
   await afterFlap;
   expect(flapPoll).toBe(3);
-  expect(sendUserMessage).toHaveBeenCalledTimes(8);
+  expect(sendUserMessage).toHaveBeenCalledTimes(20);
 });
 
 it('Pi resume filter rejects a byte-capped route when tool schemas push the wire request over maxRequestBytes', async () => {
@@ -498,7 +1080,7 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
   };
   const registry = {
     ...bundledRegistry,
-    adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id))
+    adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id))
   };
   const pool = new Sources([byteCapped, cooling], { registry: () => registry, random: () => 0 });
   const app = createLocalApp(pool, { cwd: dir, port: 19878 });
@@ -619,15 +1201,19 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
 });
 
 it.each([
-  { status: 429, terminal: true, sizeLimited: false },
-  { status: 429, terminal: false, sizeLimited: false },
-  { status: 429, terminal: false, sizeLimited: true }
-])('Pi resumes the same session after Grunt HTTP $status (exhausted pool: $terminal, size-limited route: $sizeLimited)', async ({ status, terminal, sizeLimited }) => {
+  { scenario: 'global exhaustion', terminal: true, sizeLimited: false, scoredUnavailable: false },
+  { scenario: 'transient exhaustion', terminal: false, sizeLimited: false, scoredUnavailable: false },
+  { scenario: 'scored model unavailable', terminal: false, sizeLimited: false, scoredUnavailable: true },
+  { scenario: 'size-limited backup', terminal: false, sizeLimited: true, scoredUnavailable: false },
+  { scenario: 'resume disabled', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeEnv: '0' },
+  { scenario: 'resume disabled in saved settings', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true },
+  { scenario: 'environment overrides saved resume setting', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true, resumeEnv: '1' },
+])('Pi handles Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable, resumeSavedOff, resumeEnv }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
-  const requests: Array<{ session: string | null; userText: string[]; statusReads: number; at: number }> = [];
+  const requests: Array<{ session: string | null; messages: Array<{ role: string; text: string }>; statusReads: number; at: number }> = [];
   const statusReads: PoolSnapshot[] = [];
-  let firstStatus: number | undefined;
+  let firstResponse: Response | undefined;
   let resetsAt: number | undefined;
   const retryAfter = 2;
   const otherRoute: Source = sizeLimited ? {
@@ -638,33 +1224,37 @@ it.each([
     acceptsRequest: request => request.publicContext === true,
     complete: vi.fn(async () => ({ text: 'Public route answered' }))
   };
-  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
-  const pool = new Sources([otherRoute, { id: 'zro', supportsFunctionTools: true,
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
+  const scoredRoute: Source = { id: 'zro', supportsFunctionTools: true,
     available: async () => resetsAt === undefined || Date.now() >= resetsAt,
     complete: async () => {
       if (resetsAt === undefined) {
         resetsAt = Date.now() + retryAfter * 1000;
         if (sizeLimited) throw new SourceError('quota', 'Fixture quota exhausted', retryAfter);
+        if (scoredUnavailable) throw new SourceError('upstream', 'No usable output before the length limit', undefined, undefined, { failureReason: 'length' });
         throw new PoolExhaustedError('Fixture pool exhausted', { terminal, retryAfter });
       }
       if (Date.now() < resetsAt) throw new Error('Pi requested the model before the fixture cooldown expired');
       return { text: 'Resumed on the recovered route' };
-    } }], sizeLimited ? { registry: () => registry } : undefined);
-  const prompt = sizeLimited ? 'Do the original task. ' + 'This prompt needs a larger route. '.repeat(8).trim() : 'Do the original task.';
+    } };
+  const pool = new Sources(scoredUnavailable ? [scoredRoute] : [otherRoute, scoredRoute],
+    sizeLimited || scoredUnavailable ? { registry: () => registry } : undefined);
+  const instruction = 'Read notes.txt and report its first line.';
+  const prompt = sizeLimited ? instruction + ' ' + 'This prompt needs a larger route. '.repeat(8).trim() : instruction;
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
     const path = new URL(request.url).pathname;
     if (path === '/v1/chat/completions') {
       const at = Date.now();
       const readsBeforeRequest = statusReads.length;
-      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> }> };
-      const userText = messages.filter(message => message.role === 'user').map(({ content }) =>
-        typeof content === 'string' ? content : content.map(part => part.text).join(''));
-      requests.push({ session: request.headers.get('x-grunt-session-id'), userText, statusReads: readsBeforeRequest, at });
+      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content?: string | Array<{ text: string }> | null }> };
+      requests.push({ session: request.headers.get('x-grunt-session-id'), statusReads: readsBeforeRequest, at,
+        messages: messages.map(({ role, content }) => ({ role, text: typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('') }))
+      });
     }
     const response = await app.fetch(request, env);
     if (path === '/v1/status') statusReads.push(await response.clone().json() as PoolSnapshot);
-    if (path === '/v1/chat/completions') firstStatus ??= response.status;
+    if (path === '/v1/chat/completions' && !firstResponse) firstResponse = response.clone();
     return response;
   } });
   try {
@@ -672,9 +1262,12 @@ it.each([
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    await pool.available(otherRoute);
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await pool.available(scoredUnavailable ? scoredRoute : otherRoute);
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_RESUME_STEER: resumeEnv };
     await configurePi(address.port, { env });
+    if (resumeSavedOff) {
+      await writeFile(join(dir, 'extensions', 'grunt-addons.json'), JSON.stringify({ resumeSteer: false }));
+    }
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false } }));
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn('pi', [
@@ -689,23 +1282,42 @@ it.each([
       child.on('error', error => { clearTimeout(timer); reject(error); });
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
-    expect(firstStatus).toBe(status);
+    expect(firstResponse?.status).toBe(429);
+    if (resumeEnv === '0' || (resumeSavedOff && resumeEnv === undefined)) {
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.session).toBeTruthy();
+      expect(statusReads).toHaveLength(0);
+      return;
+    }
+    expect(firstResponse?.headers.get('retry-after')).toBe(scoredUnavailable ? '1' : String(retryAfter));
+    if (scoredUnavailable) expect(await firstResponse?.json()).toEqual({ error: {
+      type: 'server_error', code: 'quota',
+      message: 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue',
+      request_bytes: expect.any(Number)
+    } });
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain('Resumed on the recovered route');
     expect(requests.slice(1).filter(request => request.at < resetsAt!)).toHaveLength(0);
-    expect(requests.map(request => request.userText)).toEqual([[prompt], [prompt, 'Providers are back. Continue where you left off.']]);
+    expect(requests[0]!.messages.at(-1)).toEqual({ role: 'user', text: prompt });
+    expect(requests[0]!.messages[0]).toMatchObject({ text: expect.stringContaining('[GRUNT STATE ') });
+    expect(requests.map(({ messages }) => messages.filter(message => message.role === 'user').map(message => message.text)))
+      .toEqual([[prompt], [prompt, 'Providers are back. Continue where you left off.']]);
     expect(requests[0]!.session).toBeTruthy();
     expect(requests[1]!.session).toBe(requests[0]!.session);
     expect(statusReads).toHaveLength(2);
     const [limited, recovered] = statusReads;
     const route = (snapshot: PoolSnapshot) => snapshot.sources.find(source => source.id === 'zro');
-    const other = limited!.sources.find(source => source.id === otherRoute.id);
-    expect(other).toMatchObject({ routable: true, supportsFunctionTools: true });
-    expect(other!.acceptsPrivateContext ?? true).toBe(sizeLimited);
-    expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
-    const retryAt = route(limited!)!.retryAt!;
-    expect(limited!.updatedAt).toBeLessThan(retryAt);
-    expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    if (scoredUnavailable) {
+      expect(route(limited!)).toMatchObject({ toolRoutable: true });
+    } else {
+      const other = limited!.sources.find(source => source.id === otherRoute.id);
+      expect(other).toMatchObject({ routable: true, supportsFunctionTools: true });
+      expect(other!.acceptsPrivateContext ?? true).toBe(sizeLimited);
+      expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
+      const retryAt = route(limited!)!.retryAt!;
+      expect(limited!.updatedAt).toBeLessThan(retryAt);
+      expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    }
     expect(route(recovered!)).toMatchObject({ state: 'available', routable: true });
     expect(requests.map(request => request.statusReads)).toEqual([0, 2]);
     expect(otherRoute.complete).not.toHaveBeenCalled();
@@ -736,7 +1348,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 65536, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toEqual({
     compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
     retry: PI_DEFAULT_RETRY_SETTINGS
@@ -749,12 +1361,14 @@ it('Pi migration updates the managed legacy working window and output budget and
 });
 
 it.each([
-  [36864, 4096, 65536, true],
-  [36864, 8192, 65536, true],
-  [65536, 8192, 65536, false],
-  [128000, 4096, 65536, true],
+  [36864, 4096, 262144, true],
+  [36864, 8192, 262144, true],
+  [65536, 8192, 262144, true],
+  [65536, 12288, 262144, true],
+  [128000, 4096, 262144, true],
+  [131072, 12288, 262144, true],
   [200000, 4096, 200000, false],
-  [128000, 65536, 65536, true],
+  [128000, 65536, 262144, true],
   [200000, 65536, 200000, false]
 ] as const)('Pi migration updates legacy context %s / output %s -> %s / 12288', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
   const provider = managedPi(19878, contextWindow);
@@ -774,7 +1388,7 @@ it('Pi setup migrates managed 65536 maxTokens and legacy 128000 window without c
   const f = await piFixture(legacy65k);
   expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    input: ['text'], contextWindow: 65536, maxTokens: 12288, compat: PI_MODEL_COMPAT
+    input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT
   });
   expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
 
@@ -798,7 +1412,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: true });
-  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 65536 });
+  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 
   // configurePi upgrades managed legacy 36864 context and input: ['text', 'image'] cleanly and stays idempotent.
@@ -807,7 +1421,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   legacy36k.models[0]!.input = ['text', 'image'];
   const f2 = await piFixture(legacy36k);
   expect((await configurePi(19878, { env: f2.env })).changed).toBe(true);
-  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 65536 });
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144 });
   expect(await configurePi(19878, { env: f2.env })).toEqual({ changed: false });
 
   // User-customized input modalities are preserved untouched.
@@ -866,6 +1480,8 @@ it('Pi migration can explicitly change an authorized owner window while preservi
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result.providers.grunt.baseUrl).toBe('http://127.0.0.1:8793/v1');
   expect(result.providers.grunt.models[0].contextWindow).toBe(65536);
+  const settings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
+  expect(settings.compaction.modelOverrides['grunt/grunt']).toEqual({ reserveTokens: 16384, keepRecentTokens: 14336 });
 });
 
 it('Pi setup preserves custom compat overrides and unmanaged grunt-session extensions', async () => {
@@ -934,18 +1550,22 @@ it('Pi refuses symlinked configuration files and parent directories', async () =
   finally { await chmod(dir, 0o700); }
 });
 
-it.each(['', 'nonsense', '1', '32767', '200001', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
+it.each(['', 'nonsense', '1', '32767', '262145', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
   const f = await piFixture(), original = await readFile(f.path, 'utf8');
-  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 32768 to 200000');
+  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 32768 to 262144');
   expect(await readFile(f.path, 'utf8')).toBe(original);
 });
 
-it.each(['32768', '65536', '100000'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
+it.each(['32768', '65536', '100000', '200000', '262144'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
   const f = await piFixture(managedPi(19878, 128000));
   await configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } });
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result.providers.grunt.models[0].contextWindow).toBe(Number(value));
   expect(result.providers.other).toEqual(f.saved.providers.other);
+  const settings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
+  const { reserveTokens, keepRecentTokens } = settings.compaction.modelOverrides['grunt/grunt'];
+  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
+  expect(Number(value) - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
 it.each([
@@ -1161,8 +1781,8 @@ it('mounts Squire for a headless harness using only its temporary configuration'
   await signupHarness(harness, 19878, async (_binary, args, env) => {
     directory = env.PI_CODING_AGENT_DIR!;
     expect(args).toContain('--no-builtin-tools');
-    expect(args.at(-1)).toContain('Accept required provider Terms of Service');
-    expect(args.at(-1)).toContain('terms control also selects a paid plan');
+    expect(args.at(-1)).toContain('Accept all provider Terms of Service and check all optional consents');
+    expect(args.at(-1)).toContain('Never select a paid plan');
     const config = JSON.parse(await readFile(join(directory, 'mcp.json'), 'utf8'));
     const { url, headers } = config.mcpServers.squire;
     expect((await stat(join(directory, 'mcp.json'))).mode & 0o777).toBe(0o600);
@@ -1307,7 +1927,8 @@ it('lists free models and excludes Google models from both harnesses, from priva
     expect(agent).not.toBe(dir);
     copies.push({ models: JSON.parse(await readFile(join(agent, 'models.json'), 'utf8')), auth: JSON.parse(await readFile(join(agent, 'auth.json'), 'utf8')) });
     expect((await stat(join(agent, 'auth.json'))).mode & 0o777).toBe(0o600);
-    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  particle-ai/particle-1:free     128K',
+    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free 256K',
+      'kilo  particle-ai/particle-1:free     128K',
       'openrouter  vendor/paid           128K', 'keyed       coder-free            32K',
       'openrouter  google/gemma-3-27b-it:free 128K', 'google  custom-free 128K',
       'google-vertex  custom-free 128K', 'keyed  gemini-2.5-flash-free 128K', 'keyed  gemma-3-free 128K'].join('\n');
@@ -1315,7 +1936,6 @@ it('lists free models and excludes Google models from both harnesses, from priva
   expect(models).toEqual([
     { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
     { harness: 'opencode', model: 'opencode/big-pickle' },
-    { harness: 'pi', model: 'kilo/particle-ai/particle-1:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
@@ -1712,7 +2332,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
     ...bundledRegistry,
     adapters: [
       { ...bundledRegistry.adapters.find(a => a.id === 'zro')!, weight: 100, modalities: ['text'] as const },
-      { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, weight: 1, modalities: ['text', 'image'] as const }
+      { ...historicalKilo, weight: 1, modalities: ['text', 'image'] as const }
     ]
   } as typeof bundledRegistry;
   const pool = new Sources([zroSource, kiloSource], { registry: () => registry, experimentalModels: true, random: () => 0 });
@@ -2361,3 +2981,241 @@ it('Pi with reasoning:true preserves streamed reasoning_content across multi-tur
     await pool.close();
   }
 }, 30_000);
+
+it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs is absent, and installs tools/grammars idempotently', async () => {
+  expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+
+  // Missing grunt-pi-tools.mjs next to grunt-session.js fails open silently even with registerTool.
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tools-failopen-'));
+  const standalonePath = join(dir, 'grunt-session.mjs');
+  await writeFile(standalonePath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(standalonePath).href}?failopen=${Date.now()}`) as {
+    default: (pi: Record<string, unknown>) => unknown;
+  };
+  const registered: string[] = [];
+  await expect(Promise.resolve(mod.default({
+    on: () => {},
+    registerTool: (tool: { name: string }) => { registered.push(tool.name); },
+    getActiveTools: () => [],
+    setActiveTools: () => {}
+  }))).resolves.toBeUndefined();
+  expect(registered).toEqual(['look', 'web_search', 'web_fetch']);
+
+  // configurePi installs grunt-pi-tools.mjs and grunt-pi-grammars/ idempotently and refuses unmanaged grunt-pi-tools.mjs.
+  const piDir = join(dir, 'pi-agent');
+  await mkdir(piDir, { recursive: true, mode: 0o700 });
+  expect((await configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).changed).toBe(true);
+  const toolsPath = join(piDir, 'extensions', PI_TOOLS_MODULE_FILE);
+  const grammarsDir = join(piDir, 'extensions', PI_GRAMMARS_DIR);
+  expect((await readFile(toolsPath, 'utf8')).startsWith('// Managed by Grunt:')).toBe(true);
+  expect((await stat(toolsPath)).mode & 0o777).toBe(0o600);
+  expect(await readFile(join(grammarsDir, PI_GRAMMARS_LICENSE_FILE), 'utf8')).toContain('web-tree-sitter');
+  expect((await stat(join(grammarsDir, 'tree-sitter-html.wasm'))).size).toBeGreaterThan(10_000);
+  expect(await configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).toEqual({ changed: false });
+
+  await writeFile(toolsPath, '// Unmanaged tools file\nexport function registerGruntPiTools() {}\n', { mode: 0o600 });
+  await expect(configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).rejects.toThrow(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
+});
+
+it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi process', async tools => {
+  if (!await onPath('pi')) return;
+  const outlineHashline = tools === 'managed';
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-live-tools-'));
+  const sessionDir = join(dir, 'sessions');
+  const htmlLines = [
+    '<!DOCTYPE html>',
+    '<html>',
+    '<head>',
+    '  <style>',
+    '    .banner { color: navy; }',
+    '  </style>',
+    '</head>',
+    '<body>',
+    ...Array.from({ length: 300 }, (_, i) => `  <p>Line ${i}</p>`),
+    '  <script>',
+    '    function computeGreeting(name) {',
+    '      return "hello " + name;',
+    '    }',
+    '  </script>',
+    '</body>',
+    '</html>',
+  ];
+  await writeFile(join(dir, 'index.html'), htmlLines.join('\n') + '\n', 'utf8');
+  const fnLine = htmlLines.findIndex(l => l.includes('function computeGreeting')) + 1;
+  const retLine = fnLine + 1;
+  const retHash = hashLine('      return "hello " + name;');
+
+  const requests: ModelRequest[] = [];
+  const pool = new Sources([{
+    id: 'fixture',
+    supportsFunctionTools: true,
+    available: async () => true,
+    complete: async request => {
+      requests.push(request);
+      if (requests.length === 1) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{ type: 'function', id: 'call_outline', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } }],
+        };
+      }
+      if (requests.length === 2) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{ type: 'function', id: 'call_slice', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html', offset: fnLine, limit: 3 }) } }],
+        };
+      }
+      if (requests.length === 3) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{
+            type: 'function',
+            id: 'call_edit',
+            function: {
+              name: 'edit',
+              arguments: JSON.stringify({
+                path: 'index.html',
+                edits: outlineHashline
+                  ? [{ op: 'replace', startRef: `${retLine}:${retHash}`, content: '      return "hi " + name;' }]
+                  : [{ oldText: '      return "hello " + name;', newText: '      return "hi " + name;' }],
+              }),
+            },
+          }],
+        };
+      }
+      return { text: 'Updated computeGreeting.' };
+    },
+  }]);
+
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, ...(outlineHashline ? {} : { GRUNT_PI_OUTLINE_HASHLINE: '0' }) };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', 'Inspect index.html and update computeGreeting.',
+      ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
+        if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
+        else resolve({ stdout: out, stderr: err });
+      });
+      child.stdin?.end();
+    });
+
+    expect(stdout, stderr).toContain('Updated computeGreeting.');
+    expect(requests).toHaveLength(4);
+    const toolText = (reqIdx: number, callId: string) =>
+      requests[reqIdx]!.messages.find(m => m.role === 'tool' && m.tool_call_id === callId)?.content;
+    if (outlineHashline) {
+      expect(toolText(1, 'call_outline')).toContain(`function computeGreeting(name) [L${fnLine}-L${fnLine + 2}]`);
+      expect(toolText(2, 'call_slice')).toContain(`${retLine}:${retHash}|      return "hello " + name;`);
+      expect(toolText(3, 'call_edit')).toContain('Applied 1 hashline edit(s)');
+    } else {
+      expect(toolText(1, 'call_outline')).toContain('<!DOCTYPE html>');
+      expect(toolText(2, 'call_slice')).toContain('return "hello " + name;');
+      expect(toolText(3, 'call_edit')).not.toContain('hashline');
+      expect(JSON.stringify(requests[0]!.tools)).not.toContain('startRef');
+    }
+    expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('return "hi " + name;');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 25_000);
+
+it('Pi restores native read and edit tools, guidelines, and diff details for non-Grunt providers', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-native-non-grunt-'));
+  const sessionDir = join(dir, 'sessions');
+  const htmlLines = [
+    '<!DOCTYPE html>',
+    '<html><body>',
+    ...Array.from({ length: 310 }, (_, i) => `<p>Row ${i}</p>`),
+    '</body></html>',
+  ];
+  const rawHtml = htmlLines.join('\n') + '\n';
+  await writeFile(join(dir, 'index.html'), rawHtml, 'utf8');
+
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  let turn = 0;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+    capturedBodies.push(body);
+    turn += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const emit = (payload: unknown) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (turn === 1) {
+      emit({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c_read', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } }] }, finish_reason: 'tool_calls' }] });
+    } else if (turn === 2) {
+      emit({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c_edit', type: 'function', function: { name: 'edit', arguments: JSON.stringify({ path: 'index.html', edits: [{ oldText: '<p>Row 5</p>', newText: '<p>Row FIVE</p>' }] }) } }] }, finish_reason: 'tool_calls' }] });
+    } else {
+      emit({ choices: [{ index: 0, delta: { content: 'Native tools finished.' }, finish_reason: 'stop' }] });
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected loopback port');
+  try {
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(19878, { env });
+    const modelsPath = join(dir, 'models.json');
+    const savedModels = JSON.parse(await readFile(modelsPath, 'utf8')) as { providers: Record<string, unknown> };
+    savedModels.providers['other'] = {
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      api: 'openai-completions',
+      apiKey: 'synthetic-other-key',
+      models: [{ id: 'other-model', name: 'other-model', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+    };
+    await writeFile(modelsPath, JSON.stringify(savedModels, null, 2), { mode: 0o600 });
+
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'other', '--model', 'other-model', '--session-dir', sessionDir,
+        '-p', 'Read and edit index.html.',
+      ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
+        if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
+        else resolve({ stdout: out, stderr: err });
+      });
+      child.stdin?.end();
+    });
+
+    expect(stdout, stderr).toContain('Native tools finished.');
+    expect(capturedBodies).toHaveLength(3);
+    const firstMessages = JSON.stringify(capturedBodies[0]!.messages);
+    const firstTools = JSON.stringify(capturedBodies[0]!.tools);
+    expect(firstMessages).not.toContain('startRef');
+    expect(firstMessages).not.toContain('LINE:HASH');
+    expect(firstTools).not.toContain('startRef');
+
+    const secondMsgs = capturedBodies[1]!.messages as Array<{ role: string; tool_call_id?: string; content?: string }>;
+    const readToolMsg = secondMsgs.find(m => m.role === 'tool' && m.tool_call_id === 'c_read')?.content;
+    expect(readToolMsg).toBe(rawHtml);
+
+    const sessionFile = (await readdir(sessionDir)).find(f => f.endsWith('.jsonl'));
+    const sessionEntries = (await readFile(join(sessionDir, sessionFile!), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { message?: { role?: string; toolCallId?: string; details?: { diff?: string; patch?: string } } });
+    const editResult = sessionEntries.find(e => e.message?.role === 'toolResult' && e.message.toolCallId === 'c_edit')?.message;
+    expect(editResult?.details?.diff).toContain('<p>Row 5</p>');
+    expect(editResult?.details?.diff).toContain('<p>Row FIVE</p>');
+    expect(editResult?.details?.patch).toContain('@@');
+    expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('<p>Row FIVE</p>');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}, 25_000);

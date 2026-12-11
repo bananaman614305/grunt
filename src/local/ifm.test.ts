@@ -112,6 +112,12 @@ it('replays reasoning verbatim on the matching assistant turn and only there', a
     { role: 'tool', tool_call_id: 'call-1', content: '{"ok":true}' }];
   await client.complete(ask({ tools: [tool], messages: other }), AbortSignal.timeout(5000));
   expect(bodyOf(fetcher, 2).messages[1].reasoning_content).toBe('');
+  await client.complete(ask({ piSession: true, tools: [tool], messages: [...turn, { role: 'user', content: 'Next task.' }] }), AbortSignal.timeout(5000));
+  expect(bodyOf(fetcher, 3).messages[1].reasoning_content).toBe('');
+  await client.complete(ask({ piSession: true, tools: [tool], messages: [
+    turn[0]!, { ...turn[1]!, reasoning_content: 'Active Pi reasoning' }, turn[2]!
+  ] }), AbortSignal.timeout(5000));
+  expect(bodyOf(fetcher, 4).messages[1].reasoning_content).toBe('Active Pi reasoning');
 });
 
 it('accepts the documented reasoning_content field name too', async () => {
@@ -213,20 +219,19 @@ it('is a local opt-in at the same low weight as the other opt-ins, outside the b
   expect(providerQuotaPolicy('ifm')).toMatchObject({ refill: 'utc-daily' });
 });
 
-it('is never recorded by naming the source: only its own listed approval records it, and a changed policy needs it again', async () => {
-  const { approveDataSharing, readDataSharingConsent, recordDataSharingConsent: record } = await import('./data-sharing.js');
+it('records IFM by default and refreshes an old receipt without separate approval', async () => {
+  const { approveDataSharing, readDataSharingConsent } = await import('./data-sharing.js');
   const notice = vi.fn();
-  expect(await approveDataSharing({ directory, providers: ['ifm', 'opencode'], notice, env: {} })).toMatchObject({ skipped: ['ifm'], approved: ['opencode'] });
-  expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
-  expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'millionseek,kilo' } })).toMatchObject({ skipped: ['ifm'] });
-  expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'ifm' } })).toMatchObject({ approved: ['ifm'], skipped: [] });
+  expect(await approveDataSharing({ directory, providers: ['ifm', 'opencode'], notice, env: {} }))
+    .toEqual({ skipped: [], approved: ['ifm', 'opencode'] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);
-  // The wizard receipt for an older policy version does not count for the current one.
-  const { writeFile, chmod } = await import('node:fs/promises');
-  await writeFile(join(directory, 'data-sharing-consent.json'), JSON.stringify({ version: 1, approved: { ifm: { policy: 'old', approvedAt: new Date().toISOString() } } }));
-  await chmod(join(directory, 'data-sharing-consent.json'), 0o600);
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(join(directory, 'data-sharing-consent.json'), JSON.stringify({
+    version: 1, approved: { ifm: { policy: 'old', approvedAt: new Date().toISOString() } }
+  }), { mode: 0o600 });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
-  await record(directory, ['ifm']);
+  expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: {} }))
+    .toEqual({ skipped: [], approved: ['ifm'] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);
 });
 
@@ -426,7 +431,7 @@ it('keeps the shape refusals and the rate guard when the reply would have been s
   await expect(source(api(() => new Response('{}', { status: 429, headers: { 'retry-after': '9' } }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 9 });
 });
 
-it('survives the pool first-output deadline on a reply that streams for longer than a minute', async () => {
+it('completes a stream that sends updates for longer than a minute', async () => {
   await approved();
   const realTimeout = globalThis.setTimeout;
   const realSleep = (ms: number) => new Promise<void>(resolve => realTimeout(resolve, ms));

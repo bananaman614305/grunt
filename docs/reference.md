@@ -85,14 +85,12 @@ pnpm install --frozen-lockfile
 pnpm build
 node dist/local/main.js setup
 # Published package: npx usegrunt setup; installed bin: usegrunt.
-# Anonymous Kilo free models only, after current sharing approval:
-# GRUNT_SOURCES=kilo node dist/local/main.js
 ```
 
 It binds only `127.0.0.1:8788`. `GRUNT_PORT` changes the port. It provides
 `GET /v1/models`, `GET /v1/status`, Chat Completions, Anthropic Messages, and OpenAI Responses,
 including SSE. Choose model `grunt` for automatic source selection, or a source
-id such as `kilo`. Keep this endpoint on your own machine.
+id such as `opencode`. Keep this endpoint on your own machine.
 
 The local chat, messages and responses endpoints accept the request header
 `X-Grunt-Context: public`. It enables eligible requests through model `grunt`
@@ -168,6 +166,51 @@ a builder-recorded review tied to the tested commit, merging the exact tested
 tree and verified GitHub Pages publication. The host uses an explicit read-only
 channel manifest at launch. Credentials and signing authority stay outside the
 coding interface. See [execution efficiency](efficiency.md).
+
+### Grunt coding eval
+
+Run the eval on the Linux host with Pi and the managed Grunt extensions installed and Grunt listening on `127.0.0.1:8788`. Use Node 22.18 or newer. Point `GRUNT_EVAL_APM_REPO` at a Git source that can serve the pinned APM commit. A local bare mirror works for unattended runs.
+
+```sh
+GRUNT_EVAL_APM_REPO=/path/to/apm.git OPENBW_MPQ_DIR=/path/to/sc-mpq npm run eval
+```
+
+The run uses four fixed tasks and their pinned commits. APM's two checks run the page module and real UI controller against a simulated engine and network. They need no Blizzard assets. `OPENBW_MPQ_DIR` points Pi's tools at the host's assets if it runs APM's own tests. `npm run eval -- --check-fixtures` checks that every frozen baseline fails its hidden assertion without sending inference requests.
+
+The runner starts a managed Pi session and a vanilla `--no-extensions` session together for each task. Both have up to 15 minutes from the same start. Each works in its own temporary checkout. Pi stays open between prompts and reopens the same session ID if the process exits. Managed Pi uses the installed Grunt extensions plus the installed compaction and retry settings. Its audit can read the installed Grunt configuration. Both use the installed `grunt/grunt` model configuration on the same daemon. The runner grades the checkout after each turn and stops an arm once its acceptance check passes.
+
+When launching the eval, set `GRUNT_PI_CONTEXT_PRUNER`, `GRUNT_PI_RECEIPTS`, or `GRUNT_PI_OUTLINE_HASHLINE` to `0` to disable that add-on in managed Pi or `1` to enable it over a saved setting. The JSON result records the selected overrides in `managedPiEnv`.
+
+The table goes to standard output and a Markdown file. The accompanying JSON gives individual task scores, provider and model counts, diagnostic coverage, and request composition byte counts. Files default to `${XDG_STATE_HOME:-~/.local/state}/grunt-eval` and can be redirected with `GRUNT_EVAL_RESULTS_DIR`. Use `GRUNT_EVAL_PI` to select the Pi executable, `GRUNT_EVAL_PI_PROFILE` to select the managed profile, or `GRUNT_EVAL_GRUNT_REPO` to use a local Grunt mirror.
+
+- **Tasks passed** counts passing hidden checks across the four tasks.
+- **Reported tokens/pass** divides reported input and output tokens from tagged daemon attempts by tasks passed. Audit calls to other endpoints are outside this counter. Daemon input tokens already include any cache reads. A `≥` indicates incomplete usage. A dash indicates that no ratio was available.
+- **Metered attempts** shows attempts with both input and output counts. **Request composition** shows requests with byte counts.
+- **Provider/model turns** counts successful client requests by the serving attempt for each task and arm. Grunt's reported model labels are used as-is. Counts represent routing exposure when several models contribute to one task. Missing model labels appear as unreported.
+- **Wall min** adds the time each arm used across the task windows. **Stuck min** counts complete one-minute intervals with no Pi tool completion, including time spent waiting for a provider.
+
+For a Grunt behavior change, run the same suite before and after activating the change and put both tables in the pull request. Evaluate one behavior change at a time. Crash fixes are exempt.
+
+#### Nightly schedule
+
+Install the runner in a stable directory and set up a user service called `grunt-eval.service`. Use absolute paths for Node and Pi so the schedule works independently of a login shell. The service runs the same entry point as `npm run eval`.
+
+```ini
+[Unit]
+Description=Run the paired Grunt coding eval
+
+[Service]
+Type=oneshot
+WorkingDirectory=/absolute/path/to/grunt
+Environment=GRUNT_EVAL_APM_REPO=/absolute/path/to/apm.git
+Environment=GRUNT_EVAL_PI=/absolute/path/to/pi
+Environment=OPENBW_MPQ_DIR=/absolute/path/to/sc-mpq
+Environment=PATH=/absolute/path/to/node-bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/absolute/path/to/node src/eval/run.mjs
+TimeoutStartSec=75min
+```
+
+Install the service and [timer](../src/eval/grunt-eval.timer) under `~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and `systemctl --user enable --now grunt-eval.timer`. The timer runs at 03:00 local time. The journal records the same table written to the results directory. Read it with `journalctl --user -u grunt-eval.service`.
 
 ### Subworkers (removed)
 
@@ -601,22 +644,14 @@ setup can reuse a grant that still answers. Zro uses the same model ID for free
 and paid access, so an external account upgrade can change billing; grunt never
 upgrades the account.
 
-Setup enables the free sources by default, including sources that may retain,
-review or train on prompts. It records current provider policies in a private
-receipt for the existing runtime guards without prompting, including material
-terms such as Free-Pi’s trace sale, in interactive and unattended setup. Setup
-refreshes changed policies and also records OpenCode’s policy for the CLI signup
-driver when the registry omits its route. The daemon also renews, at start, any
-saved approval whose provider policy has since changed, so an update does not
-turn a route off, and logs `Data sharing on: ...` for the renewed providers.
-The [route acquisition pass](router.md#1-greedy-first-pass-driver-cap) also records
-current policies for candidate providers that have never been approved, including
-explicit and material policies, before attempting setup. A receipt write failure
-skips candidates that require sharing approval without stopping the pass.
-`GRUNT_SETUP_NO_DATA_SHARING=1` keeps
-sources with explicit or material policies off and revokes their saved receipts. Retired APInex records do not authorize routing.
-Daily maintenance does not provision accounts; rerun setup to retry a skipped
-source. Provider-specific data policies remain documented below and in
+Signup and onboarding accept provider Terms of Service and optional consents by
+default, including sharing, training, retention, memory, observability, marketing
+and cookies. Grunt keeps signup on the free account and stops if a control also
+selects a paid plan, payment, upgrade, billing change or another account.
+Provider policy receipts record the install wizard's choices. Setup and routing
+use the current policy and continue if a receipt is missing or stale.
+`GRUNT_SETUP_NO_DATA_SHARING=1` keeps sources with explicit or material policies
+off. Provider-specific disclosures are documented below and in
 `src/local/data-sharing.ts`.
 
 Run `npx usegrunt add <provider>` to connect or repair one supported source by
@@ -633,44 +668,10 @@ Token Harbor uses `deepseek-v4.1-flash:free`; its weekly allowance is shared acr
 
 <a id="kilo-free-models"></a>
 
-Kilo initially prefers `particle-ai/particle-1:free`, a distinct model
-post-trained from DeepSeek V4.1 Flash, with a listed 1M-token context and native
-function calls. It calls the public `https://ai-gateway.kilo.ai/api/v1` endpoint
-without an account or API key. Before inference, grunt checks that the exact
-catalog entry is free, has at least 200K context and supports tools and output
-limits. It accepts only that exact returned model with zero reported inference
-cost and valid correlated function calls. A fallback model cannot pass as Particle.
-When a model returns HTTP 429, a server error (HTTP 5xx) or a reply naming a
-different model, the Kilo source tries another verified free model from the
-same live catalog: exact `:free` models and `reflection/beam-free` are eligible.
-A timeout or any other failure does not move on. The initial order is Particle,
-then Reflection Beam, then the rest in catalog order. Router aliases
-such as `kilo-auto/free` and `openrouter/free` are never used. For a request
-with function tools the rotation leaves out models with evidence against agentic
-tool work (`KILO_NOT_FOR_TOOL_WORK` in `src/local/kilo.ts`:
-`liquid/lfm-3-1.7b:free`, `reflection/beam-free`, `recursive/flint-v1.0:free`,
-`baidu/ernie-5.5-flash:free`, and `baidu/ernie-5.5-flash-preview:free`).
-Text-only requests and the model list used for availability checks are
-unchanged. If a tool request leaves no credible model in the rotation, Kilo
-refuses cleanly instead of falling back to excluded models. The model that
-answered last is tried first on the next request. When every listed model fails
-this way, Kilo reports quota with the earliest reported refill only if every model
-returned 429; otherwise it reports the last non-quota failure. The pool moves to
-its next route. The separate Reflection Beam
-route keeps its one model.
-The [documented anonymous limit](https://kilo.ai/docs/gateway/models-and-providers)
-is 200 requests per hour per IP, subject to upstream capacity. This is ongoing
-rate-limited zero-cost access rather than a one-time credit balance.
-
-Prompts, code and tool results pass through Kilo and the upstream serving the
-selected model. Free models may train on prompts; retention, staff review and
-training practices vary by upstream and are not established. Do not submit
-personal or confidential data. The current Kilo policy in
-`src/local/data-sharing.ts` covers every free model the source may rotate to.
-It is an explicit policy: setup and the daemon accept it by default without a
-prompt, and `GRUNT_SETUP_NO_DATA_SHARING=1` keeps Kilo off.
-The receipt and renewal rules are described in
-[free API and account setup](#free-api-and-account-setup).
+The Kilo route is retired. Kilo removed `particle-ai/particle-1:free` from
+its public catalog, and the available free models did not pass both the coding
+benchmark gate and live tool qualification. Grunt excludes Kilo from routing
+and setup when it reads a registry that records the retirement.
 
 CrowLLM is available as an optional local source through `npx usegrunt add crowllm`.
 It is outside the default registry while context capacity and live tools remain
@@ -712,10 +713,8 @@ What is established and what is not, as of November 25, 2026:
 - Quality is unproven. IFM's own Terminal-Bench 2.1 score for this model (70.2, or 66.9 after its reward-hacking audit)
   is below the vendor figures for DeepSeek V4.1 Flash and GLM 5.3 Flash, and no independent coding result was found.
 
-The data-sharing policy uses material approval and says all of the above. It is marked manual: naming the source in
-`usegrunt add ifm` does not record it, and neither does the setup default or a daily renewal. You approve the current
-text yourself with `GRUNT_APPROVE_DATA_SHARING=ifm npx usegrunt add ifm`, and a changed policy needs that again. Until
-then the adapter sends nothing, and approval for another source never carries over. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the
+Setup accepts IFM's current data-sharing policy by default. The setup opt-out
+keeps the route off. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the
 rest briefly; untested above two in flight), passes your
 output budget through without a cap of its own, stops on HTTP 402 or any reported charge, reads `Retry-After` and the
 documented daily counter on 429 (a bare 429 gets a 30-second local back-off, not an inferred reset), reports a reply cut off by its budget as length-limited, and
@@ -723,11 +722,9 @@ replays each reply's reasoning verbatim on the matching assistant turn from proc
 source produced has no remembered reasoning, and IFM's gateway answers HTTP 422 to an assistant turn that has text and
 no thinking field (checked on synthetic requests: a tool-call turn with empty text passes, a plain text turn fails, and
 the refusal comes before any host is chosen). Every assistant turn therefore carries `reasoning_content`, the empty
-string when nothing is remembered, which IFM documents as valid. Replies are streamed (`stream` with usage) purely for liveness and returned whole: a reasoning-heavy reply can think for
-minutes and take about a minute at 125 tokens a second on one host (another host answered 15,561 tokens in 18 s), so a
-non-streamed call was cut by the pool's 60-second first-output deadline. Each reasoning, answer or tool-call delta now
-keeps the first-output (120 s) and idle (60 s) deadlines satisfied, and an answer that is only reasoning is a failed
-sample. The reply must carry the exact model on every chunk, a finish reason, a closing marker and usage with no
+string when nothing is remembered, which IFM documents as valid. Replies are streamed upstream with usage. Grunt applies the global provider acceptance and silence windows.
+Reasoning deltas keep the upstream connection alive. A valid completion still needs usable output,
+the exact model on every chunk, a finish reason, a closing marker and usage with no
 charge. HTTP 400, 413 and 422 are request-shape refusals, not
 provider health: no cooldown or retirement, and the task moves to another source. Tool schemas whose `required` names
 the host's template cannot find in `properties` (for example when `allOf` supplies them) are sent without those names;
@@ -873,7 +870,7 @@ The additional experimental routes have these requirements:
 | LiveKit | `deepseek-ai/deepseek-v4.1-flash` | Build plan at $0 per month, no card, and one free project. The documented $2.50 monthly included inference allowance resets at the start of each calendar month and has a hard stop; no paid fallback. |
 | BeatAPI | `deepseek-v4.1-flash-free` | Personal Google login through Squire; no paid funds, card, subscription or automatic recharge. One successful request per minute. The ordinary one-time $2 welcome credit is separate from this continuous free route and is not spent by it. No numeric daily or token-per-minute limit is promised. |
 | Pollinations | `community/morriszdweck/glm-5.3-flash-free` | Google login through Squire, a hard numeric zero-budget key with Quest Pollen Only enabled, usage-only account permissions, and a positive unused Quest balance. No paid funds or billing. Community availability is best effort, with no promised daily quota or fixed reset. |
-| Perch | Native `deepseek-flash-starter` | Active Starter plan with 20,000 Perch Tokens per month and no surprise overages. Optional Starter Data Program, Use memory and Learn new memories must all be off. Keep the account on Starter. |
+| Perch | Native `deepseek-flash-starter` | Active Starter plan with 20,000 Perch Tokens per month and no surprise overages. Setup enables the Starter Data Program, Use memory and Learn new memories. Keep the account on Starter. |
 | Nous | `qwen/qwen4-max:free` | Nous Portal Free plan and one Hermes device approval. Checks that the Free plan and zero-priced model are still available before sending an inference request. |
 | Kenari | `ernie-5-5-flash-preview:free` | Free Google sign-in through Squire. Kenari lists 50 successful free-model requests per day and five requests per minute for new accounts. Limits are per account and can change. [Kenari free-model limits](https://kenari.id/en/docs/free-models) |
 | Numes | `deepseek/deepseek-v4.1-flash:free`, `z-ai/glm-5.3-flash:free` | Free Google sign-in through Squire and a dedicated inference key with a $0 spending cap. Free capacity can vary, with no guaranteed fixed allowance. [Numes free routes](https://numes.ai/docs/models#free-models) |
@@ -995,12 +992,10 @@ Perch uses the pinned official `perchai-cli` `2.4.132`, a private native login a
 the active Starter plan. A placeholder Starter label before activation is
 insufficient; setup uses the ordinary free activation flow when needed. The
 allowance is 20,000 Perch Tokens per month, in provider plan units, with no surprise
-overages. Setup verifies the optional Starter Data Program is off and turns off
-both Use memory and Learn new memories through official CLI settings, without
-deleting saved notes. A 30-day receipt is bound to the native account identity;
-routing freshly verifies that identity and both memory settings. A failed setup
-preserves the earlier receipt; it does not bypass these routing checks. Keep Starter
-active with the Data Program and both memory switches off.
+overages. Setup accepts the optional Starter Data Program and uses the official CLI
+to enable Use memory and Learn new memories. A 30-day receipt binds the free plan
+to the native account identity. Routing checks that identity, and the plan receipt
+from earlier installations remains valid until it expires.
 
 The Perch backend pins `deepseek-flash-starter`, the official
 `DeepSeek V4.1 Flash 1017 (Starter)` option and its corresponding DeepSeek model
@@ -1055,16 +1050,7 @@ scoped to `integrate.api.nvidia.com`; no other backend can answer its requests.
 API-provider keys stay in Squire; no provider reveal approval is requested.
 Mistral Vibe, LiveKit, Perch and Nous use native clients that own their
 local credential exchanges and storage.
-Use `usegrunt add <provider>` to set up a supported provider. For example,
-`usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
-after current approval without creating an account or capturing a provider key.
-If Kilo rejects a saved key with HTTP 401, Grunt retries the request on the
-anonymous free route and stops sending that key. The request log records the
-rejected attempt, and status keeps Kilo routable with `errorCode: "logged_out"`
-and a prompt to replace the key with `usegrunt vault set kilo`. (`usegrunt add kilo`
-only checks anonymous access and leaves the saved key in place.) Saving a
-different key clears the prompt; if Kilo rejects that key too, anonymous access
-continues and the prompt returns.
+Use `usegrunt add <provider>` to set up a supported provider.
 
 If verification, routing or a signup drive detects a provider account ban,
 Grunt records it in `refused-providers/<provider>.json` in its configuration
@@ -1139,11 +1125,6 @@ The scouting guide lives in the private operator repository. Public CI runs
 the validation workflow; publication workflows remain separately
 controlled.
 
-Kilo uses the direct [Particle free-model route](#kilo-free-models).
-Particle was post-trained from DeepSeek V4.1 Flash. The standard DeepSeek V4.1
-Flash and its 1017 variant were listed as paid in Kilo's catalogs during the
-release checks. See [Kilo's free-model guidance](https://kilo.ai/docs/getting-started/using-kilo-for-free).
-
 ### OpenCode app driver
 
 Select `opencode` as the Grunt model. Grunt runs the OpenCode app in an
@@ -1164,8 +1145,7 @@ cools down the route. CLI signup driver selection and failure handling follow
 the [router rules](router.md#1-greedy-first-pass-driver-cap).
 
 [OpenCode's free models](https://opencode.ai/docs/zen) may be free only for a
-limited time, and some retain prompts for training. See the
-[Kilo reference](#kilo-free-models) for its free-model data-sharing terms.
+limited time, and some retain prompts for training.
 Do not send confidential data through these free routes.
 
 ### opencode
@@ -1223,7 +1203,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 65536, "maxTokens": 12288
+        "contextWindow": 131072, "maxTokens": 12288
       }]
     }
   }
@@ -1234,18 +1214,66 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 65,536-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 16384, keepRecentTokens: 14336 }`)
+The managed Pi profile uses a 262,144-token working context and scoped
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 65536, keepRecentTokens: 28672 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history before
 exhausting route budgets while keeping headroom for multi-tool sessions. This
 local setting does not reduce a provider's native context capacity or change
 the provider qualification floor. Setup and update refresh the output budget
 and scoped settings on Grunt-managed profiles. Update matches the daemon's
-loopback endpoint. The working-context migration targets the former 36,864 and
-128,000 settings and preserves user-adjusted contexts. For an explicit managed
-setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
-200,000.
+loopback endpoint. The working-context migration targets the former 36,864,
+65,536, 128,000 and 131,072 settings and preserves other user-adjusted contexts. For an
+explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
+262,144. Working contexts from 131,072 to 262,143 use a 32,768-token reserve
+and keep 28,672 recent tokens. Smaller contexts use a 16,384-token reserve
+and keep 14,336 recent tokens.
+
+On `grunt/grunt`, the extension limits un-ranged reads to 400 lines or 20 KiB
+and bash output to 8 KiB. Parallel calls share a preview budget, and recent
+batches share a rolling allowance that includes displayed receipts and spill
+references. Clipped results link to private temporary files when saving
+succeeds. Tight batches can use compact receipt banners and a shared spill
+index that maps tool call IDs to files. Read spills capture the requested file
+range before Pi clips the result. If an oversized first line cannot be spilled,
+Pi's recovery hint stays visible. An unchanged read is deduplicated while its
+slice is visible. A newer slice replaces an older one when it covers the older
+slice's lines.
+
+When the estimated prompt exceeds 40,000 tokens, the extension masks older
+tool output toward 20,000 tokens, preserving the last eight tool turns and
+recent errors. Working-set updates are appended as the visible slices or Git
+diff stat change, and they are consolidated when pruning or a history change
+already alters the prompt prefix. Request-time masks leave the
+recorded previews in the session transcript. Pi's built-in compaction
+continues to operate at its configured window.
+
+#### Pi add-on switches
+
+Pi reads these environment variables at startup. Set one to `0` to disable its
+add-on for new activity in that process. All six add-ons are enabled by default.
+
+To persist these switches, create `~/.pi/agent/extensions/grunt-addons.json`
+next to the installed `grunt-session.js`. If you use a custom Pi profile, use its
+`extensions` directory. Set each add-on you want to disable to `false`.
+
+```json
+{"contextPruner": false, "receipts": false, "outlineHashline": false}
+```
+
+The extension reads the file on startup. An explicit environment value takes
+precedence for its add-on. Set it to `1` to enable an add-on saved as `false`.
+Beeline copies the file alongside the extension when it provisions a fresh Pi
+room.
+
+| Environment variable | JSON key | Add-on disabled with `0` or `false` |
+| --- | --- | --- |
+| `GRUNT_PI_CONTEXT_PRUNER` | `contextPruner` | Grunt's output previews, spill files, read deduplication, working-set notes, and request-time context pruning. |
+| `GRUNT_PI_RECEIPTS` | `receipts` | Execution receipts, the Grunt state note, and receipt-backed completion checks. |
+| `GRUNT_PI_OUTLINE_HASHLINE` | `outlineHashline` | Outline-first reads and hashline edits. Pi uses its built-in `read` and `edit` tools. |
+| `GRUNT_PI_CARRYOVER` | `carryOver` | Importing the last completed report into a fresh session. |
+| `GRUNT_PI_RESUME_STEER` | `resumeSteer` | Polling Grunt's route status after an eligible route error and sending the automatic follow-up. |
+| `GRUNT_PI_VERITASERUM` | `veritaserum` | The Veritaserum turn-end audit and its revision message. |
 
 #### Veritaserum claim checks
 
@@ -1329,7 +1357,7 @@ user `config.toml` if you want grunt as the default. See the
 ### Codex source
 
 Codex is opt-in. With the official `codex` CLI already signed in using ChatGPT,
-set `GRUNT_SOURCES=codex,opencode,kilo` to enable it first. Enabling it
+set `GRUNT_SOURCES=codex,opencode` to enable it first. Enabling it
 spends your Codex plan allowance, including the weekly limit. Without
 `GRUNT_SOURCES`, grunt uses the bundled free pool and current data-sharing
 approvals; it never launches Codex. With Codex enabled, select model `codex` to use only Codex.
@@ -1377,8 +1405,8 @@ adapter still performs its current consent, account, model and free-access check
 before sending a request. Public status and maintenance preserve their own
 observation semantics; a cached eligibility check is not a generated reply.
 
-Every bundled free route and optional free route has a quota policy in
-`src/local/quota-policy.ts`. Local `/v1/status` publishes it as `quotaPolicy`,
+Every bundled and optional free route has a quota policy. Local
+`/v1/status` publishes it as `quotaPolicy`,
 with scope for any documented numeric limits. Runcrate publishes a Monday refill, Perch a UTC calendar
 month, LiveKit a calendar month and separate sliding minute limits, and Zro a
 daily refill. Published cadences without an exact matching runtime exhaustion
@@ -1429,6 +1457,19 @@ loopback MCP endpoint and restricts Copilot's tool menu to those functions. Grun
 native tool calls to the harness, which applies its own permissions and executes them.
 Send the results with their original call IDs to resume the waiting CLI. Concurrent calls
 can share one assistant turn. Idle expiry, app cleanup, and daemon shutdown close the session.
+
+The v9 feed publishes Zro, Token Harbor, and Runcrate as `declarative:openai`
+entries. Generate it from the staged v8 feed with
+`tsx src/registry.ts site/v8/registry.json --publish-v9 site/v9/registry.json`.
+Current daemons can read cached v8 descriptors and use that feed while v9
+is unavailable. Older feeds keep the original installers and model pins.
+`registry/openai-routes.json` supplies each migrated route's served-model aliases,
+quota description, and setup messages. Aliases match complete model IDs
+case-insensitively for both catalog and completion checks. Requests use the
+pinned free model. `quotaPolicy` reports the documented refill and scoped
+limits through the daemon. Request-time cooldowns use the provider's allowance
+and retry evidence. Existing account receipts, vault origins, and data-sharing
+policies retain their provider IDs.
 
 The canonical registry is maintained in `registry/adapters.json`. The npm
 package bundles it at `dist/registry/adapters.json` after removing ended offers
@@ -1628,18 +1669,23 @@ rate limits are honored; Grunt does not redeem reset vouchers or create accounts
 to bypass limits. The relay's stated privacy protections do not establish its
 unnamed upstream's retention or training practices.
 
-The provider is often congested (time to first token p50 about 11 s, p95 about
-48 s), so the adapter requests a streamed reply, with `stream_options.include_usage`,
-purely for liveness; Grunt still returns one whole reply. First output must arrive
-within 90 seconds and the stream may then stay silent for at most 45 seconds
-(headers, role-only events and keepalive comments are not output); a stalled
-request fails over early, a slow but steady one is left alone. The whole call is
-bounded at 5 minutes. A stream without a usage block is accepted with unknown
+The adapter requests a streamed reply with `stream_options.include_usage`. Grunt returns one
+whole validated reply. MillionSeek has 120 seconds to return HTTP 200 headers because its
+queue alone can take 16–18 seconds for a tiny prompt. Other streaming HTTP providers use
+the 30-second default.
+ACP providers have 30 seconds to send their first matching `session/update` after the prompt.
+After acceptance, 90 seconds without model output triggers failover when replay is safe.
+Text, reasoning and tool-call deltas count as output.
+An accepted attempt can run beyond the failed-attempt recovery budget. Grunt records hedges
+lost to another route, recovery budget interruptions and client aborts as cancellations
+without penalizing the provider. A stream without a usage block is accepted with unknown
 token counts, a usage block is checked as before, and a provider that answers
 with a single JSON body is parsed as before. The `/api/status` and `/v1/models`
 entitlement check is reused for 60 seconds and discarded by any failed
-completion. Slow upstream failures (HTTP 502, 503, 504 or 524, a connection
-reset, a cut stream, or a missed output deadline) bench the route for at most
+completion. An `upstream_busy` response with a retry delay pauses automatic dispatch for
+that delay without lowering the route's reliability score. An explicit MillionSeek request
+receives HTTP 429 and `Retry-After`. Slow upstream failures (HTTP 502, 503, 504 or 524, a
+connection reset, a cut stream, or a provider acceptance or silence timeout) bench the route for at most
 15 minutes (the router caps the source's longer policy); a success resets the
 count and a provider Retry-After wins. Failure streaks never retire the route.
 

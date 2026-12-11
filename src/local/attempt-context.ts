@@ -18,7 +18,12 @@ interface AttemptStreamContext {
 
 const streamObserverStorage = new AsyncLocalStorage<StreamTextObserver>();
 const attemptStreamStorage = new AsyncLocalStorage<AttemptStreamContext>();
-const routingAttemptProgress = new AsyncLocalStorage<{ commit: () => boolean; progress: () => void }>();
+interface RoutingAttemptHooks {
+  commit(): boolean;
+  progress(): void;
+  accepted(): void;
+}
+const routingAttemptProgress = new AsyncLocalStorage<RoutingAttemptHooks>();
 
 export function withStreamTextObserver<T>(observer: StreamTextObserver, work: () => T): T {
   return streamObserverStorage.run(observer, work);
@@ -113,9 +118,10 @@ export async function withAttemptStream<T>(source: string, work: () => Promise<T
   }
 }
 
-export function withRoutingAttemptProgress<T>(hooks: { commit: () => boolean; progress: () => void }, work: () => T): T {
+export function withRoutingAttemptProgress<T>(hooks: RoutingAttemptHooks, work: () => T): T {
   return routingAttemptProgress.run(hooks, work);
 }
 
 export const acceptRoutingCompletion = () => routingAttemptProgress.getStore()?.commit() ?? true;
 export const routingOutputProgress = () => routingAttemptProgress.getStore()?.progress;
+export const routingAcceptance = () => routingAttemptProgress.getStore()?.accepted;

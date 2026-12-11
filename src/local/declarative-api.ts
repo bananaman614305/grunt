@@ -29,10 +29,11 @@ import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharin
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
-import { FreeApi, isDeepSeekV41Model } from './free-api.js';
-import { verifiedDeepSeekFetch } from './deepseek-response.js';
+import { FreeApi } from './free-api.js';
+import { servedModelCheck, verifiedModelFetch } from './deepseek-response.js';
 import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
+import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
@@ -48,15 +49,15 @@ import {
   validateGrantReceipt,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
 import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
+import { AccountParkingError, classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, rateLimit, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -402,7 +403,7 @@ export function declarativeSquireStore(adapter: DeclarativeAdapter) {
   };
 }
 
-function validCalls(value: unknown): value is ToolCall[] {
+function validCalls(value: unknown, checkArguments = true): value is ToolCall[] {
   if (!Array.isArray(value) || value.length > 128) return false;
   const ids = new Set<string>();
   return value.every(item => {
@@ -410,6 +411,7 @@ function validCalls(value: unknown): value is ToolCall[] {
     if (typeof call.id !== 'string' || !call.id || ids.has(call.id) || call.type !== 'function'
       || typeof fn.name !== 'string' || !fn.name || typeof fn.arguments !== 'string') return false;
     ids.add(call.id);
+    if (!checkArguments) return true;
     try {
       const parsed: unknown = JSON.parse(fn.arguments);
       return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
@@ -515,22 +517,15 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
-// MillionSeek emits function calls with missing required arguments.
-export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
-  'millionseek'
-]);
-
 // Generic OpenAI-compatible free-API source driven solely by validated registry
 // data. Enforces HTTPS origin pinning, connection-time public IP resolution,
 // Squire grant host checks, data-sharing receipts, optional live /models
 // zero-price verification, TOCTOU entry pinning, exact pinned model attestation,
 // zero-cost checks across completions and every SSE event, native function
-// tools (when enabled), and enforcement of promotion deadlines.
+// tools, and enforcement of promotion deadlines.
 export class DeclarativeApi implements Source {
   readonly inferenceOnly = true;
-  get supportsFunctionTools(): boolean {
-    return !CHAT_ONLY_DECLARATIVE_ADAPTERS.has(this.id);
-  }
+  readonly supportsFunctionTools = true;
   private readonly shutdown = new AbortController();
   private readonly metadata = new MetadataFlights();
   private quota?: DailyAllowance;
@@ -551,12 +546,10 @@ export class DeclarativeApi implements Source {
 
   get reportsProgress(): boolean {
     const config = this.entry()?.declarative;
-    return config?.compatibleApi ? config.compatibleApi.reportStream === true : config?.stream === true;
+    return config?.stream === true || config?.compatibleApi?.reportStream === true;
   }
   get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
   get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
-  get firstOutputMs() { return this.entry()?.declarative.streamTiming?.firstOutputMs; }
-  get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
   get maxInputTokens() {
@@ -724,9 +717,10 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
+    const verify = servedModelCheck(config);
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
-      if (config.modelAttestation === 'deepseek-v4.1' && !isDeepSeekV41Model(row.id)) return false;
+      if (verify && !verify(row.id)) return false;
       // Runcrate publishes list prices. Its verified account grant determines which requests are free.
       if (!servesEnoughContext(row, this.id)) return false;
       if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
@@ -782,7 +776,7 @@ export class DeclarativeApi implements Source {
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
-    const attested = config.modelAttestation === 'deepseek-v4.1';
+    const verify = servedModelCheck(config);
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
       const previous = this.compatibleClient;
@@ -802,13 +796,15 @@ export class DeclarativeApi implements Source {
         namedToolChoiceAsRequired: this.id === 'cloudflare',
         ...(adapter.declarative.reasoning ? { reasoning: adapter.declarative.reasoning } : {}),
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
-        ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+        ...(verify ? { fetcher: verifiedModelFetch(verify, this.options.fetcher), verifyModel: verify }
           : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: value => value === model })
       })
     };
     entry.active += 1;
     try {
-      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined, limits);
+      // The compatible client reports parsed SSE progress even for registry
+      // entries that only set stream. JSON replies never invoke the callback.
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, output, limits);
     } catch (error) {
       if (config.catalogAvailabilityPath && modelNotFound(error) && !signal.aborted) throw new ModelNotFound(this.id, model);
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
@@ -864,6 +860,13 @@ export class DeclarativeApi implements Source {
       });
     }
     const now = this.now;
+    if (endpoint === 'chat.completions' && response.status === 503) {
+      const delay = upstreamBusyDelay(response.headers, body, now);
+      if (delay !== undefined) {
+        throw rateLimit(new SourceError('quota', `${this.id} upstream is busy`, delay, undefined,
+          { httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint }));
+      }
+    }
     const details = object(body.error);
     const retry = httpRetryDelay(response.headers, response.status, now)
       ?? ([402, 429].includes(response.status)
@@ -872,6 +875,9 @@ export class DeclarativeApi implements Source {
     const failure = classifyHttpFailure({
       source: this.id,
       status: response.status,
+      accountBanned: hasAccountBanSignal(body, response.status),
+      accountNoCredit: hasAccountNoCreditSignal(body, response.status),
+      consentRequired: hasProviderConsentRequirement(body),
       ...(retry === undefined ? {} : { retryAfter: retry }),
       httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
       endpointLabel: endpoint
@@ -1088,7 +1094,7 @@ export class DeclarativeApi implements Source {
       return true;
     } catch (error) {
       caller?.throwIfAborted();
-      if (error instanceof SourceError && error.code === 'quota') throw error;
+      if (error instanceof AccountParkingError || error instanceof SourceError && error.code === 'quota') throw error;
       return false;
     }
   }
@@ -1109,11 +1115,8 @@ export class DeclarativeApi implements Source {
     if (![this.id, 'grunt'].includes(request.model)) {
       throw new SourceError('refused', `Unsupported declarative model request for ${this.id}`);
     }
-    if (!this.supportsFunctionTools
-      && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
-      throw requestRefusal(`${this.id} supports text only`);
-    }
-    if (request.tools.some(tool => tool.type !== 'function')) {
+    const millionSeek = this.id === 'millionseek';
+    if (!millionSeek && request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
     if (!this.acceptsRequest(request)) throw requestRefusal(`${this.id} requires approved public request context`);
@@ -1133,9 +1136,10 @@ export class DeclarativeApi implements Source {
     }
 
     let validators: ReturnType<typeof compileToolSchemas> | undefined;
-    if (initial.declarative.verifyToolSchema) {
-      try { validateToolConversation(request); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
-      validators = compileToolSchemas(request.tools, `Invalid ${this.id} function schema`);
+    const clientTools = millionSeek ? millionSeekFunctionTools(request.tools) : request.tools;
+    if (initial.declarative.verifyToolSchema || millionSeek) {
+      try { validateToolConversation({ ...request, tools: clientTools }); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
+      validators = compileToolSchemas(clientTools, `Invalid ${this.id} function schema`);
     }
     let verified: VerifiedAccess | undefined;
     try {
@@ -1168,9 +1172,22 @@ export class DeclarativeApi implements Source {
     // named choice even when the upstream ignores the named choice object.
     const exaoneTools = this.id === 'exaone' && (request.tools.length > 0
       || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length)));
-    const { tools, toolChoice } = upstreamToolSelection(request, exaoneTools);
-    const messages = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools
+    // MillionSeek can ignore a named choice whose name is absent from its
+    // OpenCode catalog. Send the selected client schema alone in required mode.
+    const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
+      && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
+    const { tools: availableTools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
+      exaoneTools || millionSeekNamed);
+    // A named choice permits only that tool. Keep the native tool_choice and
+    // omit the other definitions for gateways that otherwise choose among them.
+    const tools = typeof toolChoice === 'object'
+      ? availableTools.filter(tool => object(tool.function).name === toolChoice.function.name)
+      : availableTools;
+    // DeepSeek uses prior reasoning to continue tool turns when tools are present.
+    const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
+    const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory
       ? request.messages : stripReasoningHistory(request.messages));
+    const messages = millionSeek ? millionSeekHistory(clientHistory, request) : clientHistory;
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
@@ -1181,6 +1198,11 @@ export class DeclarativeApi implements Source {
         historyMessages: [messages],
         onInvalidCalls: () => { throw new Error('Invalid tools'); }
       });
+    };
+    const checkedReply = (reply: Completion) => {
+      const result = millionSeek ? millionSeekReply(reply, request, validators!) : reply;
+      if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
+      return result;
     };
     const assertZero = (record: Record<string, unknown>) => {
       if (!isUsageZeroCost(record)) throw new SourceError(config.verifyTokenUsage ? 'upstream' : 'refused',
@@ -1215,6 +1237,7 @@ export class DeclarativeApi implements Source {
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
     const signal = deadline.signal;
     let completionFailure: FailureReason | undefined;
+    let completionStreamCause: SafeDiagnosticMetadata['streamCause'];
     let streamingResponse = false;
     try {
       observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
@@ -1225,7 +1248,7 @@ export class DeclarativeApi implements Source {
         }
       };
       beforeConnect();
-      const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions')(`${grant.base_url}${current.declarative.apiPath}`, {
+      const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions', Boolean(config.stream))(`${grant.base_url}${current.declarative.apiPath}`, {
         method: 'POST',
         redirect: 'error',
         signal,
@@ -1247,18 +1270,20 @@ export class DeclarativeApi implements Source {
         throw new Error('Unverified free quota');
       }
 
-      const isStream = response.headers.get('content-type')?.includes('text/event-stream');
+      const isStream = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream');
       const verifyModel = (value: unknown) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined);
       if (config.streamFallback ? isStream : config.stream) {
         streamingResponse = true;
         deadline.touch();
         const result = await readPromotionalStream(response, selected, signal, {
           progress: () => { deadline.touch(); progress?.(); },
-          ...(request.stream && this.reportsOutput ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
+          ...(request.stream && this.reportsOutput && !millionSeek ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
-          failure: reason => { completionFailure = reason; },
+          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now),
+          failure: (reason, streamCause) => { completionFailure = reason; completionStreamCause = streamCause; },
           cleanup: () => {
             recordTransport({
               source: this.id, outcome: 'failed', transport: 'http', httpMethod: 'POST',
@@ -1270,9 +1295,8 @@ export class DeclarativeApi implements Source {
             if (Object.keys(usage).length) checkedUsage(usage);
           }
         });
-        if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
         if (model) { result.servedModel = model; result.free = true; }
-        return result;
+        return checkedReply(result);
       }
 
       const body = await readBoundedJson(response, signal, COMPLETION_MAX_BYTES);
@@ -1288,6 +1312,7 @@ export class DeclarativeApi implements Source {
       if (config.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
       const choice = object(body.choices[0]), message = object(choice.message);
       if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
+      if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
       const reasoning = extractReasoningText(message);
       if (lengthLimited(choice.finish_reason)) {
         return truncatedCompletion(message.content, usage, choice.finish_reason, {
@@ -1298,16 +1323,15 @@ export class DeclarativeApi implements Source {
       if (config.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) {
         throw new Error('Unexpected completion finish');
       }
-      const calls = message.tool_calls ?? undefined;
-      if (calls !== undefined && !validCalls(calls) || typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) {
+      const rawCalls = message.tool_calls ?? undefined;
+      if (rawCalls !== undefined && !validCalls(rawCalls, !millionSeek)) {
         throw new Error('Invalid completion');
       }
-      if (!message.content && !(validCalls(calls) && calls.length)) {
+      const valid = rawCalls ?? [];
+      if ((typeof message.content !== 'string' || !message.content) && !valid.length) {
         throw new Error('Empty completion');
       }
-      const valid = validCalls(calls) ? calls : [];
-      checkedCalls(valid);
-      return buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason, reasoning);
+      return checkedReply(buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason, reasoning));
     } catch (error) {
       this.cached = undefined;
       caller.throwIfAborted();
@@ -1321,9 +1345,12 @@ export class DeclarativeApi implements Source {
       }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
+      const streamCause = completionStreamCause;
       const networkCode = extractNetworkCode(error);
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || networkCode ? {
+      const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
+      throw new SourceError('upstream', `${this.id} returned ${description}`, undefined, undefined, reason || streamCause || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
+        ...(streamCause ? { streamCause } : {}),
         ...(networkCode ? { networkCode } : {}),
         transport: 'http',
         httpMethod: 'POST',

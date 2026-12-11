@@ -1,0 +1,121 @@
+{
+  "zro": {
+    "servedModelAliases": [
+      "deepseek-flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash-free",
+      "deepseek-v4.1-flash:free",
+      "free/deepseek-v4.1-flash",
+      "deepseek/deepseek-flash",
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-free",
+      "deepseek/deepseek-v4.1-flash:free",
+      "deepseek/free/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-flash",
+      "deepseek-ai/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-v4.1-flash-1017",
+      "deepseek-ai/deepseek-v4.1-flash-free",
+      "deepseek-ai/deepseek-v4.1-flash:free",
+      "deepseek-ai/free/deepseek-v4.1-flash"
+    ],
+    "quotaPolicy": {
+      "refill": "daily",
+      "detail": "DeepSeek free usage resets daily. The public policy does not give the hour or allowance size. An HTTP 402 can also be a per-key spending cap.",
+      "documentation": "https://zro.moonmath.ai/"
+    },
+    "setupNotice": {
+      "success": "Zro: daily free DeepSeek V4.1 Flash access connected through Squire",
+      "failure": "Zro setup incomplete. Rerun usegrunt setup to resume; other routes remain available."
+    }
+  },
+  "tokenharbor": {
+    "servedModelAliases": [
+      "deepseek-flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash-free",
+      "deepseek-v4.1-flash:free",
+      "free/deepseek-v4.1-flash",
+      "deepseek/deepseek-flash",
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-free",
+      "deepseek/deepseek-v4.1-flash:free",
+      "deepseek/free/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-flash",
+      "deepseek-ai/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-v4.1-flash-1017",
+      "deepseek-ai/deepseek-v4.1-flash-free",
+      "deepseek-ai/deepseek-v4.1-flash:free",
+      "deepseek-ai/free/deepseek-v4.1-flash"
+    ],
+    "quotaPolicy": {
+      "refill": "account-window",
+      "detail": "The free allowance runs in account-specific seven-day windows. Grunt reads the current start and reset from the allowance API.",
+      "documentation": "https://status.tokenharbor.ai/docs/api/allowance",
+      "limits": [
+        {
+          "amount": 60,
+          "unit": "requests",
+          "period": "minute",
+          "scope": "account"
+        },
+        {
+          "amount": 1800,
+          "unit": "requests",
+          "period": "hour",
+          "scope": "account"
+        },
+        {
+          "amount": 100,
+          "unit": "requests",
+          "period": "minute",
+          "scope": "ip"
+        },
+        {
+          "amount": 3000,
+          "unit": "requests",
+          "period": "hour",
+          "scope": "ip"
+        }
+      ]
+    },
+    "setupNotice": {
+      "success": "Token Harbor: approved free DeepSeek V4.1 Flash access connected through Squire",
+      "failure": "Token Harbor setup incomplete or data sharing not approved. Run usegrunt setup to finish; other routes remain available."
+    }
+  },
+  "runcrate": {
+    "servedModelAliases": [
+      "deepseek-flash",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1017",
+      "deepseek-v4.1-flash-free",
+      "deepseek-v4.1-flash:free",
+      "free/deepseek-v4.1-flash",
+      "deepseek/deepseek-flash",
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-free",
+      "deepseek/deepseek-v4.1-flash:free",
+      "deepseek/free/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-flash",
+      "deepseek-ai/deepseek-v4.1-flash",
+      "deepseek-ai/deepseek-v4.1-flash-1017",
+      "deepseek-ai/deepseek-v4.1-flash-free",
+      "deepseek-ai/deepseek-v4.1-flash:free",
+      "deepseek-ai/free/deepseek-v4.1-flash"
+    ],
+    "quotaPolicy": {
+      "refill": "monday",
+      "detail": "The workspace’s weekly free allowance renews each Monday. The API keys page shows current usage and exact resets for the workspace.",
+      "documentation": "https://www.runcrate.ai/inference/free"
+    },
+    "setupNotice": {
+      "success": "Runcrate: GitHub-verified weekly free DeepSeek V4.1 Flash access connected through Squire",
+      "failure": "Runcrate free setup incomplete ({reason}); rerun usegrunt setup to resume. Other routes remain available."
+    }
+  }
+}

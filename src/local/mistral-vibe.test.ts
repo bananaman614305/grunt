@@ -61,7 +61,7 @@ config.compaction_model={name:mode==='paid-compactor'?'mistral-medium-latest':wi
 if(mode==='two-assistant-entries')history.splice(2,0,{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text:'preliminary'}]});
 const nativeStop=process.env.MISTRAL_TEST_NATIVE_STOP||(mode==='two-assistant-entries'&&Number(arg('--max-turns'))<2?'turn_limit':'');
 const exitCode=nativeStop?3:['quota','policy'].includes(mode)?2:0;
-const exported={exit_code:exitCode,outcome:nativeStop||(['quota','policy'].includes(mode)?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:mode==='policy'?{code:'prompt_policy_refused',message:'private-secret-upstream-error'}:null};
+const exported={exit_code:exitCode,outcome:nativeStop||(['quota','policy'].includes(mode)?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:process.env.VIBE_AGENT_MAX_OUTPUT_TOKENS==='1'?1:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:mode==='policy'?{code:'prompt_policy_refused',message:'private-secret-upstream-error'}:null};
 fs.mkdirSync(arg('--output-dir'),{recursive:true,mode:448});fs.writeFileSync(path.join(arg('--output-dir'),'export.json'),JSON.stringify(exported),{mode:384});
 process.stdout.write(mode==='malformed'?'not json':JSON.stringify(history),()=>process.exit(exitCode));
 }
@@ -81,8 +81,9 @@ it('uses only the fixed native Free model, private prompt files, and native usag
     expect(sent.compaction.name).toBe(MISTRAL_VIBE_WIRE_MODEL); expect(sent.hasShellApiKey).toBe(false); expect(sent.outputCap).toBe('10000'); expect(sent.allowed).toEqual([MISTRAL_VIBE_WIRE_MODEL]);
     expect(sent.models).toEqual([{ name: MISTRAL_VIBE_WIRE_MODEL, alias: MISTRAL_VIBE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144, thinking: 'high', thinking_levels: ['low', 'high', 'max'] }]);
     expect(sent.providers[0].api_base).toBe('https://api.mistral.ai/v1'); expect(sent.enableMcp).toBe('false');
-    expect(dirname(sent.workdir)).toBe(f.paths.home); expect(sent.workdir).not.toBe(f.paths.work); expect(sent.agents).toBeNull();
-    expect(sent.args).not.toContain('--trust');
+    expect(dirname(sent.workdir)).toBe(f.paths.home); expect(sent.workdir).not.toBe(f.paths.work);
+    expect(sent.agents).toEqual(expect.stringContaining(`Request working directory: ${JSON.stringify(tmpdir())}`));
+    expect(sent.args).toContain('--trust');
     await expect(readFile(sent.args[sent.args.indexOf('--prompt-file') + 1])).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await f.source.close(); }
 });
@@ -96,14 +97,20 @@ it('accepts a finished native answer after a second assistant entry with native 
   } finally { await f.source.close(); }
 });
 
-it('starts in a fresh workspace with the project rules and sends only the latest user text', async () => {
+it('stages the request directory and project rules while sending the latest user text verbatim', async () => {
   const f = await fixture();
   try {
     const rules = '  Preserve the project rules.  \n';
     const messages = [{ role: 'system', content: `Answer concisely\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/project/AGENTS.md">\n${rules}\n</project_instructions>\n</project_context>` }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
-    await f.source.complete({ ...request(), messages }, AbortSignal.timeout(5000));
+    const cwd = join(f.directory, 'client repository');
+    await mkdir(cwd);
+    await f.source.complete({ ...request(), cwd, messages }, AbortSignal.timeout(5000));
     const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
-    expect(sent).toMatchObject({ prompt: '  followup\n', agents: rules });
+    expect(sent.prompt).toBe('  followup\n');
+    expect(sent.agents).toContain(`Request working directory: ${JSON.stringify(cwd)}`);
+    expect(sent.agents.endsWith(rules)).toBe(true);
+    expect(sent.agents).not.toContain(sent.workdir);
+    await expect(readFile(join(cwd, 'AGENTS.md'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(sent.args).toContain('--trust');
     expect(sent.args).toContain('--disabled-tools');
   } finally { await f.source.close(); }
@@ -251,9 +258,11 @@ it('falls back when a native completion hits the output limit without usable tex
   const payload = { ...request(' word'.repeat(35_000)), model: 'grunt', maxTokens: 4096 };
   try {
     await expect(pool.complete(payload, AbortSignal.timeout(5000))).resolves.toEqual({ text: 'usable answer' });
-    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal));
+    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal), expect.any(Function), expect.any(Function));
     await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
       .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
+    await expect(pool.complete({ ...payload, piSession: true, maxTokens: 1 }, AbortSignal.timeout(5000)))
+      .resolves.toMatchObject({ text: '', finishReason: 'length', outputTokens: 1 });
     expect(backup.complete).toHaveBeenCalledOnce();
   } finally { await pool.close(); }
 });

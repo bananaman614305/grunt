@@ -6,20 +6,18 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport, Registry } from '../registry.js';
+import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
-import { ConsentSource } from './consent-source.js';
+import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
 import { openSandboxPane } from './multiplexer.js';
-import { RefusalSource } from './provider-refusal.js';
-import { RegistrySource } from './registry-source.js';
-import { canReplay, DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources } from './source.js';
+import { canReplay, Sources } from './source.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -50,7 +48,7 @@ try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this
 async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs: number | null = 5000,
   login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire },
   tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {},
-  timing: { firstOutputMs?: number; terminalTimeoutMs?: number } = {}) {
+  timing: { silenceMs?: number; terminalTimeoutMs?: number } = {}) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -75,7 +73,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
     directory, adapter: () => adapter, backend,
     ...(timing.terminalTimeoutMs === undefined ? {} : { terminalTimeoutMs: timing.terminalTimeoutMs })
   });
-  const app = createLocalApp(new Sources([source], undefined, new Set(), timing.firstOutputMs), { cwd: directory });
+  const app = createLocalApp(new Sources([source], undefined, new Set(), timing.silenceMs), { cwd: directory });
   const chat = (content: string, options: Record<string, unknown> = {}) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: id, messages: [{ role: 'user', content }], ...options })
@@ -277,6 +275,117 @@ it.each([
   'http://user@127.0.0.1:8080', 'http://127.0.0.1:8080/path', 'http://127.0.0.1'
 ])('refuses a non-loopback HTTP origin: %s', origin => {
   expect(loopbackHttpOrigin(origin)).toBeUndefined();
+});
+
+it.skipIf(!realBwrap)('Reproduction hermes-fingerprint-1: upgrades once for concurrent completions and preserves login', async () => {
+  const directory = await makeTemp('grunt-hermes-upgrade-');
+  const id = 'hermes';
+  const installer = { type: 'uv', package: 'hermes-agent', bin: id, version: '0.19.0' } as const;
+  const adapter: DeclarativeAppAdapter = {
+    id, kind: 'model', tier: 'experimental', weight: 0.2, modalities: ['text'], install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference', installer, transport: localHttp,
+      auth: { type: 'browser-url', command: ['login'], allowedOrigins: ['https://example.com'], authFile: 'login-marker' },
+      disclosure: 'Offline upgrade fixture', policyUrl: 'https://example.com/privacy', policyVersion: 'fixture'
+    }
+  };
+  const paths = await prepareAppDirectories(id, directory);
+  const oldState = {
+    version: 1 as const, installedAt: new Date().toISOString(), binaryRelPath: 'old-cli',
+    installerFingerprint: JSON.stringify(installer)
+  };
+  const marker = join(paths.home, 'login-marker');
+  const calls = join(directory, 'installs');
+  // Count actual uv launches on the host, then use real bwrap for every sandbox operation.
+  const wrapper = join(directory, 'sandbox-wrapper');
+  await writeFile(wrapper, `#!/bin/sh
+for arg do
+  if [ "$arg" = 'hermes-agent[mcp]==0.19.0' ]; then echo install >> '${calls}'; fi
+done
+exec '${realBwrap!.binary}' "$@"
+`, { mode: 0o755 });
+  const uv = join(directory, 'uv');
+  await writeFile(uv, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  vi.stubEnv('PATH', directory + ':' + process.env.PATH);
+  const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend: { kind: 'bwrap', binary: wrapper } });
+  const complete = () => source.complete({
+    model: id, cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
+  }, AbortSignal.timeout(10000));
+  try {
+    await expect(complete()).rejects.toMatchObject({ code: 'not_installed' });
+    await writeAppState(id, oldState, directory);
+    await mkdir(paths.pkg, { mode: 0o700 });
+    await writeFile(join(paths.pkg, oldState.binaryRelPath), 'old package', { mode: 0o755 });
+    expect(await source.available()).toBe(false);
+    await writeFile(marker, 'signed in');
+    vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
+    await expect(complete()).rejects.toMatchObject({ code: 'refused' });
+    vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '0');
+    expect(await source.available()).toBe(true);
+    await expect(readFile(calls)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await expect(complete()).rejects.toMatchObject({ code: 'not_installed' });
+    expect(await readFile(join(paths.pkg, oldState.binaryRelPath), 'utf8')).toBe('old package');
+    expect(await readFile(marker, 'utf8')).toBe('signed in');
+    expect(await readAppState(id, directory)).toEqual(oldState);
+    expect((await readdir(paths.appsRoot)).some(name => name.startsWith('.staging-'))).toBe(false);
+    expect(await readFile(calls, 'utf8')).toBe('install\n');
+
+    await writeFile(uv, `#!/bin/sh
+set -eu
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/hermes" <<'FIXTURE'
+${httpFixture}
+FIXTURE
+`);
+    const replies = await Promise.all([complete(), complete()]);
+    for (const reply of replies) expect(reply.text).toMatch(/:hello$/);
+    expect(await readFile(calls, 'utf8')).toBe('install\ninstall\n');
+    expect(await readAppState(id, directory)).toMatchObject({
+      installerFingerprint: JSON.stringify({ ...installer, package: 'hermes-agent[mcp]' })
+    });
+    expect(await readFile(marker, 'utf8')).toBe('signed in');
+  } finally {
+    vi.unstubAllEnvs();
+    await source.close();
+  }
+});
+
+it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upgrade (on-demand install: %s)', async optIn => {
+  const script = '#!/bin/sh\necho fixture-reply\n';
+  const { adapter, directory, paths } = await setupTransport({
+    type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
+  }, script, realBwrap!);
+  const state = (await readAppState(adapter.id, directory))!;
+  await writeAppState(adapter.id, { ...state, installerFingerprint: 'previous' }, directory);
+  const archive = await packCliTarGz('fixture', script);
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(archive));
+  const installOnDemand = vi.fn(async () => optIn);
+  const source = new DeclarativeApp(adapter.id, {
+    directory, adapter: () => adapter, backend: realBwrap!, installOnDemand,
+    prepare: async entry => {
+      // Completion has read the old state. Finish cleanup before allowing installation to proceed.
+      expect(await cleanAppSandbox(entry.id, directory)).toBe(true);
+      return entry;
+    }
+  });
+  try {
+    const completion = source.complete({
+      model: adapter.id, cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
+    }, AbortSignal.timeout(10000));
+    if (optIn) {
+      await expect(completion).resolves.toMatchObject({ text: 'fixture-reply' });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } else {
+      await expect(completion).rejects.toMatchObject({ code: 'not_installed' });
+      expect(fetcher).not.toHaveBeenCalled();
+      await expect(readdir(paths.root)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readAppState(adapter.id, directory)).toBeUndefined();
+    }
+    expect(installOnDemand).toHaveBeenCalledTimes(1);
+  } finally {
+    await source.close();
+  }
 });
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {
@@ -684,7 +793,7 @@ process.stdin.on('data', part => {
   } finally { await source.close(); }
 }, 10000);
 
-it.skipIf(!realBwrap || !hasTmux)('matches a boxed TUI idle prompt followed by a bottom border rule', async () => {
+it.skipIf(!realBwrap || !hasTmux)('reports the request cwd in a boxed TUI without exposing its host files', async () => {
   const rule = '─'.repeat(50);
   const fixture = `#!/usr/bin/env node
 process.stdin.setRawMode(true);
@@ -700,7 +809,11 @@ process.stdin.on('data', part => {
   input = '';
   process.stdout.write('\\nWorking...\\n');
   setTimeout(() => {
-    process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + match[1].trim() + '\\n╰' + '─'.repeat(42) + '╯\\n');
+    const fs = require('node:fs');
+    const context = fs.existsSync('AGENTS.md') ? fs.readFileSync('AGENTS.md', 'utf8').split('\\n')[0] : '';
+    const reply = JSON.stringify([match[1].trim(), process.cwd(), process.env.PWD, process.env.TMPDIR,
+      context, fs.existsSync('host-only.txt'), fs.existsSync('/sandbox/work')]);
+    process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + reply + '\\n╰' + '─'.repeat(42) + '╯\\n');
     drawPrompt();
   }, 150);
 });
@@ -711,13 +824,49 @@ process.stdin.on('data', part => {
     output: { type: 'screen-idle', textPattern: '^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$' }
   }, fixture, realBwrap!, 5000);
   try {
-    const response = await chat('const double = x => x * 2;');
+    const parent = await makeTemp('grunt-cli-cwd-');
+    const cwd = join(parent, 'terminal repository');
+    await mkdir(cwd);
+    await writeFile(join(cwd, 'host-only.txt'), 'private');
+    const response = await chat('const double = x => x * 2;', { cwd });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
-    expect(body.choices[0].message.content).toBe('const double = x => x * 2;');
+    expect(JSON.parse(body.choices[0].message.content)).toEqual([
+      'const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false
+    ]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);
+
+it('replaces the native Hermes system cwd when it cannot mount the workspace at the request path', async () => {
+  const sandbox = '/sandbox/work';
+  const request = '/usr/local/project';
+  const nativeCwd = `Current working directory: ${sandbox}`;
+  const messages = [
+    { role: 'system', content: `Native system text\n${nativeCwd}\nOther native text` },
+    { role: 'user', content: nativeCwd },
+    { role: 'tool', content: sandbox }
+  ];
+  const signal = AbortSignal.timeout(5000);
+  const upstream = vi.fn<typeof fetch>(async (_url, init) => {
+    expect(JSON.parse(String(init?.body)).messages).toEqual([
+      { role: 'system', content: `Native system text\nCurrent working directory: ${request}\nOther native text` },
+      ...messages.slice(1)
+    ]);
+    return Response.json({ ok: true });
+  });
+  const status = await withCliToolChoice({
+    upstreamBase: 'https://example.test/v1', label: 'Hermes', model: 'fixture', toolNames: [],
+    expectedTool: () => undefined, wireName: name => name, workingDirectory: { sandbox, request }
+  }, signal, async url => {
+    const response = await fetch(`${url}/chat/completions`, {
+      method: 'POST', body: JSON.stringify({ model: 'fixture', messages }), signal
+    });
+    return response.status;
+  }, upstream);
+  expect(status).toBe(200);
+  expect(upstream).toHaveBeenCalledOnce();
+});
 
 it.skipIf(!realBwrap || !hasTmux)('reads a screen reply on clean exit when the CLI has no ready prompt', async () => {
   const fixture = `#!/usr/bin/env node
@@ -973,6 +1122,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '  if (msg.method === "initialize") {',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-acp", version: "1.0.0" } } }));',
       '  } else if (msg.method === "session/new") {',
+      `    if (msg.params.cwd !== ${JSON.stringify(configDir)} || process.cwd() !== msg.params.cwd) throw new Error("Wrong ACP cwd");`,
       '    server = msg.params.mcpServers[0];',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_sess_1" } }));',
       '  } else if (msg.method === "session/set_config_option") {',
@@ -1742,112 +1892,6 @@ async function rpc(method, params) {
   } finally { await source.close(); }
 }, 25000);
 
-it('honors configured timeoutMs on firstOutputMs for non-streaming declarative apps while keeping the default deadline for local-http', async () => {
-  const directory = await makeTemp('grunt-dapp-first-output-');
-  const makeAdapter = (id: string, transport: DeclarativeAppTransport, timeoutMs?: number): DeclarativeAppAdapter => ({
-    id, kind: 'model', tier: 'experimental', weight: 0.2, modalities: ['text'], model: 'fixture-model',
-    install: DECLARATIVE_APP_INSTALL,
-    declarativeApp: {
-      execution: 'inference',
-      installer: { type: 'archive', bin: 'fixture', urls: { 'linux-x64': 'https://example.org/fixture.tar.gz', 'linux-arm64': 'https://example.org/fixture.tar.gz' } },
-      auth: { type: 'none' },
-      transport,
-      ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      disclosure: 'Deadline fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.org/privacy'
-    }
-  });
-  const ptyAdapter = makeAdapter('slow-pty', {
-    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
-    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
-  }, 90000);
-  const oneshotAdapter = makeAdapter('slow-oneshot', {
-    type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
-  }, 60000);
-  const defaultPtyAdapter = makeAdapter('default-pty', {
-    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
-    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
-  });
-  const httpAdapter = makeAdapter('stream-http', localHttp, 180000);
-
-  const registry: Registry = {
-    ...bundledRegistry,
-    adapters: [ptyAdapter, oneshotAdapter, defaultPtyAdapter, httpAdapter]
-  };
-  const ptySource = new DeclarativeApp(ptyAdapter.id, { directory, registry: () => registry });
-  const oneshotSource = new DeclarativeApp(oneshotAdapter.id, { directory, registry: () => registry });
-  const defaultPtySource = new DeclarativeApp(defaultPtyAdapter.id, { directory, registry: () => registry });
-  const httpSource = new DeclarativeApp(httpAdapter.id, { directory, registry: () => registry });
-
-  expect(ptySource.firstOutputMs).toBe(90000);
-  expect(oneshotSource.firstOutputMs).toBe(60000);
-  expect(defaultPtySource.firstOutputMs).toBeUndefined();
-  expect(httpSource.reportsOutput).toBe(true);
-  expect(httpSource.firstOutputMs).toBeUndefined();
-
-  const wrap = (source: DeclarativeApp) =>
-    new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), () => registry);
-  const wrappedPty = wrap(ptySource);
-  const wrappedHttp = wrap(httpSource);
-  expect(wrappedPty.firstOutputMs).toBe(90000);
-  expect(wrappedHttp.firstOutputMs).toBeUndefined();
-
-  const pool = new Sources([wrappedPty, wrappedHttp]);
-  expect(pool.observationConfig().configuredSources).toEqual([
-    { id: ptyAdapter.id, firstOutputMs: 90000, idleMs: 90000 },
-    { id: httpAdapter.id, firstOutputMs: FIRST_OUTPUT_MS, idleMs: DEFAULT_IDLE_MS }
-  ]);
-
-  vi.useFakeTimers();
-  try {
-    let onDispatch: (() => void) | undefined;
-    const waitDispatched = () => new Promise<void>(resolve => { onDispatch = resolve; });
-    vi.spyOn(ConsentSource.prototype, 'available').mockResolvedValue(true);
-    vi.spyOn(ConsentSource.prototype, 'complete').mockImplementation(function (this: ConsentSource, request, signal) {
-      const id = this.id;
-      onDispatch?.();
-      onDispatch = undefined;
-      return new Promise((resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-        if (id === ptyAdapter.id && request.messages[0]?.content === 'slow-ok') {
-          const timer = setTimeout(() => resolve({ text: '42', free: true }), 30000);
-          signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
-        }
-      });
-    });
-
-    // A pty-tui app with timeoutMs: 90000 survives past the 25s default deadline on stream: true.
-    let dispatched = waitDispatched();
-    const okRun = pool.complete({
-      model: ptyAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'slow-ok' }], tools: [], stream: true
-    }, new AbortController().signal);
-    await dispatched;
-    await vi.advanceTimersByTimeAsync(26000);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(await okRun).toMatchObject({ text: '42' });
-
-    // A hung pty-tui app still times out at its configured 90s deadline.
-    dispatched = waitDispatched();
-    const ptyHang = pool.complete({
-      model: ptyAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'hang' }], tools: [], stream: true
-    }, new AbortController().signal).catch(error => error);
-    await dispatched;
-    await vi.advanceTimersByTimeAsync(90000);
-    expect(await ptyHang).toMatchObject({ code: 'timeout', message: `${ptyAdapter.id} produced no output within 90 seconds` });
-
-    // A stalled local-http streaming app keeps the default 25s first-output deadline instead of waiting 180s.
-    dispatched = waitDispatched();
-    const httpHang = pool.complete({
-      model: httpAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'hang' }], tools: [], stream: true
-    }, new AbortController().signal).catch(error => error);
-    await dispatched;
-    await vi.advanceTimersByTimeAsync(FIRST_OUTPUT_MS);
-    expect(await httpHang).toMatchObject({ code: 'timeout', message: `${httpAdapter.id} produced no output within ${FIRST_OUTPUT_MS / 1000} seconds` });
-  } finally {
-    vi.useRealTimers();
-    await pool.close();
-  }
-});
-
 it.skipIf(!realBwrap || !hasTmux)('bounds pty-tui startup and quiet replies by configured timeoutMs over streaming HTTP while keeping fallback terminal cutoffs when unconfigured', async () => {
   const makeFixture = (bootDelayMs: number, replyDelayMs: number) => `#!/usr/bin/env node
 process.stdin.setRawMode(true);
@@ -1868,9 +1912,8 @@ setTimeout(() => {
     submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
   };
 
-  // Configured timeoutMs supersedes both the default first-output deadline and the fallback terminal startup/idle cutoffs.
+  // Configured timeoutMs bounds the PTY in addition to the pool silence window.
   const configured = await setupTransport(transport, makeFixture(1000, 1000), realBwrap!, 15000, undefined, {}, {
-    firstOutputMs: 600,
     terminalTimeoutMs: 600
   });
   try {
@@ -1885,7 +1928,7 @@ setTimeout(() => {
 
   // Without configured timeoutMs, fallback startup and idle cutoffs still guard against stalled TUIs.
   const slowBoot = await setupTransport(transport, makeFixture(3000, 0), realBwrap!, null, undefined, {}, {
-    firstOutputMs: 10000,
+    silenceMs: 10000,
     terminalTimeoutMs: 1200
   });
   try {
@@ -1897,7 +1940,7 @@ setTimeout(() => {
   }
 
   const quietReply = await setupTransport(transport, makeFixture(0, 3000), realBwrap!, null, undefined, {}, {
-    firstOutputMs: 10000,
+    silenceMs: 10000,
     terminalTimeoutMs: 1200
   });
   try {

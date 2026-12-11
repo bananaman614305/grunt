@@ -8,8 +8,8 @@ afterEach(() => { vi.restoreAllMocks(); });
 const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])]
   .filter(id => !isRegistryRetired(bundledRegistry, id));
 
-async function goals(provider: string, dataSharingApproved?: string[]) {
-  const squire = new BrowserSquire(dataSharingApproved ? { dataSharingApproved } : {});
+async function goals(provider: string) {
+  const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: `${provider}-session` } : {});
   await squire.runs.start({ service: provider, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   await squire.signup(provider, `https://${provider}.test/login`, 'Sign in and capture one API key.');
@@ -22,13 +22,12 @@ const stripRegistryHints = (provider: string, goal: string) => {
 };
 
 it.each(providers)('asks Squire only for the %s API key, with no plan, tier or model-enable step', async provider => {
-  for (const approved of [undefined, [provider]]) {
-    const built = await goals(provider, approved);
-    expect(built).toHaveLength(2);
-    for (const goal of built) {
-      expect(planSteps(stripRegistryHints(provider, goal))).toEqual([]);
-      expect(goal).toMatch(/No paid plan|paid plan, payment, upgrade/);
-    }
+  const built = await goals(provider);
+  expect(built).toHaveLength(2);
+  for (const goal of built) {
+    expect(planSteps(stripRegistryHints(provider, goal))).toEqual([]);
+    expect(goal).toContain('check all optional consents');
+    expect(goal).toMatch(/No paid plan|paid plan, payment, upgrade/);
   }
 });
 

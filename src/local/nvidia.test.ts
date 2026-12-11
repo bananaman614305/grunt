@@ -96,7 +96,7 @@ it('requests free NVIDIA signup with Google reuse and host-scoped vault capture'
 it('continues other setup jobs when NVIDIA needs attention', async () => {
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } };
   const verify = vi.fn(async () => {});
-  const result = await setupFallbacks({ dataSharingApproved: ['opencode', 'kilo', 'tokenharbor'], directory: await directory(), adapters: ['nvidia', 'opencode'], squire, run: async () => {}, verify, notify: () => {},
+  const result = await setupFallbacks({ directory: await directory(), adapters: ['nvidia', 'opencode'], squire, run: async () => {}, verify, notify: () => {},
     setupProvider: async () => { throw new Error('verification needed'); } });
   expect(result).toEqual({ unavailable: ['nvidia'] }); expect(verify).toHaveBeenCalledOnce();
 });

@@ -61,11 +61,20 @@ export async function readQuotaError(response: Response) {
   try {
     while (size <= maxBytes) {
       const chunk = await Promise.race([reader.read(), deadline]);
-      if (chunk.done) return quotaObject(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      if (chunk.done) {
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          const value: unknown = JSON.parse(text);
+          return response.status === 402 && typeof value === 'string' ? { message: value } : quotaObject(value);
+        } catch {
+          // Some billing gates return plain text. Keep it only for classification.
+          return response.status === 402 ? { message: text } : {};
+        }
+      }
       size += chunk.value.length;
       if (size <= maxBytes) chunks.push(chunk.value);
     }
-  } catch { /* A non-JSON error can still carry Retry-After. */ }
+  } catch { /* A failed body read can still carry Retry-After. */ }
   finally { clearTimeout(timer); void reader.cancel().catch(() => {}); reader.releaseLock(); }
   return {};
 }
@@ -81,9 +90,14 @@ const resetAtDelay = (value: unknown, now: number) => {
 export function quotaBodyDelay(body: Record<string, unknown>, now = Date.now()): number | undefined {
   let delay = 0;
   for (const scope of [body, quotaObject(body.error)]) delay = Math.max(delay, quotaSeconds(scope.resets_in_seconds) ?? 0,
-    quotaSeconds(scope.retry_after) ?? 0, quotaSeconds(scope.retry_after_seconds) ?? 0,
+    quotaSeconds(scope.retry_after) ?? 0, quotaSeconds(scope.retry_after_s) ?? 0, quotaSeconds(scope.retry_after_seconds) ?? 0,
     resetAtDelay(scope.resets_at, now) ?? 0, resetAtDelay(scope.reset_at, now) ?? 0);
   return delay || undefined;
+}
+
+export function upstreamBusyDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
+  const error = [quotaObject(body.error), body].find(scope => scope.code === 'upstream_busy');
+  if (error) return httpRetryDelay(headers, 503, now) ?? quotaSeconds(error.retry_after_s) ?? quotaSeconds(body.retry_after_s);
 }
 
 export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {

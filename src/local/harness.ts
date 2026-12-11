@@ -52,16 +52,23 @@ export function projectInstructions(request: ModelRequest): string {
   return files.join('');
 }
 
-export async function stageProjectInstructions(request: ModelRequest, workspace: string): Promise<boolean> {
+export async function stageProjectInstructions(request: ModelRequest, workspace: string, { includeRequestCwd = false } = {}): Promise<boolean> {
   const instructions = projectInstructions(request);
-  if (!instructions) return false;
-  await writeFile(join(workspace, 'AGENTS.md'), instructions, { mode: 0o600, flag: 'wx' });
+  // These CLIs report their staging directory in the native environment context.
+  const environment = includeRequestCwd
+    ? `Request working directory: ${JSON.stringify(request.cwd)}\nRelative paths in client tool calls resolve from the request working directory.`
+    : '';
+  const staged = [environment, instructions].filter(Boolean).join('\n\n');
+  if (!staged) return false;
+  await writeFile(join(workspace, 'AGENTS.md'), staged, { mode: 0o600, flag: 'wx' });
   return true;
 }
 
+export const cliUserMessage = (message: Message) => userText(messageUserTextBlocks(message));
+
 export function userTurns(request: ModelRequest): string[] {
   if (request.userMessages) return request.userMessages;
-  return request.messages.filter(m => m.role === 'user').map(m => userText(messageUserTextBlocks(m))).filter(s => s.length > 0);
+  return request.messages.filter(m => m.role === 'user').map(cliUserMessage).filter(s => s.length > 0);
 }
 export function cliPrompt(request: ModelRequest): string | undefined {
   return request.handoffPrompt ?? userTurns(request).at(-1);

@@ -1,3 +1,4 @@
+import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises';
@@ -23,10 +24,11 @@ const deferred = () => { let resolve!: () => void; const promise = new Promise<v
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-progressive-wizard-')); vi.stubEnv('GRUNT_CONFIG_DIR', directory); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
+const setupRegistry = withHistoricalKilo(legacyPollinationsRegistry);
 const actions = (ids = ['kilo', 'perch']) => ({
   preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => {}),
   setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-  loadRegistry: vi.fn(async () => ({ registry: { ...legacyPollinationsRegistry, adapters: legacyPollinationsRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
+  loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: setupRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
   approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
   installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
   smokeTest: vi.fn(async (_port: number, _signal: AbortSignal) => {}), resumeBackground: vi.fn(async (_port: number) => {}),

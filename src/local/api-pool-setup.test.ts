@@ -1,3 +1,4 @@
+import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { historicalRegistry, legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ const helpers = vi.hoisted(() => ({ pollinations: vi.fn(), beatapi: vi.fn(), per
 vi.mock('./pollinations-setup.js', () => ({ setupPollinations: helpers.pollinations }));
 vi.mock('./beatapi-setup.js', () => ({ setupBeatAPI: helpers.beatapi }));
 vi.mock('./perch-setup.js', () => ({ setupPerch: helpers.perch }));
-vi.mock('./kilo.js', () => ({ verifyKiloAccess: helpers.kilo, KILO_PARTICLE: 'particle-ai/particle-1:free' }));
+vi.mock('./kilo.js', () => ({ verifyKiloAccess: helpers.kilo }));
 vi.mock('./antseed-vikey-setup.js', () => ({ setupAntseedVikey: helpers.antseed }));
 vi.mock('./declarative-api.js', async importOriginal => ({ ...await importOriginal<object>(),
   setupDeclarativeApi: (_adapter: unknown, options: unknown) => helpers.millionseek(options) }));
@@ -45,7 +46,7 @@ it('provisions the new sources with their guarded helpers without entering the l
   await expect(setup(notify, providers, { directory: location, squire, signal, registry: () => legacyPoolRegistry })).resolves.toEqual({});
   for (const helper of [helpers.pollinations, helpers.beatapi, helpers.perch]) {
     expect(helper).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal,
-      dataSharingApproved: expect.arrayContaining(providers), notify }));
+     notify }));
   }
   expect(squire.runs.start).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
@@ -55,7 +56,7 @@ it('checks anonymous Particle access without provisioning an account or a legacy
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['kilo']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['kilo'], { directory: location, squire, signal })).resolves.toEqual({});
+  await expect(setup(notify, ['kilo'], { directory: location, squire, signal, registry: () => legacyKiloRegistry })).resolves.toEqual({});
   expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ registry: expect.any(Function), signal });
   expect(notify).toHaveBeenCalledWith(expect.stringContaining('no account or API key required'));
   expect(squire.signup).not.toHaveBeenCalled();
@@ -131,7 +132,7 @@ it('provisions an explicitly selected private Antseed buyer without another acco
   await recordDataSharingConsent(location, ['antseed-vikey']);
   const signal = new AbortController().signal;
   await expect(setup(notify, ['antseed-vikey'], { directory: location, squire, signal })).resolves.toEqual({});
-  expect(helpers.antseed).toHaveBeenCalledExactlyOnceWith({ directory: location, signal, dataSharingApproved: expect.arrayContaining(['antseed-vikey']), notify });
+  expect(helpers.antseed).toHaveBeenCalledExactlyOnceWith({ directory: location, signal, notify });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
@@ -159,13 +160,13 @@ it('settles an unsupported Antseed platform without blocking another working fre
 
 it.each(['pollinations', 'beatapi', 'perch', 'kilo'] as const)('accepts %s terms by default without a saved approval', async provider => {
   const location = await directory(), squire = client();
-  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).resolves.toEqual({});
+  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => withHistoricalKilo(legacyPoolRegistry) })).resolves.toEqual({});
   expect(helpers[provider]).toHaveBeenCalledOnce();
 });
 
 it('keeps explicit sources off under the setup opt-out', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
-  await expect(setup(vi.fn(), ['kilo'], { directory: await directory(), squire: client(), registry: () => legacyPoolRegistry })).rejects.toThrow('grouped setup approval');
+  await expect(setup(vi.fn(), ['kilo'], { directory: await directory(), squire: client(), registry: () => legacyKiloRegistry })).rejects.toThrow('GRUNT_SETUP_NO_DATA_SHARING=1');
   expect(helpers.kilo).not.toHaveBeenCalled();
 });
 
@@ -179,7 +180,7 @@ it.each(guardedProviders)('passes background mode to %s without opening a new Sq
   try {
     await expect(setup(notify, [provider], { directory: location, signal, background: true, registry: () => legacyPoolRegistry })).resolves.toEqual({});
     expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location,
-      squire: expect.any(BrowserSquire), signal, notify, background: true, dataSharingApproved: expect.arrayContaining([provider]) }));
+      squire: expect.any(BrowserSquire), signal, notify, background: true }));
     expect(connect).not.toHaveBeenCalled();
     expect(signup).not.toHaveBeenCalled();
   } finally { connect.mockRestore(); signup.mockRestore(); close.mockRestore(); }
@@ -209,7 +210,7 @@ it.each([false, true])('dispatches all four guarded pool additions with a shared
   const signal = new AbortController().signal, notify = vi.fn(), connect = vi.fn(async () => {}), run = vi.fn(async () => {});
   await expect(setupFallbacks({ directory: location, squire, adapters: providers, background, signal, notify, connect, run, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: [] });
   for (const provider of providers) expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    directory: location, squire, signal, notify, dataSharingApproved: expect.arrayContaining(providers), ...(background ? { background: true } : {})
+    directory: location, squire, signal, notify, ...(background ? { background: true } : {})
   }));
   expect(connect).toHaveBeenCalledTimes(background ? 0 : 1);
   expect(run).not.toHaveBeenCalled();

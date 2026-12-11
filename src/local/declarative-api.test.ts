@@ -1,3 +1,4 @@
+import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { createLocalApp } from './api.js';
 import { createServer, request as httpRequest } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -9,7 +10,6 @@ import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, declarativeErrors } from '
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { approveDataSharing, declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import {
-  CHAT_ONLY_DECLARATIVE_ADAPTERS,
   DECLARATIVE_STORE_LABEL,
   DeclarativeApi,
   bundledDeclarativeEntry,
@@ -28,6 +28,7 @@ import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContex
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './main.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
+import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { squireStore } from './setup.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Tool } from './source.js';
@@ -132,6 +133,24 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   while (servers.length) await servers.pop()!();
   await rm(directory, { recursive: true, force: true });
+});
+
+it.each(['consent_required', 'data_consent_required', 'free_consent_required'])('keeps setup available after a provider returns %s', async code => {
+  const adapter = promoAdapter({ declarative: withoutCatalog() });
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({
+    error: { code, message: 'Give consent for the upstream provider.' }
+  }, { status: 403 }));
+  const source = new RefusalSource(new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, fetcher,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-consent-key' })
+  }), directory);
+  try {
+    await expect(source.complete(sampleRequest(), AbortSignal.timeout(1000)))
+      .rejects.toMatchObject({ code: 'refused', failureCause: 'unconfigured', diagnostics: { httpStatus: 403 } });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(await readProviderRefusal(directory, adapter.id)).toBeUndefined();
+    expect(source.accountParked()).toBeUndefined();
+  } finally { await source.close(); }
 });
 
 it.each([PROMO_MODEL, 'deepseek-v4.1-flash-free'])('serves verified zero-price text and tools when only %s is live', async liveModel => {
@@ -426,7 +445,7 @@ it('hot-adds a declarative adapter into an automatic pool without restart, route
     return httpRequest({ hostname: '127.0.0.1', port, path: String(options.path), method: String(options.method), headers: options.headers as Record<string, string> }, cb);
   }) as never);
 
-  let current: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(a => a.id === 'kilo')!] };
+  let current: Registry = { ...legacyKiloRegistry, adapters: [historicalKilo] };
   const automatic = configure({ GRUNT_CONFIG_DIR: directory }, () => current);
   const manual = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => current);
   try {
@@ -898,7 +917,6 @@ it('lets an active compatibleApi stream finish on the old client when a registry
       zeroPriceCheck: 'none',
       stream: true,
       compatibleApi: {
-        reportStream: true,
         noConsent: true
       }
     }
@@ -957,8 +975,11 @@ it('lets an active compatibleApi stream finish on the old client when a registry
       tools: [],
       stream: true
     };
-    const first = source.complete(request, AbortSignal.timeout(5000));
+    const progress = vi.fn();
+    const first = source.complete(request, AbortSignal.timeout(5000), progress);
     await firstChunkReady;
+    expect(source.reportsProgress).toBe(true);
+    await vi.waitFor(() => expect(progress).toHaveBeenCalled());
 
     // Refresh the registry model while the first stream is still active.
     currentModel = 'deepseek-v4.1-v2';
@@ -970,6 +991,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
     await expect(first).resolves.toMatchObject({ text: 'part1-part2' });
     expect(seenModels).toEqual(['deepseek-v4.1-v1', 'deepseek-v4.1-v2']);
   } finally {
+    releaseFirstStream();
     await source.close();
   }
 });
@@ -1668,7 +1690,7 @@ it('rechecks a stale below-floor catalog reading in vanilla HTTP routing without
   }
 });
 
-it('forwards required and named tool_choice upstream on DeclarativeApi and omits it for auto or empty tools', async () => {
+it('forwards native tool choices and sends only the selected tool for a named choice', async () => {
   const adapter = promoAdapter();
   await approve(adapter);
   const sent: Record<string, unknown>[] = [];
@@ -1694,6 +1716,8 @@ it('forwards required and named tool_choice upstream on DeclarativeApi and omits
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-key' })
   });
   const app = createLocalApp(new Sources([source]));
+  const alternative = { ...sampleTool, function: { ...sampleTool.function, name: 'read_snapshot' } };
+  const tools = [alternative, sampleTool];
   try {
     for (const [choice, expected] of [
       ['required', 'required'],
@@ -1703,11 +1727,12 @@ it('forwards required and named tool_choice upstream on DeclarativeApi and omits
       const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools: [sampleTool], tool_choice: choice })
+        body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools, tool_choice: choice })
       });
       expect(res.status).toBe(200);
       if (expected === undefined) expect(sent.at(-1)).not.toHaveProperty('tool_choice');
       else expect(sent.at(-1)?.tool_choice).toEqual(expected);
+      expect(sent.at(-1)?.tools).toEqual(typeof choice === 'object' ? [sampleTool] : tools);
     }
     await source.complete({ ...sampleRequest(adapter.id, []), expectedFunctionCall: { name: 'read_file' } }, AbortSignal.timeout(1000));
     expect(sent.at(-1)).not.toHaveProperty('tool_choice');
@@ -1753,125 +1778,6 @@ it('surfaces upstream HTTP 400 and 422 tool_choice rejections on DeclarativeApi 
         await source.close();
       }
     }
-  }
-});
-
-it('keeps MillionSeek out of tool routing while preserving plain chat', async () => {
-  const id = 'millionseek';
-  expect(CHAT_ONLY_DECLARATIVE_ADAPTERS.has(id)).toBe(true);
-  const bundled = bundledDeclarativeEntry(id)!;
-  expect(bundled).toBeDefined();
-  const adapter: DeclarativeAdapter = {
-    ...bundled,
-    declarative: {
-      ...bundled.declarative,
-      stream: false
-    }
-  };
-  await approve(adapter);
-  const quotaReset = '2026-11-26T00:00:00.000Z';
-  const quotaHeaders = {
-    'x-quota-limit': '100000000',
-    'x-quota-used': '0',
-    'x-quota-remaining': '100000000',
-    'x-quota-reset': quotaReset
-  };
-  const fetcher = vi.fn<typeof fetch>(async input => {
-    const url = String(input);
-    if (url.endsWith('/api/status')) {
-      return Response.json({
-        updated_at: new Date(NOW).toISOString(),
-        base_daily_tokens: 100000000,
-        model: { id: adapter.model, context_length: 198000, max_output_tokens: 65536, tools: true },
-        allowance: { reset: '00:00 UTC', session_limit: 5, daily_tokens: 100000000 }
-      });
-    }
-    if (url.endsWith('/v1/models')) {
-      return Response.json({
-        data: [{
-          id: adapter.model,
-          owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1
-        }]
-      }, { headers: quotaHeaders });
-    }
-    return Response.json({
-      model: adapter.model,
-      choices: [{ finish_reason: 'stop', message: { content: `${id}-plain-ok` } }],
-      usage: { prompt_tokens: 10, completion_tokens: 4 }
-    }, { headers: quotaHeaders });
-  });
-  const source = new DeclarativeApi(id, {
-    adapter: () => adapter,
-    directory,
-    fetcher,
-    now: () => NOW,
-    loadGrant: async () => ({ base_url: adapter.declarative.baseUrl, token: `synthetic-${id}-key` })
-  });
-  const backupComplete = vi.fn(async () => ({
-    text: '',
-    calls: [{ id: 'call_backup', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
-  }));
-  const backup = { id: 'backup-tools', supportsFunctionTools: true, available: async () => true, complete: backupComplete };
-  const sources = new Sources([source, backup]);
-  const app = createLocalApp(sources);
-  try {
-    expect(source.supportsFunctionTools).toBe(false);
-
-    // Explicit tool request and tool-history request fail locally before any upstream fetch.
-    const explicitTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: id, messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
-    });
-    expect(explicitTool.status).toBe(424);
-    await expect(explicitTool.json()).resolves.toMatchObject({ error: { code: 'refused', message: expect.stringContaining(`${id} supports text only`) } });
-
-    const historyTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: id,
-        messages: [
-          { role: 'user', content: 'read a.ts' },
-          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
-          { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
-        ]
-      })
-    });
-    expect(historyTool.status).toBe(424);
-    expect(fetcher).not.toHaveBeenCalled();
-
-    // Automatic tool routing skips the chat-only adapter and selects the tool-capable fallback without touching upstream.
-    const autoTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
-    });
-    expect(autoTool.status).toBe(200);
-    expect(backupComplete).toHaveBeenCalledTimes(1);
-    expect(fetcher).not.toHaveBeenCalled();
-
-    // Plain text chat remains routable and succeeds cleanly, and /v1/status reports routable: true, toolRoutable: false.
-    const plainChat = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: id, messages: [{ role: 'user', content: 'hello' }] })
-    });
-    expect(plainChat.status).toBe(200);
-    await expect(plainChat.json()).resolves.toMatchObject({ choices: [{ message: { content: `${id}-plain-ok` } }] });
-    expect(fetcher).toHaveBeenCalled();
-
-    const statusRes = await app.request('http://127.0.0.1:8788/v1/status');
-    expect(statusRes.status).toBe(200);
-    const statusBody = await statusRes.json() as { sources: { id: string; routable?: boolean; supportsFunctionTools?: boolean; toolRoutable?: boolean }[] };
-    expect(statusBody.sources).toContainEqual(expect.objectContaining({
-      id,
-      routable: true,
-      supportsFunctionTools: false,
-      toolRoutable: false
-    }));
-  } finally {
-    await sources.close();
   }
 });
 

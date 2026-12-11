@@ -1,9 +1,10 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { admitListed } from './fixtures/admitted-models.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry, localOptInAdapters, publishedRegistry } from '../registry.js';
+import { localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 import { configure } from './main.js';
@@ -33,7 +34,7 @@ async function finished(recovery: SourceRecovery) {
 }
 // Every candidate below has its data-sharing consent recorded, as setup would.
 const consented = async (ids: string[]) => { const dir = await directory(); await recordDataSharingConsent(dir, ids.filter(id => requiresDataSharing(id))); return dir; };
-const registry: Registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
+const registry: Registry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
 const tools = [{ type: 'function' as const, function: { name: 'operate_drive', parameters: {} } }];
 const ask = (content: string, withTools = false): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: withTools ? tools : [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
@@ -109,7 +110,7 @@ it('does not route a scout-retired (expiring or inactive) adapter', async () => 
 });
 
 it('refuses an explicit model whose ended offer was removed from the feed', async () => {
-  const listed = publishedRegistry(bundledRegistry);
+  const listed = publishedRegistry(legacyKiloRegistry);
   const fallback = source('kilo');
   const sources = new Sources([fallback], { registry: () => listed });
   try {
@@ -174,13 +175,13 @@ it('skips the pass while foreground setup owns signups', async () => {
 it('hot-adds a newly listed shipped adapter in the automatic pool, not in a manual source list', async () => {
   const dir = await directory();
   const nvidia = { id: 'nvidia', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:nvidia' };
-  const automatic = configure({ GRUNT_CONFIG_DIR: dir }, () => bundledRegistry);
+  const automatic = configure({ GRUNT_CONFIG_DIR: dir }, () => legacyKiloRegistry);
   expect(automatic.sources.map(source => source.id)).not.toContain('nvidia');
-  automatic.adopt({ ...bundledRegistry, adapters: [...bundledRegistry.adapters, nvidia] });
+  automatic.adopt({ ...legacyKiloRegistry, adapters: [...legacyKiloRegistry.adapters, nvidia] });
   expect(automatic.sources.map(source => source.id)).toContain('nvidia');
   expect(automatic.status().sources.map(row => row.id)).toContain('nvidia');
-  const manual = configure({ GRUNT_CONFIG_DIR: dir, GRUNT_SOURCES: 'kilo' }, () => bundledRegistry);
-  manual.adopt({ ...bundledRegistry, adapters: [...bundledRegistry.adapters, nvidia] });
+  const manual = configure({ GRUNT_CONFIG_DIR: dir, GRUNT_SOURCES: 'kilo' }, () => legacyKiloRegistry);
+  manual.adopt({ ...legacyKiloRegistry, adapters: [...legacyKiloRegistry.adapters, nvidia] });
   expect(manual.sources.map(source => source.id)).toEqual(['kilo']);
   await Promise.all([automatic.close(), manual.close()]);
 });
@@ -219,8 +220,8 @@ it('excludes a benched route from usable capacity even when its catalog stays av
 
 it.each(['inactive', 'expiring', 'expired'] as const)('blocks %s scout routes in fixed chains and setup probes', async state => {
   const { RegistrySource } = await import('./registry-source.js');
-  const adapter = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const listed: Registry = { ...bundledRegistry, adapters: [{ ...adapter,
+  const adapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const listed: Registry = { ...legacyKiloRegistry, adapters: [{ ...adapter,
     ...(state === 'expired' ? { expires: '2000-01-01' } : { status: state }) }] };
   for (const fixed of [false, true]) {
     const a = source('zro');
@@ -235,7 +236,7 @@ it.each(['inactive', 'expiring', 'expired'] as const)('blocks %s scout routes in
 });
 
 it('preserves published scout retirement for a local opt-in', async () => {
-  const listed: Registry = { ...bundledRegistry, adapters: [...bundledRegistry.adapters, {
+  const listed: Registry = { ...legacyKiloRegistry, adapters: [...legacyKiloRegistry.adapters, {
     id: 'antseed-vikey', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'],
     install: 'builtin:antseed-vikey', status: 'inactive'
   }] };
@@ -267,8 +268,8 @@ it('reaches every candidate across capped passes with persistent failures', asyn
 
 it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks recommendation after %s before opening the next route', async change => {
   let now = Date.parse('2026-11-20T23:59:59Z');
-  const listed: Registry = { ...bundledRegistry, adapters: ['runcrate', 'zro'].map(id => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, fit: 'great', status: 'active', expires: '2026-11-20'
+  const listed: Registry = { ...legacyKiloRegistry, adapters: ['runcrate', 'zro'].map(id => ({
+    ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, fit: 'great', status: 'active', expires: '2026-11-20'
   })) };
   const dir = await consented(['runcrate', 'zro']);
   const recommended = () => recommendedAdapters(listed, now).map(adapter => adapter.id);
@@ -303,7 +304,7 @@ it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic 
   const dir = await directory();
   const route = id === 'freepi' ? new FreePi({ directory: dir })
     : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel'), registry: () => legacyGoedelRegistry });
-  const sources = new Sources([route], { registry: () => admitListed(id === 'goedel' ? legacyGoedelRegistry : bundledRegistry) });
+  const sources = new Sources([route], { registry: () => admitListed(id === 'goedel' ? legacyGoedelRegistry : legacyKiloRegistry) });
   const request = ask('Complete a provider signup', true);
   try {
     expect(sources.dispatchEligible(id)).toBe(true);
@@ -316,7 +317,7 @@ it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic 
 it.each(['unmanaged', 'no receipt', 'authorized'] as const)('uses automatic-pool authorization for hot-adds: %s', async mode => {
   const { writeAutomaticPool } = await import('./automatic-pool.js');
   const dir = await directory();
-  const initial: Registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) };
+  const initial: Registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) };
   if (mode === 'authorized') await writeAutomaticPool(dir, ['opencode', 'kilo']);
   const sources = configure({ GRUNT_CONFIG_DIR: dir, GRUNT_SOURCES: 'opencode,kilo',
     ...(mode !== 'unmanaged' ? { GRUNT_DAEMON: '1' } : {}) }, () => initial);
@@ -339,7 +340,7 @@ it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enr
   const sources = configure(env, () => current);
   const additions = [
     ...localOptInAdapters,
-    bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!
+    legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!
   ];
   current = { ...current, adapters: [...current.adapters, ...additions] };
   const restarted = configure(env, () => current);
@@ -377,7 +378,7 @@ it('shares a bench from main failures across mixed-pool request paths; a named r
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   const failing = source('kilo', () => new SourceError('upstream', 'Synthetic outage'));
   const custom = source('codex');
-  const listed: Registry = admitListed({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] });
+  const listed: Registry = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] });
   const sources = new Sources([failing, custom]);
   sources.setChainRegistry(() => listed);
   try {
@@ -397,7 +398,7 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed 
   for (const mixed of [false, true]) for (const descriptor of localOptInAdapters) {
     const adapter = { ...descriptor, model: descriptor.model ?? 'deepseek/deepseek-v4.1-flash-free' };
     const dir = await directory();
-    const base: Registry = { ...bundledRegistry, modelFamilies: [...bundledRegistry.modelFamilies!, { family: 'Test', aliases: [adapter.model] }], adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
+    const base: Registry = { ...legacyKiloRegistry, modelFamilies: [...legacyKiloRegistry.modelFamilies!, { family: 'Test', aliases: [adapter.model] }], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
     let current = enrollment === 'hot-add' ? base : { ...base, adapters: [...base.adapters, adapter] };
     const managed = mixed || enrollment === 'receipt';
     const configured = ['opencode', ...(mixed ? ['codex'] : [])];

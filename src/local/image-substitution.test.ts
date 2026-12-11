@@ -1,6 +1,6 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
-import { bundledRegistry } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { rememberImageLabel, textOnlyImageHistory } from './image-input.js';
 import { RequestError, SourceError, Sources } from './source.js';
@@ -15,9 +15,9 @@ afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
 function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; useModelGrades?: boolean; hedgeAfterMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
   const items = (options.ids ?? ['kilo', 'runcrate']).map(source);
-  const base = { ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
+  const base = { ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
     ...(options.fit ? { fit: options.fit } : {}),
-    modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry;
+    modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof legacyKiloRegistry;
   const registry = options.useModelGrades ? base : admitListed(base);
   const routing = { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}),
     ...(options.hedgeAfterMs === undefined ? {} : { hedgeAfterMs: options.hedgeAfterMs }) };
@@ -142,8 +142,8 @@ it('replays the 22:47 fresh tool-result screenshot shape when only text routes a
   for (const id of imageIds) {
     vi.mocked(items.find(item => item.id === id)!.complete).mockRejectedValue(new SourceError('quota', 'exhausted', 3600));
   }
-  const registry = admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
-    modalities: imageIds.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry);
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
+    modalities: imageIds.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof legacyKiloRegistry);
   const sources = new Sources(items, {
     registry: () => registry,
     random: () => 0,
@@ -175,7 +175,7 @@ it('replays the 22:47 fresh tool-result screenshot shape when only text routes a
 
 it('serves a fresh user image with tools on a tool-capable text route while still requiring vision for system images', async () => {
   const items = [source('kilo'), { ...source('runcrate'), supportsFunctionTools: false }];
-  const registry = admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, modalities: item.id === 'runcrate' ? ['text', 'image'] : ['text'] })) } as typeof bundledRegistry);
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1, modalities: item.id === 'runcrate' ? ['text', 'image'] : ['text'] })) } as typeof legacyKiloRegistry);
   const sources = new Sources(items, { registry: () => registry, random: () => 0 }); pools.push(sources);
   const app = createLocalApp(sources);
   const userWithTools = await post(app, 'messages', messagesBody([image]));

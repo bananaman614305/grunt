@@ -134,12 +134,12 @@ it('starts Runcrate and Zro concurrently, rejects retired APInex, and isolates a
     const provider = providers![0]!;
     started.push(provider);
     expect(options).toMatchObject({ directory, squire });
-    if (provider !== 'zro') expect(options?.dataSharingApproved).toEqual(expect.arrayContaining(['runcrate', 'apinex']));
+
     await gate;
     if (provider === 'runcrate') throw new Error('GitHub account too new');
     return {};
   });
-  const pending = setupFallbacks({ directory, adapters: ['runcrate', 'apinex', 'zro'], dataSharingApproved: ['runcrate', 'apinex'],
+  const pending = setupFallbacks({ directory, adapters: ['runcrate', 'apinex', 'zro'],
     run: vi.fn(), notify: vi.fn(), squire, connect, setupProvider });
   await vi.waitFor(() => expect(started).toEqual(['runcrate', 'zro']));
   release();
@@ -172,7 +172,7 @@ it('continues other free setup when native Mistral Vibe onboarding fails', async
     if (providers?.includes('mistral-vibe')) throw new Error('Native Python prerequisite unavailable');
     return {};
   });
-  const result = await setupFallbacks({ directory, adapters: ['mistral-vibe', 'zro'], dataSharingApproved: ['mistral-vibe'],
+  const result = await setupFallbacks({ directory, adapters: ['mistral-vibe', 'zro'],
     run: vi.fn(), notify: vi.fn(), squire, setupProvider });
   expect(result).toEqual({ unavailable: ['mistral-vibe'] });
   expect(setupProvider).toHaveBeenCalledTimes(2);

@@ -1,3 +1,4 @@
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,6 @@ import { createLocalApp } from './api.js';
 import { RoutingHistory } from './routing-history.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
-import { bundledRegistry } from '../registry.js';
 
 const roots: string[] = [], stores: RoutingHistory[] = [], pools: Sources[] = [];
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'synthetic' }], tools: [], cwd: '/tmp', stream: false };
@@ -27,7 +27,7 @@ async function restarted(now: number, until: number) {
   const store = await RoutingHistory.open(directory); stores.push(store);
   const legacy = fake('codex'), held = fake('perch'), fallback = fake('kilo');
   const pool = new Sources([legacy, held, fallback]); pools.push(pool);
-  pool.setChainRegistry(() => admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(row => ['perch', 'kilo'].includes(row.id)) }));
+  pool.setChainRegistry(() => admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(row => ['perch', 'kilo'].includes(row.id)) }));
   await pool.setRoutingHistory(store);
   return { pool, legacy, held, fallback, store };
 }
@@ -70,7 +70,7 @@ it('applies the model gate to registered sources in an ordered chain over HTTP w
     const pool = new Sources([kenari, local]);
     pools.push(pool);
     pool.setChainRegistry(
-      () => ({ ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari')] }),
+      () => ({ ...legacyKiloRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] }),
       undefined,
       experimentalModels
     );
@@ -140,8 +140,8 @@ it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds 
     complete: vi.fn(async () => ({ text: 'fallback' }))
   };
   const reg = {
-    ...bundledRegistry,
-    adapters: bundledRegistry.adapters.filter(row => row.id === 'zro' || row.id === fallback.id)
+    ...legacyKiloRegistry,
+    adapters: legacyKiloRegistry.adapters.filter(row => row.id === 'zro' || row.id === fallback.id)
   };
   const pool = mode === 'ordered-chain'
     ? new Sources([zro, fallback])

@@ -20,7 +20,7 @@ const freeUsage = () => Response.json({ data: { object: 'usage', credit_balance:
 function fixture() {
   // Squire lists the Grunt key once a signup has run; a saved key is covered by its own tests.
   const signup = vi.fn(async (..._args: unknown[]) => {});
-  const squire = { signup, call: vi.fn(async (..._args: unknown[]) => ({ credentials: signup.mock.calls.length ? [credential] : [] as typeof credential[] })), credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-secret-grant' })) }, approveDataSharing: vi.fn() };
+  const squire = { signup, call: vi.fn(async (..._args: unknown[]) => ({ credentials: signup.mock.calls.length ? [credential] : [] as typeof credential[] })), credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-secret-grant' })) } };
   const fetcher = vi.fn(async (input: Parameters<typeof fetch>[0]) => String(input).endsWith('/v1/models') ? modelList() : freeUsage());
   return { squire, fetcher };
 }
@@ -82,7 +82,7 @@ async function savedReceipt() {
 }
 function noProvisioning(f: ReturnType<typeof fixture>) {
   expect(f.squire.signup).not.toHaveBeenCalled(); expect(f.squire.call).not.toHaveBeenCalled(); expect(f.squire.credentials.list).not.toHaveBeenCalled();
-  expect(f.squire.credentials.grant).not.toHaveBeenCalled(); expect(f.squire.approveDataSharing).not.toHaveBeenCalled();
+  expect(f.squire.credentials.grant).not.toHaveBeenCalled();
 }
 it.each([false, true])('reuses a healthy saved grant with no browser or vault operations (background=%s)', async background => {
   const original = await savedReceipt(), f = fixture();
@@ -168,9 +168,9 @@ it('foreground setup retains the old receipt until fresh verification succeeds',
   await setupBeatAPI({ directory, ...f }); expect(f.squire.signup).toHaveBeenCalledOnce(); expect(f.squire.credentials.grant).toHaveBeenCalledOnce(); expect(await readFile(beatapiGrantPath(directory), 'utf8')).not.toBe(original);
 });
 it.each([
-  { name: 'HTTP 403', refusal: () => new Response(null, { status: 403 }) },
-  { name: 'a banned account body', refusal: () => Response.json({ error: { message: 'This account has been banned' } }, { status: 401 }) }
-])('stops setup without a new signup, and keeps routing advisory, when the saved key gets $name', async ({ refusal }) => {
+  { name: 'HTTP 403', banned: false, refusal: () => new Response(null, { status: 403 }) },
+  { name: 'a banned account body', banned: true, refusal: () => Response.json({ error: { message: 'This account has been banned' } }, { status: 401 }) }
+])('stops setup without a new signup when the saved key gets $name', async ({ banned, refusal }) => {
   await savedReceipt();
   const f = fixture();
   f.fetcher.mockResolvedValueOnce(refusal());
@@ -178,13 +178,12 @@ it.each([
   noProvisioning(f);
   await expect(readProviderRefusal(directory, 'beatapi')).resolves.toBeDefined();
   // A later setup run still starts no signup, even with a working key, until the refusal is cleared.
-  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('usegrunt add beatapi --force');
+  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow(banned ? 'usegrunt add beatapi to retry' : 'usegrunt add beatapi --force');
   noProvisioning(f);
-  // A refusal seen by setup blocks signup only; routing still reads the working key.
   const refused = new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory);
   expect(refused.refusalRecorded()).toBe(true);
   expect(refused.accountRefused()).toBe(false);
-  // Once cleared (usegrunt add beatapi --force), setup may sign up again.
+  expect(refused.accountParked()).toBe(banned ? 'banned' : undefined);
   await clearProviderRefusal(directory, 'beatapi');
   await rm(beatapiGrantPath(directory));
   await setupBeatAPI({ directory, ...f });
@@ -195,7 +194,7 @@ it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discover
   await savedReceipt();
   const f = fixture(), signal = AbortSignal.timeout(5000);
   const request = { model: 'beatapi', cwd: directory, messages: [], tools: [], stream: false };
-  const ban = Response.json({ error: { message: 'Free credit abuse across multiple accounts' } }, { status: 401 });
+  const ban = Response.json({ error: { message: 'Account suspended for free credit abuse across multiple accounts' } }, { status: 401 });
   if (operation === 'inference') f.fetcher.mockResolvedValueOnce(freeUsage());
   f.fetcher.mockResolvedValueOnce(ban);
   const route = () => new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory);
@@ -204,22 +203,19 @@ it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discover
     if (operation === 'availability') await expect(running.available(signal)).resolves.toBe(false);
     else await expect(running.complete(request, signal)).rejects.toMatchObject({ code: 'refused' });
   } finally { await running.close(); }
-  await expect(readProviderRefusal(directory, 'beatapi')).resolves.toBeDefined();
-  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('usegrunt add beatapi --force');
+  await expect(readProviderRefusal(directory, 'beatapi')).resolves.toMatchObject({ account_banned: true });
+  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('usegrunt add beatapi to retry');
   noProvisioning(f);
   f.fetcher.mockClear();
 
   const restarted = new Sources([route()], { registry: () => bundledRegistry });
   try {
-    // Only a refused routed request keeps the route out of automatic routing; an availability read is advisory.
-    expect(restarted.retired('beatapi')).toBe(operation === 'inference');
+    expect(restarted.retired('beatapi')).toBe(false);
     expect(restarted.needsSignup('beatapi')).toBe(false);
     await expect(restarted.check('beatapi', signal)).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
-    if (operation === 'inference') {
-      // Automatic routing keeps away; a request that names the source would still reach it.
-      await expect(restarted.complete({ ...request, model: 'grunt' }, signal)).rejects.toThrow();
-      expect(f.fetcher).not.toHaveBeenCalled();
-    }
+    await expect(restarted.complete({ ...request, model: 'grunt' }, signal)).rejects.toThrow();
+    await expect(restarted.complete(request, signal)).rejects.toThrow();
+    expect(f.fetcher).not.toHaveBeenCalled();
   } finally { await restarted.close(); }
 });
 

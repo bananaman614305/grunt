@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
@@ -45,11 +46,12 @@ import {
 import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
-import { withCliToolChoice } from './cli-tool-choice.js';
+import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
+import type { CliConversation } from './cli-tool-choice.js';
 import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
-import { McpToolProxy, withCopilotMcpConfig, withHermesMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
+import { McpToolProxy, withCopilotMcpConfig, withHermesProfileConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
@@ -81,6 +83,33 @@ function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter) {
   return adapter.id === 'freebuff-cli' && execution === 'inference' && installer.type === 'npm' && installer.package === 'freebuff'
     && installer.version === FREEBUFF_CLIENT_VERSION && transport.type === 'pty-tui';
 }
+
+function withHermesInference<T>(requestCwd: string, visibleWork: string, signal: AbortSignal, run: (apiBase: string) => Promise<T>,
+  options?: { endpoint?: McpToolEndpoint; conversation?: CliConversation | undefined }) {
+  const { endpoint, conversation } = options ?? {};
+  return withCliToolChoice({
+    upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
+    toolNames: endpoint?.tools ?? [], expectedTool: () => endpoint?.expectedTool(),
+    ...(endpoint ? { liveness: endpoint.liveness } : {}),
+    wireName: name => HERMES_TOOL_PREFIX + name,
+    conversation,
+    ...(requestCwd === visibleWork ? {} : { workingDirectory: { sandbox: visibleWork, request: requestCwd } })
+  }, signal, run);
+}
+
+async function withHermesProfile<T>(adapter: DeclarativeAppAdapter, paths: AppSandboxPaths, backend: SandboxBackend, signal: AbortSignal,
+  run: (env: Record<string, string>, signal: AbortSignal) => Promise<T>, endpoint?: McpToolEndpoint): Promise<T> {
+  const profile = await createAppHomeTempDir(paths.home, '.hermes/profiles/grunt-');
+  const visibleHome = backend.kind === 'bwrap' ? SANDBOX_HOME : paths.home;
+  const env = { HERMES_HOME: join(visibleHome, relative(paths.home, profile)) };
+  try {
+    return await withHermesProfileConfig(profile, adapter.declarativeApp.seedFiles?.['.hermes/config.yaml'] ?? '', signal,
+      runSignal => run(env, runSignal), endpoint);
+  } finally { await rm(profile, { recursive: true, force: true }); }
+}
+
+const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | undefined) =>
+  app?.execution === 'inference' && (app.transport.type === 'local-http' || Boolean(app.mcpToolProxy));
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
@@ -415,8 +444,7 @@ export class DeclarativeApp implements Source {
 
   // Client tools reach inference apps through their native API or the MCP tool proxy.
   get supportsFunctionTools(): boolean {
-    const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));
+    return forwardsFunctionTools(this.entry()?.declarativeApp);
   }
 
   get reportsOutput(): boolean {
@@ -431,14 +459,6 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
 
-  // Non-streaming CLI apps emit no incremental tokens, so honor their configured
-  // request timeout instead of cutting them off at the 25s first-output default.
-  get firstOutputMs(): number | undefined {
-    const config = this.entry()?.declarativeApp;
-    if (!config || config.transport.type === 'local-http') return undefined;
-    return config.timeoutMs;
-  }
-
   async hasConfiguredAccess() {
     const authFile = this.entry()?.declarativeApp.auth.authFile;
     if (!authFile) return false;
@@ -448,7 +468,7 @@ export class DeclarativeApp implements Source {
     } catch { return false; }
   }
 
-  private async ready(signal: AbortSignal, probing = false): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
+  private async ready(signal: AbortSignal, { probing = false, appLockHeld = false } = {}): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
     signal.throwIfAborted();
     const adapter = this.entry();
     if (!adapter || declarativeAppRetired(adapter, this.now)) {
@@ -462,14 +482,25 @@ export class DeclarativeApp implements Source {
     const paths = appSandboxPaths(this.id, this.directory);
     const needsInstall = !state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath));
-    if (needsInstall && !await this.options.installOnDemand?.()) {
-      throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
-    }
+    const requireInstallOnDemand = async () => {
+      if (!await this.options.installOnDemand?.()) {
+        throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
+      }
+    };
+    if (!state) await requireInstallOnDemand();
     const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
     if (needsInstall) {
-      if (probing) return { adapter: prepared };
+      if (probing) {
+        if (state && adapter.declarativeApp.auth.type !== 'none' && !await this.hasConfiguredAccess()) {
+          throw new SourceError('logged_out', `${this.id} app login is missing or expired; run usegrunt add ${this.id}`);
+        }
+        return { adapter: prepared };
+      }
       state = (await installDeclarativeApp(this.id, adapter.declarativeApp.installer, {
-        directory: this.directory, signal, ...(this.options.backend ? { backend: this.options.backend } : {}),
+        // Cleanup can remove a previously installed app while this request waits for the lock.
+        ...(state ? { beforeFirstInstall: requireInstallOnDemand } : {}),
+        directory: this.directory, appLockHeld, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
+        ...(this.options.backend ? { backend: this.options.backend } : {}),
       })).state;
     }
     if (!state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
@@ -483,7 +514,7 @@ export class DeclarativeApp implements Source {
 
   async available(caller?: AbortSignal): Promise<boolean> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000), ...(caller ? [caller] : [])]);
-    try { await this.ready(signal, true); return true; }
+    try { await this.ready(signal, { probing: true }); return true; }
     catch { return false; }
   }
 
@@ -491,15 +522,15 @@ export class DeclarativeApp implements Source {
     return this.available(caller);
   }
 
-  async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
+  async complete(request: ModelRequest, caller: AbortSignal, _output?: () => void, beforeNativeWork?: () => void): Promise<Completion> {
     caller.throwIfAborted();
-    const task = this.completeOnce(request, caller);
+    const task = this.completeOnce(request, caller, beforeNativeWork);
     this.pending.add(task);
     try { return await task; }
     finally { this.pending.delete(task); }
   }
 
-  private async completeOnce(request: ModelRequest, caller: AbortSignal, locked = false, deadline?: AbortSignal): Promise<Completion> {
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void, locked = false, deadline?: AbortSignal): Promise<Completion> {
     const initial = this.entry();
     if (!initial || declarativeAppRetired(initial, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
@@ -507,7 +538,7 @@ export class DeclarativeApp implements Source {
     if (request.imageInput) throw new SourceError('refused', `${this.id} supports text input only`);
     const execution = initial.declarativeApp.execution;
     // A plain-chat route refuses tool definitions and tool history alike, so the CLI never gets a partial conversation.
-    if (execution === 'inference' && !this.supportsFunctionTools
+    if (execution === 'inference' && !forwardsFunctionTools(initial.declarativeApp)
       && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
       throw requestRefusal(`${this.id} supports text only`);
     }
@@ -532,9 +563,10 @@ export class DeclarativeApp implements Source {
       && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
 
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
-    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
+    const watchedTransport = providerLiveness() && (transportType === 'acp' || transportType === 'local-http');
+    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, ...(watchedTransport ? [] : [AbortSignal.timeout(timeoutMs)])]);
     if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
-      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
+      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, beforeNativeWork, true, signal));
     }
     if (signal.aborted) {
       caller.throwIfAborted();
@@ -543,10 +575,10 @@ export class DeclarativeApp implements Source {
     }
     const native = initial.declarativeApp.mcpToolProxy;
     if (native && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
-      const resumed = this.proxy.resume(request, signal);
+      const resumed = this.proxy.resume(request, signal, { replayHistory: usesHermesNousRoute(initial) });
       if (resumed) return resumed;
     }
-    const { adapter, binaryRelPath } = await this.ready(signal);
+    const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: locked });
     if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
       throw noModelRefusal(`${this.id} has no admitted live model`);
     }
@@ -575,17 +607,26 @@ export class DeclarativeApp implements Source {
 
     let proxyOwnsDirectory = false;
     let dispatched = false;
+    const dispatch = () => {
+      if (execution === 'delegated') beforeNativeWork?.();
+      dispatched = true;
+    };
     let retained = false;
     try {
-      const hasProjectInstructions = await stageProjectInstructions(request, reqDir);
+      // Local HTTP apps may reuse the server's startup workspace across requests.
+      const requestCwd = execution === 'inference' && transportType !== 'local-http' ? request.cwd : undefined;
+      const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
+        includeRequestCwd: requestCwd !== undefined,
+      });
       const backend = this.options.backend ?? await requireSandboxBackend();
-      const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
+      const visible = sandboxPathsFor(backend, paths.pkg, reqDir, requestCwd);
       const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
       const spec: SandboxMountSpec = {
         mode: 'run',
         pkgDir: paths.pkg,
         homeDir: paths.home,
         workDir: reqDir,
+        ...(requestCwd === undefined ? {} : { requestCwd }),
         extraRuntimeMounts: mounts,
         env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
           ?? adapter.declarativeApp.env ?? {},
@@ -624,7 +665,7 @@ export class DeclarativeApp implements Source {
           if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
           return extractOneshotReply(res.stdout, transport.output);
         };
-        dispatched = true;
+        dispatch();
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
@@ -649,20 +690,24 @@ export class DeclarativeApp implements Source {
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
           paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal, hasProjectInstructions,
-          dispatch: () => { dispatched = true; },
+          dispatch,
           retainWorkspace: () => { retained = true; },
           classify: sample => classifyCliError(this.id, sample, transport.errors)
         });
       } else if (adapter.declarativeApp.transport.type === 'pty-tui') {
         const transport = adapter.declarativeApp.transport;
+        const hermes = usesHermesNousRoute(adapter);
+        // The PTY receives only a marker for text it cannot paste verbatim.
+        // The Nous request restores the original text before upstream inference.
+        const conversation = hermes ? cliConversation(request, prompt, terminalPasteText(prompt) !== prompt) : undefined;
         // When timeoutMs is configured, the request deadline governs startup and reply waits.
         const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
           ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
           : undefined;
-        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>) => runTui(this.id, binInSandbox,
-          hermesEnv ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
+        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>, mcp = false) => runTui(this.id, binInSandbox,
+          mcp ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
-          backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
+          backend, conversation?.marker ?? prompt, runSignal, dispatch, fallbackTimeoutMs);
         if (typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
@@ -672,7 +717,7 @@ export class DeclarativeApp implements Source {
                   .catch((error: unknown) => { throw new SourceError('not_installed', `${this.id}: ${error instanceof Error ? error.message : 'client tools are unavailable'}`); });
                 const text = await withFreebuffBridge(endpoint, visible.work, lifetime, bridgeEnv => runTui(this.id, binInSandbox,
                   { ...transport, args: [client.bundle, ...transport.args] }, paths, { ...spec, env: { ...spec.env, ...bridgeEnv } },
-                  backend, prompt, lifetime, () => { dispatched = true; }, fallbackTimeoutMs));
+                  backend, prompt, lifetime, dispatch, fallbackTimeoutMs));
                 return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
               });
             } finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
@@ -681,9 +726,18 @@ export class DeclarativeApp implements Source {
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv), undefined, { paths, backend });
+            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv, hermesEnv !== undefined), undefined, { paths, backend, conversation });
         }
-        rawText = await tui(signal);
+        if (conversation) {
+          // Use the pinned request-local profile so installed preferences do
+          // not change the model that receives the restored prompt.
+          rawText = await withHermesProfile(adapter, paths, backend, signal, (env, runSignal) =>
+            withHermesInference(request.cwd, visible.work, runSignal, apiBase => tui(runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), { conversation }));
+        } else {
+          rawText = hermes && request.cwd !== visible.work
+            ? await withHermesInference(request.cwd, visible.work, signal, apiBase => tui(signal, { NOUS_INFERENCE_BASE_URL: apiBase }))
+            : await tui(signal);
+        }
       } else {
         const transport = adapter.declarativeApp.transport;
         const run = async (runSignal: AbortSignal, endpoint?: McpToolEndpoint): Promise<Completion> => {
@@ -699,7 +753,8 @@ export class DeclarativeApp implements Source {
             signal: runSignal,
             // The proxy bounds each request and owns the idle timeout while
             // the client is running a tool between requests.
-            timeoutMs: endpoint ? false : timeoutMs,
+            timeoutMs: endpoint || watchedTransport ? false : timeoutMs,
+            ...(endpoint ? { liveness: endpoint.liveness } : {}),
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
@@ -736,7 +791,7 @@ export class DeclarativeApp implements Source {
               });
             }
             await this.options.beforeAcpPrompt?.(reqDir);
-            dispatched = true;
+            dispatch();
             const result = object(await client.request('session/prompt', {
               sessionId: session.sessionId,
               prompt: [{ type: 'text', text: prompt }]
@@ -797,7 +852,7 @@ export class DeclarativeApp implements Source {
   // resumes the paused CLI when the client returns the results.
   private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
     reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal, hermesEnv?: Record<string, string>) => Promise<string>,
-    ended = () => {}, terminal?: { paths: AppSandboxPaths; backend: SandboxBackend }) {
+    ended = () => {}, terminal?: { paths: AppSandboxPaths; backend: SandboxBackend; conversation?: CliConversation | undefined }) {
     const native = adapter.declarativeApp.mcpToolProxy!;
     const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
     return this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
@@ -810,19 +865,11 @@ export class DeclarativeApp implements Source {
           if (native.type === 'config-file') return withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
           if (!terminal) throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
           const { paths, backend } = terminal;
-          const profile = await createAppHomeTempDir(paths.home, '.hermes/profiles/grunt-');
-          const visibleHome = backend.kind === 'bwrap' ? SANDBOX_HOME : paths.home;
-          const visibleProfile = join(visibleHome, relative(paths.home, profile));
-          try {
-            return await withHermesMcpConfig(profile, adapter.declarativeApp.seedFiles?.['.hermes/config.yaml'] ?? '', endpoint,
-              lifetime, runSignal => {
-                const env = { HERMES_HOME: visibleProfile };
-                if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
-                return withCliToolChoice({ upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
-                  toolNames: endpoint.tools, expectedTool: endpoint.expectedTool, wireName: name => HERMES_TOOL_PREFIX + name
-                }, runSignal, apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }));
-              });
-          } finally { await rm(profile, { recursive: true, force: true }); }
+          return withHermesProfile(adapter, paths, backend, lifetime, (env, runSignal) => {
+            if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
+            return withHermesInference(request.cwd, visibleWork, runSignal,
+              apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), { endpoint, conversation: terminal.conversation });
+          }, endpoint);
         };
         // Request-local Hermes profiles keep sessions and MCP configuration separate.
         // Other terminal adapters can share the same home state with plain runs.

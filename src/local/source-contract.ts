@@ -76,9 +76,9 @@ export function replayTimeout(message: string, safe: boolean) {
 }
 
 // Keep observation-only timeouts separate from failure signatures used by routing.
-const outputDeadlineFailures = new WeakSet<SourceError>();
-export const markOutputDeadlineFailure = (error: SourceError) => { outputDeadlineFailures.add(error); };
-export const isOutputDeadlineFailure = (error: unknown) => error instanceof SourceError && outputDeadlineFailures.has(error);
+const providerDeadlineFailures = new WeakSet<SourceError>();
+export const markProviderDeadlineFailure = (error: SourceError) => { providerDeadlineFailures.add(error); };
+export const isProviderDeadlineFailure = (error: unknown) => error instanceof SourceError && providerDeadlineFailures.has(error);
 
 export function preventReplay(error: unknown, message: string): SourceError {
   const failure = error instanceof SourceError ? error : new SourceError('upstream', message);
@@ -292,6 +292,12 @@ export interface ModelRequest {
   publicContext?: true;
 }
 
+export function preservePiLengthStop(request: ModelRequest) {
+  // Pi clamps the budget to one token when its context runs out of headroom.
+  // A length finish below the configured budget lets Pi compact and continue.
+  return request.piSession === true && request.maxTokens === 1 && !request.expectedFunctionCall;
+}
+
 export function extractReasoningText(source: Record<string, unknown>): string | undefined {
   for (const field of ['reasoning_content', 'reasoning'] as const) {
     const value = source[field];
@@ -378,7 +384,7 @@ export function extractReasoningTokens(usage: unknown): number | undefined {
 }
 
 export function lengthLimited(reason: unknown) {
-  return reason === 'length' || reason === 'max_tokens';
+  return reason === 'length' || reason === 'max_tokens' || reason === 'max_output_tokens' || reason === 'model_context_window_exceeded';
 }
 
 export function validCachedInputTokens(value: unknown, inputTokens?: number): number | undefined {
@@ -463,12 +469,14 @@ export function guardToolCalls(
   const enforceExpected = options?.enforceExpectedToolCall !== false && request.expectedFunctionCall !== undefined;
   const expected = request.expectedFunctionCall;
   if (!result.calls?.length) {
-    if (enforceExpected) {
+    if (enforceExpected && !endingOf(result)?.toolChoiceFallback) {
       throw new SourceError('upstream', 'Source ignored required tool choice and returned no tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
     }
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
     // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
-    const finish = endingOf(result)?.finish, claimed = finish === 'tool_calls' || finish === 'function_call';
+    const ending = endingOf(result), finish = ending?.finish;
+    const claimed = finish === 'tool_calls' || finish === 'function_call'
+      || ending?.providerFinish === 'tool_use' || ending?.providerFinish === 'tool-calls';
     if (!claimed || result.finishReason === 'length') return result;
     const budget = request.maxTokens;
     if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
@@ -511,7 +519,15 @@ export function guardToolCalls(
 // Content-free reply metadata. The guard uses normalized `finish` when the
 // adapter exposes client-owned tool calls through it. Diagnostics also retain
 // the exact allowlisted provider value, including protocol-specific reasons.
-export interface CompletionEnding { finish?: typeof diagnosticFinishReasons[number]; providerFinish?: typeof providerFinishReasons[number]; toolCalls?: boolean; reasoningTokens?: number }
+export interface CompletionEnding {
+  finish?: typeof diagnosticFinishReasons[number];
+  providerFinish?: typeof providerFinishReasons[number];
+  toolCalls?: boolean;
+  reasoningTokens?: number;
+  // An adapter may return plain text when its upstream tool cannot be represented
+  // by the selected client tool. A real call still has to satisfy tool choice.
+  toolChoiceFallback?: boolean;
+}
 // Kept beside the reply, not on it, so the Completion shape every client and test sees is unchanged.
 const endings = new WeakMap<Completion, CompletionEnding>();
 export function withEnding<T extends Completion>(reply: T, ending: CompletionEnding): T { endings.set(reply, ending); return reply; }
@@ -531,6 +547,13 @@ export function completionEnding(finish: unknown, usage: unknown, toolCalls: boo
 
 export interface Completion { servedModel?: string; free?: boolean; text: string; reasoning?: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number; diagnostics?: SafeDiagnosticMetadata }
 
+// Measure the assistant text and tool payload once, independent of API framing.
+export function completionResponseBytes(completion: Completion, textBytes = Buffer.byteLength(completion.text)): number {
+  return (completion.calls ?? []).reduce((bytes, call) => bytes
+    + Buffer.byteLength(call.function.name)
+    + Buffer.byteLength(call.customInput ?? call.function.arguments), textBytes);
+}
+
 export function observeRequestInput(request: ModelRequest) {
   const current = currentDiagnosticContext();
   current?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'request.input',
@@ -543,6 +566,19 @@ export function observeRequestInput(request: ModelRequest) {
 export const answeredBy = new WeakMap<Completion, string>();
 export const answeredModel = new WeakMap<Completion, string>();
 
+export type LocalLimitReason = 'local_pacing' | 'local_busy';
+export interface SourceLocalLimit {
+  reason: LocalLimitReason;
+  retryAt?: number;
+}
+const LOCAL_LIMIT_DETAILS: Record<LocalLimitReason, string> = {
+  local_pacing: 'paced locally by Grunt, not provider quota; retrying soon',
+  local_busy: 'busy with another Grunt request, not provider quota'
+};
+export function localLimitDetail(reason: LocalLimitReason): string {
+  return LOCAL_LIMIT_DETAILS[reason];
+}
+
 export interface QuotaWindow { startedAt: number; resetAt: number }
 // A slow upstream failure (HTTP 502/503/504/524/529, connection reset, stream cut
 // short, or an output deadline) with no Retry-After hint benches the source for
@@ -552,6 +588,8 @@ export interface QuotaWindow { startedAt: number; resetAt: number }
 // provider's own Retry-After always wins (except consecutive HTTP 529 bursts,
 // which escalate from a floor so short overload hints cannot thrash).
 export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
+
+export type AccountParkingReason = 'banned' | 'no_credit';
 
 export interface Source {
   id: string;
@@ -565,24 +603,11 @@ export interface Source {
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
   metadataOnlyMaintenance?: boolean | undefined;
-  // A source that calls output() when it first produces output gets the
-  // first-output deadline. An inference-only adapter can also be bounded
-  // while its entire response is buffered.
+  // Adapters may report meaningful output for latency observations.
   reportsOutput?: boolean;
-  // Streaming adapters may report every meaningful content, reasoning or tool
-  // delta. They also receive an idle deadline after output has started.
-  // Headers, role-only events and transport keepalives are not progress.
-  // This inference-stream capability opts into prompt cancellation settlement;
-  // its reader cleanup must remain abort-safe after the caller has returned.
   reportsProgress?: boolean;
-  // Per-source deadlines, replacing the pool default: how long the source may
-  // take to produce its first output, and (for reportsProgress sources) how long
-  // it may stay silent once output has started. Use for providers whose healthy
-  // time to first token is long.
-  firstOutputMs?: number | undefined;
-  idleMs?: number | undefined;
   // Opt-in cooldown policy for a congested provider whose failures are slow
-  // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
+  // (5xx gateway errors, resets, provider timeouts). See SlowUpstreamPolicy.
   slowUpstream?: SlowUpstreamPolicy | undefined;
   // Honor known quota resets even for requests that explicitly name this source.
   respectQuotaCooldown?: boolean | undefined;
@@ -592,12 +617,16 @@ export interface Source {
   available(signal?: AbortSignal): Promise<boolean>;
   // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // This account is parked on this machine until the person re-adds the provider.
+  accountParked?(): AccountParkingReason | undefined;
   // The provider rejected the saved key, but the route still answers without it; status asks for a new sign-in.
   signInRejected?(): boolean;
   // When that refusal stops keeping the route out (undefined when no routed refusal is on record).
   refusalDeadline?(): number | undefined;
   // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
   refusalRecorded?(): boolean;
+  // Grunt's own active pacing or single-request guard (not provider quota).
+  localLimit?(): SourceLocalLimit | undefined;
   acceptsRequest?(request: ModelRequest): boolean;
   quotaWindow?(): QuotaWindow | undefined;
   quotaObserved?(): ObservedQuota | undefined;
@@ -623,6 +652,3 @@ export function toolRouteBlockReason(source: Source) {
   if (!toolCapable(source)) return 'tools_unsupported';
 }
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
-// A source that has not produced first output by this time counts as failed.
-export const FIRST_OUTPUT_MS = 25000;
-export const DEFAULT_IDLE_MS = 22000;

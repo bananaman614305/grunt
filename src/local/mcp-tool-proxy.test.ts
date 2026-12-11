@@ -26,6 +26,28 @@ describe('blocking MCP calls', () => {
   const proxy = new McpToolProxy();
   afterEach(() => proxy.close());
 
+  it('allows a CLI with conversation replay to start from complete tool results without a paused process', async () => {
+    const call = { id: 'previous-call', type: 'function' as const, function: { name: 'read_file', arguments: '{}' } };
+    const continuation: ModelRequest = { ...request, messages: [...request.messages,
+      { role: 'assistant', content: '', tool_calls: [call] },
+      { role: 'tool', content: 'previous result', tool_call_id: call.id }] };
+    expect(proxy.resume(continuation, signal, { replayHistory: true })).toBeUndefined();
+    const wrong = { ...continuation, messages: [...continuation.messages.slice(0, -1),
+      { role: 'tool', content: 'wrong result', tool_call_id: 'unrelated-call' }] };
+    expect(() => proxy.resume(wrong, signal, { replayHistory: true })).toThrow(/match/);
+    expect(() => proxy.resume(continuation, signal)).toThrow(/match/);
+
+    const paused = await proxy.start(request, signal, 30, async endpoint => {
+      await client(endpoint)('tools/call', { name: 'read_file', arguments: {} });
+      return { text: 'unreachable' };
+    });
+    const expired = paused.calls![0]!;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(proxy.resume({ ...request, messages: [...request.messages,
+      { role: 'assistant', content: '', tool_calls: [expired] },
+      { role: 'tool', content: 'late result', tool_call_id: expired.id }] }, signal, { replayHistory: true })).toBeUndefined();
+  });
+
   it('lists caller schemas, batches parallel calls and resolves out-of-order results by ID', async () => {
     const first = await proxy.start(request, signal, 2000, async config => {
       const rpc = client(config);
@@ -159,6 +181,54 @@ describe('blocking MCP calls', () => {
     const resume = () => proxy.resume({ ...routed, messages }, signal);
     if (changed) expect(resume).toThrow(/match/);
     else expect((await resume())?.text).toBe('done');
+  });
+
+  it.each(['http', 'native'] as const)('preserves Beeline arguments after Pi archives an earlier tool result (%s)', async transport => {
+    const name = 'beeline-agent__mcp';
+    const description = 'List tools with {}, inspect schemas with describe (names) or query (keyword), or call with name and arguments.';
+    const parameters = { type: 'object', properties: {
+      describe: { type: 'string' }, query: { type: 'string' }, name: { type: 'string' },
+      arguments: { type: 'object', additionalProperties: true }
+    } };
+    const input = decode({ model: 'local', messages: [{ role: 'user', content: 'Inspect and search work items' }],
+      tools: [{ type: 'function', function: { name, description, parameters } }] }, 'chat', '/tmp');
+    const pi = { ...input, piSession: true, sessionId: 'pi-test' };
+    const proxy = new McpToolProxy({ identifierToolNames: transport === 'native' });
+    const firstArgs = { query: 'work items' };
+    const nestedArgs = { name: 'search_work_items', arguments: { query: 'tool qualification', filters: { status: ['open'] } } };
+    const run = async (call: (args: object) => Promise<unknown>) => {
+      await call(firstArgs);
+      await call({ describe: 'search_work_items' });
+      await call(nestedArgs);
+      return { text: 'done' };
+    };
+    try {
+      const first = await (transport === 'native'
+        ? proxy.startNative(pi, signal, 2000, endpoint => {
+          const [tool] = endpoint.tools;
+          expect(tool).toEqual({ name: 'grunt_alias_0', description, inputSchema: parameters });
+          return run(args => endpoint.callTool(tool!.name, args));
+        })
+        : proxy.start(pi, signal, 2000, async endpoint => {
+          const rpc = client(endpoint);
+          expect((await rpc('tools/list', {})).tools).toEqual([{ name, description, inputSchema: parameters }]);
+          return run(args => rpc('tools/call', { name, arguments: args }));
+        }));
+      const messages = [...pi.messages];
+      function result(calls: NonNullable<typeof first.calls>, content: string) {
+        messages.push({ role: 'assistant', content: '', tool_calls: calls }, { role: 'tool', content, tool_call_id: calls[0]!.id });
+      }
+      expect(first.calls?.[0]?.function).toEqual({ name, arguments: JSON.stringify(firstArgs) });
+      result(first.calls!, 'search_work_items');
+      const second = await proxy.resume({ ...pi, messages }, signal);
+      messages[2] = { ...messages[2]!, content: `[Earlier tool result: ${name} ${JSON.stringify(firstArgs)} (17 bytes). See Pi transcript entry 0123abcd or rerun ${name} with the original arguments if needed.]` };
+      result(second!.calls!, 'Tool schema');
+      const third = await proxy.resume({ ...pi, messages }, signal);
+      expect(third?.calls?.[0]?.function).toEqual({ name, arguments: JSON.stringify(nestedArgs) });
+
+      result(third!.calls!, 'Found one work item');
+      await expect(proxy.resume({ ...pi, messages }, signal)).resolves.toEqual({ text: 'done' });
+    } finally { await proxy.close(); }
   });
 
   it('requires the session bearer and refuses an invalid call before emitting it', async () => {

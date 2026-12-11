@@ -1,3 +1,4 @@
+import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.j
 const directories: string[] = [];
 const configured = ['opencode', 'kilo'];
 const curated = ['opencode', 'kilo', 'beatapi'];
+const legacyPool = withHistoricalKilo(legacyReflectionBeamRegistry);
 async function directory() {
   const path = await mkdtemp(join(tmpdir(), 'grunt-automatic-pool-'));
   directories.push(path); return path;
@@ -58,7 +60,7 @@ it.each([
     sources: [...new Set([...receipt.serviceSources, ...receipt.selectedSources, ...curated])],
     explicit: [...new Set([...receipt.serviceSources, ...receipt.selectedSources])] });
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: receipt.serviceSources.join(',') },
-    () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
+    () => ({ ...legacyPool, adapters: legacyPool.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
     expect(sources.sources.map(source => source.id)).toEqual(selection.sources.filter(id => id !== 'clixad'));
     expect(sources.sources.map(source => source.id)).not.toContain('clixad');
@@ -76,7 +78,7 @@ it('ignores removed sources recorded by an older managed service and keeps its s
     selectedSources: ['opencode', 'freebuff', 'freellmapi', 'dots', 'antseed-vikey']
   }), { mode: 0o600 });
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: serviceSources.join(',') },
-    () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
+    () => ({ ...legacyPool, adapters: legacyPool.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
     expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'antseed-vikey', 'kilo', 'beatapi']);
     expect(sources.status().sources.map(source => source.id)).not.toContain('freebuff');

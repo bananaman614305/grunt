@@ -18,8 +18,8 @@ import { Perch, PERCH_VERSION, PERCH_MODEL_ID, PERCH_MODEL_LABEL, PERCH_NPM_INTE
   verifyPerchIdentity, verifyPerchInstallation, verifyPerchStartupIsolation } from './perch.js';
 import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { SourceError, Sources } from './source.js';
-import { withAvailabilityFailureCapture } from './provider-error.js';
+import { Sources } from './source.js';
+import { AccountBanError, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 
 let directory: string;
 const own: Perch[] = [];
@@ -81,7 +81,7 @@ it('pins the official artifacts and preserves HOME while stripping provider cred
   expect(PERCH_NPM_INTEGRITY).toMatch(/^sha512-/); expect(PERCH_TARBALL_SHA256).toHaveLength(64);
   expect(Object.keys(PERCH_CORE_SHA256)).toEqual(['bin/perch', 'dist/perch.mjs', 'package.json']);
 });
-it.each([{ plan: 'Pro' }, { dataProgramEnabled: true }, { memoryUseEnabled: true }, { memoryLearningEnabled: true }, { memoryUseEnabled: undefined }, { memoryLearningEnabled: undefined }, { monthlyAllowancePT: 1 }, { email: 'invalid' }, { checkedAt: new Date(Date.now() - 31 * 86400000).toISOString() }, { checkedAt: new Date(Date.now() + 3600000).toISOString() }])('rejects unverifiable free receipts %j', async extra => {
+it.each([{ plan: 'Pro' }, { dataProgramEnabled: undefined }, { memoryUseEnabled: undefined }, { memoryLearningEnabled: undefined }, { monthlyAllowancePT: 1 }, { email: 'invalid' }, { checkedAt: new Date(Date.now() - 31 * 86400000).toISOString() }, { checkedAt: new Date(Date.now() + 3600000).toISOString() }])('rejects unverifiable free receipts %j', async extra => {
   await expect(writePerchFreePlanReceipt(directory, freeReceipt(extra) as never)).rejects.toMatchObject({ code: 'logged_out' });
 });
 it('reads only private owner-only non-symlink receipt files and never opens raw native authentication', async () => {
@@ -179,15 +179,10 @@ it('preserves measured zero cache reads and omits cachedInputTokens when Perch o
   const cut = fake({ stopReason: 'max_tokens', text: '{"type":"calls",' });
   await expect(source(cut.processes).complete(request({ maxTokens: undefined }), AbortSignal.timeout(2000))).resolves.toEqual({ text: '', finishReason: 'length', inputTokens: 300, cachedInputTokens: 200, outputTokens: 10 });
 });
-it('checks current account memory switches before native inference and never configures them in Source', async () => {
-  const f = fake(), s = source(f.processes);
-  await s.complete(request(), AbortSignal.timeout(1000));
-  expect(f.memory).toHaveBeenCalledWith(perchPaths(directory).binary, expect.objectContaining({ timeoutMs: 30000 }), false);
-  expect(f.memory.mock.invocationCallOrder[0]).toBeLessThan(f.acp.mock.invocationCallOrder[0]!);
-  f.memory.mockRejectedValueOnce(new SourceError('refused', 'Memory is On'));
-  const before = f.acp.mock.calls.length;
-  await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(f.acp).toHaveBeenCalledTimes(before);
+it('does not require native account settings to route with a valid Starter receipt', async () => {
+  const f = fake({ nativeSnapshot: { sectionBreakdown: { project_memory: { chars: 0 }, permanent_memory: { chars: 128 } } } });
+  await source(f.processes).complete(request(), AbortSignal.timeout(1000));
+  expect(f.memory).not.toHaveBeenCalled();
 });
 it.each([{ email: 'another@example.test' }, { version: '9.9.9' }, { mode: 'take_the_wheel' }])('rejects wrong native identity/version/permissions before a model call %j', async options => {
   const f = fake(options); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(Error);
@@ -202,7 +197,8 @@ it('allows only the staged project file and sends the latest user turn verbatim'
     { role: 'assistant', content: 'Previous answer' }, { role: 'developer', content: 'Developer instructions' },
     { role: 'user', content: `# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\n${instructions}\n</INSTRUCTIONS>` }, { role: 'user', content }];
   await source(f.processes).complete(request({ messages }), AbortSignal.timeout(2000));
-  expect(f.projectFiles).toEqual([instructions]);
+  expect(f.projectFiles).toEqual([expect.stringContaining(`Request working directory: ${JSON.stringify(directory)}`)]);
+  expect(f.projectFiles[0]).toEqual(expect.stringContaining(instructions));
   expect(f.requests.find(r => r.method === 'session/prompt')!.params.prompt).toEqual([{ type: 'text', text: content }]);
   const unexpected = fake({ nativeSnapshot: { rows: [row, { lane: 'project_memory', sourcePath: '.perch/PERCH.md', chars: 1 }],
     sectionBreakdown: { project_memory: { chars: 261 }, permanent_memory: { chars: 0 } } } });
@@ -262,10 +258,17 @@ it('denies unexpected native actions and invalidates their free verification', a
 it('cancels a running turn, preserves entitlement, cleans private state and rejects concurrent turns', async () => {
   const f = fake({ pause: true }), s = source(f.processes), controller = new AbortController(); const running = s.complete(request(), controller.signal); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(f.requests.some(r => r.method === 'session/prompt')).toBe(true));
+  expect(s.localLimit()).toEqual({ reason: 'local_busy' });
   await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1, diagnostics: { failureReason: 'local_busy' } });
   await expect(withAvailabilityFailureCapture(async slot => ({ available: await s.available(), problem: slot.error })))
     .resolves.toMatchObject({ available: false, problem: { code: 'quota', diagnostics: { failureReason: 'local_busy' } } });
-  controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await readdir(perchPaths(directory).work)).toEqual([]);
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup while busy' })) };
+  const pool = new Sources([s, backup]);
+  await expect(pool.complete(request({ model: 'grunt' }), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'backup while busy' });
+  expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1);
+  controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter');
+    await vi.waitFor(async () => expect(await readdir(perchPaths(directory).work)).toEqual([]));
+  await pool.close();
 });
 it('shuts down in-flight native work without deleting valid account verification', async () => {
   const f = fake({ pause: true }), s = source(f.processes); const running = s.complete(request(), AbortSignal.timeout(2000)); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
@@ -273,14 +276,15 @@ it('shuts down in-flight native work without deleting valid account verification
   expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await s.available()).toBe(false);
 });
 it('fails over after a native turn times out and cleans its workspace', async () => {
-  const f = fake({ pause: true }), s = source(f.processes, 200);
+  const f = fake({ pause: true }), s = source(f.processes);
   const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
-  const pool = new Sources([s, backup]);
+  const pool = new Sources([s, backup], undefined, new Set(), 350);
   try {
     await expect(pool.complete(request({ model: 'grunt' }), AbortSignal.timeout(2000))).resolves.toEqual({ text: 'backup reply' });
     expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1);
     expect(backup.complete).toHaveBeenCalledOnce();
-    expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await readdir(perchPaths(directory).work)).toEqual([]);
+    expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter');
+    await vi.waitFor(async () => expect(await readdir(perchPaths(directory).work)).toEqual([]));
   } finally { await pool.close(); }
 });
 
@@ -298,6 +302,26 @@ it('bounds ACP messages, correlates replies and blocks server requests without e
   const client = await openPerchACP(script, { cwd: directory, env: {}, signal: AbortSignal.timeout(1000) });
   expect(await client.request('initialize', {})).toEqual({ ok: true }); await expect(client.request('danger', {})).rejects.toMatchObject({ code: 'refused' }); await client.close();
 });
+it('preserves an ACP account ban while keeping account details private', async () => {
+  const script = join(directory, 'acp-ban.cjs');
+  await writeFile(script, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  const errors = {
+    ban: { code: 403, data: { code: 'account_suspended' }, message: 'Account suspended: private@example.test' },
+    prompt: { code: 403, data: { code: 'content_policy' }, message: 'The prompt contains a banned word' },
+    limit: { code: 429, message: 'User rate limited' }
+  };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: errors[method] }) + '\\n');
+});`);
+  const client = await openPerchACP(script, { cwd: directory, env: {}, signal: AbortSignal.timeout(2000) });
+  try {
+    const banned = await client.request('ban', {}).catch(error => error as unknown);
+    expect(banned).toBeInstanceOf(AccountBanError);
+    expect(banned).toMatchObject({ message: 'provider banned this account', diagnostics: { httpStatus: 403 } });
+    await expect(client.request('prompt', {})).rejects.toBeInstanceOf(PromptPolicyRefusal);
+    await expect(client.request('limit', {})).rejects.toMatchObject({ code: 'quota' });
+  } finally { await client.close(); }
+});
 it('cancels only its owned ACP process group and leaves unrelated processes alive', async () => {
   const unrelated = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
   const script = join(directory, 'hang.cjs'); await writeFile(script, `process.stdin.on('data',()=>{});setInterval(()=>{},1000);`);
@@ -314,11 +338,11 @@ it('actually hashes public core files and refuses altered bytes and symlinked pa
   await rm(join(pkg, 'bin'), { recursive: true }); await symlink(perchPaths(directory).package, join(pkg, 'bin'));
   await expect(actual.verifyPerchCoreFiles(pkg, hashes, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(Error);
 });
-async function memoryNative(rows = '  Use memory                Off                      memory\n  Learn new memories        Off                      learn-memories\n') {
+async function memoryNative(rows = '  Use memory                On                       memory\n  Learn new memories        On                       learn-memories\n') {
   const path = join(directory, "native ' quoted.cjs"), seen = join(directory, 'settings-commands.json');
   await writeFile(path, `const fs=require('node:fs'),rl=require('node:readline').createInterface({input:process.stdin});let lines=[];
 process.stdout.write('perch · field terminal v2.4.132\\n signed in as owner@example.test · saffron · ask · plan\\n');process.stdout.write('you› ');
-rl.on('line',line=>{lines.push(line);fs.writeFileSync(${JSON.stringify(seen)},JSON.stringify(lines));if(line==='/exit'){process.exit(0);return;}if(line==='/settings memory')process.stdout.write(${JSON.stringify(rows)});else if(!['/settings memory off','/settings learn-memories off'].includes(line)){process.exit(9);return;}process.stdout.write('you› ');});`);
+rl.on('line',line=>{lines.push(line);fs.writeFileSync(${JSON.stringify(seen)},JSON.stringify(lines));if(line==='/exit'){process.exit(0);return;}if(line==='/settings memory')process.stdout.write(${JSON.stringify(rows)});else if(!['/settings memory on','/settings learn-memories on'].includes(line)){process.exit(9);return;}process.stdout.write('you› ');});`);
   return { path, seen };
 }
 it('reads actual native settings in an owned PTY with fixed commands and safe quoted paths', async () => {
@@ -327,14 +351,14 @@ it('reads actual native settings in an owned PTY with fixed commands and safe qu
   await expect(runPerchMemorySettings(native.path, { cwd: directory, env, signal: AbortSignal.timeout(2000) })).resolves.toEqual({ email: 'owner@example.test' });
   expect(JSON.parse(await readFile(native.seen, 'utf8'))).toEqual(['/settings memory', '/exit']);
   await expect(runPerchMemorySettings(native.path, { cwd: directory, env, signal: AbortSignal.timeout(2000) }, true)).resolves.toEqual({ email: 'owner@example.test' });
-  expect(JSON.parse(await readFile(native.seen, 'utf8'))).toEqual(['/settings memory off', '/settings learn-memories off', '/settings memory', '/exit']);
+  expect(JSON.parse(await readFile(native.seen, 'utf8'))).toEqual(['/settings memory on', '/settings learn-memories on', '/settings memory', '/exit']);
 });
 it.each([
   ' Use memory On memory\n Learn new memories Off learn-memories\n',
   ' Use memory Off memory\n Use memory On memory\n Learn new memories Off learn-memories\n',
   ' Use memory Off memory\n Learn new memories Off learn-memories\n Learn new memories On learn-memories\n',
   '/settings Use memory Off memory\n Learn new memories Off learn-memories\n'
-])('rejects On, ambiguous, or echoed memory claims before any model invocation', async rows => {
+])('rejects Off, ambiguous, or echoed memory claims before any model invocation', async rows => {
   const native = await memoryNative(rows);
   await expect(runPerchMemorySettings(native.path, { cwd: directory, env: process.env, signal: AbortSignal.timeout(2000) })).rejects.toMatchObject({ code: 'refused' });
   expect(JSON.parse(await readFile(native.seen, 'utf8'))).toEqual(['/settings memory']);

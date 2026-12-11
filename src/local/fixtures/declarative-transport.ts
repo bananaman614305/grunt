@@ -2,9 +2,11 @@ import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
+import { benchmarkRejects } from '../../model-gate.js';
 import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
 import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
+import { legacyKiloRegistry } from './kilo-registry.js';
 
 export const retiredAdapters: Adapter[] = JSON.parse(readFileSync(new URL('./retired-adapters.json', import.meta.url), 'utf8'));
 export function historicalAdapter(id: string) {
@@ -71,6 +73,9 @@ export function migratedAdapter(id: string) {
   const original = retiredAdapters.find(entry => entry.id === id);
   if (original) {
     const declarative = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
+    if (id === 'aperture-ai' && declarative && typeof declarative.catalog?.equals?.id === 'string') {
+      return { ...original, install: DECLARATIVE_OPENAI_INSTALL, model: declarative.catalog.equals.id, declarative } as DeclarativeAdapter;
+    }
     if (declarative && original.model) return { ...original, install: DECLARATIVE_OPENAI_INSTALL, declarative } as DeclarativeAdapter;
   }
   throw new Error(`Missing declarative adapter ${id}`);
@@ -78,13 +83,16 @@ export function migratedAdapter(id: string) {
 
 // Historical provider tests install their own registry. Production never reads these entries.
 export function historicalRegistry(): Registry {
-  const registry = structuredClone(bundledRegistry);
+  const registry = structuredClone(legacyKiloRegistry);
   const historical = [...retiredAdapters, legacyPollinations, legacyFikra].map(adapter => {
     const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
     return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);
   });
   registry.adapters.push(...historical);
   registry.retired = (registry.retired ?? []).filter(id => !historical.some(entry => entry.id === id));
+  // Transport fixtures exercise the historical adapter even after a benchmark retires its model.
+  registry.modelFamilies = registry.modelFamilies!.filter(record =>
+    !historical.some(adapter => adapter.model && benchmarkRejects(adapter.model, [record])));
   const extraAliases = historical.flatMap(adapter => adapter.model && !registry.modelFamilies!.some(f => f.aliases.includes(adapter.model!)) ? [adapter.model] : []);
   registry.modelFamilies = [...registry.modelFamilies!, { family: 'Historical fixtures', aliases: extraAliases }];
   const experimental = registry.adapters.filter(adapter => adapter.tier === 'experimental');

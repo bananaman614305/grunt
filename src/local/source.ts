@@ -11,25 +11,24 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
+import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError, withAvailabilityFailureCapture } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { PiTrialPolicy, RoutingOptions } from './routing.js';
-import { SourceStatus } from './source-status.js';
+import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
 import { MAINTENANCE_CHECK_TIMEOUT } from './maintenance.js';
 import {
-  DEFAULT_IDLE_MS,
-  FIRST_OUTPUT_MS,
   NO_TOOL_SOURCE,
   PoolExhaustedError,
   RequestError,
   SourceError,
   answeredBy,
   canReplay,
+  completionResponseBytes,
   failureLabel,
   effectiveReasoningEffort,
   estimatedInputTokens,
@@ -38,7 +37,8 @@ import {
   extractReasoningText,
   guardToolCalls,
   lengthLimited,
-  markOutputDeadlineFailure,
+  localLimitDetail,
+  markProviderDeadlineFailure,
   needsFunctionTools,
   observeRequestInput,
   replayTimeout,
@@ -50,8 +50,9 @@ import {
   withObservedEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
-import { withStreamTextObserver } from './attempt-context.js';
+import { routingAcceptance, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
+import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
 export * from './source-contract.js';
 export * from './attempt-context.js';
@@ -73,6 +74,7 @@ export class Sources {
   private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
   private diagnostics: DiagnosticsStore | undefined;
+  private timing: typeof PROVIDER_TIMING | undefined;
   // Adapters whose background setup has not finished yet.
   readonly preparing = new Set<string>();
   // Foreground signups must not probe or dispatch incomplete sources. Routine
@@ -80,10 +82,17 @@ export class Sources {
   readonly pending = new Set<string>();
   // An exact-ID setup probe may run without admitting that source to the pool.
   readonly verifying = new Set<string>();
-  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(), private firstOutputMs?: number) {
+  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(),
+    timing?: typeof PROVIDER_TIMING | number, modelOverride?: (id: string) => string | undefined) {
     if ((!sources.length && !disabledModels.size) || new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Configure distinct grunt sources');
+    // Offline replays can compare runtimes using a single scaled window.
+    this.timing = typeof timing === 'number' ? { acceptanceMs: timing, silenceMs: timing } : timing;
     this.observation = new SourceStatus(sources.map(source => source.id), routing?.now, {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
+      limitModel: id => {
+        const override = modelOverride?.(id);
+        return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, false, override);
+      },
     });
     this.observation.observePositiveAvailability(id => {
       const source = this.sources.find(candidate => candidate.id === id);
@@ -119,15 +128,16 @@ export class Sources {
   private observeRoute = (source: string, reason?: DiagnosticEvent['reason'], skipped = false) => {
     const context = currentDiagnosticContext();
     // A skip for Grunt's own pacing or busy guard says so in the request log.
-    const local = skipped && (reason === 'cooldown' || reason === 'unavailable') ? this.observation.localLimit(source) : undefined;
+    const local = skipped && (reason === 'cooldown' || reason === 'unavailable')
+      ? (this.sources.find(candidate => candidate.id === source)?.localLimit?.()?.reason ?? this.observation.localLimit(source))
+      : undefined;
     context?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId: context.requestId, kind: context.kind,
       type: skipped ? 'route.skip' : 'route.selection', source, ...(reason ? { reason } : {}), ...(skipped ? { outcome: 'skipped' } : {}),
       ...(local ? { failureReason: local } : {}) });
   };
-  // One routed call to one source, with the first-output deadline. A failure
-  // (not a cancellation) is logged and reported to the source.
+  // One routed call to one source, with the provider watchdog.
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
-    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
+    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.watchProvider(source, r, s, output) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
     const wasSignInRejected = source.signInRejected?.() === true;
     const wasOpenBefore = this.observation.observedAvailable(source.id) === true;
@@ -171,64 +181,74 @@ export class Sources {
       if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
     }
   };
-  private idleTimeout(source: Source) {
-    return source.idleMs ?? source.firstOutputMs ?? this.firstOutputMs ?? DEFAULT_IDLE_MS;
-  }
-  private firstOutput(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
-    const watchIdle = source.reportsProgress || source.inferenceOnly && request.stream;
-    const watchdog = source.reportsOutput || watchIdle || source.inferenceOnly && request.model !== source.id;
-    const promptCancellation = source.inferenceOnly || source.reportsProgress;
-    if (!watchdog && !promptCancellation) return source.complete(request, caller);
+  private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     caller.throwIfAborted();
+    const timing = this.timing ?? providerTiming(source.id);
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined;
-    let finished = false, outputStarted = false, nativeWork = false;
+    let finished = false, awaitingAcceptance = false, nativeWork = false;
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
-    const first = source.firstOutputMs ?? this.firstOutputMs ?? FIRST_OUTPUT_MS, idle = this.idleTimeout(source);
     const arm = () => {
       clearTimeout(timer);
-      const limit = outputStarted ? idle : first;
+      const limit = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
       timer = setTimeout(() => {
         finished = true;
-        const error = replayTimeout(`${source.id} produced no ${outputStarted ? 'further ' : ''}output within ${limit / 1000} seconds`, !nativeWork);
-        markOutputDeadlineFailure(error);
+        if (caller.aborted) { rejectCutoff(caller.reason); return; }
+        const error = replayTimeout(`${source.id} ${awaitingAcceptance ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
+        markProviderDeadlineFailure(error);
         deadline.abort(error);
         rejectCutoff(error);
       }, limit);
     };
-    const progress = () => {
-      if (finished) return;
-      output?.();
-      outputStarted = true;
-      clearTimeout(timer); timer = undefined;
-      if (watchIdle) arm();
-    };
     const cancel = () => {
       finished = true;
-      // Legacy native-tool adapters own process/bridge cleanup. Let their
-      // cancelled promise settle, preserving their existing initial watchdog.
-      if (promptCancellation) { clearTimeout(timer); rejectCutoff(caller.reason); }
+      // Let delegated tools finish their abort cleanup before the caller returns.
+      if (nativeWork) return;
+      clearTimeout(timer);
+      rejectCutoff(caller.reason);
     };
     caller.addEventListener('abort', cancel, { once: true });
-    // Arm before invoking adapters: an adapter may synchronously report its
-    // first output, or throw before returning its promise.
-    if (watchdog) arm();
-    const work = Promise.resolve().then(async () => {
+    // Buffered transports have no early receipt signal and use the silence window
+    // from dispatch. Streaming transports start the receipt window at the wire.
+    arm();
+    const accepted = routingAcceptance();
+    const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
+    const liveness = {
+      caller,
+      awaitAcceptance: () => {
+        if (finished || awaitingAcceptance) return;
+        awaitingAcceptance = true;
+        arm();
+      },
+      accept: () => {
+        if (finished) return;
+        awaitingAcceptance = false;
+        accepted?.();
+        diagnosticAcceptance?.();
+        arm();
+      },
+      activity: () => {
+        if (!finished && !awaitingAcceptance) arm();
+      }
+    };
+    const work = (async () => {
       signal.throwIfAborted();
       try {
-        return await source.complete(request, signal, progress, () => {
+        return await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
+          if (!finished) output?.();
+        }, () => {
           signal.throwIfAborted();
           nativeWork = true;
-        });
+        }));
       } catch (error) {
         if (error instanceof SourceError && error.code === 'timeout' && source.inferenceOnly && error.replay === undefined) error.replay = 'safe';
         throw error;
       }
-    });
+    })();
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
     return Promise.race([work, cutoff]).finally(() => {
@@ -287,7 +307,8 @@ export class Sources {
     const source = this.sources.find(source => source.id === id);
     const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && !source.accountParked?.() && (!automatic || !source.localLimit?.())
+      && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
@@ -307,19 +328,18 @@ export class Sources {
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
   observationConfig() {
+    const timing = this.timing ?? PROVIDER_TIMING;
     return {
       routing: this.router ? 'weighted_sticky' : 'ordered_chain',
-      defaultFirstOutputMs: this.firstOutputMs ?? FIRST_OUTPUT_MS,
-      configuredSources: this.sources.map(source => ({
-        id: source.id, firstOutputMs: source.reportsOutput || source.reportsProgress || source.inferenceOnly ? source.firstOutputMs ?? this.firstOutputMs ?? FIRST_OUTPUT_MS : null,
-        idleMs: source.reportsProgress || source.inferenceOnly ? this.idleTimeout(source) : null
-      }))
+      providerAcceptanceMs: timing.acceptanceMs,
+      providerSilenceMs: timing.silenceMs,
+      configuredSources: this.sources.map(source => ({ id: source.id }))
     };
   }
   observationRoutes() {
     const router = this.registeredRouter, snapshot = this.status(false);
     return snapshot.sources.map(row => {
-      const cooldown = router?.cooldown(row.id, false);
+      const cooldown = row.accountBanned || row.accountNoCredit ? undefined : router?.cooldown(row.id, false);
       return { ...row, retired: router?.retired(row.id) ?? false,
         cooldown: cooldown && cooldown.until > snapshot.updatedAt
           ? { until: Number.isFinite(cooldown.until) ? cooldown.until : null, reason: cooldown.code ?? null }
@@ -389,7 +409,7 @@ export class Sources {
       );
       const policy = quotaPolicyFor(row.id, this.routing?.registry());
       if (policy) row.quotaPolicy = policy;
-      const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt);
+      const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt, policy);
       if (refillAt !== undefined) row.scheduledQuotaRefillAt = refillAt;
       const window = source?.quotaWindow?.();
       if (window) row.quotaWindow = { ...window };
@@ -399,6 +419,36 @@ export class Sources {
       if (advertised) row.sellerQuota = { ...advertised };
       const entry = maintenance?.[row.id];
       if (entry) row.maintenance = { ...entry };
+      const parked = source?.accountParked?.();
+      const localLimit = !parked && row.active === 0 && (row.state === 'ready' || row.state === 'available')
+        ? source?.localLimit?.() : undefined;
+      if (localLimit) {
+        row.state = 'limited';
+        row.routable = false;
+        row.toolRoutable = false;
+        row.probeFresh = false;
+        if (localLimit.retryAt !== undefined && localLimit.retryAt > snapshot.updatedAt) row.retryAt = localLimit.retryAt;
+        const suffix = row.model ? '; model label comes from the registry, not response attestation' : '';
+        row.detail = `${localLimitDetail(localLimit.reason)}${suffix}`;
+      }
+      if (parked) {
+        row.state = 'unavailable';
+        row.routable = false;
+        row.toolRoutable = false;
+        row.probeFresh = false;
+        row.errorCode = 'refused';
+        if (parked === 'banned') {
+          row.accountBanned = true;
+          row.failureCause = 'banned';
+          row.detail = `account banned by provider. Run usegrunt add ${row.id} to sign in again`;
+        } else {
+          row.accountNoCredit = true;
+          row.failureCause = 'unconfigured';
+          row.detail = `${NO_CREDIT_REASON}. Run usegrunt add ${row.id} to retry`;
+        }
+        delete row.retryAt;
+        delete row.toolRetryAt;
+      }
     }
     return this.observation.refreshPoolState(snapshot);
   }
@@ -425,9 +475,17 @@ export class Sources {
     const recoveryEvidence = (state: PoolSnapshot['sources'][number]): MaintenanceResult | undefined => {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
       const retryAt = deadline ?? this.observation.retryAt(id);
-      if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
-      if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
+      const currentTime = now();
+      if (retryAt !== undefined && retryAt > currentTime) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
+      const localLimit = source.localLimit?.();
+      if (deadline === undefined && !state.errorCode && (state.state === 'ready' || (state.state === 'limited' && localLimit))
+        && state.lastSuccessAt !== undefined && state.lastSuccessAt > currentTime - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };
+      }
+      if (localLimit) {
+        const retryAt = localLimit.retryAt;
+        return { outcome: 'deferred', code: localLimit.reason === 'local_busy' ? 'busy' : 'quota',
+          ...(retryAt !== undefined && retryAt > currentTime ? { retryAt } : {}) };
       }
     };
     const eligible = (): MaintenanceResult | undefined => {
@@ -458,11 +516,22 @@ export class Sources {
       if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
         // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-        const available = await (source.healthCheck?.(signal) ?? source.available(signal));
+        const { available, problem } = await withAvailabilityFailureCapture(async slot => ({
+          available: await (source.healthCheck?.(signal) ?? source.available(signal)),
+          problem: slot.error
+        }));
         signal.throwIfAborted();
         const newer = newerEvidence();
         if (newer) return newer;
-        if (!available) throw new SourceError('not_installed', `${id} read-only metadata is unavailable`);
+        if (!available) {
+          const reason = problem?.diagnostics?.failureReason;
+          if (reason === 'local_pacing' || reason === 'local_busy') {
+            const retryAfter = problem?.retryAfter;
+            return { outcome: 'deferred', code: reason === 'local_busy' ? 'busy' : 'quota',
+              ...(retryAfter === undefined ? {} : { retryAt: now() + retryAfter * 1000 }) };
+          }
+          throw problem ?? new SourceError('not_installed', `${id} read-only metadata is unavailable`);
+        }
         this.observation.metadata(id, guard);
         if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
         return { outcome: 'passed', evidence: 'metadata' };
@@ -479,7 +548,7 @@ export class Sources {
       const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];
       const prompt = probeTools ? 'Call check_access once with an empty object.' : 'Say hello in one short sentence.';
       const guarded: Source = { id, available: () => source.available(), complete: async (request, signal) => {
-        const reply = await source.complete(request, signal);
+        const reply = await this.watchProvider(source, request, signal);
         signal.throwIfAborted();
         if (probeTools) {
           const checked = guardToolCalls(reply, request);
@@ -505,8 +574,8 @@ export class Sources {
       caller.throwIfAborted();
       const newer = newerEvidence();
       if (newer) return newer;
-      const failure = signal.aborted ? new SourceError('timeout', 'Maintenance request timed out')
-        : error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
+      if (signal.aborted) return { outcome: 'deferred', code: 'cancelled' };
+      const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
       if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
       const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
       // A maintenance check is not a routed request: its failure is shown in status but never benches the
@@ -521,7 +590,7 @@ export class Sources {
   }
   async models() {
     const available = await Promise.all(this.sources.map(async s => {
-      if (this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
+      if (s.accountParked?.() || this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
       const available = await this.available(s).catch(error => {
         if (error instanceof SourceError && error.code === 'timeout') return false;
         throw error;
@@ -573,7 +642,7 @@ export class Sources {
           this.diagnostics?.record({ ...base, id: randomUUID(), at: Date.now(), type: 'request.output', source });
         }
         if (!parent?.requestRecorded) this.diagnostics?.record({ ...base, id: randomUUID(), at: Date.now(), type: 'request.finish', outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
-          ...(source ? { source } : {}), responseBytes: Buffer.byteLength(result.text), ...(result.finishReason === 'length' ? { failureReason: 'length' as const } : {}),
+          ...(source ? { source } : {}), responseBytes: completionResponseBytes(result), ...(result.finishReason === 'length' ? { failureReason: 'length' as const } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }), ...(result.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }) });
         return result;
       } catch (error) {
@@ -619,9 +688,10 @@ export class Sources {
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal.throwIfAborted();
+    const namedSource = this.sources.find(source => source.id === request.model);
     // Automatic selection translates function tools only. Naming a source keeps
     // that source's own behavior (OpenCode and Codex run their own tools).
-    if (request.model === 'grunt' || !this.sources.some(source => source.id === request.model)) {
+    if (request.model === 'grunt' || !namedSource) {
       const unsupported = unsupportedToolTypes(request);
       if (unsupported.length) throw new RequestError(`Unsupported tool type${unsupported.length > 1 ? 's' : ''}: ${unsupported.join(', ')}. Grunt accepts function tools only; remove the hosted tool from the client (for Codex, set web_search = "disabled").`);
       const throttled = effectiveReasoningEffort(request, true);
@@ -642,7 +712,12 @@ export class Sources {
       this.observeRoute(request.model, 'retired', true);
       throw new SourceError('refused', `${request.model}: free offer is retired`);
     }
-    if (this.sources.find(source => source.id === request.model)?.respectQuotaCooldown) {
+    const parked = namedSource?.accountParked?.();
+    if (parked) {
+      this.observeRoute(request.model, 'unavailable', true);
+      throw parkedAccountError(parked);
+    }
+    if (namedSource?.respectQuotaCooldown) {
       await this.observation.refreshRoutingHistory();
       signal.throwIfAborted();
       const remaining = this.observation.quotaRetryAt(request.model) - (this.routing?.now ?? Date.now)();
@@ -656,14 +731,14 @@ export class Sources {
         this.observeRoute(request.model, 'pending_setup', true);
         throw new SourceError('upstream', `${request.model} setup is still in progress`);
       }
-      const source = this.sources.find(source => source.id === request.model);
+      const source = namedSource;
       if (!source) throw new SourceError('not_installed', `No source for model ${this.safeModel(request.model)}`);
       if (this.router && !this.router.listed(source.id)) throw new SourceError('refused', `${request.model} is not in the current provider registry`);
       const payload = this.router && !this.router.supportsInput(source.id, true) ? textOnlyImageHistory(request) : request;
       if (!payload || this.router && !this.router.supportsInput(source.id)) throw new SourceError('refused', `${request.model} does not support this input modality`);
       // A setup probe is one exact-source call, never sticky failover or a
       // retry of a provider refusal. The source retains every normal guard.
-      const completion = await this.observation.complete(source, payload, signal);
+      const completion = await this.attempt(source, payload, signal);
       signal.throwIfAborted();
       this.registeredRouter?.verified(source.id);
       answeredBy.set(completion, source.id);
@@ -720,13 +795,16 @@ export class Sources {
         skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
         continue;
       }
-      const blocked = toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
+      const now = (this.routing?.now ?? Date.now)();
+      const hasChainCooldown = Boolean(automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > now);
+      const localLimit = automatic && !hasChainCooldown ? source.localLimit?.() : undefined;
+      const blocked = source.accountParked?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
         : automatic && this.retired(source.id) ? 'retired'
         : chain && !chain.listed(source.id) ? 'not_listed'
         : chain && this.disabledModels.has(source.id) ? 'disabled'
         : this.pending.has(source.id) ? 'pending_setup'
         : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
-        : automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > (this.routing?.now ?? Date.now)() ? 'cooldown' : undefined);
+        : hasChainCooldown || localLimit ? 'cooldown' : undefined);
       const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (!blocked || (automatic && temporary)) {
@@ -750,11 +828,16 @@ export class Sources {
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
-        const hold = blocked === 'cooldown' ? router?.cooldown(source.id) : undefined;
-        const code = hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
-        const detail = this.observation.routeSkip(source.id, blocked, code);
-        if (hold?.code === 'quota') {
-          const retry = Math.max(0, Math.ceil((hold.until - Date.now()) / 1000));
+        const hold = blocked === 'cooldown' && !localLimit ? router?.cooldown(source.id) : undefined;
+        const code = localLimit ? 'quota' : hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
+        const detail = localLimit ? localLimitDetail(localLimit.reason) : this.observation.routeSkip(source.id, blocked, code);
+        if (localLimit) {
+          const retry = localLimit.retryAt !== undefined ? Math.max(1, Math.ceil((localLimit.retryAt - now) / 1000)) : 1;
+          if (retry < (quota?.retryAfter ?? Infinity)) {
+            quota = new SourceError('quota', localLimitDetail(localLimit.reason), retry, undefined, { failureReason: localLimit.reason });
+          }
+        } else if (hold?.code === 'quota') {
+          const retry = Math.max(0, Math.ceil((hold.until - now) / 1000));
           if (retry < (quota?.retryAfter ?? Infinity)) quota = new SourceError('quota', detail ?? 'Quota limited', retry);
         } else if (!attempted && !routedFailure) {
           last = new SourceError(code, blocked === 'tools_unsupported' ? NO_TOOL_SOURCE : detail ?? blocked);
@@ -810,13 +893,14 @@ export class Sources {
         skipped.set(source.id, localRequestRefusal(failure) ? {
           detail: sizeRefusal(failure) ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
           refusedRequest: true
-        } : { detail: this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
+        } : { detail: outputTruncation(failure) ? 'stopped at the output limit without usable output'
+          : this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
         await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);
         signal.throwIfAborted();
         console.error(`grunt source: ${source.id} failed (${failureLabel(failure)}) for model ${this.safeModel(request.model)}`);
         if (!canReplay(failure)) throw failure;
         if (failure.code === 'quota' && (!quota || (failure.retryAfter ?? Infinity) < (quota.retryAfter ?? Infinity))) quota = failure;
-        if (!(routedFailure instanceof RequestError) || !(localRequestRefusal(failure) || ['not_installed', 'logged_out'].includes(failure.code))) {
+        if (!(routedFailure instanceof RequestError) || !(localRequestRefusal(failure) || outputTruncation(failure) || ['not_installed', 'logged_out'].includes(failure.code))) {
           last = failure;
         }
         continue;
@@ -837,9 +921,10 @@ export class Sources {
     const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
     const refusedRoutesOption = routedRefused.length ? { requestRefusedRoutes: routedRefused } : {};
     if (finalError.code === 'quota') {
+      const localOnly = !attempted && (finalError.diagnostics?.failureReason === 'local_pacing' || finalError.diagnostics?.failureReason === 'local_busy');
       const short = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) && finalError.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
-      const reset = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
-      const message = short
+      const reset = !localOnly && finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
+      const message = short || localOnly
         ? finalError.message
         : `Grunt pool globally exhausted: ${finalError.message}${reset}. Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {

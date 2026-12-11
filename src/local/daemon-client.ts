@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { installedConfigRoot } from './service-migration.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observedQuota, providerQuotaPolicy, reportedAppQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { isQuotaPolicy } from '../quota-policy-schema.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
 import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
@@ -184,9 +185,9 @@ export function parseStatus(value: unknown): PoolSnapshot {
     }
     ids.add(source.id);
     const result = { id: source.id, state: source.state, active: source.active } as SourceSnapshot;
-    const policy = providerQuotaPolicy(source.id) ?? reportedAppQuotaPolicy(source.quotaPolicy);
+    const policy = isQuotaPolicy(source.quotaPolicy) ? source.quotaPolicy : providerQuotaPolicy(source.id);
     if (policy) result.quotaPolicy = policy;
-    const refillAt = scheduledQuotaRefill(source.id, item.updatedAt as number);
+    const refillAt = scheduledQuotaRefill(source.id, item.updatedAt as number, policy);
     if (refillAt !== undefined) result.scheduledQuotaRefillAt = refillAt;
     const limits = source.id === 'antseed-vikey' ? sellerQuota(source.sellerQuota) : undefined;
     if (limits) result.sellerQuota = limits;
@@ -225,6 +226,14 @@ export function parseStatus(value: unknown): PoolSnapshot {
       if (!admission || typeof admission !== 'object' || (admission.grade !== 'admitted' && admission.grade !== 'experimental')
         || typeof admission.reason !== 'string' || admission.reason.length > 512) throw new Error('Invalid local source status');
       result.admission = { grade: admission.grade, reason: sanitizeTerminalText(admission.reason) };
+    }
+    if (source.accountBanned !== undefined) {
+      if (typeof source.accountBanned !== 'boolean') throw new Error('Invalid local source status');
+      result.accountBanned = source.accountBanned;
+    }
+    if (source.accountNoCredit !== undefined) {
+      if (typeof source.accountNoCredit !== 'boolean') throw new Error('Invalid local source status');
+      result.accountNoCredit = source.accountNoCredit;
     }
     if (source.probeFresh !== undefined) {
       if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');

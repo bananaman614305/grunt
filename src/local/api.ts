@@ -7,21 +7,23 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codexProjectPrefix, housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, completionResponseBytes, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
+import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
-import type { DiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticContext, RequestComposition } from './diagnostic-types.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
 import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
-// Retry time sent with an exhausted pool when no route reported its own reset.
+// Retry times for pool exhaustion when the router has no future reset to report.
 const EXHAUSTED_RETRY_AFTER_SECONDS = 60;
+const TRANSIENT_RETRY_AFTER_SECONDS = 1;
 // A source that refused, is not installed or is not signed in is a setup problem, not an outage.
 // 424 keeps it out of 5xx retry loops while the body code names the cause.
 const sourceConfigurationCodes = new Set<string>(['refused', 'logged_out', 'not_installed']);
@@ -497,14 +499,72 @@ const removedWorkers = (c: Context) => {
   c.header('Cache-Control', 'no-store');
   return c.json({ ok: false, code: 'unavailable', error: { type: 'removed', message: 'Grunt subworkers were removed. Use your coding harness\'s own subagents; update or stop the installed grunt_delegate/grunt_spawn tools.' } }, 410);
 };
-const inferenceEndpoints = new Map<string, 'chat' | 'messages' | 'responses'>([
+type InferenceEndpoint = 'chat' | 'messages' | 'responses';
+const inferenceEndpoints = new Map<string, InferenceEndpoint>([
   ['/v1/chat/completions', 'chat'], ['/v1/messages', 'messages'], ['/v1/responses', 'responses']
 ]);
 const callerAgents = [['claude-code', /\bclaude-cli\b|\bclaude-code\b/i], ['codex', /\bcodex(?:[-_][\w-]+)?\b/i],
   ['opencode', /\bopencode\b/i], ['beeline', /\bbeeline\b/i], ['pi', /\bpi-coding-agent\b/i]] as const;
 
+// Count compact UTF-8 JSON for each inbound message or instruction value, before
+// decoding or routing can remove fields. Exclude the top-level request envelope.
+function measureRequestComposition(body: Obj, api: InferenceEndpoint): RequestComposition | undefined {
+  try {
+    const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+    const tools = array(body.tools);
+    const composition: RequestComposition = {
+      systemBytes: 0, userBytes: 0, assistantBytes: 0, toolResultBytes: 0, otherMessageBytes: 0,
+      toolDefinitionBytes: tools.length ? jsonBytes(tools) : 0,
+      toolCount: tools.reduce<number>((count, value) => {
+        const tool = object(value);
+        return count + (api === 'responses' && tool.type === 'namespace' ? array(tool.tools).length : 1);
+      }, 0)
+    };
+    const instructions = api === 'responses' ? body.instructions : api === 'messages' ? body.system : undefined;
+    if (instructions != null) composition.systemBytes += jsonBytes(instructions);
+    const input = api === 'responses' ? body.input : body.messages;
+    if (api === 'responses' && typeof input === 'string') composition.userBytes += jsonBytes(input);
+    for (const value of array(input)) {
+      const message = object(value);
+      let role = message.role;
+      if (api === 'responses') {
+        switch (message.type) {
+          case 'function_call_output': case 'custom_tool_call_output': role = 'tool'; break;
+          case 'function_call': case 'custom_tool_call': case 'reasoning': role = 'assistant'; break;
+          case 'message': case undefined: role ??= 'user'; break;
+        }
+      }
+      let payload = value;
+      if (api === 'messages' && Array.isArray(message.content)) {
+        const content = message.content.filter(block => {
+          if (object(block).type !== 'tool_result') return true;
+          composition.toolResultBytes += jsonBytes(block);
+          return false;
+        });
+        if (content.length !== message.content.length) {
+          if (!content.length) continue;
+          payload = { ...message, content };
+        }
+      }
+      const bytes = jsonBytes(payload);
+      switch (role) {
+        case 'system': case 'developer': composition.systemBytes += bytes; break;
+        case 'user': composition.userBytes += bytes; break;
+        case 'assistant': composition.assistantBytes += bytes; break;
+        case 'tool': case 'function': composition.toolResultBytes += bytes; break;
+        default: composition.otherMessageBytes += bytes;
+      }
+    }
+    return composition;
+  } catch {
+    // Very deeply nested JSON can parse successfully but fail to serialize.
+    // Diagnostics must never interfere with handling the request.
+    return undefined;
+  }
+}
+
 export function createLocalApp(sources: Sources, options: { cwd?: string; port?: number; log?: (cwd: string) => void; observation?: () => ObservationRuntime } = {}) {
-  const app = new Hono<{ Variables: { streamFinished?: Promise<boolean> } }>();
+  const app = new Hono<{ Variables: { streamFinished?: Promise<boolean>; inferenceBody: { body: Obj } | { error: unknown } } }>();
   const startedAt = Date.now();
   // Maps Responses API response IDs (resp_...) back to their root session, conversation anchor,
   // and scratch directory so multi-turn previous_response_id chains stay pinned under daemon defaults.
@@ -530,17 +590,21 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const tracked = endpoint !== undefined;
     const store = sources.diagnosticStore(), requestId = randomUUID(), started = Date.now(), startedMono = performance.now();
     const context: DiagnosticContext = { requestId, kind: 'user', actor: 'client', requestRecorded: true, ...(store ? { sink: store } : {}) };
+    const json = c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase() === 'application/json';
     if (tracked) {
       c.header('X-Grunt-Request-Id', requestId);
       const caller = c.req.header('x-grunt-caller')?.toLowerCase()
         ?? callerAgents.find(([, pattern]) => pattern.test(c.req.header('user-agent') ?? ''))?.[0];
+      const parsed = json ? await c.req.json().then(body => ({ body: object(body) }), (error: unknown) => ({ error })) : undefined;
+      if (parsed) c.set('inferenceBody', parsed);
+      const composition = store && parsed && 'body' in parsed ? measureRequestComposition(parsed.body, endpoint) : undefined;
       store?.record({ version: 1, id: randomUUID(), at: started, requestId, kind: 'user', actor: 'client', type: 'request.start', endpoint,
-        ...(caller === undefined ? {} : { caller }) });
+        ...(caller === undefined ? {} : { caller }), ...(composition ? { requestComposition: composition } : {}) });
     }
     let status: number | undefined;
     const run = async () => {
       try {
-        if (c.req.method === 'POST' && c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'application/json') { status = 415; return c.json({ error: { message: 'Content-Type must be application/json' } }, 415); }
+        if (c.req.method === 'POST' && !json) { status = 415; return c.json({ error: { message: 'Content-Type must be application/json' } }, 415); }
         await next();
       } catch (error) { status = 500; throw error; }
       finally {
@@ -615,7 +679,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       let includeUsage = false;
       let previousResponseId: string | undefined;
       try {
-        const body = object(await c.req.json());
+        const parsed = c.get('inferenceBody');
+        if ('error' in parsed) throw parsed.error;
+        const { body } = parsed;
         previousResponseId = api === 'responses' ? cleanSessionId(body.previous_response_id) : undefined;
         request = decode(body, api, options.cwd);
         // Keep the text note for image references that carry no forwardable data or URL.
@@ -773,7 +839,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             if (completionError !== undefined) throw completionError;
             signal.throwIfAborted();
             const completion = completionResult!;
-            if (context) context.responseBytes = Buffer.byteLength(completion.text);
+            if (context) context.responseBytes = completionResponseBytes(completion);
             replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
             const result = encode(completion, request.model, api, request.responseNamespaces);
             if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
@@ -823,7 +889,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               if (!emittedReasoning && typeof completionResult.reasoning === 'string' && completionResult.reasoning.length > 0) {
                 await writeChunk({ reasoning_content: completionResult.reasoning });
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult, context.responseBytes);
               for (let index = 0; index < (completionResult.calls?.length ?? 0); index++) {
                 await writeChunk({ tool_calls: [{ ...completionResult.calls![index]!, index }] });
               }
@@ -847,7 +913,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
                 await stream.writeSSE({ event: 'error', data: JSON.stringify({ type: 'error', error: { type: 'api_error', message: err.message } }) });
                 return;
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult, context.responseBytes);
               await stream.writeSSE({ event: 'content_block_stop', data: JSON.stringify({ type: 'content_block_stop', index: 0 }) });
               for (let i = 0; i < (completionResult.calls?.length ?? 0); i++) {
                 const call = completionResult.calls![i]!, index = i + 1;
@@ -877,7 +943,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
                 await push('error', { type: 'error', code: err.code, message: err.message });
                 return;
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult);
               const status = completionResult.finishReason === 'length' ? 'incomplete' : 'completed';
               const part = { type: 'output_text', text: completionResult.text, annotations: [] };
               const msgItem = { id: msgId, type: 'message', status, role: 'assistant', content: [part] };
@@ -905,7 +971,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         }
         const completion = await complete(signal);
         signal.throwIfAborted();
-        if (context) context.responseBytes = Buffer.byteLength(completion.text);
+        if (context) context.responseBytes = completionResponseBytes(completion);
         replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const result = encode(completion, request.model, api, request.responseNamespaces);
         if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
@@ -918,10 +984,12 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
         const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
         c.header('X-Grunt-Pool-State', poolState);
+        if (err instanceof AccountParkingError) return c.json(body, 403);
         // An empty or benched pool is a wait, not a payment demand: benches are short and clients such as
         // Claude Code and Codex stop on 402, so answer 429 with a retry time.
-        if (exhausted) {
-          c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter ?? EXHAUSTED_RETRY_AFTER_SECONDS))));
+        if (exhausted || err instanceof PoolExhaustedError && err.code === 'quota') {
+          const fallback = exhausted ? EXHAUSTED_RETRY_AFTER_SECONDS : TRANSIENT_RETRY_AFTER_SECONDS;
+          c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter ?? fallback))));
           return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));

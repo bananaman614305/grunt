@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -11,13 +11,13 @@ import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
-import { SourceStatus } from './source-status.js';
+import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { LocalLimit } from './source-status.js';
 import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
@@ -203,10 +203,11 @@ export class StickyRouter {
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
-    if (localRequestRefusal(failure)) return;
+    if (localRequestRefusal(failure) || outputTruncation(failure)) return;
     // Any other provider outcome, a refusal included, ends a sign-in streak.
     if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
+    const source = this.sources.find(source => source.id === id);
+    if (source?.accountParked?.() || source?.accountRefused?.()) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       const seconds = quotaHintSeconds(failure);
@@ -229,7 +230,7 @@ export class StickyRouter {
       const holdFailure = emptyToolReply ? new SourceError('upstream', failure.message, retry, undefined,
         { ...failure.diagnostics, failureReason: 'response_tools' }) : failure;
       const badSample = holdFailure.code === 'upstream' && status === 200 && holdFailure.diagnostics?.failureReason === 'response_tools';
-      const configured = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
+      const configured = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : source?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
       const policy = configured && { baseSeconds: Math.min(configured.baseSeconds, MAX_BENCH_SECONDS), maxSeconds: Math.min(configured.maxSeconds, MAX_BENCH_SECONDS) };
       const seconds = hasUpstreamHint ? Math.min(MAX_BENCH_SECONDS, Math.max(1, retry ?? 1))
         : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
@@ -245,6 +246,9 @@ export class StickyRouter {
   }
   adapter(id: string): Adapter | undefined {
     return this.options.registry().adapters.find(adapter => adapter.id === id);
+  }
+  inputLimitModel(id: string, modelOverride?: string) {
+    return inputLimitModel(id, this.options.registry(), this.experimentalModels, modelOverride);
   }
   registered(id: string) {
     if (knownAdapters.has(id) || this.options.localOptIns?.has(id)) return true;
@@ -440,7 +444,7 @@ export class StickyRouter {
   private raceAttempts(primary: Source, signal: AbortSignal, backup: () => Source | undefined,
     run: (source: Source, signal: AbortSignal, markAdmitted: () => void) => Promise<Completion>, bind: (source: Source) => void,
     releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean,
-    budget?: { remainingMs: number; totalMs: number; attemptedCount: () => number }) {
+    budget?: { remainingMs: number; totalMs: number; attemptedCount: () => number; accepted: () => void }) {
     const activeBudget = budget && Number.isFinite(budget.remainingMs) && budget.remainingMs > 0 ? budget : undefined;
     if (!hedge && !activeBudget) {
       let admittedAt = this.now();
@@ -492,8 +496,16 @@ export class StickyRouter {
         const progress = () => {
           clearTimeout(hedgeTimer);
         };
+        const accepted = () => {
+          if (!canCommit()) return;
+          progress();
+          // Recovery time pays for finding a responsive route. Once a provider
+          // replies, its own silence watchdog bounds the active attempt.
+          clearTimeout(budgetTimer);
+          activeBudget?.accepted();
+        };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
+          const result = await withRoutingAttemptProgress({ commit, progress, accepted }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || budgetExpired || controller.signal.aborted) return;
@@ -538,13 +550,10 @@ export class StickyRouter {
           );
           budgetError.replay = 'safe';
           recoveryBudgetFailures.add(budgetError);
-          const stalled = [...active.entries()];
-          for (const [src] of stalled) stop(src, budgetError);
-          void Promise.allSettled(stalled.map(([src, entry]) => {
-            const sourceTimeout = new SourceError('timeout', `${src.id} exceeded remaining recovery budget`, undefined, undefined, { failureReason: 'deadline' });
-            sourceTimeout.replay = 'safe';
-            return fail(src, sourceTimeout, entry.admittedAt);
-          })).finally(() => reject(replayBarrier ?? budgetError));
+          // This is the request's deadline. An interrupted route never got
+          // its own full attempt and supplies no provider failure evidence.
+          for (const source of active.keys()) stop(source, budgetError);
+          reject(replayBarrier ?? budgetError);
         }, activeBudget.remainingMs);
       }
       void launch(primary, releasePrimary);
@@ -676,20 +685,25 @@ export class StickyRouter {
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
       this.options.observe?.(source, reason, true);
-      const code = reason === 'cooldown' || reason === 'retired' ? this.cooldown(source)?.code : undefined;
-      const detail = observation.routeSkip(source, reason, code);
+      const liveLocal = !explicit && (reason === 'cooldown' || reason === 'unavailable')
+        ? this.sources.find(candidate => candidate.id === source)?.localLimit?.()?.reason
+        : undefined;
+      const code = liveLocal ? 'quota' : reason === 'cooldown' || reason === 'retired' ? this.cooldown(source)?.code : undefined;
+      const detail = liveLocal ? localLimitDetail(liveLocal) : observation.routeSkip(source, reason, code);
       if (detail) skipped.set(source, { detail, refusedRequest: reason === 'request_too_large' || reason === 'request_refused' });
     };
     const dispatchBlockReason = (source: Source): DiagnosticEvent['reason'] => {
       const { id } = source;
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
+      if (source.accountParked?.()) return 'unavailable';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       if (toolBlock) return toolBlock;
       // Benching affects automatic routing only: a request that names a source always reaches it.
       if (scoutRetired(adapter, this.now()) || !explicit && this.retired(id)) return 'retired';
       if (!explicit && this.trialBusy(id)) return 'trial_in_progress';
+      if (!explicit && source.localLimit?.()) return 'cooldown';
       if (this.options.disabled?.has(id)) return 'disabled';
       if (this.options.pending?.has(id)) return 'pending_setup';
     };
@@ -716,13 +730,13 @@ export class StickyRouter {
         let pendingWait: number | undefined;
         const counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 };
         // Grunt's own pacing or busy guard: a short local wait, not quota or missing setup.
-        const countLocal = (id: string) => {
-          const local = observation.activeLocalLimit(id);
+        const countLocal = (source: Source) => {
+          const local = (!explicit ? source.localLimit?.() : undefined) ?? observation.activeLocalLimit(source.id);
           if (!local) return false;
           counts.local++;
           counts.localReason = counts.localReason === undefined || counts.localReason === local.reason ? local.reason : 'local_pacing';
           transient = true;
-          if (local.retryAt !== undefined) retryTimes.push(local.retryAt);
+          retryTimes.push(local.retryAt ?? this.now() + 1000);
           return true;
         };
         for (const id of this.pendingWorkSince.keys()) {
@@ -740,6 +754,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
+          if (source.accountParked?.()) { counts.errored++; skip(source.id, 'unavailable'); continue; }
           // A request-specific model exclusion must not contribute size or retry hints.
           if (policy && !this.gateEligible(adapter, currentRegistry, allowExperimental(source.id), true)) {
             counts.errored++;
@@ -771,7 +786,7 @@ export class StickyRouter {
             skip(source.id, 'pending_setup');
             continue;
           }
-          // Benching affects automatic routing only: a request that names a source always reaches it.
+          // Temporary benches affect automatic routing only.
           if (!explicit && this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
           if (!explicit && this.trialBusy(source.id)) {
             const wait = this.pendingWithinWindow(source.id);
@@ -786,9 +801,14 @@ export class StickyRouter {
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
             if (Number.isFinite(until)) { retryTimes.push(until); transient = true; }
-            if (cooldown?.code === 'quota' && countLocal(source.id)) { /* counted as a local wait */ }
+            if (cooldown?.code === 'quota' && countLocal(source)) { /* counted as a local wait */ }
             else if (cooldown?.code === 'quota') counts.limited++;
             else counts.errored++;
+            skip(source.id, 'cooldown');
+            continue;
+          }
+          if (!explicit && source.localLimit?.()) {
+            countLocal(source);
             skip(source.id, 'cooldown');
             continue;
           }
@@ -834,7 +854,7 @@ export class StickyRouter {
             const checked = this.cooldown(source.id);
             const checkedUntil = checked?.until;
             const cause = observation.failureCause(source.id);
-            if (countLocal(source.id)) { /* counted as a local wait */ }
+            if (countLocal(source)) { /* counted as a local wait */ }
             else if (checkedUntil !== undefined && checkedUntil > this.now() && Number.isFinite(checkedUntil)) {
               retryTimes.push(checkedUntil);
               transient = true;
@@ -961,6 +981,8 @@ export class StickyRouter {
         let release = () => {};
         const attemptClockStart = this.now();
         const attemptWallStart = Date.now();
+        const elapsed = () => Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
+        let acceptanceElapsed: number | undefined;
         try {
           const handoff = switched && !explicit && !selected.source.acceptsRequest;
           const handoffPrompt = handoff && task.original ? task.original : undefined;
@@ -1063,11 +1085,13 @@ export class StickyRouter {
               } else {
                 skipped.set(source.id, { detail: 'rejected the tool definitions or tool history', refusedRequest: true });
               }
-            } else skipped.set(source.id, { detail: observation.routeFailure(source.id, failure.code) ?? 'request failed' });
+            } else skipped.set(source.id, { detail: outputTruncation(failure) ? 'stopped at the output limit without usable output'
+              : observation.routeFailure(source.id, failure.code) ?? 'request failed' });
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const liveBudget = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
-            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs, attemptedCount: () => attempted.size }
+            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs,
+                attemptedCount: () => attempted.size, accepted: () => { acceptanceElapsed ??= elapsed(); } }
             : undefined;
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
@@ -1096,9 +1120,8 @@ export class StickyRouter {
           if (explicit && selected.source.supportsFunctionTools && failure.diagnostics?.failureReason === 'request_tools') {
             throw new RequestError(failure.message);
           }
-          if (explicit && (!localRequestRefusal(failure) || failure.diagnostics?.failureReason === 'length')) throw failure;
-          const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
-          failedAttemptMs += elapsed;
+          if (explicit && !localRequestRefusal(failure)) throw failure;
+          failedAttemptMs += acceptanceElapsed ?? elapsed();
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
             const budgetError = new SourceError(
               'timeout',

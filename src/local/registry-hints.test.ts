@@ -31,9 +31,8 @@ it('appends registry hints to the drive goal and derives the Squire store from t
 it('puts hints before the shared safety rules, which stay last', async () => {
   const [custom] = await driveCalls('aperture-ai', 'https://www.aperture-ai.run/login.html');
   const goal = String(custom!.goal);
-  expect(goal.indexOf('Provider hints')).toBeLessThan(goal.indexOf('Accept required provider Terms of Service'));
-  expect(goal.indexOf('Provider hints')).toBeLessThan(goal.search(/Grunt setup enables this free source|Do not opt in to optional/));
-  expect(goal.endsWith('Leave optional consent unchecked. Never start a purchase, upgrade or paid trial: only the free plan is wanted.')).toBe(true);
+  expect(goal.indexOf('Provider hints')).toBeLessThan(goal.indexOf('Accept all provider Terms of Service'));
+  expect(goal.endsWith('Never select a paid plan, payment, upgrade, billing change, or another account through a consent control. Never start a purchase, upgrade or paid trial: only the free plan is wanted.')).toBe(true);
 });
 
 it('uses hints from the synced registry, as for provider routes', async () => {

@@ -134,7 +134,7 @@ it('names the real Runcrate failure instead of a fixed GitHub-age message', asyn
   const squire = new BrowserSquire();
   const lines: string[] = [];
   const setupProvider = async () => { throw new Error('Squire operate_drive is unavailable; resume setup after reconnecting Squire'); };
-  await setupFallbacks({ directory, squire, adapters: ['runcrate'], dataSharingApproved: ['runcrate'], signal: new AbortController().signal,
+  await setupFallbacks({ directory, squire, adapters: ['runcrate'], signal: new AbortController().signal,
     notify: line => lines.push(line), connect: async () => {}, run: async () => {}, setupProvider });
   expect(lines).toContain('Runcrate free setup incomplete (Squire unavailable); rerun usegrunt setup to resume. Other routes remain available.');
   expect(lines.join('\n')).not.toContain('30 days');

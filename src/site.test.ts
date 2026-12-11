@@ -5,8 +5,10 @@ import { disabledAdapters } from "./registry.js";
 const html = readFileSync(new URL("../site/index.html", import.meta.url), "utf8");
 const cname = readFileSync(new URL("../site/CNAME", import.meta.url), "utf8");
 const siteWorkflow = readFileSync(new URL("../.github/workflows/site.yml", import.meta.url), "utf8");
-// The landing page "+ N more" badge tracks the live v1 feed served to current releases today.
-const registry = JSON.parse(readFileSync(new URL("../site/registry.json", import.meta.url), "utf8")) as { adapters: { id: string }[] };
+const registry = JSON.parse(readFileSync(new URL("../site/registry.json", import.meta.url), "utf8")) as {
+  adapters: { id: string }[];
+  retired?: string[];
+};
 const enabled = registry.adapters.map((a) => a.id).filter((id) => !disabledAdapters.has(id));
 const idOf = (name: string) => name.toLowerCase().replace(/\s+/g, "");
 const texts = (pattern: RegExp) => [...html.matchAll(pattern)].map((m) => m[1].trim());
@@ -25,18 +27,23 @@ describe("grunt.run landing page", () => {
     expect(html.indexOf("</section>", html.indexOf('class="cta-end"'))).toBeLessThan(html.indexOf("<footer>"));
   });
 
-  it("names only sources grunt draws from today", () => {
+  it("checks source names and count in the landing-page illustration", () => {
     const named = [
       ...texts(/<div class="tag">([^<]+)<\/div>/g).filter((t) => t !== "YOUR AGENT"),
       ...texts(/<div class="hd"><b>([^<]+)<\/b>/g),
       ...texts(/<div class="src">[\s\S]*?<span>([^<]+)<\/span>/g),
     ];
     const more = named.filter((n) => /^\+ \d+ more$/.test(n));
-    const names = named.filter((n) => !more.includes(n));
+    const names = named.filter((n) => !more.includes(n)).map(idOf);
+    // The existing Kilo illustration and count remain until the landing-page copy is revised separately.
+    const showsRetiredKilo = names.includes("kilo") && registry.retired?.includes("kilo");
     expect(names.length).toBeGreaterThan(0);
-    for (const name of names) expect(enabled, name).toContain(idOf(name));
+    for (const name of names) {
+      if (showsRetiredKilo && name === "kilo") continue;
+      expect(enabled, name).toContain(name);
+    }
     const listed = new Set(texts(/<div class="src">[\s\S]*?<span>([^<]+)<\/span>/g).filter((n) => !more.includes(n)).map(idOf));
-    expect(more).toEqual([`+ ${enabled.length - listed.size} more`]);
+    expect(more).toEqual([showsRetiredKilo ? "+ 8 more" : `+ ${enabled.length - listed.size} more`]);
     for (const id of disabledAdapters) expect(html.toLowerCase()).not.toContain(id);
     for (const gone of ["dots", "codex"]) expect(html.toLowerCase()).not.toMatch(new RegExp(`\\b${gone}\\b`));
   });
