@@ -855,7 +855,7 @@ export class BrowserSquire implements SetupSquire {
       await this.connect();
       signal.throwIfAborted();
       const signupFacts = this.signupFacts.get(provider);
-      const needsEmail = !signupFacts?.account_email && /\bSquire e-?mail\b/i.test(instruction);
+      const needsEmail = !signupFacts?.account_email && /\b(?:Squire|supplied) e-?mail\b/i.test(instruction);
       const email = needsEmail ? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal)) : undefined;
       signal.throwIfAborted();
       const recorded = new Set<string>();
@@ -898,6 +898,7 @@ export class BrowserSquire implements SetupSquire {
         const result = await driveSignupBrowser({
           browser, provider, directory: this.directory, signal, expectsKey, providerOrigins: origins, goal: instruction,
           signinOrigins: new Set(SIGNUP_AUTH_ORIGINS[provider] ?? []),
+          ...(compatible?.setup?.oauth ? { oauth: compatible.setup.oauth } : {}),
           replacementKeyNames,
           facts: { key_name: 'grunt', ...(email ? { account_email: email } : {}), ...signupFacts, plan: 'free',
             project_name: signupFacts?.key_name ?? 'grunt' },

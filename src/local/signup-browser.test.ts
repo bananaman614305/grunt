@@ -82,6 +82,19 @@ it('stops on the provider account suspension before requesting a model action', 
   expect(browser.click).not.toHaveBeenCalled();
 });
 
+it('opens the configured OAuth provider using the visible sign-in button', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [
+    control('github-ref', 'Continue with GitHub'), control('google-ref', 'Sign in with Google Google'),
+    control('upgrade-ref', 'Upgrade account'),
+  ] })).mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, oauth: 'google' })).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google-ref' }, expect.anything(), expect.anything());
+  expect(choose).toHaveBeenCalledOnce();
+});
+
 it('reports the active human-verification notice before proposing a signup action', async () => {
   const { browser, choose, input } = fixture();
   browser.observe.mockResolvedValue(reply({
@@ -233,6 +246,21 @@ it.each(['Alias', 'Label (optional)', 'Name'])('fills the supplied key-name fact
     .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
   await expect(driveSignupBrowser({ ...input, facts: { key_name: 'grunt-20261211-1550' } })).resolves.toEqual({ captured: true });
   expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'field-ref' }, 'grunt-20261211-1550', expect.anything(), expect.anything());
+});
+
+it('avoids submitting the same unchanged signup form twice', async () => {
+  const { browser, choose, input, select } = fixture();
+  const form = reply({ elements: [control('send', 'Send verification code', { inputType: 'submit' })] });
+  browser.observe.mockResolvedValueOnce(form).mockResolvedValueOnce(form)
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('The form was already submitted with these controls.');
+      return select({ action: 'capture', control: 1 });
+    });
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'send' }, expect.anything(), expect.anything());
 });
 
 it('describes an unchanged signup page to the model after a scroll', async () => {

@@ -134,6 +134,7 @@ export interface SignupBrowserInput {
   facts: Readonly<Record<string, string>>;
   replacementKeyNames?: readonly string[];
   expectsKey: boolean;
+  oauth?: 'google' | 'github';
   choose(request: ModelRequest, signal: AbortSignal): Promise<ToolCall>;
   signal: AbortSignal;
 }
@@ -144,12 +145,15 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   const goal = publicGoal(input.goal, input.facts);
   const choiceOptions: GuardedSignupChoiceOptions = input.replacementKeyNames?.length
     ? { allowKeyReplacement: true, replacementKeyNames: input.replacementKeyNames } : {};
+  const oauthLabel = input.oauth
+    ? new RegExp(`^(?:(?:continue|sign in|sign up|log in|register) with )?${input.oauth}(?: ${input.oauth})?$`, 'i') : undefined;
   let prior = '';
   let repeated = 0;
   let feedback = '';
   let reportedDone = false;
   let previousPassiveAction: 'scroll' | 'wait' | undefined;
-  const acceptedConsents = new Set<string>();
+  let previousSubmission: string | undefined;
+  const automaticClicks = new Set<string>();
   while (true) {
     signal.throwIfAborted();
     const current = pageState(getResult(await browser.currentPage(call)));
@@ -203,11 +207,12 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       return true;
     };
 
-    const consentKey = (label: string) => JSON.stringify([page.pageId, page.origin, path, label]);
-    const automatic = providerPage ? controls.find(({ control, label }) => consentControl(control, label)
-      && !acceptedConsents.has(consentKey(label))) : undefined;
+    const clickKey = (label: string) => JSON.stringify([page.pageId, page.origin, path, label]);
+    const available = providerPage ? controls.filter(({ label }) => !automaticClicks.has(clickKey(label))) : [];
+    const automatic = available.find(({ control, label }) => consentControl(control, label))
+      ?? available.find(({ control, label }) => oauthLabel?.test(label) && ['button', 'link'].includes(control.role ?? control.tag));
     if (automatic) {
-      if (await click(automatic)) acceptedConsents.add(consentKey(automatic.label));
+      if (await click(automatic)) automaticClicks.add(clickKey(automatic.label));
       continue;
     }
     if (!providerPage) {
@@ -264,7 +269,13 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       continue;
     }
     if (args.action === 'click' && target && guardedSignupChoice('', label, choiceOptions)) {
-      await click(target);
+      const submit = target.control.inputType === 'submit' || target.control.type === 'submit';
+      const submission = submit ? JSON.stringify([page.pageId, page.docGen, snapshot, label]) : undefined;
+      if (submission !== undefined && submission === previousSubmission) {
+        feedback = 'The form was already submitted with these controls. Wait for its response or choose a different control.';
+      } else if (await click(target) && submit) {
+        previousSubmission = submission;
+      }
       continue;
     }
     if (args.action === 'type' && providerPage && ref && target && args.fact && Object.hasOwn(input.facts, args.fact)
@@ -274,6 +285,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
       && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
       getResult(await browser.type(ref, input.facts[args.fact]!, scope, call));
+      previousSubmission = undefined;
       feedback = `The last action filled ${JSON.stringify(label)}.`;
       continue;
     }
@@ -281,6 +293,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       const option = target.control.selectOptions?.[args.option! - 1];
       if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
         getResult(await browser.select(ref, option.text, scope, call));
+        previousSubmission = undefined;
         continue;
       }
     }

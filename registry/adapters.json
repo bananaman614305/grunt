@@ -717,7 +717,8 @@
           "hosts": [
             "zro.moonmath.ai"
           ],
-          "keyName": "utc-minute"
+          "keyName": "utc-minute",
+          "oauth": "google"
         }
       }
     },

@@ -21,7 +21,8 @@ export async function signupPlanner(options: {
   const click = vi.fn(async (_target: unknown) => ({ ok: true, result: {} }));
   const requests: ModelRequest[] = [];
   const openSession = vi.fn(async (input: OpenClientSessionOptions) => {
-    const url = new URL(options.url ?? input.url);
+    const isAccountChooser = input.url === 'https://accounts.google.com/AccountChooser';
+    const url = new URL(isAccountChooser ? 'https://accounts.google.com/signin' : options.url ?? input.url);
     return {
       currentPage: async () => ({ ok: true, result: { contextId: 'context', pageId: 'page', docGen: 1, origin: url.origin, url: url.href } }),
       pages: async () => ({ ok: true, result: [] }),
