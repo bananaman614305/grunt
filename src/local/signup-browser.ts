@@ -79,6 +79,35 @@ function rawControlLabel(control: Element) {
   return candidate === control.value ? '' : candidate;
 }
 
+function signedInEmail(control: Element, label = rawControlLabel(control)) {
+  const field = ['textbox', 'combobox', 'searchbox'].includes(control.role ?? '')
+    || ['text', 'search', 'email', 'password'].includes(control.inputType ?? '');
+  return field ? undefined : label.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0]?.toLowerCase();
+}
+
+export async function readSignupEmail(open: OpenSignupBrowser, signal: AbortSignal): Promise<string | undefined> {
+  const call = { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) };
+  let browser: SquireClientSession | undefined;
+  try {
+    browser = await open({ url: 'https://accounts.google.com/AccountChooser', background: true, ...call });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { contextId, pageId, docGen, origin, url } = pageState(getResult(await browser.currentPage(call)));
+      if (origin !== 'https://accounts.google.com' || !/\/accountchooser$/i.test(publicPagePath(url))) return;
+      const reply = await browser.observe({ contextId, pageId, docGen, mode: 'ax', settlePage: true, maxElements: 60 }, call);
+      if (reply.ok) {
+        const entries = getResult(reply).elements.filter(control => control.ref && control.visible && !control.disabled);
+        const emails = new Set(entries.map(control => signedInEmail(control)).filter(Boolean));
+        if (emails.size > 0) return emails.size === 1 ? [...emails][0] : undefined;
+      } else if (!changedTarget(reply)) return;
+      await delay(650, undefined, call);
+    }
+  } catch {
+    signal.throwIfAborted();
+  } finally {
+    await browser?.close({ signal: AbortSignal.timeout(5000) }).catch(() => {});
+  }
+}
+
 function consentControl(control: Element, label: string) {
   const consent = /\b(?:terms|privacy|consent|cookies?|data sharing|marketing|training|observability|retention|optional)\b/i;
   return guardedSignupChoice('', label) && ((control.role === 'checkbox' || control.type === 'checkbox')
@@ -183,11 +212,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     }
     if (!providerPage) {
       const identities = controls.flatMap(item => {
-        const address = item.rawLabel.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0].toLowerCase();
-        const field = ['textbox', 'combobox', 'searchbox'].includes(item.control.role ?? '')
-          || ['text', 'search', 'email', 'password'].includes(item.control.inputType ?? '');
-        return address && !field
-          ? [[address, item] as const] : [];
+        const address = signedInEmail(item.control, item.rawLabel);
+        return address ? [[address, item] as const] : [];
       });
       const continuation = controls.find(({ label }) => /^(?:continue|allow|authorize(?: [\w -]{1,60})?|approve|grant access)$/i.test(label));
       const emails = new Set(identities.map(([address]) => address));
@@ -245,6 +271,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       && (['text', 'search', 'textarea'].includes(target.control.inputType ?? '')
         || (target.control.inputType === 'email' && /(?:^|_)email$/.test(args.fact))
         || (target.control.inputType === 'number' && input.facts[args.fact] === '0'))
+      && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
       && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
       getResult(await browser.type(ref, input.facts[args.fact]!, scope, call));
       feedback = `The last action filled ${JSON.stringify(label)}.`;

@@ -49,7 +49,7 @@ import {
 import type { VaultProvider } from './vault.js';
 import { persistCapturedCredential, SIGNUP_CONSENTS, vaultProviderForService } from './signup-mcp.js';
 import type { InMemoryCapturedGrant } from './signup-mcp.js';
-import { driveSignupBrowser } from './signup-browser.js';
+import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
 import { connectSignupBrowser } from './squire-connect.js';
@@ -512,6 +512,7 @@ export class BrowserSquire implements SetupSquire {
   private failureDetails = new Map<string, string>();
   // Only the browser receives the values of supplied facts, such as device codes.
   private signupFacts = new Map<string, Record<string, string>>();
+  private signupEmail?: Promise<string | undefined>;
   private pending = new Map<string, Promise<Run>>();
   private closed = false;
   private shutdown = new AbortController();
@@ -853,6 +854,10 @@ export class BrowserSquire implements SetupSquire {
     try {
       await this.connect();
       signal.throwIfAborted();
+      const signupFacts = this.signupFacts.get(provider);
+      const needsEmail = !signupFacts?.account_email && /\bSquire e-?mail\b/i.test(instruction);
+      const email = needsEmail ? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal)) : undefined;
+      signal.throwIfAborted();
       const recorded = new Set<string>();
       const browser = await this.openSession!({
         url,
@@ -894,8 +899,8 @@ export class BrowserSquire implements SetupSquire {
           browser, provider, directory: this.directory, signal, expectsKey, providerOrigins: origins, goal: instruction,
           signinOrigins: new Set(SIGNUP_AUTH_ORIGINS[provider] ?? []),
           replacementKeyNames,
-          facts: { key_name: 'grunt', ...this.signupFacts.get(provider), plan: 'free',
-            project_name: this.signupFacts.get(provider)?.key_name ?? 'grunt' },
+          facts: { key_name: 'grunt', ...(email ? { account_email: email } : {}), ...signupFacts, plan: 'free',
+            project_name: signupFacts?.key_name ?? 'grunt' },
           choose: (request, caller) => this.models.choose(request, caller),
         });
         if (result.refused) throw await recordProviderRefusal(this.directory, entry?.id ?? provider, new Error('provider account banned'));

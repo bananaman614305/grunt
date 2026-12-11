@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
-import { driveSignupBrowser } from './signup-browser.js';
+import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
 import type { SignupBrowserInput } from './signup-browser.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { BrowserSquire } from './setup.js';
@@ -150,6 +150,43 @@ it('recognizes one Google identity when several controls expose the same address
   await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
   expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'account-ref' }, expect.objectContaining({ pageId: 'identity' }), expect.anything());
   expect(JSON.stringify(choose.mock.calls)).not.toContain('fixture@example.org');
+});
+
+it.each([false, true])('reads an email only for an unambiguous signed-in Google chooser (second account: %s)', async ambiguous => {
+  const { browser } = fixture();
+  const address = 'paired@example.org';
+  const close = vi.fn(async () => {});
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: 'https://accounts.google.com',
+    url: 'https://accounts.google.com/v3/signin/accountchooser' }));
+  browser.observe.mockResolvedValue(reply({ elements: [
+    control('account', address),
+    control('description', `Account ${address}`, { tag: 'span' }),
+    control('editable', 'email@example.net', { role: 'textbox', inputType: 'email' }),
+    ...(ambiguous ? [control('other-account', 'other@example.org')] : []),
+  ] }));
+  const open = vi.fn(async () => ({ ...browser, close }) as unknown as SquireClientSession);
+
+  await expect(readSignupEmail(open, new AbortController().signal)).resolves.toBe(ambiguous ? undefined : address);
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://accounts.google.com/AccountChooser', background: true }));
+  expect(browser.click).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it('types the account email only into the email field without including it in inference', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  browser.observe.mockResolvedValue(reply({ elements: [
+    control('nickname', 'Nickname', { inputType: 'text' }),
+    control('email', '회사 이메일', { inputType: 'text' }),
+  ] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'account_email' }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 2, fact: 'account_email' }))
+    .mockResolvedValueOnce(select({ action: 'done' }));
+
+  await expect(driveSignupBrowser({ ...input, expectsKey: false, facts: { account_email: address },
+    goal: `Enter ${address} to register the free account.` })).resolves.toEqual({});
+  expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
 });
 
 it('waits for the enabled Google Allow control and resumes on the provider', async () => {
