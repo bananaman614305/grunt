@@ -48,6 +48,7 @@ import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sha
 import { LocalHttpApp } from './declarative-app-http.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import type { CliConversation } from './cli-tool-choice.js';
+import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withHermesProfileConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
@@ -74,6 +75,13 @@ function usesHermesNousRoute(adapter: DeclarativeAppAdapter) {
   return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && installer.package === 'hermes-agent'
     && transport.type === 'pty-tui' && transport.args.some((arg, index) => arg === '--provider' && transport.args[index + 1] === 'nous')
     && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
+}
+
+// Freebuff's pinned npm release runs as a patched client whose local tools reach the caller.
+function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter) {
+  const { execution, installer, transport } = adapter.declarativeApp;
+  return adapter.id === 'freebuff-cli' && execution === 'inference' && installer.type === 'npm' && installer.package === 'freebuff'
+    && installer.version === FREEBUFF_CLIENT_VERSION && transport.type === 'pty-tui';
 }
 
 function withHermesInference<T>(requestCwd: string, visibleWork: string, signal: AbortSignal, run: (apiBase: string) => Promise<T>,
@@ -430,6 +438,7 @@ export class DeclarativeApp implements Source {
     // Keep the existing registry recipe readable by installed daemons. This
     // runtime supplies the native MCP profile for its pinned Nous route.
     if (usesHermesNousRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'hermes-profile' };
+    if (usesFreebuffClientRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'freebuff-client' };
     return adapter;
   }
 
@@ -605,7 +614,11 @@ export class DeclarativeApp implements Source {
     let retained = false;
     try {
       // Local HTTP apps may reuse the server's startup workspace across requests.
-      const requestCwd = execution === 'inference' && transportType !== 'local-http' ? request.cwd : undefined;
+      // The patched Freebuff bundle loads AGENTS.md as project context, so it keeps the
+      // neutral sandbox; its client tools still run in the client's directory.
+      // Text-only requests launch stock Freebuff, which keeps the cwd note.
+      const freebuffClient = typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length > 0;
+      const requestCwd = execution === 'inference' && transportType !== 'local-http' && !freebuffClient ? request.cwd : undefined;
       const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
         includeRequestCwd: requestCwd !== undefined,
       });
@@ -699,6 +712,21 @@ export class DeclarativeApp implements Source {
           mcp ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
           backend, conversation?.marker ?? prompt, runSignal, dispatch, fallbackTimeoutMs);
+        if (freebuffClient) {
+          proxyOwnsDirectory = true;
+          return await this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
+            try {
+              return await withAppLock(`${resolve(this.directory)}:${this.id}`, async () => {
+                const client = await prepareFreebuffClient({ home: paths.home, pkg: paths.pkg, visiblePkg: visible.pkg })
+                  .catch((error: unknown) => { throw new SourceError('not_installed', `${this.id}: ${error instanceof Error ? error.message : 'client tools are unavailable'}`); });
+                const text = await withFreebuffBridge(endpoint, visible.work, lifetime, bridgeEnv => runTui(this.id, binInSandbox,
+                  { ...transport, args: [client.bundle, ...transport.args] }, paths, { ...spec, env: { ...spec.env, ...bridgeEnv } },
+                  backend, prompt, lifetime, dispatch, fallbackTimeoutMs));
+                return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
+              });
+            } finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
+          });
+        }
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
