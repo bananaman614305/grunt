@@ -18,16 +18,16 @@ import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
-import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, signupHarness, runHarness } from './harnesses.js';
+import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
-import type { EmbeddedSignupRuntime, SignupCeremonyOpenInfo } from './signup-mcp.js';
+import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrateServiceEnvironment, prepareServiceMigration, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-migration.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
-import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
+import { setupFailureReason } from './setup-failure.js';
 import { accountParkedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
@@ -120,7 +120,7 @@ export async function connectSquire(options: {
   directory?: string;
   onBrokerStart?: () => void;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
-  embeddedRuntime?: EmbeddedSignupRuntime;
+  signupRuntime?: SignupRuntime;
   squireOptions?: SquireResolutionOptions;
 } = {}) {
   options.signal?.throwIfAborted();
@@ -129,7 +129,7 @@ export async function connectSquire(options: {
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.onBrokerStart ? { onBrokerStart: options.onBrokerStart } : {}),
     onSignInOpen: options.onSignInOpen ?? logEmbeddedSignInOpen,
-    ...(options.embeddedRuntime ? { embeddedRuntime: options.embeddedRuntime } : {}),
+    ...(options.signupRuntime ? { signupRuntime: options.signupRuntime } : {}),
     ...(options.squireOptions ? { squireOptions: options.squireOptions } : {})
   });
   try {
@@ -663,11 +663,11 @@ export async function prepareHarnesses(port: number, options: HarnessOptions = {
 export async function connectHarnesses(port: number, options: HarnessOptions = {}) {
   return (await prepareHarnesses(port, options))();
 }
-const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, installedSources,
+const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, installedSources,
   createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void, onBrokerStart: () => void) =>
     new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen, onBrokerStart }),
   banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
-type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
+type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
 export const TELEMETRY_NOTICE = 'Telemetry & data sharing on (no prompts/keys)';
 export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
@@ -720,7 +720,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     console.log(ui.phase(add ? `Adding ${add}` : 'Local setup'));
     await table.wait('Checking environment', () => actions.preflight(), { tty: true, log: false });
     const revised = !add && Boolean(actions.chooseHarness);
-    if (revised) squire?.useBatchSignup();
     let harnessStatus: HarnessSetupStatus | undefined;
     const harness = revised
       ? await (actions.chooseHarness === chooseSetupHarness
@@ -924,60 +923,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       // free-model check already knows. In this loop Kilo is an account signup.
       const ordered = ['opencode', 'kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate', ...ids];
       const remaining = [...new Set(ordered)].filter(id => ids.includes(id));
-      let driving = false;
-      let operator: string | undefined;
-      let operatorFailure: string | undefined;
-      const deferred: string[] = [];
-      const configure = () => table.wait(`Configuring ${harness!.name}`, () =>
-        (actions.connectHarness ?? connectHarness)(harness!, port,
-          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
-      const useOperator = () => {
-        const agent = (actions.signupHarness ?? signupHarness)(harness!, port);
-        squire?.useSignupAgent(async input => {
-          try { await agent(input); }
-          catch (error) {
-            const reason = setupFailureReason(error);
-            if (signupOperatorUnavailable(reason)) operatorFailure = reason;
-            throw error;
-          }
-        });
-      };
-      const activate = async (source: string, bootstrap: boolean) => {
-        if (!harness || !squire || unavailable.includes(source)) return false;
-        try {
-          if (!await table.wait(`Checking ${source} for signup driving`, () =>
-            (actions.probeOperator ?? probeSetupOperator)(port, source, session!.signal), { tty: true, log: false })) throw new OperatorProbeFailure('tool-call probe failed');
-        } catch (error) {
-          session!.signal.throwIfAborted();
-          const detail = error instanceof OperatorProbeFailure ? error.message : setupFailureReason(error);
-          for (const [index, line] of wrapWords(`Operator ${source} skipped (${detail})`, 49).entries()) {
-            console.log(index === 0 ? ui.info(line) : ui.indent(ui.chalk.dim(line)));
-          }
-          return false;
-        }
-        try {
-          await configure();
-          harnessReady = true;
-          useOperator();
-        } catch (error) {
-          session!.signal.throwIfAborted();
-          const detail = `${harness.id} setup failed: ${setupFailureReason(error)}`;
-          for (const [index, line] of wrapWords(`Operator ${source} skipped (${detail})`, 49).entries()) {
-            console.log(index === 0 ? ui.info(line) : ui.indent(ui.chalk.dim(line)));
-          }
-          return false;
-        }
-        table.step(ui.success(bootstrap ? `Operator: ${source} via ${harness.id}` : 'Signup model: grunt (kilo anonymous)'));
-        operator = source;
-        table.set('source', source, '✓ ready · operator');
-        return true;
-      };
       if (ids.includes('kilo') && !skipAnonymous) {
         table.set('source', 'kilo', 'connecting');
         await onSettled('kilo', true, undefined, 'Checking free provider (kilo)');
         const anonymousKilo = () => { remaining.splice(remaining.indexOf('kilo'), 1); };
-        if (!unavailable.includes('kilo') && await smoke()) anonymousKilo();
-        else if (!unavailable.includes('kilo') && ((driving = await activate('kilo', false)) || !harness)) anonymousKilo();
+        if (!unavailable.includes('kilo')) {
+          anonymousKilo();
+          await smoke();
+        }
         else {
           settled.delete('kilo');
           table.set('source', 'kilo', 'waiting');
@@ -990,45 +943,13 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }
       }
       if (!smoked) {
-        if (!driving && harness) {
-          console.log(ui.info('Using Trusty Squire until the Grunt pool can drive signups'));
-        }
         tableStarted = true;
         table.start();
-        const checkOperator = () => {
-          if (!operatorFailure) return;
-          driving = false;
-          squire?.useSignupAgent(undefined);
-          if (operator && !unavailable.includes(operator)) table.set('source', operator, '✓ ready');
-          operator = undefined;
-          const failure = operatorFailure;
-          operatorFailure = undefined;
-          table.step(ui.info(`Operator ${failure}; using Trusty Squire`));
-        };
         for (const id of remaining) {
           if (smoked) break;
-          const label = !driving && harness && id !== 'opencode' ? `Signing up ${id} via Trusty Squire` : `Signing up ${id}`;
           table.set('source', id, 'connecting');
-          await table.wait(label, () => provision([id], id === 'kilo'), { tty: true, log: false });
+          await table.wait(`Signing up ${id}`, () => provision([id], id === 'kilo'), { tty: true, log: false });
           if (await smoke()) break;
-          // Retry a failed signup if a later provider can drive it through Grunt.
-          if (operatorFailure && unavailable.includes(id)) {
-            deferred.push(id);
-            table.set('source', id, 'waiting (retry)');
-          }
-          checkOperator();
-          if (!driving) driving = await activate(id, true);
-        }
-        for (const id of deferred) {
-          if (smoked || !driving) break;
-          settled.delete(id);
-          const failed = unavailable.indexOf(id);
-          if (failed !== -1) unavailable.splice(failed, 1);
-          table.set('source', id, 'connecting');
-          await table.wait(`Retrying ${id} signup`, () => provision([id], id === 'kilo'), { tty: true, log: false });
-          if (await smoke()) break;
-          checkOperator();
-          if (!driving) driving = await activate(id, true);
         }
       }
     }

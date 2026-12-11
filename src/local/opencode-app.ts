@@ -121,7 +121,7 @@ async function openCodeLogin(directory: string) {
   return login?.type === 'api' && typeof login.key === 'string' ? { opencode: { type: 'api', key: login.key } } : {};
 }
 
-export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRegistry) {
+export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRegistry, signupModel?: string) {
   const resolvedRegistry = () => resolveRegistryMigrations(registry());
   const catalogReads = new MetadataFlights(15000);
   return new DeclarativeApp('opencode', {
@@ -138,7 +138,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
       await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
       return {
         ...env,
-        OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),
+        OPENCODE_AUTH_CONTENT: JSON.stringify(signupModel === undefined ? await openCodeLogin(directory) : {}),
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),
@@ -159,9 +159,10 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
       });
     },
     prepare: async (adapter, signal) => {
-      const catalog = await catalogReads.run('models', readOpenCodeCatalog, signal);
-      const model = preferredLiveModel(adapter, models?.(),
-        Object.keys(catalog.models), resolvedRegistry());
+      const catalog = await catalogReads.run('models', shared => readOpenCodeCatalog(shared, fetch, signupModel === undefined ? 'coding' : 'signup'), signal);
+      const model = signupModel === undefined
+        ? preferredLiveModel(adapter, models?.(), Object.keys(catalog.models), resolvedRegistry())
+        : Object.hasOwn(catalog.models, signupModel) ? signupModel : undefined;
       if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       const selected = `opencode/${model}`;
       const { modelFamilies: _selection, ...entry } = adapter;

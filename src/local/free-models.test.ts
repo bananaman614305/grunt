@@ -6,7 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
 import type { Completion, ModelRequest } from './source.js';
-import { BrowserSquire, setupProviders } from './setup.js';
+import { setupProviders } from './setup.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
+import { defaultProviderOrigin, providerAllowedRequestOrigins } from './vault.js';
 import type * as Prompts from '@clack/prompts';
 import type { SetupSquire } from './setup.js';
 
@@ -83,14 +85,14 @@ it.each([
   expect(addGrant).toHaveBeenCalledWith(provider, { base_url: 'https://egress.squire.test/v1', token: 'synthetic-existing' });
 });
 
-it('uses the local Squire browser driver and approved vault capture', async () => {
-  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
-  await squire.runs.start({ service: 'groq', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ url: 'https://console.groq.com/keys', goal: expect.stringContaining('operate_extract') }));
-  call.mockResolvedValue({ base_url: 'https://egress.squire.test/v1', token: 'synthetic-grant' });
-  await expect(squire.credentials.grant('vault://synthetic')).resolves.toEqual({ base_url: 'https://egress.squire.test/v1', token: 'synthetic-grant' });
-  expect(call).toHaveBeenLastCalledWith('grant_app_access', { reference: 'vault://synthetic' });
+it('opens the pinned Groq signup URL on the local native client', async () => {
+  const fixture = await signupPlanner();
+  try {
+    await fixture.squire.runs.start({ service: 'groq', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    expect(fixture.openSession).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://console.groq.com/keys', captureDestination: expect.objectContaining({ kind: 'caller_sink' }),
+    }));
+  } finally { await fixture.close(); }
 });
 
 it.each([
@@ -104,22 +106,18 @@ it.each([
   { reason: 'Provider denied automated account creation. credential SyntheticCredential!42', remaining: '' },
   { reason: 'Provider denied automated account creation. key might be SyntheticKey!42', remaining: '' }
 ])('reports only safe refusal details and drops only the refusing provider ($reason)', async ({ reason, remaining }) => {
-  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({
-    status: 'stuck', session_id: 'signup', reason, remaining
-  });
-  vi.spyOn(squire.credentials, 'list').mockResolvedValue([]);
+  const squire = fakeSquire();
+  vi.mocked(squire.runs.start).mockImplementation(async input => ({
+    run: { id: input.service, state: 'dropped' }, decision: 'drop', reason: [reason, remaining].filter(Boolean).join(' '),
+  }));
   const addGrant = vi.fn(), notify = vi.fn();
   const result = await setupProviders(squire, { addGrant }, { providers: ['groq', 'nvidia'], notify });
-  // Each provider's refusal drops that provider; setup goes on to the next one.
   expect(result.dropped).toEqual(['groq', 'nvidia']);
-  const message = [squire.signupFailureDetail('groq') ?? '', ...notify.mock.calls.map(([line]) => String(line))].join('\n');
+  const message = notify.mock.calls.flat().join('\n');
   expect(message).toContain('Provider denied automated account creation.');
   for (const secret of ['synthetic-private-value', 'short-secret', 'https://example.test', 'gsk_syntheticprivatevalue', 'SyntheticPass!42', 'SyntheticToken!42', 'Synthetic Secret!42', 'SyntheticKey!42', 'SyntheticCode!42', 'SyntheticCredential!42']) expect(message).not.toContain(secret);
-  expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(2);
-  expect(call).toHaveBeenCalledWith('operate_finish', { session_id: 'signup', outcome: 'none' });
+  expect(squire.runs.start).toHaveBeenCalledTimes(2);
   expect(addGrant).not.toHaveBeenCalled();
-  expect(notify).toHaveBeenCalledWith(expect.stringContaining('groq: dropped; Squire cannot complete signup automatically: provider refused; the page says: Provider denied automated account creation.'));
 });
 
 it('preserves refusal details from rejected setup runs', async () => {
@@ -138,10 +136,10 @@ it.each([true, false])('explicit Kilo setup connects once, provisioning only whe
 });
 
 it('uses the Kilo profile and gateway grant metadata for explicit signup', async () => {
-  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
-  await squire.runs.start({ service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({
-    url: 'https://app.kilo.ai/profile', goal: expect.stringContaining('api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"]')
-  }));
+  const fixture = await signupPlanner({ registry: () => legacyKiloRegistry });
+  try {
+    await fixture.squire.runs.start({ service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    expect(fixture.openSession).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://app.kilo.ai/profile' }));
+    expect([defaultProviderOrigin('kilo'), ...providerAllowedRequestOrigins('kilo')]).toEqual(expect.arrayContaining(['https://api.kilo.ai', 'https://ai-gateway.kilo.ai']));
+  } finally { await fixture.close(); }
 });

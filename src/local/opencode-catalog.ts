@@ -13,7 +13,7 @@ function free(cost: Record<string, unknown>) {
     && (cost.tiers === undefined || Array.isArray(cost.tiers) && cost.tiers.every(tier => zeroRates(record(tier))));
 }
 
-export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch) {
+export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch, purpose: 'coding' | 'signup' = 'coding') {
   // This is the same live catalog that "opencode models opencode --refresh" uses.
   const origin = process.env.OPENCODE_MODELS_URL || 'https://models.opencode.ai';
   const response = await diagnosticFetch(fetcher, 'opencode', 'models')(`${origin.replace(/\/$/, '')}/api.json`, {
@@ -28,9 +28,9 @@ export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch) 
     const model = record(value);
     // The catalog's own context limit wins over the registry record.
     const context = record(model.limit).context;
-    if (typeof context === 'number') noteServedContext('opencode', id, context);
+    if (purpose === 'coding' && typeof context === 'number') noteServedContext('opencode', id, context);
     return /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(id) && model.id === id && model.status !== 'deprecated'
-      && free(record(model.cost)) && (typeof context !== 'number' || context >= MIN_SERVED_CONTEXT);
+      && free(record(model.cost)) && (purpose === 'signup' || typeof context !== 'number' || context >= MIN_SERVED_CONTEXT);
   }));
   if (!Object.keys(models).length) throw new SourceError('upstream', 'OpenCode currently offers no free models');
   return { ...provider, models };

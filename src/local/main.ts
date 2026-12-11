@@ -11,7 +11,7 @@ import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
 import { OBSERVATION_PATH } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
-import { SourceError, toolCapable } from './source-contract.js';
+import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { accountParkedLocally } from './provider-refusal.js';
@@ -133,14 +133,6 @@ export function start(env = process.env) {
         errorCode: sources.errorCode(source.id)
       }));
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
-    },
-    // The same router that handles coding requests picks the signup operator's route.
-    driver: async () => {
-      const request = { model: 'grunt', cwd: directory, messages: [], tools: [], stream: false };
-      const drivable = await Promise.all(sources.sources.filter(toolCapable).map(async source => await live(source) && sources.dispatchEligible(source.id, request)));
-      // Loaded on demand: the daemon's model API never needs harness code.
-      const { signupDriver } = await import('./harnesses.js');
-      return signupDriver(port, { routed: drivable.some(Boolean) });
     },
     opening: id => { opening = id; reconcile(); },
     signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },

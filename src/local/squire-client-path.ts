@@ -159,7 +159,7 @@ export interface ResolvedSquirePackage {
   packageDir: string;
   version?: string;
   binPath: string;
-  signupEntry: string;
+  clientEntry: string;
   updated: boolean;
 }
 
@@ -169,7 +169,7 @@ interface LocalSquireCandidate {
   version?: string;
   parsedVersion?: ParsedSemver;
   binPath: string;
-  signupEntry: string;
+  clientEntry: string;
 }
 
 interface SquireUpdateState {
@@ -478,14 +478,14 @@ async function verifyManagedVersionDir(
     const scopeDir = join(nodeModulesDir, '@trusty-squire');
     const packageDir = join(scopeDir, 'mcp');
     const distDir = join(packageDir, 'dist');
-    const signupEntry = join(distDir, 'signup.js');
+    const clientEntry = join(distDir, 'client.js');
     const binPath = join(distDir, 'bin.js');
 
     await assertOwnedNonWritableDir(nodeModulesDir);
     await assertOwnedNonWritableDir(scopeDir);
     await assertOwnedNonWritableDir(packageDir);
     await assertOwnedNonWritableDir(distDir);
-    await assertOwnedNonWritableFile(signupEntry);
+    await assertOwnedNonWritableFile(clientEntry);
     await assertOwnedNonWritableFile(binPath);
 
     const manifest = await readManifestFromPackageDir(packageDir, true);
@@ -499,7 +499,7 @@ async function verifyManagedVersionDir(
       version: expectedVersion,
       parsedVersion: parsedExpected,
       binPath,
-      signupEntry
+      clientEntry
     };
   } catch {
     return undefined;
@@ -509,9 +509,9 @@ async function verifyManagedVersionDir(
 async function inspectPackagedDir(packageDir: string): Promise<LocalSquireCandidate | undefined> {
   try {
     const distDir = join(packageDir, 'dist');
-    const signupEntry = join(distDir, 'signup.js');
+    const clientEntry = join(distDir, 'client.js');
     const binPath = join(distDir, 'bin.js');
-    const signupInfo = await stat(signupEntry);
+    const signupInfo = await stat(clientEntry);
     if (!signupInfo.isFile()) return undefined;
     const manifest = await readManifestFromPackageDir(packageDir, false);
     if (manifest.name !== SQUIRE_PACKAGE_NAME || typeof manifest.version !== 'string') {
@@ -525,7 +525,7 @@ async function inspectPackagedDir(packageDir: string): Promise<LocalSquireCandid
       version: manifest.version,
       parsedVersion,
       binPath,
-      signupEntry
+      clientEntry
     };
   } catch {
     return undefined;
@@ -587,11 +587,11 @@ async function readHintedSquirePackage(directory: string): Promise<LocalSquireCa
   }
 
   const distDir = dirname(binPath);
-  const signupEntry = join(distDir, 'signup.js');
+  const clientEntry = join(distDir, 'client.js');
   const packageDir = dirname(distDir);
 
   try {
-    const signupInfo = await stat(signupEntry);
+    const signupInfo = await stat(clientEntry);
     if (!signupInfo.isFile()) return undefined;
   } catch {
     return undefined;
@@ -608,7 +608,7 @@ async function readHintedSquirePackage(directory: string): Promise<LocalSquireCa
           version: manifest.version,
           parsedVersion,
           binPath,
-          signupEntry
+          clientEntry
         };
       }
     }
@@ -620,7 +620,7 @@ async function readHintedSquirePackage(directory: string): Promise<LocalSquireCa
     source: 'hinted',
     packageDir,
     binPath,
-    signupEntry
+    clientEntry
   };
 }
 
@@ -963,7 +963,7 @@ function toResolved(candidate: LocalSquireCandidate, updated: boolean): Resolved
     packageDir: candidate.packageDir,
     ...(candidate.version !== undefined ? { version: candidate.version } : {}),
     binPath: candidate.binPath,
-    signupEntry: candidate.signupEntry,
+    clientEntry: candidate.clientEntry,
     updated
   };
 }
@@ -1160,23 +1160,23 @@ if (existsSync(sqliteHelper)) {
 }
 `;
 
-const probedSignupEntries = new Map<string, Promise<void>>();
+const probedClientEntries = new Map<string, Promise<void>>();
 
 /**
- * Verifies in an isolated child Node process that importing Squire's signup
+ * Verifies in an isolated child Node process that importing Squire's client
  * entry point (and initializing any native addons such as sharp and
  * better-sqlite3) does not terminate with a native crash signal (e.g. SIGSEGV).
  * Safe to call repeatedly; verified entries are cached by path, ABI, and stat.
  */
-export async function probeSquireSignupEntry(
-  signupEntry: string,
+export async function probeSquireClientEntry(
+  clientEntry: string,
   options?: Pick<SquireResolutionOptions, 'execPath' | 'env' | 'signal' | 'probeTimeoutMs'> & { rejectAbiMismatch?: boolean }
 ): Promise<void> {
   options?.signal?.throwIfAborted();
   const execPath = options?.execPath ?? process.execPath;
-  const info = await stat(signupEntry);
-  const cacheKey = `${resolve(signupEntry)}\0${execPath}\0${process.versions.modules}\0${info.mtimeMs}:${info.size}\0${options?.rejectAbiMismatch ? '1' : '0'}`;
-  let pending = probedSignupEntries.get(cacheKey);
+  const info = await stat(clientEntry);
+  const cacheKey = `${resolve(clientEntry)}\0${execPath}\0${process.versions.modules}\0${info.mtimeMs}:${info.size}\0${options?.rejectAbiMismatch ? '1' : '0'}`;
+  let pending = probedClientEntries.get(cacheKey);
   if (!pending) {
     pending = (async () => {
       const rawEnv = options?.env ?? process.env;
@@ -1187,7 +1187,7 @@ export async function probeSquireSignupEntry(
       try {
         await execute(
           execPath,
-          ['--input-type=module', '-e', SQUIRE_LOAD_PROBE_SCRIPT, '--', signupEntry],
+          ['--input-type=module', '-e', SQUIRE_LOAD_PROBE_SCRIPT, '--', clientEntry],
           {
             env,
             windowsHide: true,
@@ -1224,12 +1224,12 @@ export async function probeSquireSignupEntry(
         throw new Error(detail || 'Trusty Squire signup module failed load probe');
       }
     })().catch(error => {
-      if (probedSignupEntries.get(cacheKey) === pending) {
-        probedSignupEntries.delete(cacheKey);
+      if (probedClientEntries.get(cacheKey) === pending) {
+        probedClientEntries.delete(cacheKey);
       }
       throw error;
     });
-    probedSignupEntries.set(cacheKey, pending);
+    probedClientEntries.set(cacheKey, pending);
   }
   return pending;
 }

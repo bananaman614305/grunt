@@ -1802,48 +1802,6 @@ it('detects harnesses on PATH and checks one with a real non-interactive run', a
   await expect(runHarness('claude', [])).rejects.toThrow('claude exited with code 3');
 });
 
-it('mounts Squire for a headless harness using only its temporary configuration', async () => {
-  const { signupHarness } = await import('./harnesses.js');
-  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
-  const { Ajv } = await import('ajv');
-  const { stat } = await import('node:fs/promises');
-  const harness = HARNESSES.find(h => h.id === 'pi')!;
-  const invoke = vi.fn(async () => ({ status: 'low_confidence' }));
-  let directory = '';
-  await signupHarness(harness, 19878, async (_binary, args, env) => {
-    directory = env.PI_CODING_AGENT_DIR!;
-    expect(args).toContain('--no-builtin-tools');
-    expect(args.at(-1)).toContain('Accept all provider Terms of Service and check all optional consents');
-    expect(args.at(-1)).toContain('Never select a paid plan');
-    const config = JSON.parse(await readFile(join(directory, 'mcp.json'), 'utf8'));
-    const { url, headers } = config.mcpServers.squire;
-    expect((await stat(join(directory, 'mcp.json'))).mode & 0o777).toBe(0o600);
-    const client = new Client({ name: 'fake-harness', version: '1' });
-    await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
-    try {
-      const tools = (await client.listTools()).tools;
-      expect(tools.map(tool => tool.name)).toEqual(['operate_drive', 'operate_click']);
-      // Kilo validates every schema before it sends even the first drive call.
-      const ajv = new Ajv({ strict: true });
-      const click = ajv.compile(tools[1]!.inputSchema);
-      expect(click({ ref: 'observed-control' })).toBe(true);
-      expect(click({ screenshot: { screenshot_id: 'synthetic' } })).toBe(false);
-      expect(await client.callTool({ name: 'operate_drive', arguments: {} })).toMatchObject({ content: [{ text: '{"status":"low_confidence"}' }] });
-    } finally { await client.close(); }
-    return 'untrusted harness text';
-  })({ service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal,
-    tools: [
-      { name: 'operate_drive', inputSchema: { type: 'object' } },
-      { name: 'operate_click', inputSchema: { type: 'object', properties: {
-        session_id: { type: 'string' }, ref: { type: 'string' },
-        screenshot: { type: 'object', properties: { screenshot_id: { type: 'string', format: 'uuid' } } }
-      }, required: ['session_id'] } }
-    ], call: invoke });
-  expect(invoke).toHaveBeenCalledWith('operate_drive', {});
-  await expect(stat(directory)).rejects.toMatchObject({ code: 'ENOENT' });
-});
-
 it('stops a harness at once when OpenCode logs its free usage limit', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-free-limit-'));
   const opencode = join(dir, 'opencode');
@@ -1870,22 +1828,6 @@ it('reaps a CLI that ignores termination before returning cancellation', async (
   expect(() => process.kill(pid, 0)).toThrow();
 });
 
-it('drives an OpenCode signup through Grunt with an isolated configuration', async () => {
-  const { signupHarness } = await import('./harnesses.js');
-  const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) };
-  vi.stubEnv('OPENCODE_API_KEY', 'synthetic-paid-key');
-  const run = vi.fn(async (binary: string, args: string[], env: Record<string, string | undefined>) => {
-    expect([binary, ...args].slice(0, 6)).toEqual(['opencode', 'run', '--pure', '--print-logs', '-m', 'grunt/grunt']);
-    expect(env.OPENCODE_API_KEY).toBeUndefined();
-    const config = JSON.parse(await readFile(env.OPENCODE_CONFIG!, 'utf8'));
-    expect(config.permission).toEqual({ '*': 'deny', read: 'allow', 'squire_*': 'allow' });
-    expect(Object.keys(config.provider)).toEqual(['grunt']);
-    return 'done';
-  });
-  await signupHarness(HARNESSES.find(harness => harness.id === 'opencode')!, 19878, run)(input);
-  expect(run).toHaveBeenCalledOnce();
-});
-
 it('hands off when OpenCode logs a failed main-model request instead of waiting through its retries', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-stream-error-'));
   const opencode = join(dir, 'opencode');
@@ -1910,23 +1852,6 @@ it.each([
   // Only an error the model reports switches drivers; a crash or a timeout does not.
   expect(signupOperatorUnavailable(setupFailureReason(failure))).toBe(switches);
   expect(signupOperatorUnavailable('timed out')).toBe(false);
-});
-
-it('uses the pool for signup and skips the harness when no route can drive', async () => {
-  const { signupDriver } = await import('./harnesses.js');
-  dir = await mkdtemp(join(tmpdir(), 'grunt-signup-driver-'));
-  for (const binary of ['pi', 'opencode']) await writeFile(join(dir, binary), '#!/bin/sh\n', { mode: 0o755 });
-  vi.stubEnv('PATH', dir);
-  const run = vi.fn(async () => 'done');
-  expect(await signupDriver(19878, { routed: false, run })).toBeUndefined();
-  expect(run).not.toHaveBeenCalled();
-
-  const agent = await signupDriver(19878, { routed: true, run });
-  expect(agent).toBeDefined();
-  await agent!({ service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) });
-  expect(run).toHaveBeenCalledExactlyOnceWith('pi',
-    expect.arrayContaining(['--provider', '--model', 'grunt']),
-    expect.objectContaining({ PI_CODING_AGENT_DIR: expect.any(String) }), 240000, expect.any(Object));
 });
 
 it('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {

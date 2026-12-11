@@ -53,8 +53,7 @@ it('captures new private access after consent, verifies server guards, and reuse
   expect([provider, url]).toEqual(['pollinations', 'https://enter.pollinations.ai/keys']);
   expect(planSteps(goal)).toEqual([]);
   expect(goal).toContain('budget must be exactly 0'); expect(goal).toContain('Quest Pollen Only must be enabled');
-  expect(goal).toContain('account permissions must be usage only'); expect(goal).toContain('operate_extract');
-  expect(goal).toContain('never return or display the key');
+  expect(goal).toContain('account permissions must be usage only'); expect(goal).toContain('Capture the new key directly without returning or displaying its value');
 
   expect(browser.credentials.list).toHaveBeenCalledTimes(2);
   expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);

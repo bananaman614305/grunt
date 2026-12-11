@@ -28,7 +28,6 @@ import { BrowserSquire } from './setup.js';
 import { DailyMaintenance } from './maintenance.js';
 import { DeclarativeApi } from './declarative-api.js';
 import * as fallbackSetup from './fallback-setup.js';
-import * as harnesses from './harnesses.js';
 import { readSetupSession } from './setup-session.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -68,7 +67,6 @@ it.each([
   const openRoute = vi.spyOn(Sources.prototype, 'openRoute');
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate);
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
-  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
   const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
   const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
@@ -118,7 +116,6 @@ it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until 
   vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValue(new SourceError('quota', 'Fixture quota exhausted', 120));
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => candidateIds.has(id));
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
-  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
   const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
     const id = options.adapters![0]!;
     return id === 'cand-5' ? { unavailable: [] } : { unavailable: [id] };
@@ -173,7 +170,6 @@ it('triggers background signups dynamically on reserve dip (4->3), concurrency s
   });
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate.id);
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
-  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
   const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));

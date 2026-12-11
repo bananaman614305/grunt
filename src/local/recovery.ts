@@ -7,7 +7,6 @@ import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
 import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
 import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
-import type { SignupAgent } from './signup-mcp.js';
 import type { Adapter, Registry } from '../registry.js';
 
 export { LOW_QUOTA_RATIO, isQuotaLow };
@@ -69,8 +68,6 @@ export interface RecoveryOptions {
   signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
   resignupEligible?: (id: string) => boolean;
-  // Signup driver selection follows docs/router.md.
-  driver?: () => Promise<SignupAgent | undefined>;
   notify?: (line: string) => void;
   // The route this pass is signing up now, or undefined between signups.
   opening?: (id: string | undefined) => void;
@@ -270,8 +267,6 @@ export class SourceRecovery {
             break;
           }
         }
-        // Re-checked per signup: the first route that opens drives the rest.
-        const agent = await this.options.driver?.();
         signal.throwIfAborted();
         if (!replaceKey && (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id))) continue;
         if (replaceKey && this.options.resignupEligible && !this.options.resignupEligible(id)) {
@@ -281,7 +276,7 @@ export class SourceRecovery {
         attempts++;
         const attemptSyncEpoch = this.syncEpoch;
         if (replaceKey) this.activeResignup = id;
-        notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
+        notify(`grunt routes: opening ${id}`);
         this.options.opening?.(id);
         let reason: string | undefined;
         let reused = false;
@@ -291,7 +286,7 @@ export class SourceRecovery {
           notify, signal,
           onSettled: (_id, available, failure) => { if (!available) reason = failure; },
           onAccessReused: () => { reused = true; },
-          ...(agent ? { agent } : {}), ...(this.options.registry ? { registry: this.options.registry } : {}),
+          ...(this.options.registry ? { registry: this.options.registry } : {}),
           ...(this.options.signedUp ? { signedUp: this.options.signedUp } : {}),
           run: async (binary, args, interactive) => {
             if (interactive) throw new Error(`${binary} needs an interactive terminal; run usegrunt setup`);

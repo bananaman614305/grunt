@@ -36,7 +36,7 @@ import {
 } from './dependency-hints.js';
 import { executable } from './multiplexer.js';
 import { resolveNpmCommand, resolveSquirePackage } from './squire-client-path.js';
-import { SQUIRE_KIT_TOO_OLD } from './signup-mcp.js';
+import { SQUIRE_CLIENT_TOO_OLD } from './squire-connect.js';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import { SourceStatus } from './source-status.js';
@@ -311,7 +311,7 @@ describe('dependency-hints', () => {
       expect(err!.message).toContain(SQUIRE_CONNECT_COMMAND);
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
-      expect(SQUIRE_KIT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
+      expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
 
       const winNpmErr = await resolveNpmCommand(['--version'], { platform: 'win32', execPath: 'C:\\nonexistent\\node.exe', env: {} })
         .then(() => undefined, e => e as Error);
