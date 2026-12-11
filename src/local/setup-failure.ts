@@ -14,6 +14,8 @@ export function setupFailureReason(error: unknown): string {
       not_installed: 'required software unavailable', timeout: 'timed out', cancelled: 'cancelled', upstream: 'provider request failed' }[error.code];
   }
   if (!(error instanceof Error)) return 'setup failed';
+  if (/Squire login needs human verification|requires a complete SignupSession/i.test(error.message)) return 'Squire sign-in required';
+  if (/\b(?:noVNC|x11vnc|Xvfb|unshowable)\b/i.test(error.message)) return 'Squire sign-in browser unavailable';
   if (/\b(?:EPERM|EACCES|EROFS)\b|read.only file system/i.test(error.message)) return 'configuration write blocked';
   if (/no (?:eligible|tool-capable) adapter|model pool unavailable/i.test(error.message)) return 'model pool unavailable';
   if (/quota|free usage limit|globally exhausted|\b429\b|\b402\b/i.test(error.message)) return 'quota exhausted';

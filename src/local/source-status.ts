@@ -267,6 +267,11 @@ export class SourceStatus {
       case 'timed out':
         entry.failureCause = 'transient';
         entry.setupFailure = 'provider timed out during setup; retry later'; break;
+      case 'Squire sign-in required':
+        entry.needsHumanVerification = true;
+        entry.setupFailure = 'setup incomplete: sign in with Trusty Squire via npx usegrunt setup'; break;
+      case 'Squire sign-in browser unavailable':
+        entry.setupFailure = 'setup incomplete: Trusty Squire could not open a sign-in browser'; break;
       case 'Squire unavailable': case 'browser could not continue':
         entry.setupFailure = `setup incomplete: Squire could not finish; run ${SQUIRE_CONNECT_COMMAND} then usegrunt setup`; break;
       case 'required software unavailable':

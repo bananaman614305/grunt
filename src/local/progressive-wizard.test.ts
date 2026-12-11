@@ -385,7 +385,8 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
     '   API:       http://127.0.0.1:8788 (model: grunt)',
     ...(available ? ['   Pi:        pi --provider grunt --model grunt'] : []),
     '   All tools: grunt.run/harnesses',
-    '   Progress:  usegrunt status'
+    '   Progress:  npx usegrunt status',
+    '   Dashboard: npx usegrunt dashboard'
   ]);
 });
 

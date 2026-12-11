@@ -61,6 +61,39 @@ it('Pi: reserves reply headroom and leaves room for retained history at the defa
   expect(PI_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
+it('migrates the legacy Milo provider, auth and selections in an existing Pi profile', async () => {
+  const { path, env, saved } = await piFixture();
+  const auth = join(dir, 'auth.json'), settings = join(dir, 'settings.json');
+  await writeFile(path, JSON.stringify({
+    ...saved,
+    default: 'milo/auto',
+    providers: {
+      ...saved.providers,
+      milo: { type: 'openai', base_url: 'https://milo.example/v1', api_key_env: 'OPENROUTER_API_KEY', models: [{ id: 'milo/auto' }] }
+    }
+  }));
+  await writeFile(settings, JSON.stringify({
+    defaultProvider: 'milo', defaultModel: 'milo/auto', enabledModels: ['milo/*', 'other/keep']
+  }));
+  const retainedAuth = { other: { type: 'api_key', key: 'synthetic-keep' } };
+  await writeFile(auth, JSON.stringify({ milo: 'synthetic-old', ...retainedAuth }));
+
+  expect((await configurePi(19878, { env })).changed).toBe(true);
+  const models = JSON.parse(await readFile(path, 'utf8'));
+  expect(models).not.toHaveProperty('default');
+  expect(models.providers).not.toHaveProperty('milo');
+  expect(models.providers.other).toEqual(saved.providers.other);
+  expect(JSON.parse(await readFile(auth, 'utf8'))).toEqual(retainedAuth);
+  expect((await stat(auth)).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(await readFile(settings, 'utf8'))).toMatchObject({
+    defaultProvider: 'grunt', defaultModel: 'grunt', enabledModels: ['other/keep', 'grunt/grunt']
+  });
+  const originalBackups = await backups(dir);
+  expect(originalBackups).toHaveLength(3);
+  expect(await configurePi(19878, { env })).toEqual({ changed: false });
+  expect(await backups(dir)).toEqual(originalBackups);
+});
+
 it('Pi: uses a 256K working window and safely merges scoped compaction and default retry settings', async () => {
   expect(PI_WORKING_CONTEXT_TOKENS).toBe(262144);
   expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);

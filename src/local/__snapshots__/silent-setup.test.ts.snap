@@ -22,7 +22,8 @@ exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY
    Claude Code: claude --grunt
    OpenCode:  opencode --grunt
    All tools: grunt.run/harnesses
-   Progress:  usegrunt status
+   Progress:  npx usegrunt status
+   Dashboard: npx usegrunt dashboard
 "
 `;
 
@@ -48,6 +49,7 @@ exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY
    Claude Code: claude --grunt
    OpenCode:  opencode --grunt
    All tools: grunt.run/harnesses
-   Progress:  usegrunt status
+   Progress:  npx usegrunt status
+   Dashboard: npx usegrunt dashboard
 "
 `;

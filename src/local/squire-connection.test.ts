@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { writeSignupSession } from '@trusty-squire/mcp/signup';
 import type { SignupSession } from '@trusty-squire/mcp/signup';
 import { BrowserSquire } from './setup.js';
+import { setupFailureReason } from './setup-failure.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-mcp.js';
 
 let dir: string;
@@ -62,6 +63,43 @@ it('stops before a new interactive sign-in when GRUNT_SETUP_NO_HUMAN=1 and no se
   await expect(squire.connect()).rejects.toThrow('Squire login needs human verification; stopped before onboarding');
   expect(ensureSession).toHaveBeenCalledOnce();
   await squire.close();
+});
+
+it('establishes a fresh browser signup connection before opening a provider', async () => {
+  const ensureSession = vi.fn(async () => ({
+    status: 'already_connected' as const, session: sampleSession, providers: ['google' as const],
+    browserLocation: { kind: 'none' as const }
+  }));
+  const createSignupSession = vi.fn(async (options: { session?: SignupSession }) => {
+    expect(options.session).toEqual(sampleSession);
+    throw new Error('stop after opening the provider');
+  });
+  const squire = new BrowserSquire({ directory: dir, embeddedRuntime: { ensureSession, createSignupSession } });
+  try {
+    await expect(squire.call('operate_drive', { service: 'zro', url: 'https://example.com' })).rejects.toThrow('Squire operate_drive is unavailable');
+    expect(ensureSession).toHaveBeenCalledOnce();
+    expect(createSignupSession).toHaveBeenCalledOnce();
+  } finally {
+    await squire.close();
+  }
+});
+
+it('reports the shared sign-in blocker separately from provider setup', async () => {
+  const ensureSession = vi.fn(async (_options: unknown, runtime?: { issueMachineToken?: (...args: never[]) => Promise<unknown> }) => {
+    await runtime!.issueMachineToken!();
+    throw new Error('unreachable');
+  });
+  const createSignupSession = vi.fn();
+  const squire = new BrowserSquire({ directory: dir, background: true, embeddedRuntime: { ensureSession, createSignupSession } });
+  try {
+    const reason = await squire.call('operate_drive', { service: 'zro', url: 'https://example.com' })
+      .then(() => undefined, setupFailureReason);
+    expect(reason).toBe('Squire sign-in required');
+    expect(createSignupSession).not.toHaveBeenCalled();
+    expect(setupFailureReason(new Error('noVNC attach: x11vnc exited before becoming ready'))).toBe('Squire sign-in browser unavailable');
+  } finally {
+    await squire.close();
+  }
 });
 
 it('reuses a live session when GRUNT_SETUP_NO_HUMAN=1 without starting a browser ceremony', async () => {

@@ -77,7 +77,7 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
     expect(await readDataSharingConsent(directory, ids)).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
-    // Tool-agnostic Ready footer with API, connected harnesses, grunt.run/harnesses, and usegrunt status.
+    // Tool-agnostic Ready footer with API, connected harnesses, grunt.run/harnesses, and commands for npx installs.
     const plain = stripVTControlCharacters(output);
     const footer = plain.slice(plain.lastIndexOf('└  Ready!'));
     expect(footer).toBe([
@@ -87,7 +87,8 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       '   Claude Code: claude --grunt',
       '   OpenCode:  opencode --grunt',
       '   All tools: grunt.run/harnesses',
-      '   Progress:  usegrunt status',
+      '   Progress:  npx usegrunt status',
+      '   Dashboard: npx usegrunt dashboard',
       ''
     ].join('\n'));
     if (!tty) {
@@ -97,8 +98,8 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       expect(plain).toContain('✓ connected');
       expect(plain).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
       expect(plain).toContain('└  Ready! Use Grunt with any coding tool:');
-      expect(plain.endsWith('   Progress:  usegrunt status\n')).toBe(true);
-      expect(plain).not.toMatch(/disclosure|personally|confirm|goal|approval|dashboard/i);
+      expect(plain.endsWith('   Dashboard: npx usegrunt dashboard\n')).toBe(true);
+      expect(plain).not.toMatch(/disclosure|personally|confirm|goal|approval/i);
       // Raw mode while the table is live, and the terminal is restored afterwards.
       expect(setRawMode.mock.calls).toEqual([[true], [false]]);
     }
