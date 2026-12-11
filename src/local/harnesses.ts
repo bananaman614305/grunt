@@ -682,9 +682,9 @@ export default function gruntSessionExtension(pi) {
   const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);
   const recordReceipts = enabled('GRUNT_PI_RECEIPTS', settings?.receipts);
   const outlineHashline = enabled('GRUNT_PI_OUTLINE_HASHLINE', settings?.outlineHashline);
-  const carryOver = process.env.GRUNT_PI_CARRYOVER !== '0';
-  const resumeSteer = process.env.GRUNT_PI_RESUME_STEER !== '0';
-  const veritaserum = process.env.GRUNT_PI_VERITASERUM !== '0';
+  const carryOver = enabled('GRUNT_PI_CARRYOVER', settings?.carryOver);
+  const resumeSteer = enabled('GRUNT_PI_RESUME_STEER', settings?.resumeSteer);
+  const veritaserum = enabled('GRUNT_PI_VERITASERUM', settings?.veritaserum);
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
   let managedRead = false;
   let piContext;

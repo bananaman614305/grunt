@@ -325,10 +325,14 @@ it('Pi adds the latest same-directory final report only to a fresh session', asy
   expect(sendMessage).not.toHaveBeenCalled();
 });
 
-it.each(['default', 'carry-over disabled', 'Veritaserum disabled'])('Pi starts a fresh session with %s', async scenario => {
+it.each([
+  'default', 'carry-over disabled', 'Veritaserum disabled', 'saved switches', 'environment overrides',
+])('Pi starts a fresh session with %s', async scenario => {
   if (!await onPath('pi')) return;
-  const carryOver = scenario !== 'carry-over disabled';
-  const veritaserum = scenario !== 'Veritaserum disabled';
+  const savedOff = scenario === 'saved switches';
+  const overrideSaved = scenario === 'environment overrides';
+  const carryOver = !savedOff && scenario !== 'carry-over disabled';
+  const veritaserum = !savedOff && scenario !== 'Veritaserum disabled';
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-process-'));
   const report = 'Both items were completed, committed, and pushed.';
   const requests: ModelRequest[] = [];
@@ -343,7 +347,7 @@ it.each(['default', 'carry-over disabled', 'Veritaserum disabled'])('Pi starts a
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_CARRYOVER: undefined, GRUNT_PI_VERITASERUM: undefined };
     await configurePi(address.port, { env });
     await mockPiAudit(join(dir, 'extensions'), `
       const { appendFile } = await import('node:fs/promises');
@@ -359,9 +363,12 @@ it.each(['default', 'carry-over disabled', 'Veritaserum disabled'])('Pi starts a
       child.stdin?.end();
     });
     expect(await run('Finish both items.')).toContain(report);
+    if (savedOff || overrideSaved) {
+      await writeFile(join(dir, 'extensions', 'grunt-addons.json'), JSON.stringify({ carryOver: false, veritaserum: false }));
+    }
     expect(await run('What was finished in the previous session?', {
-      ...(carryOver ? {} : { GRUNT_PI_CARRYOVER: '0' }),
-      ...(veritaserum ? {} : { GRUNT_PI_VERITASERUM: '0' })
+      GRUNT_PI_CARRYOVER: overrideSaved ? '1' : scenario === 'carry-over disabled' ? '0' : undefined,
+      GRUNT_PI_VERITASERUM: overrideSaved ? '1' : scenario === 'Veritaserum disabled' ? '0' : undefined,
     })).toContain('Continuing from the previous report.');
     expect(requests).toHaveLength(2);
     expect(JSON.stringify(requests[0]!.messages)).not.toContain('Previous Pi session');
@@ -1198,8 +1205,10 @@ it.each([
   { scenario: 'transient exhaustion', terminal: false, sizeLimited: false, scoredUnavailable: false },
   { scenario: 'scored model unavailable', terminal: false, sizeLimited: false, scoredUnavailable: true },
   { scenario: 'size-limited backup', terminal: false, sizeLimited: true, scoredUnavailable: false },
-  { scenario: 'resume disabled', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeDisabled: true }
-])('Pi handles Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable, resumeDisabled = false }) => {
+  { scenario: 'resume disabled', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeEnv: '0' },
+  { scenario: 'resume disabled in saved settings', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true },
+  { scenario: 'environment overrides saved resume setting', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true, resumeEnv: '1' },
+])('Pi handles Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable, resumeSavedOff, resumeEnv }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
   const requests: Array<{ session: string | null; messages: Array<{ role: string; text: string }>; statusReads: number; at: number }> = [];
@@ -1254,8 +1263,11 @@ it.each([
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
     await pool.available(scoredUnavailable ? scoredRoute : otherRoute);
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, ...(resumeDisabled ? { GRUNT_PI_RESUME_STEER: '0' } : {}) };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_RESUME_STEER: resumeEnv };
     await configurePi(address.port, { env });
+    if (resumeSavedOff) {
+      await writeFile(join(dir, 'extensions', 'grunt-addons.json'), JSON.stringify({ resumeSteer: false }));
+    }
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false } }));
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn('pi', [
@@ -1271,7 +1283,7 @@ it.each([
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
     expect(firstResponse?.status).toBe(429);
-    if (resumeDisabled) {
+    if (resumeEnv === '0' || (resumeSavedOff && resumeEnv === undefined)) {
       expect(requests).toHaveLength(1);
       expect(requests[0]!.session).toBeTruthy();
       expect(statusReads).toHaveLength(0);
