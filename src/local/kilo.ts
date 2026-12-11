@@ -1,4 +1,4 @@
-import { admittedModels, modelGrades, type Registry } from '../registry.js';
+import { bundledRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
@@ -8,7 +8,7 @@ import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
-import { modelNotFound, preferredLiveModel } from './model-catalog.js';
+import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
@@ -131,16 +131,15 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     };
     // The served context decides admission before the pool is graded.
     for (const row of rows) if (typeof row.id === 'string') noteServedContext(name, row.id, Number(row.context_length));
-    const pool = admittedModels(name, options.registry?.());
-    const allowed = pool.filter(id => !options.models || options.models.includes(id));
-    const eligible = (id: unknown): id is string => typeof id === 'string' && (allowed.includes(id) && (pinned ? id === pinned.model : id.endsWith(':free')));
+    const registry = options.registry?.() ?? bundledRegistry;
+    const route = registry.adapters.find(adapter => adapter.id === name);
+    const eligible = (id: unknown): id is string => typeof id === 'string' && (!options.models || options.models.includes(id))
+      && (pinned?.model ? id === pinned.model : id.endsWith(':free'));
     const ids = rows.map(row => row.id).filter(eligible), unique = ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id));
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
-    const models = unique.filter(id => verified(rowById.get(id)!));
-    const order = (id: string) => allowed.indexOf(id);
-    if (!models.length) throw new SourceError('refused', pinned ? `${pinned.model} is not currently a verified free model with at least 128K context`
-      : 'No allowlisted Kilo :free model is currently verified free with at least 128K context');
-    models.sort((a, b) => order(a) - order(b));
+    const offers = unique.filter(id => verified(rowById.get(id)!));
+    const models = route ? catalogModelOrder(route, route.models ? route.models.filter(id => offers.includes(id)) : offers, registry) : [];
+    if (!models.length) throw new SourceError('refused', 'No allowlisted Kilo :free model is currently verified free with at least 128K context');
     const imageModels = pinned && !pinned.modalities.includes('image') ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
     const toolChoiceModels = models.filter(id => {
       const parameters = rowById.get(id)!.supported_parameters;
@@ -260,15 +259,17 @@ export class Kilo implements Source {
     // The catalog check grades every listed model with the context the fresh
     // catalog publishes, so a model that just reached the floor is admitted on
     // this read; each dispatch then applies its model gate.
-    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
-    const models = configured ?? modelGrades(this.id, this.options.registry?.()).map(entry => entry.model);
-    const modelsKey = JSON.stringify(models);
+    const { models, ...options } = this.options;
+    const configured = typeof models === 'function' ? models() : models;
+    const registry = this.options.registry?.() ?? bundledRegistry;
+    const route = registry.adapters.find(adapter => adapter.id === this.id);
+    const modelsKey = JSON.stringify([configured, route?.modelFamilies, route?.models, route?.model, registry.modelFamilies]);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
     }
     this.cachedModels = undefined;
-    const catalog = await dispatchGate.exit(() => verifyKiloCatalog({ ...this.options, models, signal }));
+    const catalog = await dispatchGate.exit(() => verifyKiloCatalog({ ...options, ...(configured ? { models: configured } : {}), signal }));
     this.cachedModels = { catalog, modelsKey, at: this.now };
     return catalog;
   }
@@ -356,10 +357,9 @@ export class Kilo implements Source {
       const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
-        const admitted = admittedModels(this.id, this.options.registry?.());
         const rawLive = wantsImage ? current.imageModels : current.models;
+        const live = catalogModelOrder(this.id, rawLive, this.options.registry?.());
         const pickOrder = dispatchGate.getStore()?.pickOrder;
-        const live = pickOrder ? admitted.filter(id => rawLive.includes(id)) : rawLive.filter(id => admitted.includes(id));
         if (!live.length) throw noModelRefusal('No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
@@ -367,9 +367,8 @@ export class Kilo implements Source {
             return constrained.length ? [...constrained, ...live.filter(id => !constrained.includes(id))] : live;
           })()
           : live;
-        const first = pickOrder && !pinned && candidates.length > 1
-          ? undefined
-          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL], candidates, this.options.registry?.());
+        const preferred = this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL;
+        const first = !(pickOrder && !pinned && candidates.length > 1) && candidates.includes(preferred) ? preferred : undefined;
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;
@@ -381,7 +380,7 @@ export class Kilo implements Source {
       let last: SourceError | undefined;
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
-        if (!admittedModels(this.id, this.options.registry?.()).includes(model)) {
+        if (!catalogModelOrder(this.id, [model], this.options.registry?.()).length) {
           if (index + 1 === order.length) throw noModelRefusal('No remaining Kilo model is admitted');
           continue;
         }

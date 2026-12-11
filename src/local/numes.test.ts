@@ -21,9 +21,9 @@ const deepSeekEndpoint = 'amazee-ai-5149fc8341b341f3a6ebe026ae44f7c7/token-facto
 const endpoint = { ...offer, tag: deepSeekEndpoint, billing_currency: 'USD', max_prompt_tokens: 917504, supported_parameters: ['tools', 'max_tokens'] };
 let directory: string;
 
-function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true, pool = [model, NUMES_DEEPSEEK_FLASH_MODEL]) {
+function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true, pool = [model, NUMES_DEEPSEEK_FLASH_MODEL], offers = [offer]) {
   const withCatalog: typeof fetch = (url, init) => useCatalogFixture && String(url).endsWith('/models')
-    ? Promise.resolve(Response.json({ data: [offer] })) : fetcher(url, init);
+    ? Promise.resolve(Response.json({ data: offers })) : fetcher(url, init);
   return new Numes({ directory, registry: () => registryWithPool('numes', pool), fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
 }
 
@@ -211,7 +211,7 @@ it('selects the verified DeepSeek route on the next request after an unhinted up
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(exactEndpoint())
     .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
-  const numes = source(fetcher);
+  const numes = source(fetcher, false, true, undefined, [offer, { ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }]);
   const signal = new AbortController().signal;
   await expect(numes.complete(request, signal)).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   expect(fetcher).toHaveBeenCalledTimes(3);
@@ -227,7 +227,8 @@ it('keeps using GLM when the exact DeepSeek endpoint is missing', async () => {
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
-  await expect(source(fetcher).complete(request, new AbortController().signal)).resolves.toMatchObject({ text: 'hello' });
+  const numes = source(fetcher, false, true, undefined, [offer, { ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }]);
+  await expect(numes.complete(request, new AbortController().signal)).resolves.toMatchObject({ text: 'hello' });
   expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body)).model).toBe(model);
 });
 

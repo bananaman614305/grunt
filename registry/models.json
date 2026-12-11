@@ -1,25 +1,6 @@
 [
   {
     "family": "DeepSeek V4.1 Flash",
-    "aliases": [
-      "deepseek-v4.1-flash-free",
-      "deepseek-v4.1-flash",
-      "deepseek-v4.1-flash:free",
-      "deepseek-ai/DeepSeek-V4.1-Flash",
-      "deepseek-ai/deepseek-v4.1-flash",
-      "deepseek-flash-starter",
-      "deepseek-v4-1-flash-economy-free",
-      "deepseek-v4.1-flash-1017",
-      "DeepSeek-V4.1-Flash-1017-Free",
-      "darus/deepseek-v4.1-flash-1017-FREE",
-      "gtw/deepseek-v4.1-flash-1017-FREE",
-      "gtw/deepseek-v4.1-flash-1017-eco-FREE",
-      "gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE"
-    ],
-    "publishers": [
-      "deepseek",
-      "deepseek-ai"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 38.5,
@@ -35,12 +16,6 @@
   },
   {
     "family": "Particle 1",
-    "aliases": [
-      "particle-ai/particle-1:free"
-    ],
-    "publishers": [
-      "particle-ai"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 79.93,
@@ -56,15 +31,6 @@
   },
   {
     "family": "GLM 5.3 Flash",
-    "aliases": [
-      "zai-glm-5-3-flash-vibe-free",
-      "community/morriszdweck/glm-5.3-flash-free",
-      "z-ai/glm-5.3-flash:free"
-    ],
-    "publishers": [
-      "z-ai",
-      "zai-org"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 37.0,
@@ -80,12 +46,6 @@
   },
   {
     "family": "Qwen4 Max",
-    "aliases": [
-      "qwen/qwen4-max:free"
-    ],
-    "publishers": [
-      "qwen"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 45.2,
@@ -101,12 +61,6 @@
   },
   {
     "family": "Step 3.7 Flash",
-    "aliases": [
-      "stepfun/step-3.7-flash:free"
-    ],
-    "publishers": [
-      "stepfun"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 59.6,
@@ -121,20 +75,7 @@
     }
   },
   {
-    "family": "Big Pickle",
-    "aliases": [
-      "big-pickle"
-    ]
-  },
-  {
     "family": "GLM 5.3",
-    "aliases": [
-      "z-ai/glm-5.3"
-    ],
-    "publishers": [
-      "z-ai",
-      "zai-org"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 41.2,
@@ -150,13 +91,6 @@
   },
   {
     "family": "GLM 5.4",
-    "aliases": [
-      "z-ai/glm-5.4"
-    ],
-    "publishers": [
-      "z-ai",
-      "zai-org"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 44.2,
@@ -172,12 +106,6 @@
   },
   {
     "family": "Kimi K3.1 Pro",
-    "aliases": [
-      "moonshotai/kimi-k3.1-pro"
-    ],
-    "publishers": [
-      "moonshotai"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 59.7,
@@ -193,12 +121,6 @@
   },
   {
     "family": "DeepSeek V4 Pro 0813",
-    "aliases": [
-      "deepseek/deepseek-v4-pro-0813"
-    ],
-    "publishers": [
-      "deepseek"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 6.7,
@@ -214,12 +136,6 @@
   },
   {
     "family": "Nemotron 3.5 Super VL",
-    "aliases": [
-      "nvidia/nemotron-3.5-super-vl:free"
-    ],
-    "publishers": [
-      "nvidia"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 0.3,
@@ -234,27 +150,7 @@
     }
   },
   {
-    "family": "MiniMax M2.5",
-    "aliases": [
-      "minimax/minimax-m2.5"
-    ],
-    "publishers": [
-      "minimax"
-    ],
-    "context": {
-      "tokens": 65536,
-      "url": "https://openrouter.ai/api/v1/models",
-      "checkedAt": "2026-12-04"
-    }
-  },
-  {
     "family": "Solar Mini 4.5",
-    "aliases": [
-      "upstage/solar-mini-4-5:free"
-    ],
-    "publishers": [
-      "upstage"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 82.4,
@@ -270,13 +166,6 @@
   },
   {
     "family": "Hy4 Preview",
-    "aliases": [
-      "tencent/hy4-preview",
-      "tencent/hy4-preview-free"
-    ],
-    "publishers": [
-      "tencent"
-    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 19.1,
@@ -292,12 +181,6 @@
   },
   {
     "family": "Nemotron 3.5 Lightning",
-    "aliases": [
-      "nvidia/nemotron-3.5-lightning:free"
-    ],
-    "publishers": [
-      "nvidia"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 24.58,
@@ -308,12 +191,6 @@
   },
   {
     "family": "ERNIE 5.5 Flash Preview",
-    "aliases": [
-      "baidu/ernie-5.5-flash-preview:free"
-    ],
-    "publishers": [
-      "baidu"
-    ],
     "benchmark": {
       "board": "terminal-bench-4.0",
       "score": 46.5,
@@ -329,12 +206,6 @@
   },
   {
     "family": "Nemotron 3 Ultra 550B A55B",
-    "aliases": [
-      "nvidia/nemotron-3-ultra-550b-a55b"
-    ],
-    "publishers": [
-      "nvidia"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 56.4,
@@ -345,12 +216,6 @@
   },
   {
     "family": "Bienenelfe 1.1",
-    "aliases": [
-      "alephalpha/bienenelfe-1.1"
-    ],
-    "publishers": [
-      "alephalpha"
-    ],
     "benchmark": {
       "board": "terminal-bench-2.1",
       "score": 35.6,

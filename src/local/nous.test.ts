@@ -188,7 +188,7 @@ it('routes a Grunt reply through the pinned Nous model after a fresh public cata
 });
 
 it.each([
-  { ...free, id: 'qwen/qwen4-max' },
+  { ...free, id: 'qwen/qwen4-plus:free' },
   { ...free, context_length: 199_999 },
   { ...free, pricing: { prompt: '0', completion: '0.2' } },
   { ...free, pricing: { ...free.pricing, input_cache_write: '0.2' } },

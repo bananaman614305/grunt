@@ -121,7 +121,7 @@ async function openCodeLogin(directory: string) {
   return login?.type === 'api' && typeof login.key === 'string' ? { opencode: { type: 'api', key: login.key } } : {};
 }
 
-export function openCodeApp(directory: string, models?: () => readonly string[], registry: () => Registry = () => bundledRegistry) {
+export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRegistry) {
   const resolvedRegistry = () => resolveRegistryMigrations(registry());
   const catalogReads = new MetadataFlights(15000);
   return new DeclarativeApp('opencode', {
@@ -160,11 +160,12 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
     },
     prepare: async (adapter, signal) => {
       const catalog = await catalogReads.run('models', readOpenCodeCatalog, signal);
-      const model = preferredLiveModel('opencode', models?.() ?? adapter.models ?? [adapter.model!],
+      const model = preferredLiveModel(adapter, models?.(),
         Object.keys(catalog.models), resolvedRegistry());
       if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       const selected = `opencode/${model}`;
-      return { ...adapter, model, models: [model], declarativeApp: { ...adapter.declarativeApp, env: {
+      const { modelFamilies: _selection, ...entry } = adapter;
+      return { ...entry, model, models: [model], declarativeApp: { ...adapter.declarativeApp, env: {
         ...adapter.declarativeApp.env,
         OPENCODE_DB: ':memory:',
         OPENCODE_DISABLE_PROJECT_CONFIG: '1',

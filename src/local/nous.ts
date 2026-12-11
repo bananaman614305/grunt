@@ -5,11 +5,13 @@ import { access, lstat, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { configRoot, gruntEnv } from '../brand.js';
+import type { Registry } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createActivityTimeout } from './http-transport.js';
+import { preferredLiveModel } from './model-catalog.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 import type { FreeApiGrant } from './free-api.js';
@@ -127,7 +129,7 @@ async def request():
     if len(data) > body_limit:
         return {"status": 413}
     payload = json.loads(data)
-    if payload.get("model") != ${JSON.stringify(NOUS_FREE_MODEL)} or type(payload.get("stream")) is not bool:
+    if not isinstance(payload.get("model"), str) or type(payload.get("stream")) is not bool:
         return {"status": 403}
     path = sys.argv[2]
     runner = web.AppRunner(create_app(NousPortalAdapter()), access_log=None)
@@ -330,7 +332,7 @@ export class Nous implements Source {
   private readonly source: FreeApi;
 
   private readonly directory: string;
-  constructor(private readonly options: { directory?: string; env?: NodeJS.ProcessEnv; loadGrant?: () => Promise<FreeApiGrant>; fetcher?: typeof fetch } = {}) {
+  constructor(private readonly options: { directory?: string; env?: NodeJS.ProcessEnv; loadGrant?: () => Promise<FreeApiGrant>; fetcher?: typeof fetch; registry?: () => Registry } = {}) {
     this.directory = options.directory ?? configRoot(options.env);
     this.source = new FreeApi('nous', {
       loadGrant: () => this.grant(),
@@ -361,7 +363,7 @@ export class Nous implements Source {
     return { base_url: origin, token: 'hermes-managed' };
   }
 
-  private async checkCatalog(caller: AbortSignal): Promise<void> {
+  private async checkCatalog(caller: AbortSignal): Promise<string> {
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(5000)]);
     try {
       const read = diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models');
@@ -372,11 +374,14 @@ export class Nous implements Source {
       }
       const catalog: { data?: CatalogModel[] } | null = await response.json();
       signal.throwIfAborted();
-      const candidates = Array.isArray(catalog?.data) ? catalog.data.filter(model => model?.id === NOUS_FREE_MODEL) : [];
-      const [candidate] = candidates;
-      if (candidates.length !== 1 || !candidate || !isFreeModel(candidate)) {
+      const rows = Array.isArray(catalog?.data) ? catalog.data : [];
+      const candidates = rows.flatMap(row => typeof row?.id === 'string' && isFreeModel(row)
+        && rows.filter(model => model?.id === row.id).length === 1 ? [row.id] : []);
+      const selected = preferredLiveModel(this.id, undefined, candidates, this.options.registry?.());
+      if (!selected) {
         throw new SourceError('refused', 'Nous no longer lists the required model with free pricing, context and tool support');
       }
+      return selected;
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Nous catalog check closed');
@@ -385,14 +390,17 @@ export class Nous implements Source {
     }
   }
 
-  async available(): Promise<boolean> {
-    return await this.approved() && await this.source.available();
+  async available(signal = this.shutdown.signal): Promise<boolean> {
+    if (!await this.approved() || !await this.source.available()) return false;
+    try {
+      await this.checkCatalog(signal);
+      return true;
+    } catch { return false; }
   }
 
   async healthCheck(signal = this.shutdown.signal): Promise<boolean> {
-    if (!await this.available()) return false;
+    if (!await this.available(signal)) return false;
     try {
-      await this.checkCatalog(signal);
       return this.options.loadGrant ? true : await checkNousProfile(this.directory, signal, this.options.env);
     } catch { return false; }
   }
@@ -400,8 +408,8 @@ export class Nous implements Source {
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {
     signal.throwIfAborted();
     if (!await this.approved()) throw new SourceError('refused', 'Nous data sharing is not approved');
-    await this.checkCatalog(signal);
-    return this.source.complete({ ...request, model: this.id }, signal, output);
+    const model = await this.checkCatalog(signal);
+    return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);
   }
 
   async close() {

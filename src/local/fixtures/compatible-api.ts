@@ -12,7 +12,7 @@ const zroReceipt = zro.declarative.compatibleApi!.receipt!;
 const runcrateReceipt = runcrate.declarative.compatibleApi!.receipt!;
 
 export const ZRO_DEEPSEEK = zro.model;
-export const RUNCRATE_DEEPSEEK = runcrate.model;
+export const RUNCRATE_DEEPSEEK = 'deepseek-ai/DeepSeek-V4.1-Flash';
 export const TOKENHARBOR_DEEPSEEK = bundledDeclarativeEntry('tokenharbor')!.model;
 export const CLOUDFLARE_GEMMA = cloudflare.model;
 export const RUNCRATE_ORIGIN = providerDirectOrigins('runcrate')[0]!;

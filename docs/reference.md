@@ -1450,7 +1450,6 @@ Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
 The package and versioned feed add tool proxy settings from `registry/mcp-tool-proxies.json`.
-The raw registry at the previous default URL keeps its earlier adapter schema.
 Copilot's sandboxed inference adapter uses `declarativeApp.mcpToolProxy: "copilot-http"`.
 For a request with function tools, Grunt advertises the caller's schemas over an authenticated
 loopback MCP endpoint and restricts Copilot's tool menu to those functions. Grunt returns
@@ -1458,54 +1457,29 @@ native tool calls to the harness, which applies its own permissions and executes
 Send the results with their original call IDs to resume the waiting CLI. Concurrent calls
 can share one assistant turn. Idle expiry, app cleanup, and daemon shutdown close the session.
 
-The v9 feed publishes Zro, Token Harbor, and Runcrate as `declarative:openai`
-entries. Generate it from the staged v8 feed with
-`tsx src/registry.ts site/v8/registry.json --publish-v9 site/v9/registry.json`.
-Current daemons can read cached v8 descriptors and use that feed while v9
-is unavailable. Older feeds keep the original installers and model pins.
-`registry/openai-routes.json` supplies each migrated route's served-model aliases,
-quota description, and setup messages. Aliases match complete model IDs
-case-insensitively for both catalog and completion checks. Requests use the
-pinned free model. `quotaPolicy` reports the documented refill and scoped
-limits through the daemon. Request-time cooldowns use the provider's allowance
-and retry evidence. Existing account receipts, vault origins, and data-sharing
-policies retain their provider IDs.
+The v10 feed publishes Zro, Token Harbor, and Runcrate as `declarative:openai`
+entries. Runcrate selects a free matching family from its catalog. The Zro and
+Token Harbor transports keep their verified fixed models. The migrated routes
+use the account receipts, vault origins, quota descriptions, and data-sharing
+policies associated with their existing provider IDs.
 
-The canonical registry is maintained in `registry/adapters.json`. The npm
-package bundles it at `dist/registry/adapters.json` after removing ended offers
-and rescaling the rest of their tier. The registry declares the input modalities
-of shipped adapters. Release `0.10.28` syncs the v4 compatibility projection
-from GitHub Pages, which omits the Gemini built-in. Write this projection with
-`tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`.
-Releases `0.10.26` and `0.10.27` sync `https://grunt.run/v3/registry.json` (`--publish-v3`),
-which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
-and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` and `0.10.27` validate cleanly.
-Releases up to `0.10.25` reject the whole registry when a shipped adapter other
-than Kilo lists image input, when it lists a `builtin:` adapter they do not
-know, or when a `declarative:app` entry includes `seedFiles`, `auth.logoutArgs`, or `auth.codeQueryParam`.
-The older feeds therefore list every other adapter as text only and leave
-out adapters added later, such as `cloudflare` and `copilot`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
-is served at `https://grunt.run/v2/registry.json` for `0.10.24` and `0.10.25`.
-A v1-compatible projection (`tsx src/registry.ts registry/adapters.json --publish-v1 site/registry.json`)
-also omits `declarative:app` entries and rescales the remaining tier weights,
-published at `https://grunt.run/registry.json` (with an identical static copy
-at `/v1/registry`) so older daemons (`<= 0.10.21`) continue syncing updates
-cleanly. Clients on `0.10.22` and `0.10.23` also query `/registry.json` and
-accept that v1-compatible feed without falling back to raw GitHub, so
-discovering and adding `declarative:app` entries such as `omi` requires
-updating to `usegrunt >= 0.10.24` (which switched primary sync to
-`https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
-effective synced registry during `usegrunt add`). Image routes beyond Kilo
-need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`,
-`auth.logoutArgs`, or `auth.codeQueryParam` (such as `copilot` and enhanced `omi`) need `>= 0.10.28` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
+The canonical route selectors live in `registry/adapters.json`, and the
+benchmark families live in `registry/models.json`. The package bundles the
+registry at `dist/registry/adapters.json` after removing ended offers. Stage a
+current feed with
+`tsx src/registry.ts registry/adapters.json --publish-v10 site/v10/registry.json`.
+Site publication copies the pinned v1 through v9 feeds from the current
+deployment. The v1 endpoint at `/v1/registry` mirrors `/registry.json`.
+
+A shipped adapter id, an entry whose `install` is `declarative:openai`
 (with a strictly validated `declarative` OpenAI-compatible config), an entry
 whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
 sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in
 `adapters`; any other id goes in a top-level `candidates` list of providers
 awaiting an adapter, which every client ignores. Declarative entries carry
 public HTTPS origins only (never IP literals, loopback, link-local, or private
-hosts, with public resolved IP enforcement at connection time), pinned free
-models, signup URLs and hints, required `expires` cutoffs, zero-price
+hosts, with public resolved IP enforcement at connection time), catalog family
+selectors or fixed transport models, signup URLs and hints, required `expires` cutoffs, zero-price
 verification settings, and versioned data-sharing disclosures, so running
 daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
@@ -1529,8 +1503,7 @@ in its own sandbox. They carry versioned data-sharing disclosures and use an
 isolated app home. The runtime supports `oneshot-exec`, `acp`, `local-http`,
 and `pty-tui`. Add the last two to `registry/v5-apps.json` and advance its
 `published` timestamp when changing those entries. The site merges that file
-with the base registry to produce `/v5/registry.json`. Released clients continue
-to use the raw base registry or the v1 through v4 projections.
+with the base registry to produce `/v10/registry.json`.
 
 - **`local-http`** runs a CLI that exposes OpenAI-compatible chat completions.
   Configure `args` to bind the server to `127.0.0.1` or `::1`. Grunt can
@@ -1585,17 +1558,12 @@ pasted values stay out of setup errors.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. Current daemons fetch the adapter list and model records
-together from `https://grunt.run/v8/registry.json`; daemons released before the
-model gate read `https://grunt.run/v7/registry.json`, which lists only models they
-may give full weight. The scout tests providers before
-adding them to the registry. A listed route can serve a live model from its
-configured pool when the [model gate](router.md#model-gate) does not reject it.
-[Daily drift reports](router.md#daily-fleet-audit) collect catalog and fleet
-evidence for registry updates.
-Humans maintain the scores and context sizes in `registry/models.json` through
-pull requests. Earlier pool-aware daemons fetch
-`https://grunt.run/v6/registry.json`. Both projections use the pool from Kilo's adapter entry.
+If-None-Match. Current daemons fetch the adapter list and benchmark records
+together from `https://grunt.run/v10/registry.json`. Routes with catalogs select
+a free model that matches their declared families and passes the
+[model gate](router.md#model-gate). A catalog rename within a family requires no
+registry edit. The runtime tracks route health and applies cooldowns.
+
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back

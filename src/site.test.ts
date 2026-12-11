@@ -64,15 +64,10 @@ describe("grunt.run landing page", () => {
     expect(siteWorkflow).toContain('".github/workflows/site.yml"');
     expect(siteWorkflow).toContain("contents: read");
     expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v1 dist/site/registry.json");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v2 dist/site/v2/registry.json");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v3 dist/site/v3/registry.json");
-    expect(siteWorkflow).toContain("dist/site/v1/registry");
-    expect(siteWorkflow).toContain("dist/site/v2/registry.json");
-    expect(siteWorkflow).toContain("dist/site/v3/registry.json");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json");
-    expect(siteWorkflow).toContain("dist/site/v4/registry.json");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v5 dist/site/v5/registry.json");
+    expect(siteWorkflow).toContain("node scripts/registry-pages.mjs freeze dist/site");
+    expect(siteWorkflow).toContain("cp dist/site/registry.json dist/site/v1/registry");
+    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json");
+    expect(siteWorkflow).toContain("src/registry.ts dist/site/v10/registry.json");
     expect(siteWorkflow).toContain("dist/site/.nojekyll");
     expect(siteWorkflow).toContain("site/CNAME");
     expect(siteWorkflow).toContain("site/favicon.svg");
@@ -84,19 +79,13 @@ describe("grunt.run landing page", () => {
     expect(deploy).toContain("CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}");
     expect(deploy).toMatch(/run: npx --yes wrangler@\d+\.\d+\.\d+ pages deploy dist\/site --project-name grunt-run --branch main\n/);
 
-    const publishV1Index = siteWorkflow.indexOf("src/registry.ts registry/adapters.json --publish-v1 dist/site/registry.json");
-    const legacyCopyIndex = siteWorkflow.indexOf("cp dist/site/registry.json dist/site/v1/registry");
-    const publishV2Index = siteWorkflow.indexOf("src/registry.ts registry/adapters.json --publish-v2 dist/site/v2/registry.json");
-    const publishV3Index = siteWorkflow.indexOf("src/registry.ts registry/adapters.json --publish-v3 dist/site/v3/registry.json");
-    const publishV4Index = siteWorkflow.indexOf("src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json");
+    const freezeIndex = siteWorkflow.indexOf("scripts/registry-pages.mjs freeze");
+    const publishIndex = siteWorkflow.indexOf("--publish-v10");
     const checkIndex = siteWorkflow.indexOf("name: Check staged site");
     const deployIndex = siteWorkflow.indexOf("name: Deploy to Cloudflare Pages");
-    expect(publishV1Index).toBeGreaterThan(-1);
-    expect(publishV1Index).toBeLessThan(legacyCopyIndex);
-    expect(legacyCopyIndex).toBeLessThan(publishV2Index);
-    expect(publishV2Index).toBeLessThan(publishV3Index);
-    expect(publishV3Index).toBeLessThan(publishV4Index);
-    expect(publishV4Index).toBeLessThan(checkIndex);
+    expect(freezeIndex).toBeGreaterThan(-1);
+    expect(freezeIndex).toBeLessThan(publishIndex);
+    expect(publishIndex).toBeLessThan(checkIndex);
     expect(checkIndex).toBeLessThan(deployIndex);
 
     for (const forbidden of ["pages: write", "id-token: write", "github-pages", "actions/configure-pages@", "actions/upload-pages-artifact@", "actions/deploy-pages@"]) {

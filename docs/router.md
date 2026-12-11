@@ -100,20 +100,16 @@ enables acquisition.
 
 ## Model gate
 
-Grunt admits a model by measured quality, not by name. Each row of
-`registry/models.json` records one model: its aliases, the owner prefixes it is
-published under, a public coding score (Terminal-Bench first, SWE-bench Verified
-when the model is not on it), the DeepSeek V4.1 Flash score on the same board,
-the context it serves, and the source URL and check date of each number.
-Registry validation rejects a score without its source, date or reference, and
-warns when a check is more than 60 days old.
+Each row in `registry/models.json` records a model family, its public coding
+score and the DeepSeek V4.1 Flash score on the same board. Records also carry
+served context when known, source URLs and verification dates. Validation warns
+when a score or context check is more than 60 days old.
 
-A provider spelling matches a record without a new alias when only separators,
-case or a `:free`-style tier differ and its owner prefix (if any) is one of the
-record's publishers: `deepseek/deepseek-v4.1-flash-free` is DeepSeek V4.1 Flash.
-A different build date or revision is a different model, and an unknown owner
-prefix matches nothing; both stay on trial until scored. Each model gets one
-grade (`src/model-gate.ts`):
+A catalog-backed route declares its desired `modelFamilies` or uses `"scored"`
+to consider any benchmarked family. Model matching ignores provider namespaces,
+separators, case, build dates and offer suffixes such as `:free` and `-eco`.
+The selected ID comes from the provider's own catalog after the route's existing
+free-offer checks. The benchmark gate grades the selected ID's family.
 
 - **Rejected** when its score is below `28.5 / 38.5` (about 74.03%) of
   DeepSeek V4.1 Flash's score on the same board (the registry may not list it),
@@ -154,12 +150,9 @@ The `/v1/status` route rows also show `contextWindows` by model and `inputCeilin
 Catalog context windows use provider tokens. The effective input ceiling uses
 Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
-Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
-records and every adapter. The v7 and older feeds go to released clients, which
-give every listed model full weight, so they list only the aliases those clients
-already had (`RELEASED_ALIASES` in `src/registry.ts`) plus benchmark-admitted
-models and their provider spellings, and leave other models, including newly
-recorded unscored ones, out of adapter pools.
+Current clients read `https://grunt.run/v10/registry.json` for route selectors and
+benchmark records. Site publication preserves the final pinned v1 through v9
+feeds for older clients.
 
 The registry tool-call check (`scripts/qualify-tool-route.mjs`) still runs before
 a route is listed. Grunt runs no synthetic coding tasks.

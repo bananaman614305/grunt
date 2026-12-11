@@ -3,6 +3,8 @@ import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCall
 import type { ValidateFunction } from 'ajv';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
+import { modelKey } from '../model-gate.js';
+import type { Registry } from '../registry.js';
 import { constants } from 'node:fs';
 
 import { randomUUID } from 'node:crypto';
@@ -11,6 +13,7 @@ import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
+import { preferredLiveModel } from './model-catalog.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
@@ -73,7 +76,7 @@ export class FreePi implements Source {
   private readonly session = randomUUID();
   private window: QuotaWindow | undefined;
   private observed: ObservedQuota | undefined;
-  constructor(private options: { directory?: string; fetcher?: typeof fetch; now?: () => number; loadToken?: () => Promise<string>; lockDirectory?: string } = {}) {}
+  constructor(private options: { directory?: string; fetcher?: typeof fetch; now?: () => number; loadToken?: () => Promise<string>; lockDirectory?: string; registry?: () => Registry } = {}) {}
   quotaWindow() { return this.window ? { ...this.window } : undefined; }
   quotaObserved() { return this.observed ? { ...this.observed } : undefined; }
   private recordObservedQuota(account: Record<string, unknown>, now: number) {
@@ -120,8 +123,11 @@ export class FreePi implements Source {
   private async guard(token: string, signal: AbortSignal) {
     const catalog = await this.read('/client-version', signal);
     if (catalog.latest !== FREEPI_CLIENT_VERSION || typeof catalog.min !== 'string' || catalog.min !== FREEPI_CLIENT_MIN) throw new SourceError('refused', 'Free-Pi client contract changed; review required');
-    const models = Array.isArray(catalog.models) ? catalog.models.map(object).filter(model => model.id === FREEPI_MODEL) : [];
-    if (models.length !== 1 || models[0]!.free !== true || models[0]!.stats_id !== 'deepseek/deepseek-v4.1-flash-1017') throw new SourceError('refused', 'Free-Pi exact free model offer is unavailable');
+    const models = Array.isArray(catalog.models) ? catalog.models.map(object) : [];
+    const live = models.flatMap(({ id, free, stats_id }) => typeof id === 'string' && free === true && typeof stats_id === 'string'
+      && modelKey(stats_id) === modelKey(id) && models.filter(model => model.id === id).length === 1 ? [id] : []);
+    const selected = preferredLiveModel(this.id, undefined, live, this.options.registry?.());
+    if (!selected) throw new SourceError('refused', 'Free-Pi verified free model offer is unavailable');
     const account = await this.read('/me/stats', signal, token);
     const now = (this.options.now ?? Date.now)();
     try {
@@ -131,6 +137,7 @@ export class FreePi implements Source {
       if (error instanceof SourceError && error.code === 'quota') this.recordObservedQuota(account, now);
       throw error;
     }
+    return selected;
   }
   async available() {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000)]);
@@ -153,16 +160,18 @@ export class FreePi implements Source {
     const release = await acquireFreePiAccountLease(subject, lockRoot);
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(180000)]);
     try {
-      await this.guard(token, signal);
-      observeAttemptDispatch({ model: FREEPI_MODEL, account: 'local_session', maxOutputTokens: request.maxTokens });
+      const model = await this.guard(token, signal);
+      observeAttemptDispatch({ model, account: 'local_session', maxOutputTokens: request.maxTokens });
       const toolChoice = upstreamToolChoice(request);
-      const body = await this.read('/v1/chat/completions', signal, token, { model: FREEPI_MODEL, messages: prepared.messages,
+      const body = await this.read('/v1/chat/completions', signal, token, { model, messages: prepared.messages,
         ...(request.tools.length ? { tools: request.tools } : {}),
         ...(toolChoice ? { tool_choice: toolChoice } : {}),
         stream: false, max_tokens: request.maxTokens });
       // Preserve provider-sponsored text exactly; never hide or rewrite ads.
       assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
-      if (body.model !== 'deepseek-ai/deepseek-v41-flash-1017' || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');
+      // Free-Pi writes v4.1 as v41 in its completion identity.
+      if (typeof body.model !== 'string' || modelKey(body.model.replace(/\bdeepseek-v41-/i, 'deepseek-v4.1-')) !== modelKey(model)
+        || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');
       observeServedModel(body.model);
       const choice = object(body.choices[0]), message = object(choice.message), usage = object(body.usage), calls = message.tool_calls;
       if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');

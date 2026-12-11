@@ -1,5 +1,6 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,12 @@ import type { Registry } from '../registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 
 const DAY_MS = 24 * 3_600_000;
+const legacyPublication = JSON.parse(readFileSync(new URL('../../site/v4/registry.json', import.meta.url), 'utf8')) as Registry;
+const fixtureOffers: Readonly<Record<string, string>> = {
+  darus: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE',
+  exaone: 'k-exaone',
+  nous: 'qwen/qwen4-max:free'
+};
 const tempDirs: string[] = [];
 
 async function makeTempDir(): Promise<string> {
@@ -37,7 +44,10 @@ function healthyAdapterCatalog(target: { id?: string; install?: string; model?: 
     ? registry?.declarativeMigrations?.[target.id] ?? registry?.openAiMigrations?.[target.id]
     : undefined;
   const migratedModel = typeof migration?.catalog?.equals?.id === 'string' ? migration.catalog.equals.id : undefined;
-  const models = migratedModel ? [migratedModel] : target.models ?? (target.model ? [target.model] : []);
+  const old = legacyPublication.adapters.find(entry => entry.id === target.id);
+  const fallback = target.id ? fixtureOffers[target.id] : undefined;
+  const model = migratedModel ?? target.model ?? fallback ?? old?.model;
+  const models = target.models ?? (model ? [model] : old?.models ?? []);
   return { status: 'ok', http: 200, models, free: [] };
 }
 
@@ -45,7 +55,7 @@ it('publishes listed adapters without scout receipts', async () => {
   const dir = await makeTempDir();
   const input = join(dir, 'registry.json'), output = join(dir, 'published.json');
   await writeFile(input, JSON.stringify(baseRegistry()));
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', input, '--publish-v7', output]);
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', input, '--publish-v10', output]);
   const published = validateRegistry(JSON.parse(await readFile(output, 'utf8')));
   expect(published.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['opencode', 'perch', 'mistral-vibe']));
   expect(published.retired).not.toContain('opencode');
@@ -61,8 +71,8 @@ it.each([
   // The pool model is listed but its published context is below the 128K floor.
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 65536 }, retired: true, route: 'runcrate' },
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' },
-  // Migrated builtin adapters resolve catalog.equals.id rather than the legacy wire alias.
-  { status: 'ok', models: ['darus/deepseek-v4.1-flash-1017-FREE'], retired: true, route: 'darus' },
+  // Every historical Darus spelling still counts as a live family offer.
+  { status: 'ok', models: ['darus/deepseek-v4.1-flash-1017-FREE'], retired: false, route: 'darus' },
   { status: 'ok', models: ['gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE'], retired: false, route: 'darus' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
@@ -431,7 +441,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('reports immediate retirement for confirmed billing walls and paid catalog transitions', async () => {
+  it('reports confirmed billing walls without retiring a family-selected route on a paid alias', async () => {
     const registry = baseRegistry();
     const before = structuredClone(registry);
     expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
@@ -444,10 +454,10 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       '2026-12-03',
       async (_url: string, target: { id: string; model?: string; models?: string[] }) => {
         if (target.id === 'beatapi') {
-          return { status: 'ok', http: 200, models: [target.model!], free: [], paid: [target.model!] };
+          const { models } = healthyAdapterCatalog(target);
+          return { status: 'ok', http: 200, models, free: [], paid: models };
         }
-        const listed = target.models ?? (target.model ? [target.model] : []);
-        return { status: 'ok', http: 200, models: listed, free: [] };
+        return healthyAdapterCatalog(target);
       },
       {
         now: '2026-12-03T15:00:00.000Z',
@@ -459,9 +469,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     );
 
     expect(result.retirements).toEqual(expect.arrayContaining([
-      expect.objectContaining({ route: 'zro', tier: 'stable', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' }),
-      expect.objectContaining({ route: 'beatapi', tier: 'experimental', speed: 'immediate', reason: 'configured models became paid' })
+      expect.objectContaining({ route: 'zro', tier: 'stable', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' })
     ]));
+    expect(result.retirements.some(item => item.route === 'beatapi')).toBe(false);
     expect(registry).toEqual(before);
     // A retirement recommendation does not create a reentry lead on the same sweep.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);
@@ -470,12 +480,11 @@ describe('two-speed eviction and retired catalog re-entry', () => {
   it('skips catalog paid-price eviction for zeroPriceCheck: none adapters while still enforcing 402, expiry, and disappearance', async () => {
     const registry = baseRegistry();
     const runcrate = registry.adapters.find(a => a.id === 'runcrate')!;
-    const runcrateModel = runcrate.model!;
+    const [runcrateModel] = healthyAdapterCatalog(runcrate).models;
     expect(registry.openAiMigrations?.runcrate?.zeroPriceCheck).toBe('none');
 
     // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
-    // Runcrate must NOT be retired as "configured models became paid", while a models_catalog adapter (openference) still is.
-    const openferenceModel = registry.adapters.find(a => a.id === 'openference')!.model!;
+    const [openferenceModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'openference')!).models;
     const paidCatalogSweep = await scan(
       registry,
       {},
@@ -492,7 +501,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       }
     );
 
-    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route)).toEqual(['openference']);
+    expect(paidCatalogSweep.retirements).toEqual([]);
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
 

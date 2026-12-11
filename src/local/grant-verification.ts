@@ -1,6 +1,7 @@
 import type { DeclarativeAdapter, DeclarativeBillingCheck } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
+import { preferredLiveModel } from './model-catalog.js';
 import { SourceError } from './source-contract.js';
 import { validateGrantReceipt, validateProviderGrant } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, providerVerificationOrigins, validateDirectOrigin, validateProviderRequestUrl } from './vault.js';
@@ -53,7 +54,7 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
   fetcher?: typeof fetch;
   signal?: AbortSignal;
 }) {
-  const { id, model } = adapter;
+  const { id } = adapter;
   const { billingChecks, catalogAvailabilityPath } = adapter.declarative.compatibleApi ?? {};
   if (!isVaultProvider(id) || !billingChecks || !catalogAvailabilityPath) throw new GrantVerificationError(`${id} billing checks are missing`);
   const origin = providerVerificationOrigins(id)[0];
@@ -109,8 +110,12 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
     }
     const url = `${grant.base_url}${catalogAvailabilityPath}`;
     const models = object(await read(direct ? validateProviderRequestUrl(id, url, 'direct') : url, 'models', direct ? [] : [401, 403]))?.data;
-    if (!Array.isArray(models) || !models.some(row => object(row)?.id === model)) {
-      throw new GrantVerificationError(`${id} key does not have access to ${model}`);
+    const offered = Array.isArray(models) ? models.flatMap(row => {
+      const model = object(row)?.id;
+      return typeof model === 'string' ? [model] : [];
+    }) : [];
+    if (!preferredLiveModel(adapter, undefined, offered)) {
+      throw new GrantVerificationError(`${id} key does not have access to ${adapter.model ?? 'an eligible catalog model'}`);
     }
     return newGrantProof(adapter, grant);
   } catch (error) {

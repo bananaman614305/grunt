@@ -224,7 +224,7 @@ export function start(env = process.env) {
   void ready.then(() => {
     for (const source of sources.sources) {
       const adapter = registry.adapters.find(entry => entry.id === source.id);
-      const catalog = ['opencode', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
+      const catalog = adapter?.modelFamilies && !adapter.model || ['opencode', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
         || isDeclarativeAdapter(adapter) && (adapter.declarative.modelsEndpoint || adapter.declarative.compatibleApi?.catalogAvailabilityPath);
       if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
     }

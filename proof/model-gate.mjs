@@ -20,8 +20,9 @@ const { createLocalApp } = await load('local/api');
 
 const shipped = id => bundledRegistry.adapters.find(adapter => adapter.id === id);
 const orca = { ...shipped('zro'), model: 'deepseek/deepseek-v4.1-flash-free', weight: 0.4 };
-const house = { ...shipped('runcrate'), model: 'qoder-auto', weight: 0.4 };
-assert(!bundledModels.some(record => record.aliases.includes(orca.model)), 'the OrcaRouter spelling must not be a listed alias');
+const { modelFamilies: _runcrateFamilies, ...runcrate } = shipped('runcrate');
+const house = { ...runcrate, model: 'qoder-auto', weight: 0.4 };
+assert(!bundledModels.some(record => record.aliases?.includes(orca.model)), 'the OrcaRouter spelling must not be a listed alias');
 const registry = validateRegistry({ ...bundledRegistry, adapters: [orca, house] });
 console.log(JSON.stringify({ orca: { admittedModels: admittedModels(orca, registry), grade: routeGrade(orca, registry).grade },
   house: { admittedModels: admittedModels(house, registry), grade: routeGrade(house, registry).grade } }));

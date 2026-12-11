@@ -267,7 +267,7 @@ const preExpiryRegistry = {
 };
 
 it('includes active openference in automatic onboarding and retires expired fikra in bundledRegistry', () => {
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')?.model).toBe(PROMOTIONAL_PROVIDERS.openference.model);
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
   expect(bundledRegistry.adapters.some(adapter => adapter.id === 'fikra')).toBe(false);
   expect(bundledRegistry.retired).toContain('fikra');
   expect(localOptInAdapters.some(adapter => adapter.id === 'openference' || adapter.id === 'fikra')).toBe(false);

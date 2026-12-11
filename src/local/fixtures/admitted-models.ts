@@ -9,9 +9,9 @@ const context = { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', c
 // Routing tests that are not about the model gate give every unscored model a
 // qualifying score, so all their routes draw at full weight.
 export function admitListed(registry: Registry): Registry {
-  const records: ModelRecord[] = (registry.modelFamilies ?? bundledModels).map(record => ({ ...record, aliases: [...record.aliases] }));
+  const records: ModelRecord[] = structuredClone(registry.modelFamilies ?? bundledModels);
   for (const adapter of registry.adapters) {
-    for (const model of adapter.models ?? (adapter.model ? [adapter.model] : [])) {
+    for (const model of adapter.models ?? (adapter.model ? [adapter.model] : Array.isArray(adapter.modelFamilies) ? adapter.modelFamilies : [])) {
       if (!findModelRecord(model, records)) records.push({ family: `Fixture ${model}`, aliases: [model] });
     }
   }

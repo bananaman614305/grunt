@@ -207,8 +207,9 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     await recordDataSharingConsent(dir, [adapter.id], [declarativeDataSharingPolicy(adapter)]);
     const grant = { base_url: adapter.declarative.baseUrl, token: 'synthetic-token' };
     const usage = { prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 350 } };
+    const model = 'deepseek/deepseek-v4.1-flash-free';
     const catalogRow = {
-      id: adapter.model,
+      id: model,
       context_length: 200000,
       pricing: { prompt: '0', completion: '0' },
       supported_parameters: ['tools', 'max_tokens']
@@ -228,26 +229,26 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     };
 
     const jsonReply = await make(() => Response.json({
-      model: adapter.model,
+      model,
       choices: [{ finish_reason: 'stop', message: { content: 'hello' } }],
       usage
     })).complete(baseRequest(adapter.id), AbortSignal.timeout(2000));
 
     const sseReply = await make(() => sseResponse([
-      { model: adapter.model, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: null }] },
+      { model, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
       { choices: [], usage }
     ])).complete(baseRequest(adapter.id), AbortSignal.timeout(2000));
 
-    expect(jsonReply).toEqual({ servedModel: adapter.model, free: true, text: 'hello', inputTokens: 500, cachedInputTokens: 350, outputTokens: 20 });
+    expect(jsonReply).toEqual({ servedModel: model, free: true, text: 'hello', inputTokens: 500, cachedInputTokens: 350, outputTokens: 20 });
     expect(sseReply).toEqual(jsonReply);
 
     const cutJson = await make(() => Response.json({
-      model: adapter.model,
+      model,
       choices: [{ finish_reason: 'length', message: { content: 'part' } }],
       usage
     })).complete(baseRequest(adapter.id), AbortSignal.timeout(2000));
-    expect(cutJson).toEqual({ servedModel: adapter.model, free: true, text: 'part', finishReason: 'length', inputTokens: 500, cachedInputTokens: 350, outputTokens: 20 });
+    expect(cutJson).toEqual({ servedModel: model, free: true, text: 'part', finishReason: 'length', inputTokens: 500, cachedInputTokens: 350, outputTokens: 20 });
   });
 
   it('Kilo has SSE/JSON parity for cachedInputTokens across text, tool-call, and truncated replies', async () => {

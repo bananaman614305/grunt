@@ -52,7 +52,7 @@ export function withLegacyAdapters(ids: ('goedel' | 'fikra' | 'pollinations' | '
   return {
     ...bundledRegistry,
     adapters,
-    modelFamilies: [...bundledRegistry.modelFamilies!, ...added.filter(a => a.model && !bundledRegistry.modelFamilies!.some(f => f.aliases.includes(a.model!))).map(a => ({ family: a.id, aliases: [a.model!] }))],
+    modelFamilies: [...bundledRegistry.modelFamilies!, ...added.filter(a => a.model && !bundledRegistry.modelFamilies!.some(f => f.aliases?.includes(a.model!))).map(a => ({ family: a.id, aliases: [a.model!] }))],
     retired: (bundledRegistry.retired ?? []).filter(id => !idSet.has(id as never))
   };
 }
@@ -63,13 +63,27 @@ export const legacyPollinationsRegistry: Registry = withLegacyAdapters(['pollina
 export const legacyReflectionBeamRegistry: Registry = withLegacyAdapters(['reflection-beam']);
 export const legacyPoolRegistry: Registry = withLegacyAdapters(['pollinations', 'reflection-beam']);
 
+// Wire IDs used in the recorded transport fixtures.
+const fixtureModels: Readonly<Record<string, string>> = {
+  darus: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE',
+  millionseek: 'deepseek-v4.1-flash-free',
+  openference: 'DeepSeek-V4.1-Flash-1017-Free',
+  exaone: 'k-exaone',
+  orcarouter: 'deepseek/deepseek-v4.1-flash-free'
+};
+
 export function migratedAdapter(id: string) {
   if (id === 'goedel' || id === 'fikra' || id === 'reflection-beam') {
     const adapter = resolveRegistryMigrations(withLegacyAdapters([id])).adapters.find(entry => entry.id === id);
     if (isDeclarativeAdapter(adapter)) return adapter;
   }
   const active = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
-  if (isDeclarativeAdapter(active)) return active;
+  if (isDeclarativeAdapter(active)) {
+    const model = fixtureModels[id];
+    if (!model) return active;
+    const { modelFamilies: _families, ...fixture } = active;
+    return { ...fixture, model };
+  }
   const original = retiredAdapters.find(entry => entry.id === id);
   if (original) {
     const declarative = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
@@ -93,7 +107,7 @@ export function historicalRegistry(): Registry {
   // Transport fixtures exercise the historical adapter even after a benchmark retires its model.
   registry.modelFamilies = registry.modelFamilies!.filter(record =>
     !historical.some(adapter => adapter.model && benchmarkRejects(adapter.model, [record])));
-  const extraAliases = historical.flatMap(adapter => adapter.model && !registry.modelFamilies!.some(f => f.aliases.includes(adapter.model!)) ? [adapter.model] : []);
+  const extraAliases = historical.flatMap(adapter => adapter.model && !registry.modelFamilies!.some(f => f.aliases?.includes(adapter.model!)) ? [adapter.model] : []);
   registry.modelFamilies = [...registry.modelFamilies!, { family: 'Historical fixtures', aliases: extraAliases }];
   const experimental = registry.adapters.filter(adapter => adapter.tier === 'experimental');
   const total = experimental.reduce((sum, adapter) => sum + adapter.weight, 0);

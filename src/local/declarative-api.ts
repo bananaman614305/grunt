@@ -24,7 +24,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { benchmarkRejects, dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { benchmarkRejects, dispatchGate, MIN_SERVED_CONTEXT, modelKey, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -332,6 +332,7 @@ function declarativeFingerprint(adapter: DeclarativeAdapter) {
     install: adapter.install,
     model: adapter.model,
     models: adapter.models,
+    modelFamilies: adapter.modelFamilies,
     signup: adapter.signup,
     status: adapter.status,
     expires: adapter.expires,
@@ -607,11 +608,14 @@ export class DeclarativeApi implements Source {
 
   private assertActiveEntry(expected: DeclarativeAdapter, model?: string): void {
     const current = this.entry();
+    const matches = () => current && model && (current.model
+      ? admittedModels(current, this.options.registry?.()).includes(model)
+      : preferredLiveModel(current, undefined, [model], this.options.registry?.()) === model);
     if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)
-      || model !== undefined && !dispatchGate.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
+      || model !== undefined && !dispatchGate.exit(matches)) {
       throw new SourceError('refused', `${this.id} declarative free offer expired or changed before connection`);
     }
-    if (model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) throw noModelRefusal(`${this.id} has no admitted live model`);
+    if (model !== undefined && !matches()) throw noModelRefusal(`${this.id} has no admitted live model`);
   }
 
   private entry(): DeclarativeAdapter | undefined {
@@ -620,7 +624,7 @@ export class DeclarativeApi implements Source {
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     const families = registry?.().modelFamilies ?? bundledModels;
     // Context is checked against the provider's own catalog when a model is selected.
-    if (benchmarkRejects(candidate.model, families)) return undefined;
+    if (candidate.model && benchmarkRejects(candidate.model, families)) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
@@ -707,6 +711,7 @@ export class DeclarativeApi implements Source {
     const config = adapter.declarative.compatibleApi!;
     const path = config.catalogAvailabilityPath;
     if (!path) {
+      if (!adapter.model) return;
       if (dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
         throw noModelRefusal(`${this.id} has no admitted live model`);
       }
@@ -717,7 +722,7 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
-    const verify = servedModelCheck(config);
+    const verify = adapter.modelFamilies && !adapter.model ? undefined : servedModelCheck(config);
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (verify && !verify(row.id)) return false;
@@ -727,7 +732,7 @@ export class DeclarativeApi implements Source {
       return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
     });
-    const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
+    const selected = preferredLiveModel(adapter, undefined, liveRows.map(row => String(row.id)), this.options.registry?.());
     if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
     this.assertActiveEntry(adapter);
@@ -776,7 +781,11 @@ export class DeclarativeApi implements Source {
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
-    const verify = servedModelCheck(config);
+    const legacyVerify = servedModelCheck(config);
+    const verify = adapter.modelFamilies && !adapter.model
+      ? (value: unknown) => typeof value === 'string' && modelKey(value) === modelKey(model)
+        || Boolean(legacyVerify?.(model) && legacyVerify?.(value))
+      : legacyVerify;
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
       const previous = this.compatibleClient;
@@ -929,12 +938,13 @@ export class DeclarativeApi implements Source {
     let catalogLimits: ModelTokenLimits | undefined;
     if (evidence.candidates !== undefined) {
       const available = rejected ? evidence.candidates.filter(entry => entry.model !== rejected) : evidence.candidates;
-      const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], available.map(entry => entry.model), this.options.registry?.());
+      const selected = preferredLiveModel(adapter, undefined, available.map(entry => entry.model), this.options.registry?.());
       if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
       model = selected;
       catalogLimits = available.find(entry => entry.model === selected)?.limits;
     } else {
-      model = evidence.fixedModel ?? adapter.model;
+      if (!evidence.fixedModel) return undefined;
+      model = evidence.fixedModel;
       if (dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(model)) {
         throw noModelRefusal(`${this.id} has no admitted live model`);
       }
@@ -1036,7 +1046,7 @@ export class DeclarativeApi implements Source {
       adapter,
       grant,
       checkedAvailability: availability,
-      ...(candidates !== undefined ? { candidates } : { fixedModel }),
+      ...(candidates !== undefined ? { candidates } : fixedModel ? { fixedModel } : {}),
       ...(accountLimits ? { accountLimits } : {}),
       ...(catalogBody ? { catalogBody } : {}),
       ...(allowance ? { allowance } : {}),
@@ -1056,7 +1066,7 @@ export class DeclarativeApi implements Source {
     };
     const now = this.now, checkedAt = instant(gate.checkedAt), deadline = instant(gate.expiresAt);
     const model = metadataValue(body, gate.model);
-    if (typeof model !== 'string' || !(adapter.models ?? [adapter.model]).includes(model) || metadataValue(body, gate.active) !== true
+    if (typeof model !== 'string' || !preferredLiveModel(adapter, undefined, [model], this.options.registry?.()) || metadataValue(body, gate.active) !== true
       || !Number.isFinite(deadline) || deadline <= now || !Number.isFinite(checkedAt) || Math.abs(now - checkedAt) > gate.maxAgeMs) return;
     if (!gate.budgets.every(({ used, cap, integer }) => {
       const consumed = metadataValue(body, used), limit = metadataValue(body, cap);
@@ -1518,8 +1528,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     await squire.signup(
       store.service,
       recover ? new URL('/recover', adapter.signup).href : adapter.signup,
-      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
-      ...(setupKeyName ? [{ model: adapter.model, key_name: setupKeyName }] as const : [])
+      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value.${adapter.model ? ` If key restrictions are offered, restrict it to ${adapter.model}.` : ''}${setupInstructions ? ` ${setupInstructions}` : ''}`,
+      ...(setupKeyName ? [{ ...(adapter.model ? { model: adapter.model } : {}), key_name: setupKeyName }] as const : [])
     );
   };
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { describeRouteAdmission, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
-import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, releasedModelFeed, validateRegistry, withVersionedModelBoards, type Adapter } from './registry.js';
-import { historicalKilo, legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
+import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, validateRegistry, type Adapter } from './registry.js';
+import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
 const routeGrade = (adapter: Adapter, registry = bundledRegistry) => modelGrades(adapter, registry)[0]!.verdict;
 
@@ -16,7 +16,7 @@ const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', tier: 'exper
 
 describe('model gate', () => {
   it('admits a benchmark-qualified model under a new provider spelling without a list edit', () => {
-    expect(bundledModels.some(record => record.aliases.includes(orca.model!))).toBe(false);
+    expect(bundledModels.some(record => record.aliases?.includes(orca.model!))).toBe(false);
     expect(gradeModel(orca.model!, bundledModels)).toMatchObject({ grade: 'admitted', record: { family: 'DeepSeek V4.1 Flash' } });
     expect(adapterErrors(orca)).toEqual([]);
     expect(admittedModels(orca)).toEqual([orca.model]);
@@ -24,16 +24,18 @@ describe('model gate', () => {
     for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free', 'deepseek-ai/DeepSeek-V4.1-Flash-1017']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
   });
 
-  it('keeps unverified revisions and unknown publishers on trial', () => {
-    // An invented build of DeepSeek V4.1 Flash is not the build the leaderboard scored.
-    for (const model of ['deepseek-v4.1-flash-9999', 'deepseek/deepseek-v4.1-flash-0101-free', 'DeepSeek-V4.1-Flash-Turbo']) {
+  it('admits build and tier renames while preserving the scored family and generation', () => {
+    for (const model of [
+      'deepseek/deepseek-v4.1-flash-0101-free',
+      'new-gateway/deepseek-v4.1-flash-2026-12-11-eco',
+      'someone/deepseek-v4.1-flash-free'
+    ]) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+
+    for (const model of ['deepseek-v4.1-flash-9999', 'DeepSeek-V4.1-Flash-Turbo', 'deepseek-v4.2-flash']) {
       expect(findModelRecord(model, bundledModels)).toBeUndefined();
       expect(gradeModel(model, bundledModels).grade).toBe('trial');
     }
-    // A known model name under an owner prefix that is not one of its publishers.
-    expect(gradeModel('someone/deepseek-v4.1-flash-free', bundledModels)).toEqual({ grade: 'trial', reason: 'no public coding benchmark score' });
-    // A dated build of a rejected model does not cover the undated one.
-    expect(gradeModel('deepseek/deepseek-v4-pro', bundledModels).grade).toBe('trial');
+    expect(gradeModel('deepseek/deepseek-v4-pro', bundledModels).grade).toBe('rejected');
   });
 
   it('preserves the Terminal-Bench 4.1 cutoff and scales the margin to other boards', () => {
@@ -65,10 +67,13 @@ describe('model gate', () => {
     // MiniMax M2.5's card says 65,536 tokens: rejected until a provider publishes more.
     const minimax = { ...orca, model: 'minimax/minimax-m2.5' };
     expect(adapterErrors(minimax)).toEqual([]);
-    expect(admittedModels(minimax)).toEqual([]);
+    const registry = { ...bundledRegistry, modelFamilies: [...bundledModels, {
+      family: 'MiniMax M2.5', context: { tokens: 65536, url: 'https://example.com/models', checkedAt: '2026-12-04' }
+    }] };
+    expect(admittedModels(minimax, registry)).toEqual([]);
     noteServedContext(minimax.id, minimax.model, 200000);
-    expect(modelGrades(minimax)[0]!.verdict).toMatchObject({ grade: 'trial', reason: 'no public coding benchmark score' });
-    expect(admittedModels(minimax)).toEqual(['minimax/minimax-m2.5']);
+    expect(modelGrades(minimax, registry)[0]!.verdict).toMatchObject({ grade: 'trial', reason: 'no public coding benchmark score' });
+    expect(admittedModels(minimax, registry)).toEqual(['minimax/minimax-m2.5']);
     // And a provider serving less than the card turns an admitted model away.
     noteServedContext(orca.id, orca.model!, 64000);
     expect(admittedModels(orca)).toEqual([]);
@@ -123,8 +128,12 @@ describe('model gate', () => {
     ]);
   });
 
-  it('decodes same-version references while publishing boards older clients can read', () => {
-    const feed = withVersionedModelBoards(bundledRegistry);
+  it('decodes benchmark boards from older feeds', () => {
+    const feed = {
+      ...bundledRegistry, versionedModelFamilies: bundledModels,
+      modelFamilies: bundledModels.map(({ benchmark, ...record }) =>
+        benchmark?.board === 'terminal-bench' ? { ...record, benchmark } : record)
+    };
     expect(feed.modelFamilies?.every(model => !model.benchmark || model.benchmark.board === 'terminal-bench')).toBe(true);
     expect(validateRegistry(JSON.parse(JSON.stringify(feed)))).toEqual(bundledRegistry);
     expect(() => validateRegistry({ ...feed, versionedModelFamilies: null })).toThrow('Invalid model records');
@@ -141,26 +150,10 @@ describe('model gate', () => {
       .toEqual(['particle-ai/particle-1:free']);
   });
 
-  it('keeps trial models out of feeds for clients that give every listed model full weight', () => {
-    const mixed = { ...historicalKilo, model: undefined, models: ['big-pickle', 'z-ai/glm-5.4:free', 'house-auto:free'] };
-    // House Auto gets an unscored registry record of its own, which must not make it releasable.
-    const records = [...bundledModels, { family: 'House Auto', aliases: ['house-auto:free'], context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-04' } }];
-    const full = validateRegistry({ ...legacyKiloRegistry, modelFamilies: records, adapters: [...legacyKiloRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
-    const released = validateRegistry(releasedModelFeed(full));
-    const aliases = new Set(released.modelFamilies!.flatMap(record => record.aliases));
-    // The admitted provider spelling is added; the unscored ones are not.
-    expect(aliases.has(orca.model!)).toBe(true);
-    expect(aliases.has('z-ai/glm-5.4:free')).toBe(true);
-    expect(aliases.has('qoder-auto')).toBe(false);
-    expect(aliases.has('house-auto:free')).toBe(false);
-    expect(released.modelFamilies!.some(record => record.family === 'House Auto')).toBe(false);
-    expect(released.adapters.map(adapter => adapter.id)).not.toContain(houseCli.id);
-    // Models released clients already listed stay; new trial models leave the pool.
-    expect(released.adapters.find(adapter => adapter.id === 'kilo')?.models).toEqual(['big-pickle', 'z-ai/glm-5.4:free']);
-    // Records with a failing score never reach released clients as aliases.
-    expect(aliases.has('deepseek/deepseek-v4-pro-0813')).toBe(false);
-    // Released records carry only the fields those clients read.
-    expect(released.modelFamilies!.every(record => Object.keys(record).join() === 'family,aliases')).toBe(true);
+  it('stores one benchmark row per family without model aliases', () => {
+    expect(bundledModels.every(record => record.benchmark && !record.aliases && !record.publishers)).toBe(true);
+    expect(modelRecordErrors([...bundledModels, { ...bundledModels[0], family: 'deepseek-v4-1-flash' }]))
+      .toEqual([expect.stringContaining('family: must be a unique')]);
   });
 
   it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {

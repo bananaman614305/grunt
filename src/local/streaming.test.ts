@@ -1,7 +1,7 @@
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { admitListed } from './fixtures/admitted-models.js';
-import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
+import { RUNCRATE_DEEPSEEK, ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { serve } from '@hono/node-server';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -122,6 +122,7 @@ it('fails over cleanly on pre-first-delta 429 before committing SSE headers', as
     fetcher: vi.fn<typeof fetch>(async () => new Response(null, { status: 429, headers: { 'Retry-After': '30' } }))
   });
   const backup = new FreeApi('runcrate', {
+    endpoint: { model: RUNCRATE_DEEPSEEK, path: '/v1/chat/completions' },
     loadGrant: async () => grant,
     fetcher: vi.fn<typeof fetch>(async () => sse([
       JSON.stringify({ model: 'deepseek-ai/DeepSeek-V4.1-Flash', choices: [{ index: 0, delta: { content: 'Recovered ' }, finish_reason: null }] }),
@@ -248,6 +249,7 @@ it('buffers streamed tool-call arguments until validated by guardToolCalls, and 
     ]))
   });
   const goodTool = new FreeApi('runcrate', {
+    endpoint: { model: RUNCRATE_DEEPSEEK, path: '/v1/chat/completions' },
     loadGrant: async () => grant,
     fetcher: vi.fn<typeof fetch>(async () => sse([
       JSON.stringify({ model: 'deepseek-ai/DeepSeek-V4.1-Flash', choices: [{ index: 0, delta: { content: 'Checking file.' }, finish_reason: null }] }),
@@ -430,6 +432,7 @@ it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token'
     }
   }), { headers: { 'Content-Type': 'text/event-stream' } });
   const source = id === 'kilo' ? await kiloWithStream(reply) : new FreeApi('runcrate', {
+    endpoint: { model: RUNCRATE_DEEPSEEK, path: '/v1/chat/completions' },
     loadGrant: async () => ({ base_url: 'https://grant.test/p', token: 'synthetic' }), fetcher: async () => reply()
   });
   const local = await startLocal(new Sources([source], undefined, new Set(), 150));
@@ -445,7 +448,7 @@ it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token'
 
 it('fails over from an SSE stream sending only keepalives and skips it on client retries', async () => {
   const adapter = legacyKiloRegistry.adapters.find(entry => entry.id === 'cheapllm')!;
-  const model = adapter.model!;
+  const model = 'deepseek-v4.1-flash-1017';
   const registry = admitListed({
     ...legacyKiloRegistry,
     adapters: [adapter, legacyKiloRegistry.adapters.find(entry => entry.id === 'opencode')!]

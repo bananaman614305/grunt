@@ -1,5 +1,5 @@
 import { providerLiveness } from './provider-liveness.js';
-import { admittedModels, type Registry } from '../registry.js';
+import type { Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -20,7 +20,8 @@ import {
 } from './vault.js';
 import { abortable, readBoundedJson } from './http-transport.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
-import { preferredLiveModel } from './model-catalog.js';
+import { catalogModelOrder } from './model-catalog.js';
+import { modelKey } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
@@ -32,6 +33,7 @@ import type { Completion, ModelRequest, Source } from './source-contract.js';
 export const BEATAPI_MODEL = 'deepseek-v4.1-flash-free';
 export const BEATAPI_GLM_MODEL = 'glm-5.3-flash-free';
 export const BEATAPI_MODELS = [BEATAPI_MODEL, BEATAPI_GLM_MODEL] as const;
+const sameOfferFamily = (offered: string, granted: string) => /[-:]free$/i.test(offered) && modelKey(offered) === modelKey(granted);
 export const BEATAPI_ORIGIN = 'https://api.beatapi.io';
 export const BEATAPI_RECEIPT_MAX_AGE_MS = 30 * 86400000;
 const FREE_REQUEST_COOLDOWN_MS = 60_000;
@@ -221,8 +223,8 @@ async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: type
 // True means both vetted models are offered. False means only DeepSeek is offered.
 export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<boolean> {
   const models = await readBeatAPIModels(grant, options);
-  if (models.length === 1 && models[0] === BEATAPI_MODEL) return false;
-  if (models.length !== BEATAPI_MODELS.length || !BEATAPI_MODELS.every(id => models.includes(id))) {
+  if (models.length === 1 && sameOfferFamily(models[0]!, BEATAPI_MODEL)) return false;
+  if (models.length !== BEATAPI_MODELS.length || !BEATAPI_MODELS.every(id => models.some(offered => sameOfferFamily(offered, id)))) {
     throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
   }
   return true;
@@ -279,7 +281,8 @@ export class BeatAPI implements Source {
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
       const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
-      if (!(await this.liveModels(grant, signal)).some(model => vetted.includes(model) && admittedModels(this.id, this.options.registry?.()).includes(model))) return false;
+      const live = catalogModelOrder(this.id, await this.liveModels(grant, signal), this.options.registry?.());
+      if (!live.some(model => vetted.some(id => sameOfferFamily(model, id)))) return false;
       try { observeAccountAvailable(this.id); } catch { /* Observation cannot change account eligibility. */ }
       return true;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
@@ -325,12 +328,12 @@ export class BeatAPI implements Source {
       if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
       const resolveModel = async (rejected?: string) => {
         const live = (await this.liveModels(grant, signal)).filter(id => id !== rejected);
-        const registry = this.options.registry?.();
-        if (!toolTurn) return preferredLiveModel(this.id, candidates, live, registry);
-        // Prefer GLM for a tool conversation on a pool grant. Legacy grants
-        // and catalogs with only DeepSeek still use the verified route.
-        const admitted = admittedModels(this.id, registry);
-        return candidates.find(candidate => admitted.includes(candidate) && live.includes(candidate));
+        const eligible = catalogModelOrder(this.id, live, this.options.registry?.());
+        // Keep the existing grant's family scope and tool-turn preference.
+        for (const candidate of candidates) {
+          const selected = eligible.find(id => sameOfferFamily(id, candidate));
+          if (selected) return selected;
+        }
       };
       let model = await resolveModel();
       if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
@@ -401,7 +404,7 @@ export class BeatAPI implements Source {
       validateReturnedToolCalls(reply.calls, validators, { historyMessages: [messages], onInvalidCalls: invalidCalls });
       awaitingInferenceResponse = false;
       this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
-      if (!toolTurn) this.nextModel = grant.version === 2 && model === BEATAPI_MODEL ? 1 : 0;
+      if (!toolTurn) this.nextModel = grant.version === 2 && sameOfferFamily(model, BEATAPI_MODEL) ? 1 : 0;
       return reply;
     } catch (error) {
       // A transport failure can still leave an inference completing upstream.
