@@ -797,41 +797,34 @@ it('answers every call after a complete drive with a final stop, not the stale p
   await squire.close();
 });
 
-it.each(['acted', 'timeout'] as const)('a failed driver hands its Squire session on, or a timeout leaves the session to the drive loop: %s', async kind => {
-  const { setupProviders } = await import('./setup.js');
-  const { nextDriver } = await import('./harnesses.js');
+it.each(['acted', 'timeout'] as const)('a pooled operator failure hands the same foreground session to Squire: %s', async kind => {
   const squire = harnessSquire();
   let drives = 0;
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
     drives++;
-    return args.answer === 'WAIT' ? { status: 'complete', session_id: 'zro-tab' } : { status: 'low_confidence', session_id: 'zro-tab', options: {} };
+    return args.answer === 'WAIT'
+      ? { status: 'complete', captured: true, session_id: 'zro-tab' }
+      : { status: 'low_confidence', session_id: 'zro-tab', options: {} };
   });
-  const goals: string[] = [];
-  const next = vi.fn(async (agent: Parameters<Parameters<BrowserSquire['useSignupAgent']>[0]>[0]) => {
-    goals.push(agent.goal);
-    await agent.call('operate_drive', { answer: 'WAIT' });
-  });
-  squire.useSignupAgent(nextDriver(async agent => {
-    goals.push(agent.goal);
+  const operator = vi.fn<NonNullable<Parameters<BrowserSquire['useSignupAgent']>[0]>>(async agent => {
     await agent.call('operate_drive', {});
     await agent.call('operate_drive', {});
     throw new Error(kind === 'acted' ? 'quota exhausted: free usage limit reached' : 'opencode did not answer within 240 seconds');
-  }, next));
-  vi.spyOn(squire.credentials, 'list').mockResolvedValue([]);
-  const result = await setupProviders(squire, { addGrant: async () => {} }, { providers: ['zro'], notify: () => {} });
+  });
+  squire.useSignupAgent(operator);
+  const result = await squire.runs.start({ ...input, service: 'zro' });
   const startedDrives = drives;
   if (kind === 'acted') {
-    // The next driver continues the same browser session; it is told not to start over.
-    expect(goals).toHaveLength(2);
-    expect(goals[1]).toContain('never start the signup over');
+    expect(operator).toHaveBeenCalledOnce();
+    expect(result.run.state).toBe('completed');
     expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'zro-tab', answer: 'WAIT' }));
     expect(call.mock.calls.filter(([name, args]) => name === 'operate_drive' && object(args).session_id !== 'zro-tab')).toHaveLength(1);
   } else {
-    expect(next).not.toHaveBeenCalled();
+    expect(operator.mock.calls.length).toBeGreaterThan(1);
     // The timeout alone no longer drops the signup; the drive loop keeps going until its own limit.
     expect(squire.signupFailure('zro')).not.toBe('timed out');
-    expect(result.dropped).toEqual(['zro']);
+    expect(result.run.state).toBe('dropped');
   }
   expect(startedDrives).toBeGreaterThan(1);
   await squire.close();

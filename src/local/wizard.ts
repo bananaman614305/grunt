@@ -18,9 +18,9 @@ import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
-import { configurePi, connectHarness, detectHarnesses, HARNESSES, listFreeModels, nextDriver, onPath, probeFreeModel, signupHarness, runHarness, type FreeModel } from './harnesses.js';
+import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, signupHarness, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
-import type { EmbeddedSignupRuntime, SignupAgent, SignupCeremonyOpenInfo } from './signup-mcp.js';
+import type { EmbeddedSignupRuntime, SignupCeremonyOpenInfo } from './signup-mcp.js';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrateServiceEnvironment, prepareServiceMigration, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-migration.js';
@@ -663,11 +663,11 @@ export async function prepareHarnesses(port: number, options: HarnessOptions = {
 export async function connectHarnesses(port: number, options: HarnessOptions = {}) {
   return (await prepareHarnesses(port, options))();
 }
-const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, listFreeModels, installedSources,
+const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, installedSources,
   createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void, onBrokerStart: () => void) =>
     new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen, onBrokerStart }),
   banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
-type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'listFreeModels' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
+type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
 export const TELEMETRY_NOTICE = 'Telemetry & data sharing on (no prompts/keys)';
 export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
@@ -925,78 +925,22 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const ordered = ['opencode', 'kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate', ...ids];
       const remaining = [...new Set(ordered)].filter(id => ids.includes(id));
       let driving = false;
-      // Anonymous OpenCode drives only until an account route can: it bypasses
-      // grunt routing, so it would never move to a better route by itself.
-      let anonymousDriver = false;
       let operator: string | undefined;
       let operatorFailure: string | undefined;
       const deferred: string[] = [];
       const configure = () => table.wait(`Configuring ${harness!.name}`, () =>
         (actions.connectHarness ?? connectHarness)(harness!, port,
           (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
-      // OpenCode runs its own tools, so the router cannot reach it from another
-      // harness. It and Pi's own providers drive through their own CLIs on free
-      // models, whichever harness was chosen. The first that answers drives; the
-      // rest follow it in order when it cannot run (docs/router.md).
-      let freeAgent: SignupAgent | undefined;
-      let freeLabel = '';
-      const exhaustedFreeModels = new Set<string>();
-      const freeModelId = ({ harness, model }: FreeModel) => `${harness}:${model}`;
-      const freeDriver = async () => {
-        if (!harness || skipAnonymous) return false;
-        if (freeAgent) return true;
-        const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(installedConfigRoot(), 'opencode')
-          && consent.approved.includes('opencode') && await onPath('opencode');
-        const reach = { openCode, pi: await onPath('pi') };
-        if (!reach.openCode && !reach.pi) return false;
-        const listed = await table.wait('Finding free signup models', () => (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal));
-        const models = listed.filter(model => !exhaustedFreeModels.has(freeModelId(model)));
-        for (const [index, model] of models.entries()) {
-          try { await table.wait(`Testing free model ${model.model}`, () => probeFreeModel(model, session!.signal)); }
-          catch (error) {
-            session!.signal.throwIfAborted();
-            if (setupFailureReason(error) === 'quota exhausted') exhaustedFreeModels.add(freeModelId(model));
-            continue;
-          }
-          const [first, ...rest] = models.slice(index).map((candidate): SignupAgent => {
-            const id = freeModelId(candidate);
-            const tool = HARNESSES.find(item => item.id === candidate.harness)!;
-            const drive = (actions.signupHarness ?? signupHarness)(tool, port, undefined, candidate.model);
-            return async input => {
-              if (exhaustedFreeModels.has(id)) throw new Error('Free signup model quota exhausted');
-              try { await drive(input); }
-              catch (error) {
-                input.signal.throwIfAborted();
-                if (setupFailureReason(error) === 'quota exhausted') exhaustedFreeModels.add(id);
-                throw error;
-              }
-            };
-          });
-          freeAgent = nextDriver(first!, ...rest);
-          freeLabel = model.model;
-          return true;
-        }
-        return false;
-      };
-      const useOperator = (free = false) => {
-        const agent = free ? freeAgent! : (actions.signupHarness ?? signupHarness)(harness!, port);
+      const useOperator = () => {
+        const agent = (actions.signupHarness ?? signupHarness)(harness!, port);
         squire?.useSignupAgent(async input => {
           try { await agent(input); }
           catch (error) {
             const reason = setupFailureReason(error);
-            if (signupOperatorUnavailable(reason)) {
-              operatorFailure = reason;
-              if (free) freeAgent = undefined;
-            }
+            if (signupOperatorUnavailable(reason)) operatorFailure = reason;
             throw error;
           }
         });
-      };
-      const useFree = () => {
-        useOperator(true);
-        driving = Boolean(squire);
-        anonymousDriver = driving;
-        table.step(ui.success(`Signup model: ${freeLabel} (free)`));
       };
       const activate = async (source: string, bootstrap: boolean) => {
         if (!harness || !squire || unavailable.includes(source)) return false;
@@ -1025,7 +969,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }
         table.step(ui.success(bootstrap ? `Operator: ${source} via ${harness.id}` : 'Signup model: grunt (kilo anonymous)'));
         operator = source;
-        anonymousDriver = false;
         table.set('source', source, '✓ ready · operator');
         return true;
       };
@@ -1047,15 +990,12 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }
       }
       if (!smoked) {
-        if (!driving && await freeDriver()) useFree();
         if (!driving && harness) {
-          console.log(ui.info(skipAnonymous
-            ? 'Anonymous Kilo off; using Trusty Squire'
-            : 'No anonymous driver; using Trusty Squire'));
+          console.log(ui.info('Using Trusty Squire until the Grunt pool can drive signups'));
         }
         tableStarted = true;
         table.start();
-        const checkOperator = async () => {
+        const checkOperator = () => {
           if (!operatorFailure) return;
           driving = false;
           squire?.useSignupAgent(undefined);
@@ -1063,35 +1003,32 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           operator = undefined;
           const failure = operatorFailure;
           operatorFailure = undefined;
-          if (await freeDriver()) { table.step(ui.info(`Operator ${failure}; using ${freeLabel}`)); useFree(); }
-          else table.step(ui.info(`Operator ${failure}; using Trusty Squire`));
+          table.step(ui.info(`Operator ${failure}; using Trusty Squire`));
         };
         for (const id of remaining) {
           if (smoked) break;
-          await checkOperator();
           const label = !driving && harness && id !== 'opencode' ? `Signing up ${id} via Trusty Squire` : `Signing up ${id}`;
           table.set('source', id, 'connecting');
           await table.wait(label, () => provision([id], id === 'kilo'), { tty: true, log: false });
-          if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
           if (await smoke()) break;
-          if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
-          // The operator stopped mid-signup: retry this one with the next driver.
-          if (harness && operatorFailure) {
+          // Retry a failed signup if a later provider can drive it through Grunt.
+          if (operatorFailure && unavailable.includes(id)) {
             deferred.push(id);
             table.set('source', id, 'waiting (retry)');
           }
+          checkOperator();
+          if (!driving) driving = await activate(id, true);
         }
         for (const id of deferred) {
-          if (smoked) break;
-          await checkOperator();
+          if (smoked || !driving) break;
           settled.delete(id);
           const failed = unavailable.indexOf(id);
           if (failed !== -1) unavailable.splice(failed, 1);
           table.set('source', id, 'connecting');
           await table.wait(`Retrying ${id} signup`, () => provision([id], id === 'kilo'), { tty: true, log: false });
-          if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
           if (await smoke()) break;
-          if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
+          checkOperator();
+          if (!driving) driving = await activate(id, true);
         }
       }
     }

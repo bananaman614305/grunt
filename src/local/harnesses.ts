@@ -1,7 +1,3 @@
-import { publishedRegistry } from '../registry.js';
-import { catalogModelOrder } from './model-catalog.js';
-import { readEffectiveRegistry } from './registry.js';
-import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -11,7 +7,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { SIGNUP_CONSENTS, signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
-import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
+import { SetupRefusal, setupFailureReason } from './setup-failure.js';
 import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
 import { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } from './pi-receipts-bundle.js';
@@ -1596,7 +1592,6 @@ export interface SignupPreparationInput {
   port: number;
   endpoint: { url: string; authorization: string };
   prompt: string;
-  model?: string;
 }
 
 export interface Harness {
@@ -1619,12 +1614,14 @@ export const HARNESSES: Harness[] = [
   { id: 'pi', name: 'Pi', binary: 'pi', configure: configurePi,
     check: () => ({ args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', prompt('Pi')] }),
     launch: () => 'pi --provider grunt --model grunt',
-    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
-      if (model) await ownPiConfig(directory);
-      else await writeSignupJson(directory, 'models.json', { providers: { grunt: piProvider(port) } });
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
+      await writeSignupJson(directory, 'models.json', { providers: { grunt: piProvider(port) } });
       const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
       await writeSignupJson(directory, 'mcp.json', { mcpServers: { squire: { ...config, exposure: 'direct' } } });
-      return { args: [...piArgs(model ?? 'grunt/grunt'), text], env: { PI_CODING_AGENT_DIR: directory } };
+      return {
+        args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', '--no-builtin-tools', '--no-skills', '--no-context-files', text],
+        env: { PI_CODING_AGENT_DIR: directory }
+      };
     } },
   { id: 'codex', name: 'Codex', binary: 'codex', configure: configureCodex,
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
@@ -1647,20 +1644,22 @@ export const HARNESSES: Harness[] = [
     // grunt's own OpenCode source sets OPENCODE_CONFIG; check the user's config without it.
     check: () => ({ args: ['run', '--pure', '-m', 'grunt/grunt', prompt('OpenCode')], env: { OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_CONTENT: undefined } }),
     launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath,
-    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
       const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
       await writeSignupJson(directory, 'opencode.json', {
         provider: { grunt: openCodeProvider(port) },
         mcp: { squire: { type: 'remote', ...config } },
-        // OpenCode's free tier refuses requests that carry none of its own tools,
-        // so keep read; outside this temporary directory it stays denied.
+        // OpenCode requires one of its built-in tools. Read is restricted to the temporary directory.
         permission: { '*': 'deny', read: 'allow', 'squire_*': 'allow' },
         share: 'disabled'
       });
       // --print-logs puts OpenCode's free-limit error on stderr, so runHarness can stop at once.
       return {
-        args: ['run', '--pure', '--print-logs', '-m', model ?? 'grunt/grunt', text],
-        env: { ...openCodeAlone(directory), OPENCODE_CONFIG: join(directory, 'opencode.json') }
+        args: ['run', '--pure', '--print-logs', '-m', 'grunt/grunt', text],
+        env: {
+          OPENCODE_API_KEY: undefined, OPENCODE_CONFIG_CONTENT: undefined, OPENCODE_CONFIG: join(directory, 'opencode.json'),
+          XDG_CONFIG_HOME: directory, XDG_DATA_HOME: directory, XDG_STATE_HOME: directory
+        }
       };
     } },
   { id: 'claude', name: 'Claude Code', binary: 'claude', configure: configureClaude,
@@ -1764,80 +1763,7 @@ export async function connectHarness(harness: Harness, port: number, run = runHa
   return { change, answer };
 }
 
-// A free model an installed harness CLI reaches on its own, as `provider/id`.
-export interface FreeModel { harness: 'opencode' | 'pi'; model: string }
-const splitModel = (model: string) => { const slash = model.indexOf('/'); return [model.slice(0, slash), model.slice(slash + 1)] as const; };
-const loopbackURL = (value: unknown) => {
-  try { return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(String(value)).hostname); } catch { return false; }
-};
-// The person's own Pi providers, copied into a private temporary agent directory
-// so Pi runs without their extensions, sessions or MCP servers. OAuth entries stay
-// behind: Pi may rotate a refresh token, which must happen only in the real file.
-// Read as Pi itself reads them; Grunt never writes these files here.
-async function ownPiConfig(directory: string) {
-  const agent = resolve(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'));
-  const read = async (name: string) => {
-    try { return objectOrEmpty(JSON.parse(await readFile(join(agent, name), 'utf8')), `Pi ${name}`); } catch { return {}; }
-  };
-  const [models, auth] = await Promise.all([read('models.json'), read('auth.json')]);
-  const keys = Object.fromEntries(Object.entries(auth).filter(([, value]) => (value as { type?: unknown } | null)?.type === 'api_key'));
-  await writeFile(join(directory, 'models.json'), JSON.stringify(models), { mode: 0o600 });
-  await writeFile(join(directory, 'auth.json'), JSON.stringify(keys), { mode: 0o600 });
-  const providers = models.providers;
-  return providers && typeof providers === 'object' && !Array.isArray(providers) ? providers as Record<string, unknown> : {};
-}
-// Anonymous OpenCode: the signup driver's own config and data stay in this directory.
-const openCodeAlone = (directory: string) => ({ OPENCODE_API_KEY: undefined, OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_CONTENT: undefined, XDG_CONFIG_HOME: directory, XDG_DATA_HOME: directory, XDG_STATE_HOME: directory });
-const piArgs = (model: string) => { const [provider, id] = splitModel(model); return ['-p', '--provider', provider, '--model', id, '--no-session', '--no-builtin-tools', '--no-skills', '--no-context-files']; };
-async function inTemporary<T>(use: (directory: string) => Promise<T>) {
-  const directory = await mkdtemp(join(tmpdir(), 'grunt-free-model-'));
-  try { return await use(directory); } finally { await rm(directory, { recursive: true, force: true }); }
-}
-/**
- * Lists the free models installed harness CLIs reach on their own (docs/router.md):
- * OpenCode's anonymous free models, then the free models of the person's Pi providers.
- */
-export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, run = runHarness, signal?: AbortSignal): Promise<FreeModel[]> {
-  signal?.throwIfAborted();
-  const registry = publishedRegistry(readEffectiveRegistry(configRoot()));
-  const found: FreeModel[] = [];
-  if (reach.openCode) {
-    // Anonymous OpenCode lists only the free models it can reach.
-    const text = await inTemporary(directory => {
-      signal?.throwIfAborted();
-      return run('opencode', ['models', 'opencode'], openCodeAlone(directory), 45000, { cwd: directory, ...(signal ? { signal } : {}) });
-    }).catch(() => { signal?.throwIfAborted(); return ''; });
-    const listed = text.split('\n').map(line => line.trim()).filter(id => id.startsWith('opencode/')).map(id => id.slice('opencode/'.length));
-    const ordered = catalogModelOrder('opencode', listed, registry).map(id => `opencode/${id}`);
-    found.push(...ordered.map(model => ({ harness: 'opencode' as const, model })));
-  }
-  signal?.throwIfAborted();
-  if (reach.pi) {
-    await inTemporary(async directory => {
-      const providers = await ownPiConfig(directory);
-      signal?.throwIfAborted();
-      const text = await run('pi', ['--offline', '--list-models'], { PI_CODING_AGENT_DIR: directory }, 45000, { cwd: directory, ...(signal ? { signal } : {}) });
-      for (const line of text.split('\n').slice(1)) {
-        const [provider, id] = line.trim().split(/\s+/);
-        if (!provider || !id || !catalogModelOrder(provider, [id], registry).length) continue;
-        // A provider on this machine (Grunt itself) is not a model of Pi's own.
-        if (loopbackURL((providers[provider] as { baseUrl?: unknown } | undefined)?.baseUrl)) continue;
-        found.push({ harness: 'pi', model: `${provider}/${id}` });
-      }
-    }).catch(() => { signal?.throwIfAborted(); });
-  }
-  signal?.throwIfAborted();
-  return found;
-}
-// One short request on a free model, in the same isolated configuration a signup uses.
-export const probeFreeModel = (free: FreeModel, signal?: AbortSignal, run = runHarness) => inTemporary(async directory => {
-  if (free.harness === 'opencode') return run('opencode', ['run', '--pure', '--print-logs', '-m', free.model, prompt('OpenCode')], openCodeAlone(directory), 45000, { cwd: directory, ...(signal ? { signal } : {}) });
-  await ownPiConfig(directory);
-  return run('pi', [...piArgs(free.model), prompt('Pi')], { PI_CODING_AGENT_DIR: directory }, 45000, { cwd: directory, ...(signal ? { signal } : {}) });
-});
-
-// `model` runs OpenCode or Pi on a free model it reaches on its own instead of on model grunt.
-export const signupHarness = (harness: Harness, port: number, run = runHarness, model?: string): SignupAgent => async input => {
+export const signupHarness = (harness: Harness, port: number, run = runHarness): SignupAgent => async input => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-'));
   const endpoint = await signupMcp(input);
   try {
@@ -1853,44 +1779,16 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
     ].join('\n');
     const prepare = harness.prepareSignup ?? HARNESSES.find(item => item.id === harness.id)?.prepareSignup;
     if (!prepare) throw new Error(`Unsupported signup harness: ${harness.id}`);
-    const { args, env } = await prepare({ directory, port, endpoint, prompt, ...(model !== undefined ? { model } : {}) });
+    const { args, env } = await prepare({ directory, port, endpoint, prompt });
     await run(harness.binary, args, env, 240000, { cwd: directory, signal: input.signal });
   } finally {
     endpoint.close();
     await rm(directory, { recursive: true, force: true });
   }
 };
-const freeModelSignup = (free: FreeModel, port: number, run = runHarness) => signupHarness(HARNESSES.find(harness => harness.id === free.harness)!, port, run, free.model);
-// Hands the same signup to the next driver when one cannot run (no model, quota,
-// upstream failure, unavailable CLI); the last driver's failure is returned.
-// A driver that made no tool call is replaced by a fresh start. Once one has
-// acted, the next continues the same Squire signup session and never starts over.
-const SIGNUP_HANDOFF = 'Another driver already worked on this signup in the same Squire browser session. Continue it from the current page with operate_drive; never start the signup over or create another account.';
-export const nextDriver = (first: SignupAgent, ...rest: SignupAgent[]): SignupAgent => async input => {
-  let acted = false;
-  const tracked = { ...input, call: (name: string, args: Parameters<typeof input.call>[1]) => { acted = true; return input.call(name, args); } };
-  for (const [index, driver] of [first, ...rest].entries()) {
-    try { return await driver(acted ? { ...tracked, goal: `${input.goal}\n${SIGNUP_HANDOFF}` } : tracked); }
-    catch (error) {
-      input.signal.throwIfAborted();
-      if (index === rest.length || !signupOperatorUnavailable(setupFailureReason(error))) throw error;
-    }
-  }
-};
-/**
- * The daemon's signup driver (docs/router.md): the first harness on model grunt
- * while an open tool-capable route can take it, then every free model an
- * installed harness CLI reaches on its own. Undefined means Squire drives alone.
- */
-export async function signupDriver(port: number, options: { routed: boolean; openCode: boolean; list?: typeof listFreeModels; run?: typeof runHarness }): Promise<SignupAgent | undefined> {
-  const [harness] = options.routed ? await detectHarnesses() : [];
-  const routed = harness ? signupHarness(harness, port, options.run) : undefined;
-  const reach = { openCode: options.openCode && await onPath('opencode'), pi: await onPath('pi') };
-  // Listed when a signup needs it, so a pass with a working route never runs the CLIs.
-  const free: SignupAgent | undefined = reach.openCode || reach.pi ? async input => {
-    const [first, ...rest] = (await (options.list ?? listFreeModels)(reach, options.run, input.signal)).map(model => freeModelSignup(model, port, options.run));
-    if (!first) throw new Error('Free harness model pool unavailable');
-    await nextDriver(first, ...rest)(input);
-  } : undefined;
-  return routed && free ? nextDriver(routed, free) : routed ?? free;
+// The daemon can use an installed harness once its own pool can carry tools.
+export async function signupDriver(port: number, options: { routed: boolean; run?: typeof runHarness }): Promise<SignupAgent | undefined> {
+  if (!options.routed) return;
+  const [harness] = await detectHarnesses();
+  if (harness) return signupHarness(harness, port, options.run);
 }

@@ -1620,7 +1620,7 @@ export class BrowserSquire implements SetupSquire {
           // Timeout leaves the operator in place. An unavailable operator has
           // already exhausted its candidates before reaching this catch.
           if (signupOperatorUnavailable(failure)) {
-            if (!this.options.background) return dropped(failure);
+            if (!this.options.background && !this.batchSignup) return dropped(failure);
             // Let Squire inspect the current page in the same session.
             this.signupWithoutOperator.add(provider);
             console.error(`grunt routes: ${provider} continuing signup with Squire (operator: ${failure})`);

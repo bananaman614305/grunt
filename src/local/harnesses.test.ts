@@ -1870,38 +1870,20 @@ it('reaps a CLI that ignores termination before returning cancellation', async (
   expect(() => process.kill(pid, 0)).toThrow();
 });
 
-it('drives a signup through the OpenCode CLI on its free model, and hands over only when a driver has no model', async () => {
-  const { nextDriver, signupHarness } = await import('./harnesses.js');
+it('drives an OpenCode signup through Grunt with an isolated configuration', async () => {
+  const { signupHarness } = await import('./harnesses.js');
   const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) };
-  const runs: string[][] = [];
-  let permission: unknown;
-  await signupHarness(HARNESSES.find(harness => harness.id === 'opencode')!, 19878, async (binary, args, env) => {
-    runs.push([binary, ...args]);
-    permission = JSON.parse(await readFile(env.OPENCODE_CONFIG!, 'utf8')).permission;
+  vi.stubEnv('OPENCODE_API_KEY', 'synthetic-paid-key');
+  const run = vi.fn(async (binary: string, args: string[], env: Record<string, string | undefined>) => {
+    expect([binary, ...args].slice(0, 6)).toEqual(['opencode', 'run', '--pure', '--print-logs', '-m', 'grunt/grunt']);
+    expect(env.OPENCODE_API_KEY).toBeUndefined();
+    const config = JSON.parse(await readFile(env.OPENCODE_CONFIG!, 'utf8'));
+    expect(config.permission).toEqual({ '*': 'deny', read: 'allow', 'squire_*': 'allow' });
+    expect(Object.keys(config.provider)).toEqual(['grunt']);
     return 'done';
-  }, 'opencode/big-pickle')(input);
-  expect(runs[0]!.slice(0, 6)).toEqual(['opencode', 'run', '--pure', '--print-logs', '-m', 'opencode/big-pickle']);
-  // OpenCode's free tier refuses a request with none of its own tools; read stays inside the signup directory.
-  expect(permission).toEqual({ '*': 'deny', read: 'allow', 'squire_*': 'allow' });
-  const next = vi.fn(async () => {});
-  await nextDriver(async () => { throw new Error('No tool-capable adapter is available'); }, next)(input);
-  expect(next).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ service: input.service, goal: input.goal, signal: input.signal }));
-  next.mockClear();
-  await expect(nextDriver(async () => { throw new Error('provider refused'); }, next)(input)).rejects.toThrow('provider refused');
-  expect(next).not.toHaveBeenCalled();
-});
-
-it('stops driver handoff on explicit cancellation even when the CLI reports a timeout', async () => {
-  const { nextDriver } = await import('./harnesses.js');
-  const controller = new AbortController();
-  const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: controller.signal, tools: [], call: vi.fn(async () => ({})) };
-  const next = vi.fn(async () => {});
-  const driver = nextDriver(async () => {
-    controller.abort(new Error('signup cancelled'));
-    throw new Error('opencode did not answer within 240 seconds');
-  }, next);
-  await expect(driver(input)).rejects.toThrow('signup cancelled');
-  expect(next).not.toHaveBeenCalled();
+  });
+  await signupHarness(HARNESSES.find(harness => harness.id === 'opencode')!, 19878, run)(input);
+  expect(run).toHaveBeenCalledOnce();
 });
 
 it('hands off when OpenCode logs a failed main-model request instead of waiting through its retries', async () => {
@@ -1930,131 +1912,21 @@ it.each([
   expect(signupOperatorUnavailable('timed out')).toBe(false);
 });
 
-it('starts the next driver fresh only when the failed one made no tool call, otherwise continues the same session', async () => {
-  const { nextDriver } = await import('./harnesses.js');
-  const call = vi.fn(async () => ({ status: 'low_confidence' }));
-  const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call };
-  const goals: string[] = [];
-  const idle = async (turn: typeof input) => { goals.push(turn.goal); throw new Error('quota exhausted'); };
-  const acted = async (turn: typeof input) => { goals.push(turn.goal); await turn.call('operate_drive', {}); throw new Error('No tool-capable adapter is available'); };
-  const last = async (turn: typeof input) => { goals.push(turn.goal); };
-  await nextDriver(idle, acted, last)(input);
-  expect(goals.slice(0, 2)).toEqual(['Free access', 'Free access']);
-  expect(goals[2]).toMatch(/^Free access\n.*same Squire browser session.*never start the signup over/);
-  expect(call).toHaveBeenCalledExactlyOnceWith('operate_drive', {});
-});
-
-it('lists free models and excludes Google models from both harnesses, from private copies of Pi config', async () => {
-  const { listFreeModels } = await import('./harnesses.js');
-  const { path } = await piFixture({ ...managedPi(), apiKey: 'local' });
-  await writeFile(path, JSON.stringify({ providers: { grunt: managedPi(), openrouter: { baseUrl: 'https://openrouter.test/api/v1', apiKey: 'synthetic-router-key' } } }), { mode: 0o600 });
-  await writeFile(join(dir, 'auth.json'), JSON.stringify({ keyed: { type: 'api_key', key: 'synthetic-keyed' }, signed: { type: 'oauth', access: 'a', refresh: 'r', expires: 1 } }), { mode: 0o600 });
-  const copies: { models: unknown; auth: unknown }[] = [];
-  const models = await listFreeModels({ openCode: true, pi: true }, async (binary, args, env) => {
-    if (binary === 'opencode') {
-      expect(args).toEqual(['models', 'opencode']);
-      expect(env).toMatchObject({ OPENCODE_CONFIG: undefined, XDG_CONFIG_HOME: expect.any(String) });
-      return 'opencode/deepseek-v4.1-flash-free\nopencode/big-pickle\nopencode/flint-40b-free\nopencode/google/model-free\nopencode/gemma-free\nnot a model line';
-    }
-    const agent = env.PI_CODING_AGENT_DIR!;
-    expect(agent).not.toBe(dir);
-    copies.push({ models: JSON.parse(await readFile(join(agent, 'models.json'), 'utf8')), auth: JSON.parse(await readFile(join(agent, 'auth.json'), 'utf8')) });
-    expect((await stat(join(agent, 'auth.json'))).mode & 0o777).toBe(0o600);
-    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free 256K',
-      'kilo  particle-ai/particle-1:free     128K',
-      'openrouter  vendor/paid           128K', 'keyed       coder-free            32K',
-      'openrouter  google/gemma-3-27b-it:free 128K', 'google  custom-free 128K',
-      'google-vertex  custom-free 128K', 'keyed  gemini-2.5-flash-free 128K', 'keyed  gemma-3-free 128K'].join('\n');
-  });
-  expect(models).toEqual([
-    { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
-    { harness: 'opencode', model: 'opencode/big-pickle' },
-  ]);
-  // OAuth entries stay in the person's own file, where Pi may rotate them.
-  expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
-  // Discovery requires live evidence from the CLI.
-  await expect(listFreeModels({ openCode: true, pi: false }, async () => 'opencode/unlisted-free')).resolves.toEqual([]);
-});
-
-it('keeps inherited OpenCode credentials out of anonymous discovery, probes and signups', async () => {
-  const { listFreeModels, probeFreeModel, signupHarness } = await import('./harnesses.js');
-  dir = await mkdtemp(join(tmpdir(), 'grunt-anonymous-key-'));
-  const binary = join(dir, 'opencode');
-  await writeFile(binary, `#!${process.execPath}\nif (process.env.OPENCODE_API_KEY !== undefined) { console.error('credential inherited'); process.exit(1); }\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'anonymous ready');\n`, { mode: 0o755 });
-  vi.stubEnv('OPENCODE_API_KEY', 'synthetic-paid-key');
-  const run: typeof runHarness = (_binary, args, env, timeout, options) => runHarness(binary, args, env, timeout, options);
-  expect(await listFreeModels({ openCode: true, pi: false }, run)).toEqual([
-    { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' }
-  ]);
-  const model = { harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' };
-  await expect(probeFreeModel(model, undefined, run)).resolves.toBe('anonymous ready');
-  await expect(signupHarness(HARNESSES.find(harness => harness.id === 'opencode')!, 19878, run, model.model)({
-    service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: async () => ({})
-  })).resolves.toBeUndefined();
-  expect(process.env.OPENCODE_API_KEY).toBe('synthetic-paid-key');
-});
-
-it.each(['before discovery', 'opencode resolves', 'opencode rejects', 'pi resolves', 'pi rejects'])('catalog discovery preserves cancellation: %s', async stage => {
-  const { listFreeModels } = await import('./harnesses.js');
-  dir = await mkdtemp(join(tmpdir(), 'grunt-catalog-cancel-'));
-  vi.stubEnv('PI_CODING_AGENT_DIR', join(dir, 'pi-agent'));
-  const controller = new AbortController(), cancelled = new Error('signup cancelled');
-  const called: string[] = [];
-  if (stage === 'before discovery') controller.abort(cancelled);
-  const run: typeof runHarness = async (binary, _args, _env, _timeout, options) => {
-    called.push(binary);
-    expect(options?.signal).toBe(controller.signal);
-    if (stage.startsWith(binary)) {
-      controller.abort(cancelled);
-      if (stage.endsWith('rejects')) throw new Error('CLI aborted');
-    }
-    return binary === 'opencode' ? 'opencode/deepseek-v4.1-flash-free' : 'provider model context\nkeyed coder-free 32K';
-  };
-  await expect(listFreeModels({ openCode: true, pi: true }, run, controller.signal)).rejects.toBe(cancelled);
-  expect(called).toEqual(stage === 'before discovery' ? [] : stage.startsWith('opencode') ? ['opencode'] : ['opencode', 'pi']);
-});
-
-it.each([
-  [true, 'quota exhausted: free usage limit reached'], [false, 'quota exhausted: free usage limit reached'],
-  [true, 'opencode did not answer within 240 seconds']
-] as const)('daemon driver: Pi answers %s after %s, but a timeout never switches drivers', async (piAnswers, failure) => {
+it('uses the pool for signup and skips the harness when no route can drive', async () => {
   const { signupDriver } = await import('./harnesses.js');
-  dir = await mkdtemp(join(tmpdir(), 'grunt-driver-walk-'));
+  dir = await mkdtemp(join(tmpdir(), 'grunt-signup-driver-'));
   for (const binary of ['pi', 'opencode']) await writeFile(join(dir, binary), '#!/bin/sh\n', { mode: 0o755 });
   vi.stubEnv('PATH', dir);
-  vi.stubEnv('PI_CODING_AGENT_DIR', join(dir, 'pi-agent'));
-  const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) };
-  const tried: string[] = [];
-  const list = vi.fn(async () => [{ harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
-    { harness: 'pi' as const, model: 'openrouter/vendor/model:free' }]);
-  const driver = await signupDriver(19878, { routed: true, openCode: true, list, run: async (binary, args) => {
-    const model = binary === 'pi' ? `${args[2]}/${args[4]}` : args[4]!;
-    tried.push(`${binary}:${model}`);
-    if (model === 'grunt/grunt') throw new Error('No tool-capable adapter is available');
-    if (binary === 'opencode') throw new Error(failure);
-    if (!piAnswers) throw new Error('pi exited with code 1');
-    return 'done';
-  } });
-  const run = driver!(input);
-  const timeout = failure.includes('did not answer');
-  if (timeout) await expect(run).rejects.toThrow(failure);
-  else if (piAnswers) await run;
-  else await expect(run).rejects.toThrow('pi exited with code 1');
-  expect(tried).toEqual(timeout ? ['pi:grunt/grunt', 'opencode:opencode/deepseek-v4.1-flash-free']
-    : ['pi:grunt/grunt', 'opencode:opencode/deepseek-v4.1-flash-free', 'opencode:opencode/glm-free', 'pi:openrouter/vendor/model:free']);
-  expect(list).toHaveBeenCalledExactlyOnceWith({ openCode: true, pi: true }, expect.any(Function), input.signal);
-});
+  const run = vi.fn(async () => 'done');
+  expect(await signupDriver(19878, { routed: false, run })).toBeUndefined();
+  expect(run).not.toHaveBeenCalled();
 
-it('daemon driver: Squire drives alone when no harness CLI can drive', async () => {
-  const { signupDriver } = await import('./harnesses.js');
-  dir = await mkdtemp(join(tmpdir(), 'grunt-driver-none-'));
-  vi.stubEnv('PATH', dir);
-  const list = vi.fn(async () => []);
-  expect(await signupDriver(19878, { routed: false, openCode: true, list })).toBeUndefined();
-  await writeFile(join(dir, 'opencode'), '#!/bin/sh\n', { mode: 0o755 });
-  // OpenCode without its data-sharing approval is not a candidate.
-  expect(await signupDriver(19878, { routed: false, openCode: false, list })).toBeUndefined();
-  expect(list).not.toHaveBeenCalled();
+  const agent = await signupDriver(19878, { routed: true, run });
+  expect(agent).toBeDefined();
+  await agent!({ service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) });
+  expect(run).toHaveBeenCalledExactlyOnceWith('pi',
+    expect.arrayContaining(['--provider', '--model', 'grunt']),
+    expect.objectContaining({ PI_CODING_AGENT_DIR: expect.any(String) }), 240000, expect.any(Object));
 });
 
 it('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {

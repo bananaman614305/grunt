@@ -49,19 +49,15 @@ it('leaves a provider control on an unsure drive to the drive model', async () =
   await squire.close();
 });
 
-it.each([
-  ['lists no admitted models', ''],
-  ['lists a model whose request fails', 'opencode big-pickle 32K']
-])('uses the same background signup session for OAuth when an installed harness %s', async (_scenario, listing) => {
+it('uses the same background signup session for OAuth when the Grunt pool operator fails', async () => {
   await writeFile(join(directory, 'pi'), '#!/bin/sh\n', { mode: 0o755 });
   vi.stubEnv('PATH', directory);
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
   vi.stubEnv('PI_CODING_AGENT_DIR', join(directory, 'pi-agent'));
-  const run = vi.fn(async (_binary: string, args: string[]) => {
-    if (args.includes('--list-models')) return `provider model context\n${listing}`;
+  const run = vi.fn(async () => {
     throw new SourceError('upstream', 'synthetic model request failed');
   });
-  const agent = await signupDriver(19878, { routed: false, openCode: false, run });
+  const agent = await signupDriver(19878, { routed: true, run });
   expect(agent).toBeDefined();
   const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true, agent: agent! });
   let drives = 0;
@@ -73,8 +69,7 @@ it.each([
   });
   try {
     await squire.signup('100milionseek', 'https://100milionseek.top/signup', 'Check the free plan');
-    expect(run).toHaveBeenNthCalledWith(1, 'pi', ['--offline', '--list-models'], expect.any(Object), 45000, expect.any(Object));
-    expect(run).toHaveBeenCalledTimes(listing ? 2 : 1);
+    expect(run).toHaveBeenCalledExactlyOnceWith('pi', expect.arrayContaining(['--provider', '--model', 'grunt']), expect.any(Object), 240000, expect.any(Object));
     expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'tab', answer: 'google' }));
     expect(squire.signupFailure('100milionseek')).toBeUndefined();
   } finally {
