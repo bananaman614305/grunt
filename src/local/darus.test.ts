@@ -13,7 +13,7 @@ import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = 'gtw.ai.id';
-const DARUS_MODEL = 'gtw/deepseek-v4.1-flash-1017-eco-FREE';
+const DARUS_MODEL = 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE';
 
 const now = Date.parse('2026-11-20T04:00:00Z');
 let directory: string;

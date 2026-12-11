@@ -766,7 +766,7 @@ Owner qualification on November 20, 2026 passed an attributed Grunt reply, a nat
 Squire reuses an existing scoped Darus key or signs up one ordinary Free account.
 An existing account whose password is unknown is recovered through Darus's own
 email password reset, never registered again.
-The adapter pins `gtw/deepseek-v4.1-flash-1017-eco-FREE` and checks the live free-model
+The adapter pins `gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE` and checks the live free-model
 catalog and `/v1/tpd` on `https://gtw.ai.id` before every dispatch. The Free tier advertises
 10 million provider-metered TPD tokens daily, 25 requests/minute and one
 concurrent request. Its reset is 07:00 WIB, or 00:00 UTC. These are provider
