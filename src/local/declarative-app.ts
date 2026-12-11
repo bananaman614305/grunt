@@ -614,9 +614,10 @@ export class DeclarativeApp implements Source {
     let retained = false;
     try {
       // Local HTTP apps may reuse the server's startup workspace across requests.
-      // Patched Freebuff loads AGENTS.md as project context, so it keeps the
+      // The patched Freebuff bundle loads AGENTS.md as project context, so it keeps the
       // neutral sandbox; its client tools still run in the client's directory.
-      const freebuffClient = typeof native === 'object' && native.type === 'freebuff-client';
+      // Text-only requests launch stock Freebuff, which keeps the cwd note.
+      const freebuffClient = typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length > 0;
       const requestCwd = execution === 'inference' && transportType !== 'local-http' && !freebuffClient ? request.cwd : undefined;
       const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
         includeRequestCwd: requestCwd !== undefined,
@@ -711,7 +712,7 @@ export class DeclarativeApp implements Source {
           mcp ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
           backend, conversation?.marker ?? prompt, runSignal, dispatch, fallbackTimeoutMs);
-        if (typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length) {
+        if (freebuffClient) {
           proxyOwnsDirectory = true;
           return await this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
             try {

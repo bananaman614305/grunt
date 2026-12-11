@@ -6,6 +6,13 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as FreebuffClient from './freebuff-client.js';
+
+// Launching the patched Freebuff bundle needs no real Freebuff binary in these tests.
+vi.mock('./freebuff-client.js', async original => ({
+  ...await original<typeof FreebuffClient>(),
+  prepareFreebuffClient: async () => ({ bundle: '/sandbox/pkg/patched-freebuff.js' })
+}));
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
@@ -794,10 +801,12 @@ process.stdin.on('data', part => {
 }, 10000);
 
 it.skipIf(!realBwrap || !hasTmux).each([
-  { name: 'reports the request cwd in a boxed TUI without exposing its host files', tools: {}, client: true },
-  // Patched Freebuff reads AGENTS.md as project context, so it gets no staged cwd note.
-  { name: 'keeps the patched Freebuff client in the neutral sandbox', tools: { mcpToolProxy: { type: 'freebuff-client' as const } }, client: false }
-])('$name', async ({ tools, client }) => {
+  { name: 'reports the request cwd in a boxed TUI without exposing its host files', tools: {}, withTools: false, client: true },
+  // Text-only Freebuff requests launch the stock app, which keeps the cwd note.
+  { name: 'reports the request cwd to text-only Freebuff', tools: { mcpToolProxy: { type: 'freebuff-client' as const } }, withTools: false, client: true },
+  // The patched Freebuff bundle reads AGENTS.md as project context, so it gets no staged cwd note.
+  { name: 'keeps the patched Freebuff bundle in the neutral sandbox', tools: { mcpToolProxy: { type: 'freebuff-client' as const } }, withTools: true, client: false }
+])('$name', async ({ tools, withTools, client }) => {
   const rule = '─'.repeat(50);
   const fixture = `#!/usr/bin/env node
 process.stdin.setRawMode(true);
@@ -816,7 +825,7 @@ process.stdin.on('data', part => {
     const fs = require('node:fs');
     const context = fs.existsSync('AGENTS.md') ? fs.readFileSync('AGENTS.md', 'utf8').split('\\n')[0] : '';
     const reply = JSON.stringify([match[1].trim(), process.cwd(), process.env.PWD, process.env.TMPDIR,
-      context, fs.existsSync('host-only.txt'), fs.existsSync('/sandbox/work')]);
+      context, fs.existsSync('host-only.txt'), fs.existsSync('/sandbox/work'), process.argv.slice(2)]);
     process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + reply + '\\n╰' + '─'.repeat(42) + '╯\\n');
     drawPrompt();
   }, 150);
@@ -832,12 +841,13 @@ process.stdin.on('data', part => {
     const cwd = join(parent, 'terminal repository');
     await mkdir(cwd);
     await writeFile(join(cwd, 'host-only.txt'), 'private');
-    const response = await chat('const double = x => x * 2;', { cwd });
+    const read = { type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
+    const response = await chat('const double = x => x * 2;', { cwd, ...(withTools ? { tools: [read] } : {}) });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(JSON.parse(body.choices[0].message.content)).toEqual(client
-      ? ['const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false]
-      : ['const double = x => x * 2;', '/sandbox/work', '/sandbox/work', '/sandbox/work', '', false, true]);
+      ? ['const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false, []]
+      : ['const double = x => x * 2;', '/sandbox/work', '/sandbox/work', '/sandbox/work', '', false, true, ['/sandbox/pkg/patched-freebuff.js']]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);
