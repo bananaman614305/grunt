@@ -63,7 +63,7 @@ it.each([
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' },
   // Migrated builtin adapters resolve catalog.equals.id rather than the legacy wire alias.
   { status: 'ok', models: ['darus/deepseek-v4.1-flash-1017-FREE'], retired: true, route: 'darus' },
-  { status: 'ok', models: ['gtw/deepseek-v4.1-flash-1017-eco-FREE'], retired: false, route: 'darus' }
+  { status: 'ok', models: ['gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE'], retired: false, route: 'darus' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);

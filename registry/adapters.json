@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-10T05:27:00Z",
+  "published": "2026-12-11T17:15:57Z",
   "adapters": [
     {
       "id": "opencode",
@@ -571,7 +571,7 @@
       },
       "catalog": {
         "equals": {
-          "id": "gtw/deepseek-v4.1-flash-1017-eco-FREE",
+          "id": "gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE",
           "free": true,
           "owned_by": "GatewayAI"
         }
