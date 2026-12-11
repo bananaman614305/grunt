@@ -1,3 +1,4 @@
+import { SignupCaptchaRequired } from './setup-failure.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, readBeatAPIGrant, verifyBeatAPIAccess, verifyBeatAPIModelAccess, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import type { BeatAPIGrant } from './beatapi.js';
@@ -20,7 +21,7 @@ async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Pro
   let abort: (() => void) | undefined;
   try { return await Promise.race([Promise.resolve().then(() => { signal.throwIfAborted(); return operation(); }), new Promise<never>((_resolve, reject) => {
     abort = () => reject(failure()); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-  })]); } catch (error) { if (isAccountRefusal(error)) throw error; throw failure(); } finally { if (abort) signal.removeEventListener('abort', abort); }
+  })]); } catch (error) { if (error instanceof SignupCaptchaRequired || isAccountRefusal(error)) throw error; throw failure(); } finally { if (abort) signal.removeEventListener('abort', abort); }
 }
 const ownedKey = (c: Credential) => typeof c?.service === 'string' && c.service.trim().toLowerCase() === 'beatapi'
   && c.label === BEATAPI_STORE.label && typeof c.reference === 'string' && Boolean(c.reference)
@@ -138,6 +139,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
     if (options.squire.withStagedCapture) await options.squire.withStagedCapture('beatapi', runSignup);
     else await runSignup();
   } catch (error) {
+    if (error instanceof SignupCaptchaRequired) throw error;
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'beatapi', error);
     throw failure();
   }

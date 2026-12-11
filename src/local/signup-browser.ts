@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
 import { isAccountRefusalText } from './provider-refusal.js';
-import { SetupRefusal } from './setup-failure.js';
+import { SetupRefusal, SIGNUP_CAPTCHA_REQUIRED } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
 import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
 import type { ModelRequest, ToolCall } from './source-contract.js';
@@ -119,6 +119,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   let repeated = 0;
   let feedback = '';
   let reportedDone = false;
+  let previousPassiveAction: 'scroll' | 'wait' | undefined;
   const acceptedConsents = new Set<string>();
   while (true) {
     signal.throwIfAborted();
@@ -137,8 +138,12 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     if (changedTarget(observationReply)) continue;
     const observation = getResult(observationReply);
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
-    if (providerPage && [...query, ...observation.notices?.map(notice => notice.text) ?? []].some(isAccountRefusalText)) {
+    const notices = observation.notices?.map(notice => notice.text) ?? [];
+    if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
       return { stopped: 'Provider refused the account', refused: true };
+    }
+    if (notices.some(notice => /\bverify (?:that )?you are human\b/i.test(notice))) {
+      return { stopped: SIGNUP_CAPTCHA_REQUIRED };
     }
     const controls = observation.elements.flatMap(control => {
       const rawLabel = rawControlLabel(control);
@@ -197,7 +202,9 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       await click(target);
       continue;
     }
-    const content = [goal, `Current page: ${page.origin}${path}`, feedback,
+    const unchangedAfterAction = repeated > 0 && previousPassiveAction
+      ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
+    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction,
       `Known form facts: ${Object.keys(input.facts).join(', ')}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
     const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
@@ -205,6 +212,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     let args: { action?: Action; control?: number; option?: number; fact?: string; wall?: string };
     try { args = JSON.parse(selected.function.arguments) ?? {}; }
     catch { feedback = 'The previous action was invalid.'; continue; }
+    previousPassiveAction = undefined;
     const target = Number.isSafeInteger(args.control) ? controls[args.control! - 1] : undefined;
     const ref = target ? { kind: 'ref' as const, ref: target.ref } : undefined;
     const label = target?.label ?? '';
@@ -219,8 +227,16 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       feedback = 'The browser must capture a key to finish signup.';
       continue;
     }
-    if (args.action === 'wait') { await delay(2000, undefined, { signal }); continue; }
-    if (args.action === 'scroll') { getResult(await browser.scroll('down', scope, call)); continue; }
+    if (args.action === 'wait') {
+      await delay(2000, undefined, { signal });
+      previousPassiveAction = 'wait';
+      continue;
+    }
+    if (args.action === 'scroll') {
+      getResult(await browser.scroll('down', scope, call));
+      previousPassiveAction = 'scroll';
+      continue;
+    }
     if (args.action === 'click' && target && guardedSignupChoice('', label, choiceOptions)) {
       await click(target);
       continue;

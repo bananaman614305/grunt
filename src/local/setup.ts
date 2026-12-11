@@ -56,7 +56,7 @@ import { connectSignupBrowser } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
-import { setupFailureReason } from './setup-failure.js';
+import { SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired, setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
@@ -762,6 +762,7 @@ export class BrowserSquire implements SetupSquire {
     if (facts) this.signupFacts.set(service, facts);
     try {
       const result = await this.drive(service, url, goal);
+      if (result.reason === SIGNUP_CAPTCHA_REQUIRED) throw new SignupCaptchaRequired();
       if (result.run.state !== 'completed') throw new SetupFailure(result.reason ?? 'browser could not continue');
     } finally { this.signupFacts.delete(service); }
   }

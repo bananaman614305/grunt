@@ -7,6 +7,11 @@ import { SourceError } from './source-contract.js';
 export class SetupRefusal extends Error {
   constructor(readonly reason: string, message: string) { super(message); }
 }
+export const SIGNUP_CAPTCHA_REQUIRED = 'Provider requires captcha';
+export class SignupCaptchaRequired extends SetupRefusal {
+  constructor() { super(SIGNUP_CAPTCHA_REQUIRED, SIGNUP_CAPTCHA_REQUIRED); }
+}
+
 export function setupFailureReason(error: unknown): string {
   if (error instanceof SetupRefusal) return error.reason;
   if (error instanceof SourceError) {

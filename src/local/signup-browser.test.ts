@@ -82,6 +82,17 @@ it('stops on the provider account suspension before requesting a model action', 
   expect(browser.click).not.toHaveBeenCalled();
 });
 
+it('reports the active human-verification notice before proposing a signup action', async () => {
+  const { browser, choose, input } = fixture();
+  browser.observe.mockResolvedValue(reply({
+    elements: [control('google', 'Continue with Google')],
+    notices: [{ role: 'status', text: 'Verify you are human', framePath: '1' }],
+  }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires captcha' });
+  expect(choose).not.toHaveBeenCalled();
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
 it('requires broker capture before completing an API-key signup', async () => {
   const { browser, choose, input, select } = fixture();
   browser.observe.mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
@@ -185,6 +196,22 @@ it.each(['Alias', 'Label (optional)', 'Name'])('fills the supplied key-name fact
     .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
   await expect(driveSignupBrowser({ ...input, facts: { key_name: 'grunt-20261211-1550' } })).resolves.toEqual({ captured: true });
   expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'field-ref' }, 'grunt-20261211-1550', expect.anything(), expect.anything());
+});
+
+it('describes an unchanged signup page to the model after a scroll', async () => {
+  const { browser, choose, input, select } = fixture();
+  const signin = reply({ elements: [control('google', 'Continue with Google')] });
+  browser.observe.mockResolvedValueOnce(signin).mockResolvedValueOnce(signin)
+    .mockResolvedValue(reply({ elements: [control('key', 'Copy API key')] }));
+  browser.scroll.mockResolvedValue(reply({ scrolled: 'down' }));
+  choose.mockResolvedValueOnce(select({ action: 'scroll' })).mockImplementationOnce(async request => {
+    expect(request.messages[0].content).toContain('The same controls are visible after the previous scroll.');
+    return select({ action: 'click', control: 1 });
+  }).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.scroll).toHaveBeenCalledOnce();
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google' }, expect.anything(), expect.anything());
 });
 
 it('does not type an invented, unknown fact or a key name into a password field', async () => {
