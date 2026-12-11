@@ -1,4 +1,7 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { guardedSignupChoice } from './signup-mcp.js';
 import { BrowserSquire } from './setup.js';
@@ -246,6 +249,65 @@ it('uses the current OAuth control in a background signup that started without a
     expect(call.mock.calls.filter(([name]) => name === 'operate_click')).toHaveLength(1);
   } finally {
     await squire.close();
+  }
+});
+
+it('answers with Jev’s highest-ranked offered control and resumes the same browser', async () => {
+  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry, background: true });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name !== 'operate_drive') return {};
+    if (args.answer === 'next') return { status: 'complete', captured: true, session_id: 'ranked-tab' };
+    return {
+      status: 'low_confidence', session_id: 'ranked-tab', url: 'https://kilo.test/setup',
+      options: { docs: 'Documentation', next: 'Continue registration', DONE: 'The goal is complete' },
+      probabilities: { docs: 0.3, next: 0.5, DONE: 0.2 }
+    };
+  });
+  try {
+    await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
+    expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'ranked-tab', answer: 'next' }));
+  } finally {
+    await squire.close();
+  }
+});
+
+it.each([undefined, { pay: 0.55, register: 0.45 }])('asks a reachable route when Jev cannot supply a safe highest-ranked answer (%j)', async probabilities => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-answer-'));
+  const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry, background: true });
+  const page = 'https://kilo.test/setup/transient-path-value?code=transient-oauth-value';
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name !== 'operate_drive') return {};
+    if (args.answer === 'register') return { status: 'complete', captured: true, session_id: 'unranked-tab' };
+    return {
+      status: 'low_confidence', session_id: 'unranked-tab', url: page,
+      options: { docs: 'Documentation for account@example.com', register: 'Continue registration', pay: 'Upgrade to a paid plan', DONE: 'The goal is complete' },
+      probabilities
+    };
+  });
+  const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url.endsWith('/v1/status')) return Response.json({
+      version: 1, updatedAt: Date.now(), activeRequests: 0,
+      sources: [{ id: 'zro', state: 'ready', active: 0, routable: true }]
+    });
+    const body = JSON.parse(String(options?.body));
+    expect(body.messages.map((message: { role: string }) => message.role)).toEqual(['user']);
+    expect(body.cwd).not.toBe(directory);
+    expect(await readdir(body.cwd)).toEqual([]);
+    const content = body.messages[0].content;
+    expect(content).toContain('2. "Continue registration"');
+    expect(content).not.toMatch(/account@example\.com|transient-(?:oauth|path)-value|Upgrade to a paid plan|The goal is complete/);
+    return Response.json({ choices: [{ message: { content: '2' } }] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  try {
+    await writeFile(join(directory, 'installed-port.json'), '18789', { mode: 0o600 });
+    await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['http://127.0.0.1:18789/v1/status', 'http://127.0.0.1:18789/v1/chat/completions']);
+    expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'unranked-tab', answer: 'register' }));
+  } finally {
+    await squire.close();
+    vi.unstubAllGlobals();
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

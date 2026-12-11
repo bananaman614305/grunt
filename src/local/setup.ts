@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { recoverSignupAnswer } from './signup-answer.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
@@ -1675,6 +1676,20 @@ export class BrowserSquire implements SetupSquire {
           const clicked = await this.serviceCall(provider, 'operate_click', { session_id: active, ref: login[0] });
           if (oauthRetry(clicked)) { await delay(3000, undefined, { signal }); answer = 'WAIT'; }
           else used.add(oauthProvider);
+          continue;
+        }
+      }
+      if (!agent && result.status === 'low_confidence' && !Object.keys(object(result.needs_user)).length) {
+        const question = JSON.stringify([observedUrl, Object.keys(options).sort()]);
+        const choiceKey = (key: string) => `answer:${question}:${key}`;
+        const choices = Object.fromEntries(Object.entries(options).filter(([key]) => !used.has(choiceKey(key))));
+        const selected = await recoverSignupAnswer({
+          directory: this.directory, provider, pageUrl: observedUrl, hints: hinted, choices, probabilities: result.probabilities, signal
+        }).catch(() => undefined);
+        signal.throwIfAborted();
+        if (selected) {
+          used.add(choiceKey(selected));
+          answer = selected;
           continue;
         }
       }
