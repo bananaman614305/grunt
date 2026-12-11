@@ -112,7 +112,7 @@ export class FreeApi implements Source {
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void) {
     return this.completeWithGrant(request, caller, undefined, output);
   }
-  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void, limits?: ModelTokenLimits) {
+  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void, limits?: ModelTokenLimits, selectedModel?: string) {
     caller.throwIfAborted();
     if (![this.id, 'grunt'].includes(request.model)) throw new SourceError('upstream', 'Free API probe requires an explicit provider');
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
@@ -126,7 +126,8 @@ export class FreeApi implements Source {
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
     const signal = deadline.signal;
     const wantStream = this.options.allowStream !== false;
-    const { model, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
+    const { model: defaultModel, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
+    const model = selectedModel ?? defaultModel;
     const effectiveLimits: ModelTokenLimits | undefined =
       limits || this.options.contextWindow !== undefined || this.options.maxOutputTokens !== undefined
         ? {

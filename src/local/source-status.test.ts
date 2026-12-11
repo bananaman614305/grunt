@@ -30,8 +30,7 @@ it('reports exact catalog windows and prefers the stricter learned input ceiling
   try {
     expect((await status()).sources).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'opencode', contextWindows: [
-        { model: 'deepseek-v4.1-flash-free', tokens: 200000, source: 'catalog-advertised' },
-        { model: 'big-pickle', source: 'unknown' }
+        { model: 'deepseek-v4.1-flash-free', tokens: 200000, source: 'catalog-advertised' }
       ], inputCeiling: { tokens: 150000, source: 'catalog-advertised', unit: 'estimated-tokens' } }),
       expect.objectContaining({ id: 'kilo', inputCeiling: { source: 'unknown' } })
     ]));

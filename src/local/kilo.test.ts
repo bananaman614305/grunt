@@ -472,7 +472,7 @@ it.each([false, true])('revokes a cached live model after registry sync (empty f
     next.adapters = [];
     next.retired = [...(next.retired ?? []), 'kilo'];
   } else {
-    next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_FIXTURE_MODEL));
+    next.modelFamilies = next.modelFamilies!.filter(family => family.family !== 'Particle 1' && !family.aliases?.includes(KILO_FIXTURE_MODEL));
     delete next.adapters[0]!.model;
     next.adapters[0]!.models = ['qwen/qwen4-max:free'];
   }

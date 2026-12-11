@@ -1,5 +1,6 @@
 import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations, selectableModels } from '../registry.js';
-import { dispatchGate, servedContext } from '../model-gate.js';
+import { dispatchGate, servedContext, servedModelIds } from '../model-gate.js';
+import { catalogModelOrder } from './model-catalog.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -357,7 +358,8 @@ export class Sources {
         const adapter = this.routing?.registry().adapters.find(adapter => adapter.id === id);
         // A rotation is a configured set, not an assertion about which model
         // generated the latest answer. Never inspect private adapter configs.
-        const model = adapter?.models && adapter.models.length > 1 ? 'Free model rotation' : adapter?.models?.[0] ?? adapter?.model;
+        const models = selectableModels(adapter);
+        const model = adapter?.modelFamilies === 'scored' || models.length > 1 ? 'Free model rotation' : models[0];
         return model && /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,159}$/.test(model) ? model : undefined;
       }
     });
@@ -365,7 +367,11 @@ export class Sources {
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
-      row.contextWindows = selectableModels(router?.adapter(row.id)).map(model => {
+      const adapter = router?.adapter(row.id);
+      const catalogModels = adapter?.modelFamilies && !adapter.model
+        ? catalogModelOrder(adapter, servedModelIds(row.id), this.routing?.registry()) : [];
+      const models = catalogModels.length ? catalogModels : selectableModels(adapter);
+      row.contextWindows = models.map(model => {
         const tokens = servedContext(row.id, model);
         return tokens === undefined ? { model, source: 'unknown' } : { model, tokens, source: 'catalog-advertised' };
       });

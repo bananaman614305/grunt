@@ -14,7 +14,7 @@ import type { Completion, ModelRequest } from '../src/local/source.js';
 
 const darus = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === 'darus');
 if (!isDeclarativeAdapter(darus)) throw new Error('Missing Darus benchmark adapter');
-const DARUS_HOST = new URL(darus.declarative.baseUrl).hostname, DARUS_MODEL = darus.model;
+const DARUS_HOST = new URL(darus.declarative.baseUrl).hostname, DARUS_MODEL = 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE';
 
 interface MetadataSource {
   available(): Promise<boolean>;

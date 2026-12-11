@@ -5,6 +5,7 @@ import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPr
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
 import { gradeModel } from '../src/model-gate.ts';
+import { catalogModelOrder } from '../src/local/model-catalog.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
 const publicModels = {
@@ -720,7 +721,8 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
   const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe, options);
   const completeCatalog = hasCompleteCatalog(catalogProbe);
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const promotions = (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
+  const promotions = adapter.modelFamilies && !adapter.model ? []
+    : (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const { failures, deadDays, failureDays, signupDays, toolDays } = eviction.streaks;
   const http = eviction.billingHttp ?? liveProbe?.http ?? catalogProbe.http;
   const verifiedEndpoint = completeCatalog && typeof catalogProbe.endpoint === 'string'
@@ -787,7 +789,7 @@ function effectiveAdapter(registry, adapter) {
   if (adapter.install !== `builtin:${adapter.id}`) return adapter;
   const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
   const catalogModel = migration?.catalog?.equals?.id;
-  if (typeof catalogModel !== 'string') return adapter;
+  if (adapter.modelFamilies || typeof catalogModel !== 'string') return adapter;
   const { models: _models, ...rest } = adapter;
   return { ...rest, model: catalogModel };
 }
@@ -832,9 +834,9 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       }
     );
     // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
-    const pool = adapter.models ?? (adapter.model ? [adapter.model] : []);
     const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
-    if (!report.retirement && hasCompleteCatalog(result) && !pool.some(id => result.models.includes(id) && gradeModel(id, families, served(id)).grade !== 'rejected')) {
+    const acceptable = hasCompleteCatalog(result) ? result.models.filter(id => gradeModel(id, families, served(id)).grade !== 'rejected') : [];
+    if (!report.retirement && hasCompleteCatalog(result) && !catalogModelOrder(adapter, acceptable, registry).length) {
       report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }

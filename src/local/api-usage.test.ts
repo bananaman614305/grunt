@@ -434,9 +434,9 @@ it('throttles reasoningEffort to low on deep automatic tool-continuation turns w
       registry: () => ({ ...registry, adapters: [reasoningAdapter as typeof adapter] }),
       fetcher: async (input, init) => {
         const url = String(input);
-        if (url.endsWith('/models')) return Response.json({ data: [{ id: adapter.model, pricing: { prompt: '0', completion: '0' }, context_length: 131072 }] });
+        if (url.endsWith('/models')) return Response.json({ data: [{ id: 'k-exaone', pricing: { prompt: '0', completion: '0' }, context_length: 131072 }] });
         sentDecl.push(JSON.parse(String(init?.body)));
-        return new Response(`data: ${JSON.stringify({ model: adapter.model, choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`, {
+        return new Response(`data: ${JSON.stringify({ model: 'k-exaone', choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`, {
           headers: { 'Content-Type': 'text/event-stream' }
         });
       }

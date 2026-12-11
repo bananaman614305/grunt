@@ -1,13 +1,16 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
+import { readFileSync } from 'node:fs';
+import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, publishedV9Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
+
+const legacyPublication = JSON.parse(readFileSync(new URL('../site/v4/registry.json', import.meta.url), 'utf8')) as Registry;
 
 const directories: string[] = [];
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-registry-')); directories.push(path); return path; }
@@ -48,6 +51,7 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   const registry = structuredClone(id === 'kilo' ? legacyKiloRegistry : bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
+  delete adapter.modelFamilies;
   adapter.models = id === 'kilo' ? ['kilo-mock:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
   for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['nvidia/nemotron-3.5-super-vl:free']]) {
@@ -60,17 +64,14 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   expect(adapterErrors({ ...adapter, models: ['unlisted:free'] })).toEqual([]);
 });
 
-it('publishes Kilo model pools only to feeds supporting them', () => {
+it('keeps Kilo model pools out of older cache projections', () => {
   const registry = structuredClone(legacyKiloRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = ['kilo-mock:free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   const v5 = publishedV5Registry(legacyKiloRegistry, { adapters: [] });
-  const v6 = publishedV6Registry(publishedV5Registry(registry, { adapters: [] }));
-  expect(v6.adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
-  expect(Date.parse(v6.published)).toBeGreaterThan(Date.parse(v5.published));
   for (const publish of [previousCanonicalRegistry, publishedV4Registry, publishedV3Registry, publishedV2Registry, publishedV1Registry]) {
     const legacy = publish(registry);
     expect(legacy.adapters.find(a => a.id === 'kilo')).toBeDefined();
@@ -139,7 +140,7 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
 });
 it('preserves released model pools, labels and retirements when projecting an eligible registry', () => {
   const [publishedV1, publishedV2, publishedV3, publishedV4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
-    .map(project => project(bundledRegistry)) as [Registry, Registry, Registry, Registry];
+    .map(project => project(legacyPublication)) as [Registry, Registry, Registry, Registry];
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
@@ -174,7 +175,7 @@ it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified v
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
   const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
-  const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
+  const previousFeed = legacyPublication;
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
   expect(previousFeed.nativeBrowserAuth).toBeUndefined();
@@ -185,7 +186,8 @@ it('runs migrated providers with the same model and tier from canonical and lega
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
       expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
-        install: DECLARATIVE_OPENAI_INSTALL, model: id === 'darus' ? 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE' : descriptor.model,
+        install: DECLARATIVE_OPENAI_INSTALL,
+        ...(expected.modelFamilies ? { modelFamilies: expected.modelFamilies } : { model: expected.model }),
         weight: descriptor.weight, tier: descriptor.tier,
         modalities: descriptor.modalities,
         declarative: expected.declarative
@@ -197,17 +199,18 @@ it('runs migrated providers with the same model and tier from canonical and lega
   expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
 });
 
-it('publishes model APIs directly while preserving legacy pins and access contracts', () => {
+it('publishes model APIs directly while preserving family selections and access contracts', () => {
   const previous = publishedRegistry(bundledRegistry);
-  const current = publishedV9Registry(previous);
+  const current = publishedCatalogRegistry(previous);
   for (const id of ['zro', 'tokenharbor', 'runcrate']) {
     const legacy = previous.adapters.find(adapter => adapter.id === id)!;
     const modelApi = current.adapters.find(adapter => adapter.id === id)!;
     expect(legacy.install).toBe(`builtin:${id}`);
     expect(modelApi).toMatchObject({
-      install: DECLARATIVE_OPENAI_INSTALL, model: legacy.model,
+      install: DECLARATIVE_OPENAI_INSTALL,
+      ...(legacy.modelFamilies ? { modelFamilies: legacy.modelFamilies } : { model: legacy.model }),
       weight: legacy.weight, tier: legacy.tier, modalities: legacy.modalities,
-      declarative: { compatibleApi: { servedModelAliases: expect.arrayContaining([legacy.model!.toLowerCase()]) }, quotaPolicy: expect.any(Object) }
+      declarative: { compatibleApi: { servedModelAliases: expect.any(Array) }, quotaPolicy: expect.any(Object) }
     });
     expect(modelApi.declarative?.compatibleApi).not.toHaveProperty('modelAttestation');
     expect(previousCanonicalRegistry(current).adapters.find(adapter => adapter.id === id)).toEqual(legacy);
@@ -226,32 +229,20 @@ it('publishes model APIs directly while preserving legacy pins and access contra
   expect(() => validateRegistry(substituted)).toThrow();
 });
 
-it('keeps the Darus model alias accepted by released validators while resolving the GatewayAI route', () => {
-  const at = Date.parse('2026-12-01T16:00:00Z');
-  for (const feed of [publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
-    const registry = validateRegistry(feed(bundledRegistry, at));
-    expect(registry.adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
-      install: 'builtin:darus', model: 'darus/deepseek-v4.1-flash-1017-FREE', signup: 'https://gtw.ai.id/masuk'
-    });
-    expect(registry.retired).toContain('goedel');
-    expect(recommendedAdapters(registry, at).map(adapter => adapter.id)).not.toContain('goedel');
-    expect(resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
-      model: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE',
-      signup: 'https://gtw.ai.id/masuk',
-      declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: {
-        id: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE', free: true, owned_by: 'GatewayAI'
-      } } }
-    });
-  }
-
-  const stale = structuredClone(bundledRegistry);
-  const darus = stale.declarativeMigrations!.darus!;
-  darus.baseUrl = 'https://gateway.darusalfatah.id';
-  darus.catalog = { equals: { free: true, owned_by: 'Darus Gateway' } };
-  expect(resolveRegistryMigrations(validateRegistry(stale)).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
-    model: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
+it('upgrades the frozen Darus pin to the current catalog selector', () => {
+  const legacy = validateRegistry(legacyPublication);
+  expect(legacy.adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
+    install: 'builtin:darus', model: 'darus/deepseek-v4.1-flash-1017-FREE'
   });
-
+  for (const registry of [bundledRegistry, legacy]) {
+    const migrated = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')!;
+    expect(migrated).not.toHaveProperty('model');
+    expect(migrated).toMatchObject({
+      modelFamilies: ['DeepSeek V4.1 Flash'], signup: 'https://gtw.ai.id/masuk',
+      declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: { free: true, owned_by: 'GatewayAI' } } }
+    });
+    expect(migrated.declarative?.catalog?.equals).not.toHaveProperty('id');
+  }
 });
 
 it('retires disabled routes in the canonical registry before publication applies expiry rules', () => {
@@ -440,7 +431,7 @@ it('keeps retired model offers out of the published pool', () => {
   const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper', 'kilo'];
   const legacyFeeds = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
     .map(publish => publish(bundledRegistry));
-  for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV6Registry(bundledRegistry), ...legacyFeeds]) {
+  for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedCatalogRegistry(bundledRegistry), ...legacyFeeds]) {
     expect(feed.retired).toEqual(expect.arrayContaining(removed));
     expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);
   }
@@ -820,37 +811,25 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
           : adapter)
   }));
   const { execFileSync } = await import('node:child_process');
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish', join(path, 'out.json')]);
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
   const writtenIds = written.adapters.map(adapter => adapter.id);
   expect(writtenIds).not.toContain('zro');
   expect(writtenIds).toContain('tokenharbor');
 });
 
-it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
+it('copies the last pinned feeds byte for byte while opening v10', async () => {
   const site = await directory();
-  for (let version = 1; version <= 9; version++) await mkdir(join(site, `v${version}`));
-  const published = '2099-01-01T00:00:00.950Z';
-  const retired = { published, adapters: [] };
-  for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6, 7].map(v => `v${v}/registry.json`)]) {
-    await writeFile(join(site, path), JSON.stringify(retired));
-  }
-  await finishPages(site);
-  await expect(stat(join(site, 'registry.json'))).rejects.toMatchObject({ code: 'ENOENT' });
-  const headers = new Headers();
-  for (const line of (await readFile(join(site, '_headers'), 'utf8')).split('\n').filter(line => line.startsWith('  '))) {
-    const split = line.indexOf(':');
-    headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
-  }
-  await preparePages(site, async (path: string) => {
-    if (path === 'v9/registry.json') return new Response(null, { status: 404 });
-    expect(path).toBe('v8/registry.json');
-    return Response.json(bundledRegistry, { headers });
+  for (let version = 2; version <= 10; version++) await mkdir(join(site, `v${version}`));
+  const oldPaths = ['registry.json', ...Array.from({ length: 8 }, (_, index) => `v${index + 2}/registry.json`)];
+  const original = JSON.stringify(legacyPublication, null, 2) + '\n';
+  await freezePages(site, async (path: string) => {
+    if (path === 'v10/registry.json') return new Response(null, { status: 404 });
+    expect(oldPaths).toContain(path);
+    return new Response(original);
   });
-  const { execFileSync } = await import('node:child_process');
-  const output = join(site, 'registry.json');
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', 'registry/adapters.json', '--publish-v1', output]);
-  expect(JSON.parse(await readFile(output, 'utf8')).published).toBe('2099-01-01T00:00:00.951Z');
+  for (const path of oldPaths) expect(await readFile(join(site, path), 'utf8')).toBe(original);
+  expect(await readFile(join(site, 'v10/registry.json'), 'utf8')).toBe(original);
 });
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
@@ -861,7 +840,7 @@ it('publishes the versioned feed after Copilot is explicitly retired', async () 
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify(retired));
   const { execFileSync } = await import('node:child_process');
-  const publish = () => execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v5', join(path, 'out.json')], { stdio: 'pipe' });
+  const publish = () => execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')], { stdio: 'pipe' });
   publish();
   const written = validateRegistry(JSON.parse(await readFile(join(path, 'out.json'), 'utf8')));
   expect(written.retired).toContain('copilot');
@@ -955,17 +934,11 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const inputPath = join(path, 'in.json');
   await writeFile(inputPath, JSON.stringify(registry));
   const { execFileSync } = await import('node:child_process');
-  for (const [flag, file] of [['--publish-v1', 'v1.json'], ['--publish-v2', 'v2.json'], ['--publish-v3', 'v3.json'], ['--publish', 'v4.json'], ['--publish-v5', 'v5.json']] as const) {
-    const outPath = join(path, file);
-    // A cached legacy feed can be ahead of the source publication and still carry the old verdict.
-    const priorTime = '2099-01-01T00:00:00.000Z';
-    const previous = publishedV1Registry(registry);
-    const adapters = previous.adapters.map(adapter => adapter.id === 'opencode' ? { ...adapter, toolQualified: true } : adapter);
-    await writeFile(outPath, JSON.stringify({ ...previous, adapters, published: priorTime }));
-    execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
-    const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
-    expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
-    expect(written.candidates?.some(c => c.id === 'phone-wall')).toBe(true);
-    expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
-  }
+  const outPath = join(path, 'v10.json');
+  const priorTime = '2099-01-01T00:00:00.000Z';
+  await writeFile(outPath, JSON.stringify({ ...registry, published: priorTime }));
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, '--publish-v10', outPath], { stdio: 'pipe' });
+  const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
+  expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
+  expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
 });

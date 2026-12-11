@@ -1,4 +1,5 @@
-import { admittedModels, publishedRegistry } from '../registry.js';
+import { publishedRegistry } from '../registry.js';
+import { catalogModelOrder } from './model-catalog.js';
 import { readEffectiveRegistry } from './registry.js';
 import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
@@ -1806,8 +1807,8 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       signal?.throwIfAborted();
       return run('opencode', ['models', 'opencode'], openCodeAlone(directory), 45000, { cwd: directory, ...(signal ? { signal } : {}) });
     }).catch(() => { signal?.throwIfAborted(); return ''; });
-    const listed = new Set(text.split('\n').map(line => line.trim()));
-    const ordered = admittedModels('opencode', registry).map(id => `opencode/${id}`).filter(id => listed.has(id));
+    const listed = text.split('\n').map(line => line.trim()).filter(id => id.startsWith('opencode/')).map(id => id.slice('opencode/'.length));
+    const ordered = catalogModelOrder('opencode', listed, registry).map(id => `opencode/${id}`);
     found.push(...ordered.map(model => ({ harness: 'opencode' as const, model })));
   }
   signal?.throwIfAborted();
@@ -1818,7 +1819,7 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       const text = await run('pi', ['--offline', '--list-models'], { PI_CODING_AGENT_DIR: directory }, 45000, { cwd: directory, ...(signal ? { signal } : {}) });
       for (const line of text.split('\n').slice(1)) {
         const [provider, id] = line.trim().split(/\s+/);
-        if (!provider || !id || !admittedModels(provider, registry).includes(id)) continue;
+        if (!provider || !id || !catalogModelOrder(provider, [id], registry).length) continue;
         // A provider on this machine (Grunt itself) is not a model of Pi's own.
         if (loopbackURL((providers[provider] as { baseUrl?: unknown } | undefined)?.baseUrl)) continue;
         found.push({ harness: 'pi', model: `${provider}/${id}` });

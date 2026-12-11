@@ -6,12 +6,12 @@ import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
-import { DeclarativeApi } from './declarative-api.js';
+import { bundledDeclarativeEntry, DeclarativeApi } from './declarative-api.js';
 import { MAX_BENCH_SECONDS } from './routing-history.js';
-import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
-const darusAdapter = migratedAdapter('darus');
+const darusAdapter = bundledDeclarativeEntry('darus')!;
 const DARUS_HOST = 'gtw.ai.id';
 const DARUS_MODEL = 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE';
 
@@ -98,14 +98,24 @@ it.each(['X-Darus-Model-Failover', 'X-GatewayAI-Model-Failover'])('refuses %s ev
 });
 it.each([
   { ...offer(), free: false },
-  { ...offer(), id: DARUS_MODEL.replace('-FREE', '') },
-  { ...offer(), id: 'darus/deepseek-v4.1-flash-1017-FREE' },
+  { ...offer(), id: DARUS_MODEL.replace('-FREE', ''), pricing: { prompt: 0.1 } },
+  { ...offer(), id: 'gtw/deepseek-v4-pro-0813-FREE' },
   { ...offer(), owned_by: 'Darus Gateway' }
 ])('rejects a changed free model catalog: %j', async model => {
   await recordDataSharingConsent(directory, ['darus']);
   const fetcher = transport(status(), model);
   expect(await source(fetcher).available()).toBe(false);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher.mock.calls.every(([input]) => !String(input).endsWith('/chat/completions'))).toBe(true);
+});
+
+it.each([
+  'darus/deepseek-v4.1-flash-1017-FREE',
+  'gtw/deepseek-v4.1-flash-1017-eco-FREE',
+  DARUS_MODEL
+])('dispatches the live Darus catalog ID %s without a registry change', async model => {
+  const fetcher = transport(status(), { ...offer(), id: model }, { ...response(), model });
+  await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello' });
+  expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body)).model).toBe(model);
 });
 it.each(['https://example.test', 'https://gateway.darusalfatah.id'])('refuses the grant origin %s without sending credentials', async base_url => {
   await recordDataSharingConsent(directory, ['darus']);

@@ -10,19 +10,23 @@ const root = resolve(process.argv[2] || '.');
 const load = name => import(pathToFileURL(join(root, 'dist', `${name}.js`)).href);
 const { configRoot } = await load('brand');
 const { openCodeApp } = await load('local/opencode-app');
-const { DEFAULT_OPENCODE_MODELS } = await load('local/model-catalog');
+const { catalogModelOrder } = await load('local/model-catalog');
+const { readOpenCodeCatalog } = await load('local/opencode-catalog');
 const { Sources } = await load('local/source');
 const { createLocalApp } = await load('local/api');
 const cwd = await mkdtemp(join(tmpdir(), 'grunt-opencode-pool-'));
-let model = DEFAULT_OPENCODE_MODELS[0];
+const catalog = await readOpenCodeCatalog(AbortSignal.timeout(15000));
+const models = catalogModelOrder('opencode', Object.keys(catalog.models));
+assert(models.length, 'OpenCode offers no eligible free model');
+let model = models[0];
 const source = openCodeApp(configRoot(), () => [model]);
 const sources = new Sources([source]);
 const app = createLocalApp(sources);
 const results = [];
 const started = Date.now();
 try {
-  for (let i = 0; i < DEFAULT_OPENCODE_MODELS.length; i++) {
-    model = DEFAULT_OPENCODE_MODELS[i];
+  for (let i = 0; i < models.length; i++) {
+    model = models[i];
     const prompt = `Hello check ${i + 1}: say hello in one short sentence. Do not use tools, run commands, or edit files.`;
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

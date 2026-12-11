@@ -1,7 +1,6 @@
 import type { Prior } from './bandit.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import {
-  admittedModels,
   bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
@@ -51,8 +50,7 @@ export function configure(
   const opencodeModel = () => gruntEnv('OPENCODE_MODEL', env);
   const opencodeModels = () => {
     const override = opencodeModel();
-    const models = admittedModels('opencode', registry());
-    return override ? models.filter(model => model === override) : models;
+    return override ? [override] : undefined;
   };
   const codexModel = gruntEnv('CODEX_MODEL', env);
   const numesModel = gruntEnv('NUMES_MODEL', env);
@@ -67,12 +65,12 @@ export function configure(
     new Pollinations({ directory }),
     new BeatAPI({ directory, registry }),
     new Perch({ directory }),
-    new Nous({ directory, env }),
+    new Nous({ directory, env, registry }),
     new Numes({ directory, deepSeekFlash, registry }),
     new CrowLLM({ directory }),
     new Ifm({ directory }),
     new GeminiApi(directory),
-    new FreePi({ directory }),
+    new FreePi({ directory, registry }),
     openCodeApp(directory, opencodeModels, registryFeed)
   ];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);

@@ -31,9 +31,8 @@ export interface ModelBenchmark {
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
 export interface ModelRecord {
   family: string;
-  aliases: string[];
-  // Owner prefixes under which a provider spelling of this model may match it,
-  // for example `deepseek` in `deepseek/deepseek-v4.1-flash-free`.
+  // Older feeds carry these fields. Current benchmark rows use only family.
+  aliases?: string[];
   publishers?: string[];
   benchmark?: ModelBenchmark;
   context?: ModelContext;
@@ -52,13 +51,16 @@ export function modelRecordErrors(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > MODEL_RECORDS_MAX) return [`records: must be an array of at most ${MODEL_RECORDS_MAX}`];
   const errors: string[] = [];
   const seen = new Set<string>();
+  const families = new Set<string>();
   const references = new Map<string, number>();
   value.forEach((row: unknown, index) => {
     const r = row && typeof row === 'object' && !Array.isArray(row) ? row as Record<string, unknown> : undefined;
     if (!r) { errors.push(`${index}: must be an object`); return; }
-    if (typeof r.family !== 'string' || !r.family.trim()) errors.push(`${index}.family: must be a non-empty string`);
-    if (!Array.isArray(r.aliases) || !r.aliases.length) errors.push(`${index}.aliases: must be a non-empty array`);
-    else for (const alias of r.aliases) {
+    const key = typeof r.family === 'string' && r.family.length <= ALIAS_MAX ? modelKey(r.family) : '';
+    if (!key || families.has(key)) errors.push(`${index}.family: must be a unique non-empty family`);
+    else families.add(key);
+    if (r.aliases !== undefined && (!Array.isArray(r.aliases) || !r.aliases.length)) errors.push(`${index}.aliases: must be a non-empty array`);
+    else if (Array.isArray(r.aliases)) for (const alias of r.aliases as unknown[]) {
       if (typeof alias !== 'string' || !alias.trim() || alias.length > ALIAS_MAX || seen.has(alias)) errors.push(`${index}.aliases: ${JSON.stringify(alias)} must be a unique non-empty string`);
       else seen.add(alias);
     }
@@ -105,27 +107,29 @@ export function modelRecordWarnings(records: readonly ModelRecord[], now = Date.
   }));
 }
 
-// Provider spellings of one model differ in separators, case and `:free`-style
-// tiers (deepseek-v4.1-flash:free, DeepSeek-V4.1-Flash-Free). Those parts do not
-// change the model. Build dates and other revision tags do, so they stay in the
-// key: a revision the leaderboard did not score is not the scored model.
-const tierTokens = new Set(['free', 'tee', 'batch']);
+// Keep the model generation, size and variant in the key. Strip provider
+// namespaces and trailing build, offer and gateway labels.
+const offerLabels = /(?:-(?:free|eco|economy|tee|batch|starter|gatewayai|(?:20\d{2}-?)?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])))+$/;
 export function modelKey(id: string): string {
-  const name = id.slice(id.lastIndexOf('/') + 1).toLowerCase();
-  return name.split(/[^a-z0-9]+/).filter(token => token && !tierTokens.has(token)).join('-');
+  return id.slice(id.lastIndexOf('/') + 1).toLowerCase()
+    .replace(/_v\d+(?:\.\d+)+$/, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .replace(/^([a-z][a-z0-9]*)-\1-/, '$1-')
+    .replace(offerLabels, '');
 }
 const ownerOf = (id: string) => id.includes('/') ? id.slice(0, id.lastIndexOf('/')).toLowerCase() : undefined;
 
-// The exact alias wins. Otherwise the single record whose family name or an
-// alias has the same key, when the spelling has no owner prefix or its prefix is
-// one of the record's publishers. An unknown owner or an ambiguous key matches nothing.
 export function findModelRecord(model: string, records: readonly ModelRecord[]): ModelRecord | undefined {
-  const exact = records.find(record => record.aliases.includes(model));
-  if (exact) return exact;
   const key = modelKey(model), owner = ownerOf(model);
   if (!key) return undefined;
-  const matches = records.filter(record => (owner === undefined || record.publishers?.includes(owner))
-    && [record.family, ...record.aliases].some(name => modelKey(name) === key));
+  const family = records.find(record => !record.aliases && modelKey(record.family) === key);
+  if (family) return family;
+  // Preserve the interpretation of already-published pinned feeds.
+  const exact = records.find(record => record.aliases?.includes(model));
+  if (exact) return exact;
+  const matches = records.filter(record => record.aliases && (owner === undefined || record.publishers?.includes(owner))
+    && (modelKey(record.family) === key || record.aliases.some(alias => modelKey(alias) === key)));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -148,6 +152,10 @@ export function benchmarkRejects(model: string, records: readonly ModelRecord[])
 export const SERVED_CONTEXT_TTL_MS = 60_000;
 const servedContexts = new Map<string, { tokens: number; at: number }>();
 const servedKey = (route: string, model: string) => `${route}\n${model}`;
+export function servedModelIds(route: string): string[] {
+  const prefix = `${route}\n`;
+  return [...servedContexts.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+}
 export function noteServedContext(route: string, model: string, tokens: number | undefined) {
   if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), { tokens, at: Date.now() });
 }

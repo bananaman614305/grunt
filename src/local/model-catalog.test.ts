@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import { dispatchGate, gradeModel } from '../model-gate.js';
+import { bundledModels, bundledRegistry, type Adapter } from '../registry.js';
+import { preferredLiveModel } from './model-catalog.js';
+
+const vanilla = <T>(run: () => T) => dispatchGate.run({ allowExperimental: false }, run);
+const best = (route: string | Adapter, offered: string[]) => preferredLiveModel(route, undefined, offered);
+
+// Wire IDs recorded by the indicated commits. Replaying the offer changes
+// does not modify a route selector or a benchmark record.
+describe('historical registry repins', () => {
+  it.each([
+    ['darus', 'darus/deepseek-v4.1-flash-1017-FREE'],
+    ['darus', 'gtw/deepseek-v4.1-flash-1017-FREE'], // f7fd2ab
+    ['darus', 'gtw/deepseek-v4.1-flash-1017-eco-FREE'], // 6e0aa0e
+    ['darus', 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE'], // 4071c2b
+    ['orcarouter', 'deepseek/deepseek-v4.1-flash-free'], // 6809af6
+    ['numes', 'z-ai/glm-5.3-flash:free'], // 6e0aa0e, before
+    ['numes', 'deepseek/deepseek-v4.1-flash:free'], // 6e0aa0e, after
+    ['openference', 'DeepSeek-V4.1-Flash-1017-Free'],
+    ['runcrate', 'deepseek-ai/DeepSeek-V4.1-Flash']
+  ])('%s resolves the catalog ID %s', (route, id) => {
+    expect(vanilla(() => best(route, [id]))).toBe(id);
+  });
+
+  it('keeps the scored OpenCode model with both catalogs around 2ee3398', () => {
+    const selected = 'deepseek-v4.1-flash-free';
+    expect(vanilla(() => best('opencode', ['big-pickle', selected]))).toBe(selected);
+    expect(vanilla(() => best('opencode', [selected]))).toBe(selected);
+  });
+
+  it('identifies both EXAONE revisions from 6e0aa0e while leaving them on trial', () => {
+    for (const id of ['k-exaone_v2.5', 'k-exaone']) {
+      expect(best('exaone', [id])).toBe(id);
+      expect(vanilla(() => best('exaone', [id]))).toBeUndefined();
+    }
+  });
+
+  const retiredGateway = (id: string): Adapter => ({
+    id, kind: 'model', install: `builtin:${id}`, tier: 'experimental',
+    weight: 0.01, modalities: ['text'], modelFamilies: 'scored'
+  });
+
+  it('replays the Opper catalog transition in cc01ec7', () => {
+    const route = retiredGateway('opper');
+    const ernie = 'baidu:cn/ernie-5.5-flash-preview';
+    expect(vanilla(() => best(route, [ernie]))).toBe(ernie);
+  });
+
+  it.each([
+    ['orcarouter', 'tencent/hy4-preview-free', 'Hy4 Preview'], // 6809af6
+    ['aperture-ai', 'nvidia/nemotron-3.5-lightning:free', 'Nemotron 3.5 Lightning'], // cc01ec7
+    ['opper', 'alephalpha/bienenelfe-1.1', 'Bienenelfe 1.1'] // cc01ec7
+  ])('recognizes and rejects %s offer %s by benchmark score', (route, id, family) => {
+    expect(gradeModel(id, bundledModels)).toMatchObject({ grade: 'rejected', record: { family } });
+    expect(best(route === 'orcarouter' ? route : retiredGateway(route), [id])).toBeUndefined();
+  });
+
+  it('resolves Aperture ERNIE and Kilo Particle around their catalog changes', () => {
+    const ernie = 'baidu/ernie-5.5-flash-preview:free';
+    expect(vanilla(() => best(retiredGateway('aperture-ai'), [ernie]))).toBe(ernie);
+    const kilo = retiredGateway('kilo');
+    const particle = 'particle-ai/particle-1:free';
+    const nemotron = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free';
+    expect(best(kilo, [nemotron])).toBeUndefined();
+    expect(best(kilo, [nemotron, particle])).toBe(particle); // 137b886
+    expect(bundledRegistry.retired).toContain('kilo');
+  });
+
+  it('recognizes Fikra’s economy spelling and the Hermes family change', () => {
+    const fikra = 'deepseek-v4-1-flash-economy-free';
+    expect(vanilla(() => best(retiredGateway('fikra'), [fikra]))).toBe(fikra);
+    // 0c92e52 changed the Hermes terminal transport to another family.
+    expect(gradeModel('stepfun/step-3.7-flash:free', bundledModels)).toMatchObject({
+      grade: 'rejected', record: { family: 'Step 3.7 Flash' }
+    });
+    expect(gradeModel('upstage/solar-mini-4-5:free', bundledModels)).toMatchObject({
+      grade: 'admitted', record: { family: 'Solar Mini 4.5' }
+    });
+  });
+});
+
+it('ranks the scored offers that pass the existing benchmark floor', () => {
+  const allowed = 'deepseek/deepseek-v4.1-flash:free';
+  const highest = 'z-ai/glm-5.4:free';
+  expect(vanilla(() => best('orcarouter', ['tencent/hy4-preview-free', allowed, highest]))).toBe(highest);
+  expect(vanilla(() => best('darus', [highest, allowed]))).toBe(allowed);
+});

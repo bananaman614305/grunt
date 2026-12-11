@@ -1,3 +1,4 @@
+import { catalogModelOrder } from './model-catalog.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
@@ -12,7 +13,7 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
-import { admittedModels, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
@@ -66,7 +67,7 @@ it('keeps an allowance-specific live model miss out of the global gate bench and
   const mixed = { ...source('opencode'), supportsFunctionTools: true };
   let scoredReady = false;
   vi.mocked(mixed.complete).mockImplementation(async () => {
-    const models = admittedModels('opencode', registry);
+    const models = catalogModelOrder('opencode', ['deepseek-v4.1-flash-free', 'big-pickle'], registry);
     if (!scoredReady && !models.includes('big-pickle')) throw requestRefusal('Scored model unavailable', 'request_model');
     return { text: models.join(' '), servedModel: scoredReady ? 'deepseek-v4.1-flash-free' : 'big-pickle' };
   });
@@ -1192,7 +1193,7 @@ it('samples experimental models inside mixed routes like OpenCode when experimen
     ]);
     expect(expPool.status().sources.find(row => row.id === 'opencode')?.admission).toMatchObject({
       grade: 'admitted',
-      reason: expect.stringContaining('experimental big-pickle')
+      reason: expect.stringContaining('experimental Big Pickle')
     });
   } finally {
     await Promise.all([vanillaPool.close(), expPool.close()]);
