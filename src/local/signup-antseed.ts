@@ -60,13 +60,17 @@ async function unusedPort(): Promise<number> {
 
 export class SignupAntseed {
   private buyer: Promise<{ endpoint: string; process: ChildProcess } | undefined> | undefined;
-  private running: Awaited<NonNullable<SignupAntseed['buyer']>>;
+  private running: Awaited<NonNullable<SignupAntseed['buyer']>> | null;
+  private reachable = false;
   private readonly shutdown = new AbortController();
 
   constructor(private readonly configDirectory: string) {}
 
   start() {
-    this.buyer ??= this.startBuyer().then(buyer => this.running = buyer).catch(() => undefined);
+    this.buyer ??= this.startBuyer().then(buyer => this.running = buyer).catch(() => {
+      this.running = null;
+      return undefined;
+    });
   }
 
   private async runtime() {
@@ -109,11 +113,35 @@ export class SignupAntseed {
   }
 
   async offers(signal: AbortSignal): Promise<SignupOffer[]> {
-    const buyer = this.running;
-    if (!buyer || buyer.process.exitCode !== null) return [];
+    signal.throwIfAborted();
+    if (!this.buyer) return [];
+    // The child publishes its HTTP endpoint after it has started peer discovery.
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.reachable ? 3500 : 12000)]);
+    try {
+      while (!deadline.aborted) {
+        const buyer = this.running;
+        if (buyer === null || (buyer && (buyer.process.exitCode !== null || buyer.process.signalCode !== null))) return [];
+        if (buyer) {
+          const offers = await this.readOffers(buyer.endpoint, deadline);
+          if (offers) {
+            this.reachable = true;
+            return offers;
+          }
+          if (this.reachable) break;
+        }
+        await delay(750, undefined, { signal: deadline });
+      }
+    } catch {
+      signal.throwIfAborted();
+    }
+    signal.throwIfAborted();
+    return [];
+  }
+
+  private async readOffers(endpoint: string, signal: AbortSignal): Promise<SignupOffer[] | undefined> {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3500)]);
     const read = async (path: string) => {
-      const response = await fetch(buyer.endpoint + path, { signal: deadline, redirect: 'error' });
+      const response = await fetch(endpoint + path, { signal: deadline, redirect: 'error' });
       if (!response.ok) { await response.body?.cancel(); return; }
       return JSON.parse(await readBoundedText(response, deadline, 4 * 1024 * 1024)) as unknown;
     };
@@ -121,7 +149,7 @@ export class SignupAntseed {
       const [catalog, directory] = await Promise.all([read('/v1/models'), read('/_antseed/peers')]);
       const listings = object(catalog).data;
       const peers = Array.isArray(directory) ? directory : object(directory).peers;
-      if (!Array.isArray(listings) || !Array.isArray(peers)) return [];
+      if (!Array.isArray(listings) || !Array.isArray(peers)) return;
       return seeds.flatMap(({ seller, model }) => {
         const matching = peers.map(object).filter(peer => peer.displayName === seller);
         const peerId = matching.length === 1 ? matching[0]?.peerId : undefined;
@@ -129,11 +157,10 @@ export class SignupAntseed {
         const verified = listings.map(object).flatMap(entry => Array.isArray(entry.peers) ? entry.peers.map(object) : [])
           .find(offer => offer.peerId === peerId && offer.serviceId === model && offer.type === 'text'
             && offer.inputUsdPerMillion === 0 && offer.outputUsdPerMillion === 0 && (offer.cachedInputUsdPerMillion ?? 0) === 0);
-        return verified ? [{ model, endpoint: buyer.endpoint + '/v1/chat/completions', headers: { 'x-antseed-pin-peer': peerId } }] : [];
+        return verified ? [{ model, endpoint: endpoint + '/v1/chat/completions', headers: { 'x-antseed-pin-peer': peerId } }] : [];
       });
     } catch {
       signal.throwIfAborted();
-      return [];
     }
   }
 
