@@ -87,8 +87,13 @@ function consentControl(control: Element, label: string) {
 }
 
 const identityOrigin = (origin: string) => origin === 'https://accounts.google.com' || origin === 'https://github.com';
-const changedTarget = (reply: ClientRpcReply<unknown>) => !reply.ok
-  && /^(?:target_occluded|target_stale|stale_doc_gen|stale_document|document_changed|stale_page_handle)$/.test(reply.error?.code ?? '');
+function changedTarget(reply: ClientRpcReply<unknown>) {
+  if (reply.ok || !reply.error) return false;
+  const { code, message } = reply.error;
+  // Squire 1.4 wraps the driver's click hit-test error in a generic RPC error.
+  return /^(?:target_occluded|target_stale|stale_doc_gen|stale_document|document_changed|stale_page_handle)$/.test(code)
+    || (code === 'broker_execution_failed' && message?.startsWith('target_occluded:') === true);
+}
 
 export interface SignupBrowserInput {
   browser: Browser;

@@ -158,12 +158,15 @@ it('waits for the enabled Google Allow control and resumes on the provider', asy
   expect(choose).toHaveBeenCalledOnce();
 });
 
-it('re-observes an occluded control and keeps device codes inside the native type call', async () => {
+it.each([
+  { code: 'target_occluded', message: 'Control was covered' },
+  { code: 'broker_execution_failed', message: 'target_occluded: hit-test intercepted by another node' },
+])('re-observes an occluded control returned as $code and keeps device codes inside the native type call', async error => {
   const { browser, choose, input, select } = fixture();
   browser.observe.mockResolvedValueOnce(reply({ elements: [control('old-ref', 'Continue')] }))
     .mockResolvedValueOnce(reply({ elements: [control('new-ref', 'Device code', { inputType: 'text' })] }))
     .mockResolvedValue(reply({ elements: [control('continue-ref', 'Continue')] }));
-  browser.click.mockResolvedValueOnce({ ok: false, error: { code: 'target_occluded' } } as never);
+  browser.click.mockResolvedValueOnce({ ok: false, error } as never);
   choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
     .mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'device_code' }))
     .mockResolvedValueOnce(select({ action: 'done' }));
