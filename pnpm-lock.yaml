@@ -21,8 +21,8 @@ importers:
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
       '@trusty-squire/mcp':
-        specifier: ^1.2.6
-        version: 1.2.6
+        specifier: ~1.2.8
+        version: 1.2.8
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -708,8 +708,8 @@ packages:
     resolution: {integrity: sha512-tlqY9xq5ukxTUZBmoOp+m61cqwQD5pHJtFY3Mn8CA8ps6yghLH/Hw8UPdqg4OLmFW3IFlcXnQNmo/dh8HzXYIQ==}
     engines: {node: '>=18'}
 
-  '@trusty-squire/mcp@1.2.6':
-    resolution: {integrity: sha512-kZbTK58rPL1BarS5mU7xFGLTuzgo1iKJ0+nPnfirFOyDykAyZxAtjeujkExP2GsBETNDGi0Sv1NMMXY0fLaRQA==}
+  '@trusty-squire/mcp@1.2.8':
+    resolution: {integrity: sha512-PX0QXtYs3BouZh26naHHd47yNLsMgbdw2iVUlDnJ4z3Dw//84GQMD8NZi+SEnoS1fTt71IDRg5iUMGWFQjxluA==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -2734,7 +2734,7 @@ snapshots:
 
   '@sindresorhus/merge-streams@4.0.0': {}
 
-  '@trusty-squire/mcp@1.2.6':
+  '@trusty-squire/mcp@1.2.8':
     dependencies:
       '@anthropic-ai/sdk': 0.32.1
       '@clack/prompts': 0.11.0
