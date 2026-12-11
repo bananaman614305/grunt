@@ -1,9 +1,11 @@
 import { historicalRegistry } from './fixtures/declarative-transport.js';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SignupSession } from '@trusty-squire/mcp/signup';
+import { signupDriver } from './harnesses.js';
+import { SourceError } from './source-contract.js';
 import { BrowserSquire, FREE_PLAN_ONLY } from './setup.js';
 
 let directory: string;
@@ -45,6 +47,39 @@ it('leaves a provider control on an unsure drive to the drive model', async () =
   // Grunt carries no per-provider control list: it never answers for the model.
   expect(answers).toEqual([undefined, undefined, undefined]);
   await squire.close();
+});
+
+it.each([
+  ['lists no admitted models', ''],
+  ['lists a model whose request fails', 'opencode big-pickle 32K']
+])('uses the same background signup session for OAuth when an installed harness %s', async (_scenario, listing) => {
+  await writeFile(join(directory, 'pi'), '#!/bin/sh\n', { mode: 0o755 });
+  vi.stubEnv('PATH', directory);
+  vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+  vi.stubEnv('PI_CODING_AGENT_DIR', join(directory, 'pi-agent'));
+  const run = vi.fn(async (_binary: string, args: string[]) => {
+    if (args.includes('--list-models')) return `provider model context\n${listing}`;
+    throw new SourceError('upstream', 'synthetic model request failed');
+  });
+  const agent = await signupDriver(19878, { routed: false, openCode: false, run });
+  expect(agent).toBeDefined();
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true, agent: agent! });
+  let drives = 0;
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name !== 'operate_drive') return {};
+    if (++drives === 2) return { status: 'budget', session_id: 'tab' };
+    if (args.answer === 'google') return { status: 'complete', session_id: 'tab' };
+    return unsure(drives === 1 ? {} : { google: 'Sign in with Google' });
+  });
+  try {
+    await squire.signup('100milionseek', 'https://100milionseek.top/signup', 'Check the free plan');
+    expect(run).toHaveBeenNthCalledWith(1, 'pi', ['--offline', '--list-models'], expect.any(Object), 45000, expect.any(Object));
+    expect(run).toHaveBeenCalledTimes(listing ? 2 : 1);
+    expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'tab', answer: 'google' }));
+    expect(squire.signupFailure('100milionseek')).toBeUndefined();
+  } finally {
+    await squire.close();
+  }
 });
 
 it('never presses an undocumented or paid control on an unsure drive', async () => {
