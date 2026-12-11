@@ -1253,7 +1253,7 @@ continues to operate at its configured window.
 Pi reads these environment variables at startup. Set one to `0` to disable its
 add-on for new activity in that process. All six add-ons are enabled by default.
 
-To persist the first three switches, create `~/.pi/agent/extensions/grunt-addons.json`
+To persist these switches, create `~/.pi/agent/extensions/grunt-addons.json`
 next to the installed `grunt-session.js`. If you use a custom Pi profile, use its
 `extensions` directory. Set each add-on you want to disable to `false`.
 
@@ -1262,17 +1262,18 @@ next to the installed `grunt-session.js`. If you use a custom Pi profile, use it
 ```
 
 The extension reads the file on startup. An explicit environment value takes
-precedence for its add-on. Beeline copies the file alongside the extension when
-it provisions a fresh Pi room.
+precedence for its add-on. Set it to `1` to enable an add-on saved as `false`.
+Beeline copies the file alongside the extension when it provisions a fresh Pi
+room.
 
-| Switch | Add-on disabled with `0` |
-| --- | --- |
-| `GRUNT_PI_CONTEXT_PRUNER` | Grunt's output previews, spill files, read deduplication, working-set notes, and request-time context pruning. |
-| `GRUNT_PI_RECEIPTS` | Execution receipts, the Grunt state note, and receipt-backed completion checks. |
-| `GRUNT_PI_OUTLINE_HASHLINE` | Outline-first reads and hashline edits. Pi uses its built-in `read` and `edit` tools. |
-| `GRUNT_PI_CARRYOVER` | Importing the last completed report into a fresh session. |
-| `GRUNT_PI_RESUME_STEER` | Polling Grunt's route status after an eligible route error and sending the automatic follow-up. |
-| `GRUNT_PI_VERITASERUM` | The Veritaserum turn-end audit and its revision message. |
+| Environment variable | JSON key | Add-on disabled with `0` or `false` |
+| --- | --- | --- |
+| `GRUNT_PI_CONTEXT_PRUNER` | `contextPruner` | Grunt's output previews, spill files, read deduplication, working-set notes, and request-time context pruning. |
+| `GRUNT_PI_RECEIPTS` | `receipts` | Execution receipts, the Grunt state note, and receipt-backed completion checks. |
+| `GRUNT_PI_OUTLINE_HASHLINE` | `outlineHashline` | Outline-first reads and hashline edits. Pi uses its built-in `read` and `edit` tools. |
+| `GRUNT_PI_CARRYOVER` | `carryOver` | Importing the last completed report into a fresh session. |
+| `GRUNT_PI_RESUME_STEER` | `resumeSteer` | Polling Grunt's route status after an eligible route error and sending the automatic follow-up. |
+| `GRUNT_PI_VERITASERUM` | `veritaserum` | The Veritaserum turn-end audit and its revision message. |
 
 #### Veritaserum claim checks
 
