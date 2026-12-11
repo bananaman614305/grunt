@@ -701,6 +701,41 @@ it.each([true, false])('uses an anonymous OpenCode operator before upgrading onl
   } finally { await rm(bin, { recursive: true, force: true }); }
 });
 
+it('does not reselect a free signup model after that model exhausts its quota', async () => {
+  const binary = join(directory, 'opencode');
+  await writeFile(binary, `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`, { mode: 0o755 });
+  vi.stubEnv('PATH', directory);
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const squire = new BrowserSquire();
+  let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
+  vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  const stub = actions(['zro', 'tokenharbor']);
+  stub.approveDataSharing.mockResolvedValue({ approved: ['zro', 'tokenharbor', 'opencode'], skipped: [] });
+  const attempts: string[] = [];
+  stub.setupFallbacks.mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    const agent = driver;
+    attempts.push(`${id}:${agent ? 'operator' : 'squire'}`);
+    if (agent) {
+      await expect(agent({
+        service: id, url: 'https://test.invalid', goal: 'test', tools: [],
+        signal: new AbortController().signal, call: async () => ({})
+      })).rejects.toThrow('quota exhausted');
+    }
+    await options.onSettled?.(id, id !== 'zro');
+    return { unavailable: id === 'zro' ? [id] : [] };
+  });
+  const signupHarness = vi.fn(() => async () => { throw new Error('quota exhausted'); });
+  await wizard(undefined, {
+    ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, signupHarness,
+    probeOperator: vi.fn(async () => false)
+  });
+  expect(attempts).toEqual(['zro:operator', 'tokenharbor:squire']);
+  expect(signupHarness).toHaveBeenCalledOnce();
+});
+
 it.each([true, false])('hands signups from an exhausted Pi operator to OpenCode only with approval: %s', async approved => {
   const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
   try {
