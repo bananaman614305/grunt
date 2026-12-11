@@ -1826,7 +1826,6 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
     }).catch(() => { signal?.throwIfAborted(); });
   }
   signal?.throwIfAborted();
-  if (!found.length) throw new SourceError('refused', 'Installed harnesses list no admitted model');
   return found;
 }
 // One short request on a free model, in the same isolated configuration a signup uses.

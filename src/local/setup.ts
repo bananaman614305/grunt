@@ -658,6 +658,7 @@ export class BrowserSquire implements SetupSquire {
   // drive types only supplied facts, never values that appear only in goal text.
   private signupFacts = new Map<string, Record<string, string>>();
   private recoveryChoices = new Map<string, Set<string>>();
+  private signupWithoutOperator = new Set<string>();
   private retries = new Map<string, number>();
   private pending = new Set<Promise<Run>>();
   private closed = false;
@@ -1205,6 +1206,7 @@ export class BrowserSquire implements SetupSquire {
           ...(completed ? { summary: 'grunt provider key stored in user vault' } : {}) });
         if (this.sessions.get(provider) === id) this.sessions.delete(provider);
         this.recoveryChoices.delete(provider);
+        this.signupWithoutOperator.delete(provider);
         this.signupFacts.delete(provider);
         this.retries.delete(provider);
         this.preExistingRefs.delete(provider);
@@ -1462,16 +1464,19 @@ export class BrowserSquire implements SetupSquire {
         return { run: { id: provider, state: 'completed' }, decision: 'silent' };
       }
       const active = this.sessions.get(provider);
+      const withoutOperator = this.signupWithoutOperator.has(provider);
+      const agent = withoutOperator ? undefined : this.options.agent;
+      const recoverSignIn = this.batchSignup || withoutOperator;
       // Squire's CAPTCHA auto-solve runs on page observations, never inside a
       // drive turn. Without an operator (which observes the page itself),
       // observe once after each unfinished turn so a gated submit (an
       // invisible Turnstile, for example) can receive its token.
-      if (active && !this.options.agent) await this.serviceCall(provider, 'operate_observe', { session_id: active }).catch(() => undefined);
+      if (active && !agent) await this.serviceCall(provider, 'operate_observe', { session_id: active }).catch(() => undefined);
       const offeredConsent = Object.entries(object(result.options)).find(([key, label]) => typeof label === 'string' && acceptsSignupConsent(label) && guardedSignupChoice(key, label));
       const usedChoices = this.recoveryChoices.get(provider) ?? new Set<string>();
       this.recoveryChoices.set(provider, usedChoices);
       const controls = object(result.observation).safe_table;
-      const consentControl = !this.options.agent && active && Array.isArray(controls) && controls.find(row => {
+      const consentControl = !agent && active && Array.isArray(controls) && controls.find(row => {
         if (!Array.isArray(row) || typeof row[0] !== 'string' || usedChoices.has(row[0])) return false;
         const [label, ...facts] = String(row[2]).split('|');
         const state = facts.find(fact => fact.startsWith('s='))?.slice(2) ?? '';
@@ -1585,7 +1590,7 @@ export class BrowserSquire implements SetupSquire {
         continue;
       }
       // Background signups use the router's driver too; it cannot hand off to a person.
-      if (this.options.agent && url) {
+      if (agent && url) {
         let agentResult = result;
         try {
           // Only permit rotation for labels tied directly to the rejected credential;
@@ -1598,8 +1603,15 @@ export class BrowserSquire implements SetupSquire {
         } catch (error) {
           signal.throwIfAborted();
           const failure = setupFailureReason(error);
-          // A driver that times out never switches drivers; the session continues below.
-          if (signupOperatorUnavailable(failure)) return dropped(failure);
+          // Timeout leaves the operator in place. An unavailable operator has
+          // already exhausted its candidates before reaching this catch.
+          if (signupOperatorUnavailable(failure)) {
+            if (!this.options.background) return dropped(failure);
+            // Let Squire inspect the current page in the same session.
+            this.signupWithoutOperator.add(provider);
+            console.error(`grunt routes: ${provider} continuing signup with Squire (operator: ${failure})`);
+            continue;
+          }
         }
         last = agentResult;
         await stopOnAccountRefusal(agentResult);
@@ -1621,13 +1633,13 @@ export class BrowserSquire implements SetupSquire {
       }
       const used = this.recoveryChoices.get(provider) ?? new Set<string>();
       this.recoveryChoices.set(provider, used);
-      if (!this.options.agent && offeredConsent && !used.has(String(offeredConsent[1]))) {
+      if (!agent && offeredConsent && !used.has(String(offeredConsent[1]))) {
         used.add(String(offeredConsent[1]));
         answer = offeredConsent[0];
         continue;
       }
       const oauthProvider = compatible?.setup?.oauth === 'github' || /use GitHub OAuth/i.test(instruction) ? 'GitHub' : 'Google';
-      const oauth = this.batchSignup && !this.options.agent && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
+      const oauth = recoverSignIn && !agent && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
         && new RegExp(`^(?:sign in|sign up|continue|log in|login) with ${oauthProvider}$`, 'i').test(label.trim())
         && !used.has(label.trim().toLowerCase()));
       if (oauth) {
@@ -1636,7 +1648,7 @@ export class BrowserSquire implements SetupSquire {
         answer = oauth[0];
         continue;
       }
-      if (this.batchSignup && !this.options.agent && url && !used.has(oauthProvider)) {
+      if (recoverSignIn && !agent && url && !used.has(oauthProvider)) {
         const observation = object(result.observation);
         const current = typeof observation.url === 'string' && URL.canParse(observation.url) ? new URL(observation.url) : undefined;
         const controls = Array.isArray(observation.safe_table) ? observation.safe_table : [];
@@ -1653,7 +1665,7 @@ export class BrowserSquire implements SetupSquire {
           continue;
         }
       }
-      if (this.batchSignup && !this.options.agent && waits < 2 && /(?:confidence|loading|no progress)/i.test(`${classification} ${result.status}`.replace(/_/g, ' '))) {
+      if (recoverSignIn && !agent && waits < 2 && /(?:confidence|loading|no progress)/i.test(`${classification} ${result.status}`.replace(/_/g, ' '))) {
         waits++;
         answer = 'WAIT';
         continue;

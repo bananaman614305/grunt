@@ -1973,7 +1973,7 @@ it('lists free models and excludes Google models from both harnesses, from priva
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
   // Discovery requires live evidence from the CLI.
-  await expect(listFreeModels({ openCode: true, pi: false }, async () => 'opencode/unlisted-free')).rejects.toMatchObject({ code: 'refused' });
+  await expect(listFreeModels({ openCode: true, pi: false }, async () => 'opencode/unlisted-free')).resolves.toEqual([]);
 });
 
 it('keeps inherited OpenCode credentials out of anonymous discovery, probes and signups', async () => {
