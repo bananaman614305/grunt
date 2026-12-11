@@ -793,7 +793,11 @@ process.stdin.on('data', part => {
   } finally { await source.close(); }
 }, 10000);
 
-it.skipIf(!realBwrap || !hasTmux)('reports the request cwd in a boxed TUI without exposing its host files', async () => {
+it.skipIf(!realBwrap || !hasTmux).each([
+  { name: 'reports the request cwd in a boxed TUI without exposing its host files', tools: {}, client: true },
+  // Patched Freebuff reads AGENTS.md as project context, so it gets no staged cwd note.
+  { name: 'keeps the patched Freebuff client in the neutral sandbox', tools: { mcpToolProxy: { type: 'freebuff-client' as const } }, client: false }
+])('$name', async ({ tools, client }) => {
   const rule = '─'.repeat(50);
   const fixture = `#!/usr/bin/env node
 process.stdin.setRawMode(true);
@@ -822,7 +826,7 @@ process.stdin.on('data', part => {
     type: 'pty-tui', args: [], readyPattern: 'Hermes Agent', promptPattern: '^❯\\s*$', settleMs: 100,
     submit: 'bracketed-paste',
     output: { type: 'screen-idle', textPattern: '^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$' }
-  }, fixture, realBwrap!, 5000);
+  }, fixture, realBwrap!, 5000, undefined, tools);
   try {
     const parent = await makeTemp('grunt-cli-cwd-');
     const cwd = join(parent, 'terminal repository');
@@ -831,9 +835,9 @@ process.stdin.on('data', part => {
     const response = await chat('const double = x => x * 2;', { cwd });
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
-    expect(JSON.parse(body.choices[0].message.content)).toEqual([
-      'const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false
-    ]);
+    expect(JSON.parse(body.choices[0].message.content)).toEqual(client
+      ? ['const double = x => x * 2;', cwd, cwd, cwd, `Request working directory: ${JSON.stringify(cwd)}`, false, false]
+      : ['const double = x => x * 2;', '/sandbox/work', '/sandbox/work', '/sandbox/work', '', false, true]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);

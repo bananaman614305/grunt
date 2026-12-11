@@ -614,7 +614,10 @@ export class DeclarativeApp implements Source {
     let retained = false;
     try {
       // Local HTTP apps may reuse the server's startup workspace across requests.
-      const requestCwd = execution === 'inference' && transportType !== 'local-http' ? request.cwd : undefined;
+      // Patched Freebuff loads AGENTS.md as project context, so it keeps the
+      // neutral sandbox; its client tools still run in the client's directory.
+      const freebuffClient = typeof native === 'object' && native.type === 'freebuff-client';
+      const requestCwd = execution === 'inference' && transportType !== 'local-http' && !freebuffClient ? request.cwd : undefined;
       const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
         includeRequestCwd: requestCwd !== undefined,
       });
