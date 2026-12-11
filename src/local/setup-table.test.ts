@@ -238,7 +238,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   expect(after).toContain('   API:       http://127.0.0.1:8788 (model: grunt)');
   expect(after).toContain('   Pi:        pi --provider grunt --model grunt');
   expect(after).toContain('   All tools: grunt.run/harnesses');
-  expect(after).toContain('   Progress:  usegrunt status');
+  expect(after).toContain('   Progress:  npx usegrunt status');
 });
 
 it('measures ANSI-styled rail rows by visible width and respects NO_COLOR', async () => {

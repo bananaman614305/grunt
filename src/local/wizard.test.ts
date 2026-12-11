@@ -827,7 +827,7 @@ it('recovers cleanly from a child SIGSEGV during ensureSignupSession after impor
   expect(lines).toContain('   API:       http://127.0.0.1:8788 (model: grunt)');
   expect(lines).toContain('   Pi:        pi --provider grunt --model grunt');
   expect(lines).toContain(`   All tools: ${HARNESS_GUIDE_URL.replace(/^https?:\/\//, '')}`);
-  expect(lines).toContain('   Progress:  usegrunt status (background paused)');
+  expect(lines).toContain('   Progress:  npx usegrunt status (background paused)');
   for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
   // Sanity check exported error type
   expect(new SquireNativeCrashError('SIGSEGV', undefined).signal).toBe('SIGSEGV');
@@ -902,7 +902,7 @@ it('shows the native recovery block and cache-reset command on a managed NODE_MO
   expect(lines).toContain('│    (Node ABI mismatch)');
   expect(lines).toContain('│    Reset cache and reconnect:');
   for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) expect(lines).toContain(`│    ${step}`);
-  expect(lines).toContain('   Progress:  usegrunt status (background paused)');
+  expect(lines).toContain('   Progress:  npx usegrunt status (background paused)');
   for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
 });
 
@@ -994,7 +994,7 @@ export async function ensureSignupSession() {
   expect(lines).toContain('│    (Node ABI mismatch)');
   expect(lines).toContain('│    Reset cache and reconnect:');
   for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) expect(lines).toContain(`│    ${step}`);
-  expect(lines).toContain('   Progress:  usegrunt status (background paused)');
+  expect(lines).toContain('   Progress:  npx usegrunt status (background paused)');
   expect(lines.some(line => line.includes('✗ Trusty Squire sign-in failed'))).toBe(false);
   for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
 });
@@ -1190,7 +1190,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   expect(logged).toContain('   API:       http://127.0.0.1:8788 (model: grunt)');
   expect(logged).toContain('   Pi:        pi --provider grunt --model grunt');
   expect(logged).toContain('   All tools: grunt.run/harnesses');
-  expect(logged).toContain('   Progress:  usegrunt status');
+  expect(logged).toContain('   Progress:  npx usegrunt status');
 });
 
 it('shows the compact rail provider list when anonymous Kilo succeeds alongside a persisted refusal or opt-out', async () => {

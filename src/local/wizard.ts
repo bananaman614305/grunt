@@ -106,6 +106,7 @@ function logEmbeddedSignInOpen(
 function squireSignInFailure(error: unknown) {
   const message = error instanceof Error ? error.message : '';
   if (/needs human verification/i.test(message)) return 'Google sign-in needs you to complete it in an interactive setup';
+  if (/x11vnc exited/i.test(message)) return 'x11vnc exited before the sign-in browser was ready';
   if (/unshowable|noVNC|display|opened no sign-in/i.test(message)) return 'the sign-in browser could not be shown';
   if (/sign-in ended|sign-in expired/i.test(message)) return 'the sign-in window closed before Google sign-in finished';
   if (/cancelled/i.test(message)) return 'Google sign-in was cancelled';
@@ -1166,8 +1167,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     console.log(ui.footerRow('All tools:', guideHost));
     console.log(ui.footerRow('Progress:', background.length > 0 && squireNativeCrashed
-      ? 'usegrunt status (background paused)'
-      : 'usegrunt status'));
+      ? 'npx usegrunt status (background paused)'
+      : 'npx usegrunt status'));
+    console.log(ui.footerRow('Dashboard:', 'npx usegrunt dashboard'));
   } finally {
     table.finish();
     session?.signal.removeEventListener('abort', abortSetup);

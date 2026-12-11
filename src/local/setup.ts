@@ -775,6 +775,16 @@ export class BrowserSquire implements SetupSquire {
           if (tracked) {
             handle = tracked.handle;
           } else {
+            // Native and declarative setup can reach the browser without an
+            // explicit Squire connection. Connect before opening a provider page.
+            if (!this.signupSession) {
+              try { await this.connect(); }
+              catch (error) {
+                options?.signal?.throwIfAborted();
+                const reason = setupFailureReason(error);
+                throw new SetupRefusal(reason, reason);
+              }
+            }
             let releaseSlot: (() => void) | undefined;
             const releaseSessionSlot = () => {
               this.embeddedSessions.delete(sessionId);
@@ -1065,7 +1075,7 @@ export class BrowserSquire implements SetupSquire {
           ...(takeSlotRelease ? { takeSlotRelease } : {})
         }
       ).catch(error => {
-        if (connectionCheck || isSignupConfigError(error)) throw error;
+        if (connectionCheck || isSignupConfigError(error) || error instanceof SetupRefusal) throw error;
         throw new Error(`Squire ${name} is unavailable; resume setup after reconnecting Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
       });
       if (result.isError) {

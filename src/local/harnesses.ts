@@ -1132,7 +1132,9 @@ const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => 
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
 const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it, then run: npx usegrunt setup`);
-const piSettingsFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi settings config: ${reason}. Repair it, then run: npx usegrunt setup`);
+type PiProfileFile = 'models.json' | 'settings.json' | 'auth.json';
+const piProfileFailure = (name: PiProfileFile, reason: string) =>
+  new SetupRefusal(reason, `Cannot safely update Pi ${name.split('.')[0]} config: ${reason}. Repair it, then run: npx usegrunt setup`);
 // Group write is the umask 002 default (Ubuntu's per-user groups); write by every user is not.
 const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 0o002) === 0;
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
@@ -1166,34 +1168,45 @@ async function piDirectory(path: string, create: boolean): Promise<boolean> {
   }
   return !missing;
 }
-async function readPiConfig(env: NodeJS.ProcessEnv) {
-  const directory = resolve(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')), path = join(directory, 'models.json');
-  if (!await piDirectory(directory, false)) return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
+async function readPiProfile(directory: string, name: PiProfileFile) {
+  const path = join(directory, name);
+  const missing = { directory, name, path, saved: {} as Record<string, unknown>, text: undefined };
+  if (!await piDirectory(directory, false)) return missing;
+  const fail = (reason: string) => piProfileFailure(name, `Pi ${name} ${reason}`);
   let file;
   try {
-    if ((await lstat(path)).isSymbolicLink()) throw piFailure('Pi models.json is a symbolic link');
+    if ((await lstat(path)).isSymbolicLink()) throw fail('is a symbolic link');
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = await file.stat();
-    if (!info.isFile()) throw piFailure('Pi models.json is not a file');
-    if (process.getuid && info.uid !== process.getuid()) throw piFailure('Pi models.json is owned by another user');
-    if (!privatePiMode(info.mode)) throw piFailure('Pi models.json is writable by every user');
-    if (info.size > 2 * 1024 * 1024) throw piFailure('Pi models.json is larger than 2 MiB');
+    if (!info.isFile()) throw fail('is not a file');
+    if (process.getuid && info.uid !== process.getuid()) throw fail('is owned by another user');
+    if (!privatePiMode(info.mode)) throw fail('is writable by every user');
+    if (info.size > 2 * 1024 * 1024) throw fail('is larger than 2 MiB');
     const text = await file.readFile('utf8');
-    return { directory, path, saved: objectOrEmpty(JSON.parse(text), 'Pi models config'), text };
+    return { directory, name, path, saved: objectOrEmpty(JSON.parse(text), `Pi ${name}`), text };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return missing;
     if (error instanceof SetupRefusal) throw error;
-    throw piFailure(error instanceof SyntaxError ? 'Pi models.json is not valid JSON' : 'Pi models.json is unreadable or not a JSON object');
+    throw fail(error instanceof SyntaxError ? 'is not valid JSON' : 'is unreadable or not a JSON object');
   } finally { await file?.close(); }
 }
-async function writePiConfig(current: Awaited<ReturnType<typeof readPiConfig>>, saved: Record<string, unknown>): Promise<Change> {
+const readPiConfig = (env: NodeJS.ProcessEnv) =>
+  readPiProfile(resolve(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')), 'models.json');
+const readPiSettings = (directory: string) => readPiProfile(directory, 'settings.json');
+
+async function writePiConfig(current: Awaited<ReturnType<typeof readPiProfile>>, saved: Record<string, unknown>): Promise<Change> {
   const text = JSON.stringify(saved, null, 2) + '\n';
   if (current.text === text) return { changed: false };
   await piDirectory(current.directory, true);
-  // Re-read without following links before either backing up or replacing a
-  // profile. Backups use the bytes already read, never a second symlink-following copy.
-  const before = await readPiConfig({ PI_CODING_AGENT_DIR: current.directory });
-  if (before.text !== current.text) throw new SetupRefusal('Pi models config changed during setup', 'Pi models config changed during setup; retry without overwriting it');
+  // Back up the bytes already read, never a second symlink-following copy.
+  const checkCurrent = async () => {
+    const latest = await readPiProfile(current.directory, current.name);
+    if (latest.text !== current.text) {
+      const file = current.name.split('.')[0];
+      throw new SetupRefusal(`Pi ${file} config changed during setup`, `Pi ${file} config changed during setup; retry without overwriting it`);
+    }
+  };
+  await checkCurrent();
   const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
   const temporary = `${current.path}.${suffix}.tmp`;
   let backup: string | undefined;
@@ -1203,8 +1216,7 @@ async function writePiConfig(current: Awaited<ReturnType<typeof readPiConfig>>, 
       await writeFile(backup, current.text, { mode: 0o600, flag: 'wx' });
     }
     await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
-    const latest = await readPiConfig({ PI_CODING_AGENT_DIR: current.directory });
-    if (latest.text !== current.text) throw new SetupRefusal('Pi models config changed during setup', 'Pi models config changed during setup; retry without overwriting it');
+    await checkCurrent();
     await rename(temporary, current.path);
     return { changed: true, backup };
   } finally { await rm(temporary, { force: true }); }
@@ -1361,38 +1373,19 @@ function piModels(provider: Record<string, unknown>) {
   if (!Array.isArray(provider.models) || provider.models.some(model => !model || typeof model !== 'object' || Array.isArray(model))) throw piFailure('Pi grunt provider has invalid models');
   return provider.models as Record<string, unknown>[];
 }
-async function readPiSettings(directory: string) {
-  const path = join(directory, 'settings.json');
-  if (!await piDirectory(directory, false)) return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
-  let file;
-  try {
-    if ((await lstat(path)).isSymbolicLink()) throw piSettingsFailure('Pi settings.json is a symbolic link');
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = await file.stat();
-    if (!info.isFile()) throw piSettingsFailure('Pi settings.json is not a file');
-    if (process.getuid && info.uid !== process.getuid()) throw piSettingsFailure('Pi settings.json is owned by another user');
-    if (!privatePiMode(info.mode)) throw piSettingsFailure('Pi settings.json is writable by every user');
-    if (info.size > 2 * 1024 * 1024) throw piSettingsFailure('Pi settings.json is larger than 2 MiB');
-    const text = await file.readFile('utf8');
-    return { directory, path, saved: objectOrEmpty(JSON.parse(text), 'Pi settings config'), text };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
-    if (error instanceof SetupRefusal) throw error;
-    throw piSettingsFailure(error instanceof SyntaxError ? 'Pi settings.json is not valid JSON' : 'Pi settings.json is unreadable or not a JSON object');
-  } finally { await file?.close(); }
-}
-async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown): Promise<Change> {
+async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown, migrateMilo = false): Promise<Change> {
+  const saved = migrateMilo ? migrateMiloPiSettings(current.saved) : current.saved;
   let override: { reserveTokens: number; keepRecentTokens: number } = PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
   if (typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS) override = PI_COMPACTION_MODEL_OVERRIDE;
   else if (typeof contextWindow === 'number' && contextWindow >= 131072) override = PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE;
   const rawCompaction = current.saved.compaction;
   if (rawCompaction !== undefined && (!rawCompaction || typeof rawCompaction !== 'object' || Array.isArray(rawCompaction))) {
-    throw piSettingsFailure('Pi settings.json has invalid compaction config');
+    throw piProfileFailure('settings.json', 'Pi settings.json has invalid compaction config');
   }
   const compaction = (rawCompaction ?? {}) as Record<string, unknown>;
   const rawOverrides = compaction.modelOverrides;
   if (rawOverrides !== undefined && (!rawOverrides || typeof rawOverrides !== 'object' || Array.isArray(rawOverrides))) {
-    throw piSettingsFailure('Pi settings.json has invalid compaction modelOverrides');
+    throw piProfileFailure('settings.json', 'Pi settings.json has invalid compaction modelOverrides');
   }
   const modelOverrides = (rawOverrides ?? {}) as Record<string, unknown>;
   const existingOverride = modelOverrides['grunt/grunt'];
@@ -1402,9 +1395,9 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
     && (existingOverride as Record<string, unknown>).keepRecentTokens === override.keepRecentTokens
     && Object.keys(existingOverride as Record<string, unknown>).length === 2
   );
-  if (overrideMatches && current.saved.retry !== undefined) return { changed: false };
+  if (overrideMatches && saved.retry !== undefined && JSON.stringify(saved) === JSON.stringify(current.saved)) return { changed: false };
   const updated: Record<string, unknown> = {
-    ...current.saved,
+    ...saved,
     compaction: {
       ...compaction,
       modelOverrides: {
@@ -1414,25 +1407,26 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
     },
     ...(current.saved.retry === undefined ? { retry: { ...PI_DEFAULT_RETRY_SETTINGS, provider: { ...PI_DEFAULT_RETRY_SETTINGS.provider } } } : {})
   };
-  const text = JSON.stringify(updated, null, 2) + '\n';
-  if (current.text === text) return { changed: false };
-  await piDirectory(current.directory, true);
-  const before = await readPiSettings(current.directory);
-  if (before.text !== current.text) throw new SetupRefusal('Pi settings config changed during setup', 'Pi settings config changed during setup; retry without overwriting it');
-  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
-  const temporary = `${current.path}.${suffix}.tmp`;
-  let backup: string | undefined;
-  try {
-    if (current.text !== undefined) {
-      backup = `${current.path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${suffix}`;
-      await writeFile(backup, current.text, { mode: 0o600, flag: 'wx' });
+  return writePiConfig(current, updated);
+}
+
+function migrateMiloPiSettings(saved: Record<string, unknown>) {
+  const settings = { ...saved };
+  if (settings.defaultProvider === 'milo') {
+    settings.defaultProvider = 'grunt';
+    settings.defaultModel = 'grunt';
+  } else if (settings.defaultModel === 'milo/auto' || settings.defaultModel === 'milo/milo/auto') {
+    settings.defaultModel = 'grunt';
+  }
+  if (Array.isArray(settings.enabledModels)) {
+    const legacy = (model: unknown) => typeof model === 'string' && (model === 'milo' || model.startsWith('milo/'));
+    if (settings.enabledModels.some(legacy)) {
+      const models = settings.enabledModels.filter(model => !legacy(model));
+      if (!models.includes('grunt/grunt')) models.push('grunt/grunt');
+      settings.enabledModels = models;
     }
-    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
-    const latest = await readPiSettings(current.directory);
-    if (latest.text !== current.text) throw new SetupRefusal('Pi settings config changed during setup', 'Pi settings config changed during setup; retry without overwriting it');
-    await rename(temporary, current.path);
-    return { changed: true, backup };
-  } finally { await rm(temporary, { force: true }); }
+  }
+  return settings;
 }
 export async function configurePi(port = 8788, options: PiConfigureOptions = {}): Promise<Change> {
   const env = options.env ?? process.env, current = await readPiConfig(env), providers = objectOrEmpty(current.saved.providers, 'Pi models config');
@@ -1446,7 +1440,15 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const explicit = options.workingContextTokens !== undefined || env.GRUNT_WORKING_CONTEXT_TOKENS !== undefined;
   const from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
   const contextWindow = piContext(env, options.workingContextTokens), generated = piProvider(port, contextWindow);
-  const currentSettings = await readPiSettings(current.directory);
+  // Milo used a different models/auth schema. Keep named providers and
+  // credentials outside that retired namespace, along with the user's settings.
+  const { milo: _milo, ...activeProviders } = providers;
+  const saved = { ...current.saved };
+  if (saved.default === 'milo/auto' || saved.default === 'milo/milo/auto') delete saved.default;
+  const [currentSettings, currentAuth] = await Promise.all([
+    readPiSettings(current.directory), readPiProfile(current.directory, 'auth.json')
+  ]);
+  const { milo: _miloAuth, ...activeAuth } = currentAuth.saved;
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
@@ -1454,10 +1456,11 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
       ...(explicit || managed && typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
-  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
-  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow);
+  const configChange = await writePiConfig(current, { ...saved, providers: { ...activeProviders, grunt: { ...provider, ...generated, models: merged } } });
+  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow, true);
+  const authChange: Change = Object.hasOwn(currentAuth.saved, 'milo') ? await writePiConfig(currentAuth, activeAuth) : { changed: false };
   const extensionChange = await writePiSessionExtension(current.directory);
-  return combine(configChange, settingsChange, extensionChange);
+  return combine(configChange, settingsChange, authChange, extensionChange);
 }
 /** Update the output budget, input modalities, reasoning capability, compaction/retry defaults, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
