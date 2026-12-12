@@ -96,15 +96,14 @@ it('opens the configured OAuth provider using the visible sign-in button', async
   expect(choose).toHaveBeenCalledOnce();
 });
 
-it('reports the active human-verification notice before proposing a signup action', async () => {
-  const { browser, choose, input } = fixture();
-  browser.observe.mockResolvedValue(reply({
+it('keeps driving when a human-verification notice is shown, leaving the check to Squire', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({
     elements: [control('google', 'Continue with Google')],
     notices: [{ role: 'status', text: 'Verify you are human', framePath: '1' }],
-  }));
-  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires captcha' });
-  expect(choose).not.toHaveBeenCalled();
-  expect(browser.click).not.toHaveBeenCalled();
+  })).mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+  await expect(driveSignupBrowser(input)).resolves.not.toEqual({ stopped: 'Provider requires captcha' });
 });
 
 it('requires broker capture before completing an API-key signup', async () => {
