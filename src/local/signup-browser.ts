@@ -203,6 +203,14 @@ function consentControl(control: Element, label: string) {
     : /^(?:accept|allow|agree to) all(?: cookies)?[.!]?$/i.test(label));
 }
 
+function canTypeFact(control: Element, label: string, fact: string, value: string) {
+  const type = control.inputType ?? '';
+  return (['text', 'search', 'textarea'].includes(type) || (type === 'email' && /(?:^|_)email$/.test(fact))
+    || (type === 'number' && value === '0'))
+    && (fact !== 'account_email' || type === 'email' || /\be-?mail\b|이메일/i.test(label))
+    && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label);
+}
+
 function visiblePageText(node: PageCapture['root'] | undefined, pattern: RegExp): boolean {
   return Boolean(node && ((node.visible && node.nodeType === 3 && pattern.test(node.value.trim()))
     || node.children?.some(child => visiblePageText(child, pattern))));
@@ -210,11 +218,12 @@ function visiblePageText(node: PageCapture['root'] | undefined, pattern: RegExp)
 
 const identityOrigin = (origin: string) => origin === 'https://accounts.google.com' || origin === 'https://github.com';
 function changedTarget(reply: ClientRpcReply<unknown>) {
-  if (reply.ok || !reply.error) return false;
-  const { code, message } = reply.error;
-  // Squire 1.4 wraps the driver's click hit-test error in a generic RPC error.
+  if (reply.ok) return false;
+  const code = reply.error?.code ?? reply.receipt?.code ?? '';
+  const message = reply.error?.message ?? reply.receipt?.message ?? '';
+  // Squire may wrap driver errors in a generic RPC error.
   return /^(?:target_occluded|target_stale|stale_doc_gen|stale_document|document_changed|stale_page_handle)$/.test(code)
-    || (code === 'broker_execution_failed' && message?.startsWith('target_occluded:') === true);
+    || (code === 'broker_execution_failed' && /^(?:target_occluded|target_stale|stale_doc_gen):/.test(message));
 }
 
 export interface SignupBrowserInput {
@@ -260,6 +269,8 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   const signupEmail = signupEmailAddress(input.signupEmail ?? input.facts.account_email);
   const gmail = signupEmail ? { recipient: signupEmail, since: Date.now() } : undefined;
   const goal = publicGoal(input.goal, input.facts);
+  const facts = Object.entries(input.facts);
+  const knownFacts = facts.map(([fact]) => fact).join(', ');
   const choiceOptions: GuardedSignupChoiceOptions = input.replacementKeyNames?.length
     ? { allowKeyReplacement: true, replacementKeyNames: input.replacementKeyNames } : {};
   const oauthLabel = input.oauth
@@ -272,7 +283,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   let previousSubmission: string | undefined;
   let selectedGooglePage: string | undefined;
   let clickScope = '';
-  let verificationWait: { document: string; deadline: number } | undefined;
+  let verificationWait: { page: string; deadline: number } | undefined;
   let lastVerifiedDocument: string | undefined;
   const successfulClicks = new Set<number>();
   const automaticClicks = new Set<string>();
@@ -280,6 +291,12 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   const recordAction = <T>(action: Action, result: ClientRpcReply<T>, control?: number) => {
     progress.lastAction = diagnosticAction(action, result, control);
     return result;
+  };
+  const reobserveAfterChange = async (reply: ClientRpcReply<unknown>) => {
+    if (!changedTarget(reply)) return false;
+    feedback = 'The page or control changed. Choose an action from the latest observation.';
+    await delay(750, undefined, call);
+    return true;
   };
   const stopWithDiagnostic = async (message: string, detail?: SignupDiagnosticDetail) => {
     const file = await writeSignupDiagnostic(input.directory, progress, detail).catch(() => undefined);
@@ -296,8 +313,12 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   while (true) {
     signal.throwIfAborted();
     progress.waitingFor = 'reading browser state';
-    const current = pageState(getResult(await browser.currentPage(call)));
-    const pages = getResult(await browser.pages(call));
+    const currentReply = await browser.currentPage(call);
+    if (await reobserveAfterChange(currentReply)) continue;
+    const current = pageState(getResult(currentReply));
+    const pagesReply = await browser.pages(call);
+    if (await reobserveAfterChange(pagesReply)) continue;
+    const pages = getResult(pagesReply);
     const popup = pages.find(page => page.openerPageId === current.pageId
       && typeof page.origin === 'string' && identityOrigin(page.origin));
     const page = popup ? pageState(popup) : current;
@@ -312,7 +333,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
     progress.waitingFor = 'observing the signup page';
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
-    if (changedTarget(observationReply)) continue;
+    if (await reobserveAfterChange(observationReply)) continue;
     const observation = getResult(observationReply);
     const scrub = diagnosticTextScrubber(observation, input.facts);
     if (observations.length === 2) observations.shift();
@@ -324,10 +345,10 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     }
     const widget = verificationWidget(observation);
     const document = JSON.stringify(scope);
+    const verificationPage = JSON.stringify([page.contextId, page.pageId]);
     const justVerified = widget === 'succeeded' || lastVerifiedDocument === document;
     lastVerifiedDocument = widget === 'succeeded' ? document : undefined;
-    if (verificationWait?.document !== document) verificationWait = undefined;
-    if (widget === 'pending' && verificationWait && await waitForVerification(verificationWait.deadline)) continue;
+    if (verificationWait?.page !== verificationPage) verificationWait = undefined;
     // The empty-state text and the key dialog are missing from Token Harbor's AX view.
     const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
     const controls = observation.elements.flatMap(control => {
@@ -336,7 +357,8 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       return control.ref && control.visible && !control.disabled && label
         ? [{ control, label, rawLabel, ref: control.ref }] : [];
     });
-    const table = controls.map(({ control, label }, index) => [index + 1, control.inputType ?? control.role ?? control.tag,
+    const table = controls.map(({ control, label }, index) => [index + 1,
+      control.inputType ?? (control.type === 'submit' ? 'submit' : control.role ?? control.tag),
       providerPage ? label : 'Sign-in control', control.checked,
       providerPage ? control.selectOptions?.map(option => safeLabel(option.text)) : undefined,
       providerPage && ['text', 'email', 'number', 'search', 'textarea'].includes(control.inputType ?? '') ? Boolean(control.value) : undefined]);
@@ -348,6 +370,16 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     }
     repeated = snapshot === prior ? repeated + 1 : 0;
     prior = snapshot;
+    if (widget === 'pending' && (verificationWait || repeated >= 5)) {
+      verificationWait ??= { page: verificationPage, deadline: performance.now() + verificationWaitMs };
+      if (await waitForVerification(verificationWait.deadline)) {
+        prior = '';
+        continue;
+      }
+      return stopWithDiagnostic('Provider human-verification did not pass in Squire', {
+        blockerReason: progress.modelChoices.at(-1)?.blockerReason,
+      });
+    }
     if (repeated >= 5) {
       if (reportedDone) return { stopped: `Signup completed without capturing a key (${page.origin}${path})` };
       return stopWithDiagnostic('Signup page stopped progressing');
@@ -360,11 +392,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       }
       progress.waitingFor = 'waiting for a broker action';
       const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call), control);
-      if (changedTarget(result)) {
-        feedback = 'The control was unavailable. The page below is the latest observation.';
-        await delay(750, undefined, { signal });
-        return false;
-      }
+      if (await reobserveAfterChange(result)) return false;
       getResult(result);
       successfulClicks.add(control);
       feedback = providerPage ? `The last action clicked ${JSON.stringify(item.label)}.` : 'The account sign-in step was clicked.';
@@ -418,10 +446,14 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or wait for browser verification.` : '';
     const unchangedAfterClick = successfulClicks.size && progress.lastAction?.action === 'click'
       ? 'The same document and controls are still visible after the last click. Do not repeat that click.' : '';
-    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick,
+    const filledFields = controls.flatMap(({ control, label }, index) => facts.some(([fact, value]) =>
+      value && control.value === value && canTypeFact(control, label, fact, value)) ? [index + 1] : []);
+    const filledFeedback = filledFields.length
+      ? `Already filled controls: ${filledFields.join(', ')}. Submit or continue when the form is ready.` : '';
+    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick, filledFeedback,
       widget === 'pending' ? 'Browser verification is in progress.' : justVerified ? 'Browser verification reports success.' : '',
       emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
-      `Known form facts: ${Object.keys(input.facts).join(', ')}`,
+      `Known form facts: ${knownFacts}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
     progress.waitingFor = 'waiting for a signup model';
     const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
@@ -441,7 +473,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const verificationObserved = widget === 'pending' || justVerified;
     const verificationBlocked = args.action === 'blocked' && (verificationObserved || args.wall === 'captcha' || args.wall === 'verification');
     if (verificationBlocked || (args.action === 'wait' && verificationObserved)) {
-      verificationWait ??= { document, deadline: performance.now() + verificationWaitMs };
+      verificationWait ??= { page: verificationPage, deadline: performance.now() + verificationWaitMs };
       if (await waitForVerification(verificationWait.deadline)) {
         prior = '';
         continue;
@@ -471,7 +503,9 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     }
     progress.waitingFor = 'waiting for a broker action';
     if (args.action === 'scroll') {
-      getResult(recordAction('scroll', await browser.scroll('down', scope, call)));
+      const result = recordAction('scroll', await browser.scroll('down', scope, call));
+      if (await reobserveAfterChange(result)) continue;
+      getResult(result);
       previousPassiveAction = 'scroll';
       continue;
     }
@@ -485,18 +519,15 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       }
       continue;
     }
-    if (args.action === 'type' && providerPage && ref && target && args.fact && Object.hasOwn(input.facts, args.fact)
-      && (['text', 'search', 'textarea'].includes(target.control.inputType ?? '')
-        || (target.control.inputType === 'email' && /(?:^|_)email$/.test(args.fact))
-        || (target.control.inputType === 'number' && input.facts[args.fact] === '0'))
-      && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
-      && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
-      const result = recordAction('type', await browser.type(ref, input.facts[args.fact]!, scope, call), args.control);
-      if (changedTarget(result)) {
-        feedback = 'The field was unavailable. The page below is the latest observation.';
-        await delay(750, undefined, { signal });
+    const value = args.fact && Object.hasOwn(input.facts, args.fact) ? input.facts[args.fact] : undefined;
+    if (args.action === 'type' && providerPage && ref && target && args.fact && value !== undefined
+      && canTypeFact(target.control, label, args.fact, value)) {
+      if (target.control.value === value) {
+        feedback = `${JSON.stringify(label)} is already filled. Submit or continue when the form is ready.`;
         continue;
       }
+      const result = recordAction('type', await browser.type(ref, value, scope, call), args.control);
+      if (await reobserveAfterChange(result)) continue;
       getResult(result);
       previousSubmission = undefined;
       successfulClicks.clear();
@@ -506,7 +537,9 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     if (args.action === 'select' && ref && target && Number.isSafeInteger(args.option)) {
       const option = target.control.selectOptions?.[args.option! - 1];
       if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
-        getResult(recordAction('select', await browser.select(ref, option.text, scope, call), args.control));
+        const result = recordAction('select', await browser.select(ref, option.text, scope, call), args.control);
+        if (await reobserveAfterChange(result)) continue;
+        getResult(result);
         previousSubmission = undefined;
         successfulClicks.clear();
         continue;
@@ -517,6 +550,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       if (args.action === 'email_otp' && !gmail) return { stopped: 'Signup email required for Gmail verification' };
       const params = { ...scope, topOrigin: page.origin, target: ref, ...(args.action === 'email_otp' ? { gmail } : {}) };
       const result = recordAction(args.action, await browser.vaultOtp(params, call), args.control);
+      if (await reobserveAfterChange(result)) continue;
       if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
@@ -526,6 +560,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     if (args.action === 'verify_email' && providerPage) {
       if (!gmail) return { stopped: 'Signup email required for Gmail verification' };
       const result = recordAction('verify_email', await browser.rpc<{ opened: boolean }>(verifyEmailMethod, { ...scope, topOrigin: page.origin, gmail }, call));
+      if (await reobserveAfterChange(result)) continue;
       if (result.ok && result.result?.opened === false) return { stopped: 'Provider verification link unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
@@ -537,6 +572,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       const reply = recordAction('capture', await browser.vaultCaptureFromPage({ ...scope, expectedOrigin: page.origin, target: ref,
         strategy: /\bcopy\b/i.test(label) ? 'copy_click' : 'element', name: input.provider, fieldName: 'api_key',
         operationId: randomUUID(), kind: 'api_key' }, call), args.control);
+      if (await reobserveAfterChange(reply)) continue;
       if (reply.ok && reply.result?.captured && reply.result.stored) return { captured: true };
     }
     feedback = 'The previous action was unavailable. Choose a current safe control.';
