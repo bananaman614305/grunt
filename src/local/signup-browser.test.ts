@@ -24,6 +24,7 @@ function fixture() {
     observe: vi.fn(),
     click: vi.fn(async () => reply({})),
     type: vi.fn(async () => reply({ typed: true })),
+    select: vi.fn(),
     scroll: vi.fn(),
     vaultCaptureFromPage: vi.fn(async () => reply({ captured: true, stored: true })),
     vaultOtp: vi.fn(),
@@ -158,29 +159,27 @@ it('re-observes after a blocker immediately following a successful widget that d
   expect(browser.observe).toHaveBeenCalledTimes(3);
 });
 
-it('bounds verification polling and records the model choices if the form never progresses', async () => {
+it('reports a human-verification timeout while the widget stays pending across document changes', async () => {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-widget-'));
   const { browser, choose, input, select } = fixture();
+  browser.currentPage.mockResolvedValueOnce(reply(page)).mockResolvedValue(reply({ ...page, docGen: 5 }));
   browser.observe.mockResolvedValue(reply({ elements: [], notices: [verificationNotice('Verify you are human')] }));
-  choose.mockResolvedValueOnce(select({ action: 'wait' }))
-    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other', reason: 'The widget is still pending.' }, 'ollama', 'gemma4:e4b'));
+  choose.mockResolvedValueOnce(select({ action: 'blocked', wall: 'other', reason: 'The widget is still pending.' }));
   vi.useFakeTimers();
   try {
     const result = driveSignupBrowser({ ...input, directory });
     await vi.advanceTimersByTimeAsync(14_999);
     expect(choose).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
-    await expect(result).resolves.toMatchObject({ stopped: expect.stringContaining('after waiting for browser verification') });
+    await expect(result).resolves.toMatchObject({ stopped: expect.stringContaining('Provider human-verification did not pass in Squire') });
     const folder = join(directory, 'diagnostics');
     const [file] = await readdir(folder);
     expect(JSON.parse(await readFile(join(folder, file!), 'utf8'))).toMatchObject({
       lastAction: null,
       blockerReason: 'The widget is still pending.',
-      modelChoices: [
-        { source: 'antseed', model: 'glm-5.3-flash', action: 'wait' },
-        { source: 'ollama', model: 'gemma4:e4b', action: 'blocked' },
-      ],
+      modelChoices: [{ source: 'antseed', model: 'glm-5.3-flash', action: 'blocked' }],
     });
+    expect(choose).toHaveBeenCalledOnce();
     expect(browser.click).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
@@ -267,6 +266,30 @@ it('re-observes when the native broker rejects a stale document generation', asy
   choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
   await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
   expect(browser.vaultCaptureFromPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ docGen: 5 }), expect.anything());
+});
+
+it.each([
+  { action: 'scroll', method: 'scroll', code: 'stale_doc_gen' },
+  { action: 'select', method: 'select', code: 'target_stale' },
+  { action: 'email_otp', method: 'vaultOtp', code: 'target_stale' },
+  { action: 'verify_email', method: 'rpc', code: 'stale_doc_gen' },
+] as const)('re-observes and retries $action after $code', async ({ action, method, code }) => {
+  const { browser, choose, input, select } = fixture();
+  browser.currentPage.mockResolvedValueOnce(reply(page)).mockResolvedValue(reply({ ...page, docGen: 5 }));
+  const form = (ref: string) => reply({ elements: [control(ref, 'Verification code', { selectOptions: [{ text: 'Email' }] })] });
+  browser.observe.mockResolvedValueOnce(form('old')).mockResolvedValueOnce(form('fresh'))
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  browser[method].mockResolvedValueOnce({ ok: false, error: { code }, receipt: { status: 'refused', code } })
+    .mockResolvedValueOnce({ ...reply({}), receipt: { status: 'ok' } });
+  choose.mockResolvedValueOnce(select({ action, control: 1, option: 1 }))
+    .mockResolvedValueOnce(select({ action, control: 1, option: 1 }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, signupEmail: 'paired@example.org' })).resolves.toEqual({ captured: true });
+  expect(browser[method]).toHaveBeenCalledTimes(2);
+  expect(browser[method].mock.calls[1]).toContainEqual(expect.objectContaining({ docGen: 5 }));
+  if (action === 'select') expect(browser.select.mock.calls[1]?.[0]).toEqual({ kind: 'ref', ref: 'fresh' });
+  if (action === 'email_otp') expect(browser.vaultOtp.mock.calls[1]?.[0]?.target).toEqual({ kind: 'ref', ref: 'fresh' });
 });
 
 it('recognizes one Google identity when several controls expose the same address', async () => {
@@ -387,6 +410,48 @@ it('types the account email only into the email field without including it in in
     goal: `Enter ${address} to register the free account.` })).resolves.toEqual({});
   expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
   expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('tells the model to submit after rejecting a repeated type into an already filled email field', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  const form = (ref: string, value: string) => reply({
+    elements: [control(ref, 'Email', { tag: 'input', inputType: 'email', value }),
+      control('submit', 'Create my key', { type: 'submit', disabled: !value })],
+    notices: [verificationNotice('Success!'), verificationNotice('Cloudflare')],
+  });
+  browser.observe.mockResolvedValueOnce(form('empty', '')).mockResolvedValueOnce(form('filled', address))
+    .mockResolvedValueOnce(form('filled-again', address)).mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'account_email' }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('Already filled controls: 1. Submit or continue');
+      expect(request.messages[0].content).toContain('[2,"submit","Create my key"');
+      return select({ action: 'type', control: 1, fact: 'account_email' });
+    })
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('is already filled. Submit or continue');
+      expect(request.messages[0].content).toContain('Create my key');
+      expect(browser.click).not.toHaveBeenCalled();
+      return select({ action: 'click', control: 2 });
+    }).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, facts: { account_email: address } })).resolves.toEqual({ captured: true });
+  expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'empty' }, address, expect.anything(), expect.anything());
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'submit' }, expect.anything(), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('can refill a signup field if the provider replaces the intended value', async () => {
+  const { browser, choose, input, select } = fixture();
+  const field = (ref: string, value: string) => reply({ elements: [control(ref, 'Key name', { inputType: 'text', value })] });
+  browser.observe.mockResolvedValueOnce(field('name', '')).mockResolvedValueOnce(field('replacement', 'default'))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.type.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'name' }, { kind: 'ref', ref: 'replacement' }]);
 });
 
 it.each(['otp', 'email_otp'])('scopes %s to the live provider and uses Gmail only for email codes', async action => {
