@@ -221,7 +221,7 @@ function canTypeFact(control: Element, label: string, fact: string, value: strin
     && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label);
 }
 
-const createKeyLabel = /\b(?:add|create|generate|new)(?:\s+(?:a|an|new|api|access|secret))*\s+key\b/i;
+const createKeyLabel = /^\W*(?:add|create|generate|new)(?:\s+(?:a|an|new|api|access|secret))*\s+key\W*$/i;
 const keyNamePrompt = /\b(?:key\s+name|name\s+(?:(?:for|of|the|your|this|new|api)\s+)+key)\b/i;
 
 async function answerKeyNamePrompt(browser: Browser, scope: Pick<Page, 'contextId' | 'pageId' | 'docGen'>,
