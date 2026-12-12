@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## 0.10.85 — 2026-12-12
+
+- Resolve free routes from providers' live model catalogs by matching benchmarked model families across vendor prefixes, build dates, and offer suffixes—updating Darus from its retired pin to its catalog-listed free DeepSeek V4.1 Flash offer—and publish catalog schema v10 while keeping v1–v9 feeds staged for older daemons (#511, #516).
+- Persist the remaining managed Pi add-on switches (`carryOver`, `resumeSteer`, and `veritaserum`) in `grunt-addons.json` beside the managed extension, keeping explicit environment overrides ahead of saved settings and all add-ons enabled by default (#510).
+- Drive provider signup through Trusty Squire 1.4's native browser client, vaulting captured keys directly, waiting for Antseed's buyer catalog, handling Token Harbor's empty key form, and placing Perch's private workspace outside enclosing Git repositories (#515).
+- Initialize Trusty Squire before provider browser signups, migrate stale Milo entries out of Pi's active config with private backups, and show runnable `npx usegrunt status` and `npx usegrunt dashboard` footer commands (#512). Resume background signups without an operator model (#513), and recover from the current browser page while skipping quota-exhausted signup operators (#514).
+- Select and reuse one signup email across forms, Google OAuth, and Squire's Gmail verification actions without exposing the address or verification codes to inference (#517, #525).
+- Let Trusty Squire handle human-verification checks instead of aborting early (#518), wait for verification widgets to clear (#522), skip redundant typing into already-filled fields while refreshing stale references (#523), and guide the signup model when a typing choice is rejected (#524).
+- Write redacted private diagnostics for stalled or slow browser signups and print the report path on failure (#519), prevent repeated unchanged clicks while tracking tab changes and unclassified blockers (#520), and show setup phases and blocker categories in CLI output (#521).
+
 ## 0.10.84 — 2026-12-10
 
 - Managed Pi add-on switches can be set persistently in `grunt-addons.json` beside the managed extension; explicit environment values still win and defaults are unchanged. The coding eval forwards per-arm switch values (#508).
