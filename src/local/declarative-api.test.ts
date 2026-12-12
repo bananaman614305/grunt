@@ -30,7 +30,7 @@ import { configure } from './main.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
 import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { squireStore } from './setup.js';
-import { Sources } from './source.js';
+import { SourceError, Sources, canReplay } from './source.js';
 import type { ModelRequest, Tool } from './source.js';
 import { MIN_CLAMPED_MAX_TOKENS, estimatedInputTokens } from './source-contract.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -1902,5 +1902,237 @@ it('preserves Cloudflare plain text and image requests with function tools avail
     }));
   } finally {
     await sources.close();
+  }
+});
+
+it('still accepts liveness on non-SSE HTTP 200 JSON responses when streamFallback is enabled', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const adapter = promoAdapter({
+    declarative: withoutCatalog({ stream: true, streamFallback: true })
+  });
+  await approve(adapter);
+  const fetcher = vi.fn<typeof fetch>(async () => {
+    await new Promise(resolve => setTimeout(resolve, 15_000));
+    const payload = JSON.stringify({
+      model: PROMO_MODEL,
+      choices: [{ finish_reason: 'stop', message: { content: 'JSON fallback reply' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 4, total_cost: 0 }
+    });
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode(payload));
+          controller.close();
+        }, 35_000);
+      }
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-fallback-token' })
+  });
+  const sources = new Sources([source], undefined, new Set(), { acceptanceMs: 30_000, silenceMs: 90_000 });
+  try {
+    const pending = sources.complete(sampleRequest('promo-free'), new AbortController().signal);
+    // Headers arrive at 15s (non-SSE 200 calls liveness.accept()), body finishes at 50s (> 30s acceptanceMs, < 90s silenceMs).
+    await vi.advanceTimersByTimeAsync(50_000);
+    await expect(pending).resolves.toMatchObject({ text: 'JSON fallback reply', servedModel: PROMO_MODEL, free: true });
+  } finally {
+    vi.useRealTimers();
+    await sources.close();
+  }
+});
+
+it.each(['account', 'models'] as const)('classifies internal 5s preflight timeout on GET %s as replay-safe transient timeout and fails over without refusal', async endpoint => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), ms);
+    return controller.signal;
+  });
+  const adapter = promoAdapter({
+    declarative: endpoint === 'account'
+      ? withoutCatalog({ account: { path: '/v1/account', equals: { status: 'free' } } })
+      : promoAdapter().declarative
+  });
+  await approve(adapter);
+  let onFetchStarted: (() => void) | undefined;
+  const fetcher = vi.fn<typeof fetch>((input, init) => {
+    const url = String(input);
+    if (url.endsWith(`/v1/${endpoint}`)) {
+      onFetchStarted?.();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+      });
+    }
+    return Promise.resolve(Response.json({
+      data: [{ id: PROMO_MODEL, pricing: { prompt: '0', completion: '0' }, context_length: 131072 }]
+    }));
+  });
+  const raw = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-timeout-token' })
+  });
+  const guarded = new RefusalSource(raw, directory);
+  try {
+    const firstFetch = Promise.withResolvers<void>();
+    onFetchStarted = firstFetch.resolve;
+    const pending = guarded.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    await firstFetch.promise;
+    await vi.advanceTimersByTimeAsync(5_000);
+    const error = await pending;
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({
+      code: 'timeout',
+      replay: 'safe',
+      failureCause: 'transient',
+      diagnostics: { transport: 'http', httpMethod: 'GET', endpointLabel: endpoint, failureReason: 'deadline' }
+    });
+    expect(canReplay(error as SourceError)).toBe(true);
+    expect(await readProviderRefusal(directory, adapter.id)).toBeUndefined();
+    expect(guarded.accountParked()).toBeUndefined();
+
+    // Under automatic routing, the transient preflight timeout fails over cleanly to a healthy backup.
+    const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup answered' })) };
+    const pool = new Sources([guarded, backup]);
+    try {
+      const routedFetch = Promise.withResolvers<void>();
+      onFetchStarted = routedFetch.resolve;
+      const routed = pool.complete(sampleRequest('grunt'), new AbortController().signal);
+      await routedFetch.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(routed).resolves.toEqual({ text: 'backup answered' });
+      expect(backup.complete).toHaveBeenCalledOnce();
+    } finally {
+      await pool.close();
+    }
+  } finally {
+    vi.useRealTimers();
+    await guarded.close();
+  }
+});
+
+it('lets caller cancellation win during hanging metadata preflight without provider penalty', async () => {
+  const adapter = promoAdapter({
+    declarative: withoutCatalog({ account: { path: '/v1/account', equals: { status: 'free' } } })
+  });
+  await approve(adapter);
+  const started = Promise.withResolvers<void>();
+  const fetcher = vi.fn<typeof fetch>((_input, init) => {
+    started.resolve();
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const failed = vi.fn();
+  const raw = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-cancel-token' })
+  });
+  const primary = { id: raw.id, available: () => raw.available(), complete: raw.complete.bind(raw), failed };
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'unused' })) };
+  const pool = new Sources([primary, backup]);
+  const caller = new AbortController();
+  try {
+    const pending = pool.complete(sampleRequest('grunt'), caller.signal).catch(error => error);
+    await started.promise;
+    caller.abort(new DOMException('client cancelled', 'AbortError'));
+    const error = await pending;
+    expect(error).toMatchObject({ name: 'AbortError' });
+    expect(failed).not.toHaveBeenCalled();
+    expect(backup.complete).not.toHaveBeenCalled();
+    expect(await readProviderRefusal(directory, adapter.id)).toBeUndefined();
+  } finally {
+    await pool.close();
+    await raw.close();
+  }
+});
+
+it('replays pre-output post-200 SSE error_event onto a healthy fallback and blocks replay after visible client output', async () => {
+  const adapter = promoAdapter({
+    declarative: withoutCatalog({ stream: true })
+  });
+  await approve(adapter);
+
+  const sseError = (chunks: unknown[]) => new Response(
+    chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(''),
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+  );
+
+  // 1. Pre-output error_event: replay-safe transient upstream error fails over to backup.
+  const preOutputFetch = vi.fn<typeof fetch>(async () => sseError([
+    { model: PROMO_MODEL, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] },
+    { error: { type: 'server_error', code: 'upstream_stream_error', message: 'PRIVATE_STREAM_FAIL' } }
+  ]));
+  const preSource = new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, fetcher: preOutputFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-sse-err-token' })
+  });
+  const directErr = await preSource.complete(sampleRequest('promo-free'), AbortSignal.timeout(2000)).catch(error => error);
+  expect(directErr).toBeInstanceOf(SourceError);
+  expect(directErr).toMatchObject({
+    code: 'upstream',
+    replay: 'safe',
+    failureCause: 'transient',
+    diagnostics: { httpStatus: 200, failureReason: 'stream_format', streamCause: 'error_event' }
+  });
+  expect(canReplay(directErr as SourceError)).toBe(true);
+
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'recovered' })) };
+  const pool = new Sources([preSource, backup]);
+  try {
+    await expect(pool.complete({ ...sampleRequest('grunt'), stream: true }, AbortSignal.timeout(2000), () => true))
+      .resolves.toEqual({ text: 'recovered' });
+    expect(backup.complete).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+    await preSource.close();
+  }
+
+  // 2. Post-output error_event on a streaming request: replay is blocked once visible text was emitted to the client.
+  const openference = bundledDeclarativeEntry('openference')!;
+  const openferenceAdapter: DeclarativeAdapter = {
+    ...openference,
+    model: PROMO_MODEL,
+    declarative: withoutCatalog({ stream: true, baseUrl: openference.declarative.baseUrl })
+  };
+  await approve(openferenceAdapter);
+  const postOutputFetch = vi.fn<typeof fetch>(async () => sseError([
+    { model: PROMO_MODEL, choices: [{ index: 0, delta: { content: 'Visible prefix ' }, finish_reason: null }] },
+    { error: { type: 'server_error', code: 'upstream_stream_error', message: 'PRIVATE_MID_STREAM_FAIL' } }
+  ]));
+  const postSource = new DeclarativeApi('openference', {
+    directory, adapter: () => openferenceAdapter, fetcher: postOutputFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: openferenceAdapter.declarative.baseUrl, token: 'synthetic-sse-err-token' })
+  });
+  const postBackup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'must not replay' })) };
+  const postPool = new Sources([postSource, postBackup]);
+  const emitted: string[] = [];
+  try {
+    const err = await postPool.complete({ ...sampleRequest('grunt'), stream: true }, AbortSignal.timeout(2000), (_src, text) => {
+      emitted.push(text);
+      return true;
+    }).catch(error => error);
+    expect(emitted).toEqual(['Visible prefix ']);
+    expect(err).toBeInstanceOf(SourceError);
+    expect(err).toMatchObject({
+      code: 'upstream',
+      replay: 'unsafe',
+      diagnostics: { httpStatus: 200, failureReason: 'stream_format', streamCause: 'error_event' }
+    });
+    expect(canReplay(err as SourceError)).toBe(false);
+    expect(postBackup.complete).not.toHaveBeenCalled();
+  } finally {
+    await postPool.close();
+    await postSource.close();
   }
 });

@@ -9,6 +9,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
+import { diagnosticFetch } from './diagnostic-types.js';
+import { readPromotionalStream } from './promotional-api.js';
 import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
 import { createLocalApp } from './api.js';
 import { openAcpClient } from './acp-client.js';
@@ -532,4 +534,110 @@ it('keeps the recovery timer armed over HTTP through progress-only and buffered-
   expect(accepted.aborted).toBe(false);
   expect(accepted.text).toContain('Visible streamed answer');
   expect(accepted.backupCalls).toBe(0);
+});
+
+it('keeps bare HTTP 200 SSE headers in awaitingAcceptance and aborts at acceptanceMs rather than headers plus silenceMs', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const failed = vi.fn();
+  const headersSent = Promise.withResolvers<void>();
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(keepalive));
+  const primary: Source = {
+    id: 'kilo',
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: async () => true,
+    failed,
+    complete: async (_req, signal) => {
+      const fetcher = diagnosticFetch(async () => {
+        await new Promise(resolve => setTimeout(resolve, 15_000));
+        headersSent.resolve();
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            keepalive = setInterval(() => controller.enqueue(new TextEncoder().encode(': keepalive\n\n')), 2_000);
+          },
+          cancel
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }, 'kilo', 'chat.completions', true);
+      const response = await fetcher('https://provider.example/v1/chat/completions', { method: 'POST', signal });
+      return readPromotionalStream(response, undefined, signal);
+    }
+  };
+  const backup = next();
+  const pool = new Sources([primary, backup], undefined, new Set(), { acceptanceMs: 30_000, silenceMs: 90_000 });
+  try {
+    const pending = pool.complete(request, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await headersSent.promise;
+    // 14.999s after headers (29.999s total): still awaiting real model output.
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(failed).not.toHaveBeenCalled();
+    expect(backup.complete).not.toHaveBeenCalled();
+    // At 30s total (acceptanceMs), abort and fail over instead of waiting 15s + 90s.
+    await vi.advanceTimersByTimeAsync(2);
+    await expect(pending).resolves.toEqual({ text: 'next answer' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      code: 'timeout',
+      message: 'kilo did not accept the request for 30 seconds'
+    }));
+    expect(backup.complete).toHaveBeenCalledOnce();
+  } finally {
+    clearInterval(keepalive);
+    await pool.close();
+  }
+});
+
+it.each(['silence', 'upstream'] as const)('charges full post-acceptance elapsed time to failedAttemptBudgetMs on mid-stream %s failure', async kind => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const started = Promise.withResolvers<void>();
+  const primary: Source = {
+    id: 'kilo',
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: async () => true,
+    complete: async (_req, signal) => {
+      const liveness = providerLiveness()!;
+      liveness.awaitAcceptance();
+      started.resolve();
+      await new Promise(resolve => setTimeout(resolve, 10_000));
+      liveness.accept();
+      if (kind === 'silence') {
+        return new Promise<Completion>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 50_000));
+      const failure = new SourceError('upstream', 'kilo returned an upstream stream error', undefined, undefined, {
+        transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'stream_format', streamCause: 'error_event'
+      });
+      failure.replay = 'safe';
+      throw failure;
+    }
+  };
+  const backup = { ...next(), inferenceOnly: true };
+  const pool = new Sources([primary, backup], {
+    registry: () => registry,
+    random: () => 0,
+    hedgeAfterMs: 120_000,
+    failedAttemptBudgetMs: 45_000
+  }, new Set(), { acceptanceMs: 30_000, silenceMs: 50_000 });
+  try {
+    const pending = pool.complete(request, new AbortController().signal).catch(error => error);
+    await started.promise;
+    // Accepts at 10s (clearing live budgetTimer), then fails at 60s total (> 45s failedAttemptBudgetMs).
+    await vi.advanceTimersByTimeAsync(60_000);
+    const error = await pending;
+    expect(error).toMatchObject({
+      code: 'timeout',
+      replay: 'safe',
+      diagnostics: { failureReason: 'deadline' }
+    });
+    expect(error.message).toContain('Failed-attempt recovery budget (45s) exhausted after 1 route');
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+  }
 });

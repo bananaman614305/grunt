@@ -12,6 +12,7 @@ import { createLocalApp } from './api.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
+import { withProviderLiveness } from './provider-liveness.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 import { readProviderRefusal } from './provider-refusal.js';
@@ -714,4 +715,108 @@ it('preserves streamed reasoning_content and reasoning on Completion and omits r
     { choices: [{ index: 0, delta: { content: 'Partial' }, finish_reason: 'length' }] }
   ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
   expect(truncatedWithReasoning).toEqual({ text: 'Partial', reasoning: 'Half thought', finishReason: 'length' });
+});
+
+it('aborts a bare HTTP 200 SSE stream with zero tokens at acceptanceMs instead of headers plus silenceMs', async () => {
+  await recordDataSharingConsent(directory, ['openference']);
+  const normal = transport('openference');
+  const headersSent = Promise.withResolvers<void>();
+  const cancel = vi.fn();
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (!String(url).endsWith('/chat/completions')) return normal(url, init);
+    await new Promise(resolve => setTimeout(resolve, 15_000));
+    headersSent.resolve();
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(': keepalive\n\n'));
+      },
+      cancel
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
+  const sources = new Sources([source('openference', fetcher), fallback], undefined, new Set(), { acceptanceMs: 30_000, silenceMs: 90_000 });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  try {
+    const completion = sources.complete({ ...request('openference'), model: 'grunt' }, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await headersSent.promise;
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fallback.complete).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2);
+    await expect(completion).resolves.toEqual({ text: 'fallback' });
+    expect(fallback.complete).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+    await sources.close();
+  }
+});
+
+it('defers liveness acceptance while buffering a possible quota notice and accepts once real non-quota output arrives', async () => {
+  const controller = new AbortController();
+  const accept = vi.fn();
+  const activity = vi.fn();
+  const hooks = { caller: controller.signal, awaitAcceptance: vi.fn(), accept, activity };
+
+  // 1. Buffered quota notice never calls accept() before throwing completionQuotaError.
+  const quotaErr = await withProviderLiveness(hooks, () =>
+    readPromotionalStream(billingStream(), openference.model, controller.signal)
+  ).catch(error => error);
+  expect(quotaErr).toBeInstanceOf(SourceError);
+  expect(quotaErr).toMatchObject({ code: 'quota', diagnostics: { httpStatus: 200, failureReason: 'completion_billing' } });
+  expect(accept).not.toHaveBeenCalled();
+
+  // 2. Buffered prefix that resolves to non-quota prose accepts once and allows completion past acceptanceMs.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const encoder = new TextEncoder();
+    const proseStream = new Response(new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(encoder.encode(sse([
+          { model: openference.model, choices: [{ index: 0, delta: { content: '# Add credits' }, finish_reason: null }] }
+        ], false)));
+        setTimeout(() => {
+          expect(accept).not.toHaveBeenCalled();
+          streamController.enqueue(encoder.encode(sse([
+            { choices: [{ index: 0, delta: { content: ' helper: returns the current credit balance.' }, finish_reason: null }] }
+          ], false)));
+        }, 10);
+        setTimeout(() => {
+          streamController.enqueue(encoder.encode(sse([
+            { choices: [{ index: 0, delta: { content: ' Done.' }, finish_reason: 'stop' }] }
+          ])));
+          streamController.close();
+        }, 40);
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+
+    const pending = withProviderLiveness(hooks, () =>
+      readPromotionalStream(proseStream, openference.model, controller.signal)
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(accept).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30);
+    await expect(pending).resolves.toMatchObject({
+      text: '# Add credits helper: returns the current credit balance. Done.'
+    });
+    expect(accept).toHaveBeenCalledTimes(1);
+    expect(activity).toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('marks pre-output post-200 SSE busy/quota error_event frames replay-safe without poisoning routing', async () => {
+  const controller = new AbortController();
+  const busyError = await readPromotionalStream(streamResponse(sse([
+    { error: { code: 'upstream_busy', retry_after_s: 12, message: 'PRIVATE_BUSY' } }
+  ], false)), openference.model, controller.signal).catch(error => error);
+  expect(busyError).toBeInstanceOf(SourceError);
+  expect(busyError).toMatchObject({
+    code: 'quota',
+    retryAfter: 12,
+    replay: 'safe',
+    diagnostics: { httpStatus: 200, failureReason: 'stream_format', streamCause: 'error_event' }
+  });
+  expect(canReplay(busyError as SourceError)).toBe(true);
 });

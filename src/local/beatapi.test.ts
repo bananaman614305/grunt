@@ -116,7 +116,7 @@ it('serves a slow accepted BeatAPI stream beyond the failed-attempt recovery bud
     if (!streaming) return new Promise(resolve => setTimeout(() => resolve(Response.json({ model, choices: [{ message: { content: 'slow reply' } }], usage: tokenUsage })), 65));
     return new Response(new ReadableStream({
       start(controller) {
-        setTimeout(() => controller.enqueue(encoder.encode(sseFrame({ model, choices: [{ index: 0, delta: { content: 'slow ' } }] }))), 55);
+        setTimeout(() => controller.enqueue(encoder.encode(sseFrame({ model, choices: [{ index: 0, delta: { content: 'slow ' } }] }))), 20);
         setTimeout(() => {
           controller.enqueue(encoder.encode([
             { choices: [{ index: 0, delta: { content: 'reply' }, finish_reason: 'stop' }] },
