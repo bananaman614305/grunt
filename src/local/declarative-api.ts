@@ -932,16 +932,25 @@ export class DeclarativeApi implements Source {
       return this.selectVerifiedAccess(cached.evidence, rejected);
     }
     const flightKey = JSON.stringify([key, availability && Boolean(config.account?.availabilityOnly), rejected !== undefined || staleContext]);
+    caller?.throwIfAborted();
+    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
     let pendingEndpoint: 'account' | 'models' = config.dailyQuota.from !== 'account' && config.account
       ? 'account'
       : config.modelsEndpoint ? 'models' : 'account';
-    const evidence = await this.metadata.run(
-      flightKey,
-      signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext, endpoint => { pendingEndpoint = endpoint; }),
-      caller,
-      config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000,
-      () => this.metadataTimeout(pendingEndpoint)
-    );
+    let evidence: PreflightEvidence | undefined;
+    try {
+      evidence = await this.metadata.run(
+        flightKey,
+        signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext, endpoint => { pendingEndpoint = endpoint; }),
+        caller,
+        config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000,
+        () => this.metadataTimeout(pendingEndpoint)
+      );
+    } catch (error) {
+      caller?.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+      throw error;
+    }
     if (evidence && config.preflightCacheMs) this.cached = { key, at: this.now, evidence };
     return evidence && this.selectVerifiedAccess(evidence, rejected);
   }
@@ -1214,6 +1223,7 @@ export class DeclarativeApi implements Source {
       verified = await this.verifiedAccess(caller, false, rejected);
     } catch (error) {
       caller.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
       if (error instanceof SourceError) throw error;
       // No stored key is a missing sign-up, not an unverifiable offer.
       if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {

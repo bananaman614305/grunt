@@ -2084,7 +2084,8 @@ it('retains the models timeout for a late caller arriving during cooperative tim
   });
   await approve(adapter);
   const modelsStarted = Promise.withResolvers<void>();
-  let latePending: Promise<unknown> | undefined;
+  const lateGrantGate = Promise.withResolvers<void>();
+  let grantCalls = 0;
   const fetcher = vi.fn<typeof fetch>((input, init) => {
     const url = String(input);
     if (url.endsWith('/v1/account')) {
@@ -2095,8 +2096,11 @@ it('retains the models timeout for a late caller arriving during cooperative tim
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => {
           reject(init.signal!.reason);
-          // Join while the cooperatively aborted flight is unwinding before MetadataFlights releases the slot.
-          latePending = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+          // Release the parked late caller after the upstream read starts settling
+          // while MetadataFlights still holds the expired slot.
+          void Promise.resolve().then(() => {
+            lateGrantGate.resolve();
+          });
         }, { once: true });
       });
     }
@@ -2107,15 +2111,18 @@ it('retains the models timeout for a late caller arriving during cooperative tim
     adapter: () => adapter,
     fetcher,
     now: () => NOW,
-    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-cleanup-timeout-token' })
+    loadGrant: async () => {
+      grantCalls++;
+      if (grantCalls === 2) await lateGrantGate.promise;
+      return { base_url: PROMO_ORIGIN, token: 'synthetic-cleanup-timeout-token' };
+    }
   });
   try {
     const first = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
     await modelsStarted.promise;
+    const late = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
     await vi.advanceTimersByTimeAsync(10_000);
-    const firstErr = await first;
-    expect(latePending).toBeDefined();
-    const lateErr = await latePending;
+    const [firstErr, lateErr] = await Promise.all([first, late]);
     for (const err of [firstErr, lateErr]) {
       expect(err).toBeInstanceOf(SourceError);
       expect(err).toMatchObject({
@@ -2127,6 +2134,53 @@ it('retains the models timeout for a late caller arriving during cooperative tim
       expect(canReplay(err as SourceError)).toBe(true);
     }
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/models'))).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    await source.close();
+  }
+});
+
+it('reports cancelled instead of timeout when the source closes during an expiring shared models preflight', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const adapter = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      account: { path: '/v1/account', equals: { status: 'free' } },
+      dailyQuota: { from: 'modelsHeaders', limit: 'limit', used: 'used', remaining: 'remaining', reset: 'reset', tokens: 1000 }
+    }
+  });
+  await approve(adapter);
+  const modelsStarted = Promise.withResolvers<void>();
+  const fetcher = vi.fn<typeof fetch>((input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/account')) {
+      return Promise.resolve(Response.json({ status: 'free' }));
+    }
+    if (url.endsWith('/v1/models')) {
+      modelsStarted.resolve();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          void source.close();
+          reject(init.signal!.reason);
+        }, { once: true });
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shutdown-timeout-token' })
+  });
+  try {
+    const pending = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    await modelsStarted.promise;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const err = await pending;
+    expect(err).toBeInstanceOf(SourceError);
+    expect(err).toMatchObject({ code: 'cancelled', message: `${adapter.id} source closed` });
   } finally {
     vi.useRealTimers();
     await source.close();
