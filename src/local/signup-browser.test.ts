@@ -668,6 +668,72 @@ it('writes one slow signup snapshot before an outstanding model response finishe
   }
 });
 
+it.each([false, true])('handles five type choices on the verified MillionSeek form (corrected: %s)', async corrected => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-type-'));
+  const { browser, choose, input, select } = fixture();
+  const signupEmail = 'paired@example.org';
+  const providerOrigin = 'https://100milionseek.top';
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: providerOrigin, url: `${providerOrigin}/signup` }));
+  const form = (value = '') => reply({
+    elements: [
+      ...Array.from({ length: 18 }, (_, index) => control(`nav-${index}`, `Navigation ${index}`, { role: 'link' })),
+      control('email', 'Email', { tag: 'input', inputType: 'email', value }),
+      control('terms', 'Terms', { role: 'link' }),
+      control('privacy', 'Privacy', { role: 'link' }),
+      control('create', 'Create my key', { type: 'submit' }),
+    ],
+    notices: [verificationNotice('Cloudflare'), verificationNotice('Success!')],
+  });
+  browser.observe.mockImplementation(async () => browser.click.mock.calls.length
+    ? reply({ elements: [control('copy', 'Copy key')] })
+    : form(browser.type.mock.calls.length ? signupEmail : ''));
+  const pollinations = (args: Record<string, unknown>) => select({ action: 'type', ...args }, 'pollinations', 'gpt-6-luna-classic');
+  choose.mockResolvedValueOnce(pollinations({ control: 19 }))
+    .mockResolvedValueOnce(pollinations({ control: 19, fact: signupEmail }))
+    .mockResolvedValueOnce(pollinations({ control: 23, fact: 'account_email' }))
+    .mockResolvedValueOnce(pollinations({ control: 19, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 19, fact: corrected ? 'signupEmail' : 'unknown_fact' }, 'aihorde', 'koboldcpp/Qwen4-35B-A3B'))
+    .mockResolvedValueOnce(select({ action: 'click', control: 22 }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  try {
+    const result = await driveSignupBrowser({ ...input, directory, signupEmail, provider: 'millionseek', providerOrigins: new Set([providerOrigin]) });
+    if (corrected) {
+      expect(result).toEqual({ captured: true });
+      expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, signupEmail, expect.anything(), expect.anything());
+      expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'create' }, expect.anything(), expect.anything());
+      expect(choose.mock.calls[5]?.[0].messages[0].content).toContain('The last action filled "Email".');
+    } else {
+      expect(result.stopped).toContain(`Signup page stopped progressing (${providerOrigin}/signup)`);
+      expect(choose).toHaveBeenCalledTimes(5);
+      expect(browser.type).not.toHaveBeenCalled();
+      const [file] = await readdir(join(directory, 'diagnostics'));
+      const contents = await readFile(join(directory, 'diagnostics', file!), 'utf8');
+      expect(JSON.parse(contents)).toMatchObject({
+        lastAction: null,
+        modelChoices: [
+          { source: 'pollinations', model: 'gpt-6-luna-classic', action: 'type', control: 19, rejection: 'missing_fact' },
+          { source: 'pollinations', action: 'type', control: 19, rejection: 'unknown_fact' },
+          { source: 'pollinations', action: 'type', rejection: 'invalid_control' },
+          { source: 'pollinations', action: 'type', control: 19, rejection: 'incompatible_fact' },
+          { source: 'aihorde', model: 'koboldcpp/Qwen4-35B-A3B', action: 'type', control: 19, rejection: 'unknown_fact' },
+        ],
+      });
+      expect(contents).not.toContain(signupEmail);
+    }
+    const messages = choose.mock.calls.map(([request]) => request.messages[0].content);
+    expect(messages[0]).toContain('Browser verification reports success.');
+    expect(messages[1]).toContain('Type rejected for control 19 because the fact name was missing. Valid fact names for this control: account_email.');
+    expect(messages[2]).toContain('Type rejected for control 19 because the fact name is unknown. Valid fact names for this control: account_email.');
+    expect(messages[3]).toContain('Type rejected because the control number is missing or unavailable. Choose a current control number. Available fact names: key_name, account_email.');
+    expect(messages[4]).toContain('Type rejected for control 19 because the fact does not match the field. Valid fact names for this control: account_email.');
+    expect(choose.mock.calls[0]?.[0].tools[0].function.parameters.properties.fact.enum).toEqual(['key_name', 'account_email']);
+    expect(JSON.stringify(choose.mock.calls)).not.toContain(signupEmail);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('reports a private diagnostic with the last two observations and the last broker receipt when setup stalls', async () => {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-stall-'));
   const { browser, choose, select } = fixture();
@@ -705,7 +771,10 @@ it('reports a private diagnostic with the last two observations and the last bro
         { url: `${origin}/login/[page]`, controls, notices: ['[redacted]'] },
       ],
       lastAction: { action: 'type', control: 1, receipt: { ok: true, status: 'ok' } },
-      modelChoices: Array.from({ length: 5 }, () => ({ source: 'antseed', model: 'glm-5.3-flash', action: 'type' })),
+      modelChoices: [
+        { source: 'antseed', model: 'glm-5.3-flash', action: 'type', control: 1 },
+        ...Array.from({ length: 4 }, () => ({ source: 'antseed', model: 'glm-5.3-flash', action: 'type', control: 1, rejection: 'unknown_fact' })),
+      ],
     });
     expect(contents).not.toMatch(/First observation|PRIVATE-label|existing-value-secret|path-secret|fragment-secret|query-secret|person@example\.com|O4YQ|ref-secret|private-broker-message|private-link/);
     expect(type).toHaveBeenCalledOnce();
