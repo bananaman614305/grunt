@@ -15,6 +15,9 @@ type Browser = Pick<SquireClientSession, 'currentPage' | 'pages' | 'observe' | '
 type Element = PageCapture['elements'][number];
 type Page = { contextId: string; pageId: string; docGen: number; origin: string; url?: string };
 type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'email_otp' | 'verify_email' | 'scroll' | 'wait' | 'done' | 'blocked';
+type SignupPhase = 'reading browser state' | 'observing the signup page' | 'waiting for the signup page to change'
+  | 'waiting for a signup model' | 'waiting for a broker action';
+type SignupDiagnosticDetail = { waitingFor?: SignupPhase; blocker?: 'other' | 'missing reason' | 'unsupported reason' };
 export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
 
 // The wire method is available on Gmail-capable brokers, including when the
@@ -124,7 +127,7 @@ function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, contro
 }
 
 async function writeSignupDiagnostic(directory: string, observations: ReturnType<typeof diagnosticObservation>[],
-  lastAction: ReturnType<typeof diagnosticAction> | undefined) {
+  lastAction: ReturnType<typeof diagnosticAction> | undefined, detail?: SignupDiagnosticDetail) {
   const folder = resolve(directory, 'diagnostics');
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const info = await lstat(folder);
@@ -132,7 +135,7 @@ async function writeSignupDiagnostic(directory: string, observations: ReturnType
   const canonical = await realpath(folder);
   if (process.platform === 'win32' ? canonical.toLowerCase() !== folder.toLowerCase() : canonical !== folder) return;
   const file = join(canonical, `signup-stall-${randomUUID()}.json`);
-  await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null }, null, 2)}\n`);
+  await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null, ...detail }, null, 2)}\n`);
   return file;
 }
 
@@ -206,10 +209,30 @@ export interface SignupBrowserInput {
   expectsKey: boolean;
   oauth?: 'google' | 'github';
   choose(request: ModelRequest, signal: AbortSignal): Promise<ToolCall>;
+  onSlow?(phase: SignupPhase, file: string | undefined): void;
   signal: AbortSignal;
 }
 
+type SignupProgress = {
+  waitingFor: SignupPhase;
+  observations: ReturnType<typeof diagnosticObservation>[];
+  lastAction?: ReturnType<typeof diagnosticAction>;
+};
+
 export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ captured?: true; stopped?: string; refused?: true }> {
+  const progress: SignupProgress = { waitingFor: 'reading browser state', observations: [] };
+  const report = input.onSlow;
+  let running = true;
+  const timer = report && setTimeout(() => {
+    const phase = progress.waitingFor;
+    void writeSignupDiagnostic(input.directory, progress.observations, progress.lastAction, { waitingFor: phase })
+      .catch(() => undefined).then(file => { if (running) report(phase, file); }).catch(() => {});
+  }, 120000).unref();
+  try { return await driveSignupSteps(input, progress); }
+  finally { running = false; clearTimeout(timer); }
+}
+
+async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgress): Promise<{ captured?: true; stopped?: string; refused?: true }> {
   const { browser, signal } = input;
   const call = { signal };
   const signupEmail = signupEmailAddress(input.signupEmail ?? input.facts.account_email);
@@ -229,19 +252,19 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   let clickScope = '';
   const successfulClicks = new Set<number>();
   const automaticClicks = new Set<string>();
-  const observations: ReturnType<typeof diagnosticObservation>[] = [];
-  let lastAction: ReturnType<typeof diagnosticAction> | undefined;
+  const { observations } = progress;
   const recordAction = <T>(action: Action, result: ClientRpcReply<T>, control?: number) => {
-    lastAction = diagnosticAction(action, result, control);
+    progress.lastAction = diagnosticAction(action, result, control);
     return result;
   };
-  const stopWithDiagnostic = async (message: string) => {
-    const file = await writeSignupDiagnostic(input.directory, observations, lastAction).catch(() => undefined);
+  const stopWithDiagnostic = async (message: string, detail?: SignupDiagnosticDetail) => {
+    const file = await writeSignupDiagnostic(input.directory, observations, progress.lastAction, detail).catch(() => undefined);
     const reason = `${message} (${observations.at(-1)?.url})`;
     return { stopped: file ? `${reason}. Diagnostic file ${JSON.stringify(file)}` : reason };
   };
   while (true) {
     signal.throwIfAborted();
+    progress.waitingFor = 'reading browser state';
     const current = pageState(getResult(await browser.currentPage(call)));
     const pages = getResult(await browser.pages(call));
     const popup = pages.find(page => page.openerPageId === current.pageId
@@ -256,6 +279,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     const googleConsent = googlePage && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
     const tokenHarborKeys = capturePage && input.expectsKey && input.provider === 'tokenharbor'
       && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
+    progress.waitingFor = 'observing the signup page';
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (changedTarget(observationReply)) continue;
     const observation = getResult(observationReply);
@@ -296,6 +320,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
         feedback = 'That click already succeeded and the same document and controls are still visible.';
         return false;
       }
+      progress.waitingFor = 'waiting for a broker action';
       const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call), control);
       if (changedTarget(result)) {
         feedback = 'The control was unavailable. The page below is the latest observation.';
@@ -353,12 +378,13 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     }
     const unchangedAfterAction = repeated > 0 && previousPassiveAction
       ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
-    const unchangedAfterClick = successfulClicks.size && lastAction?.action === 'click'
+    const unchangedAfterClick = successfulClicks.size && progress.lastAction?.action === 'click'
       ? 'The same document and controls are still visible after the last click. Do not repeat that click.' : '';
     const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick,
       emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
       `Known form facts: ${Object.keys(input.facts).join(', ')}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
+    progress.waitingFor = 'waiting for a signup model';
     const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
       tools: [actionTool], expectedFunctionCall: { name: actionTool.function.name }, maxTokens: 384, stream: false }, signal);
     let args: { action?: Action; control?: number; option?: number; fact?: string; wall?: string };
@@ -372,7 +398,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     if (args.action === 'blocked') {
       const walls = new Set(['phone', 'payment', 'captcha', 'quota', 'verification']);
       if (args.wall && walls.has(args.wall)) return { stopped: `Provider requires ${args.wall}` };
-      return stopWithDiagnostic('Signup driver reported a blocker without a supported reason');
+      const blocker = args.wall === 'other' ? 'other' : args.wall == null ? 'missing reason' : 'unsupported reason';
+      return stopWithDiagnostic('Signup driver reported a blocker without a supported reason', { blocker });
     }
     if (args.action === 'done') {
       if (!input.expectsKey) return {};
@@ -381,10 +408,12 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       continue;
     }
     if (args.action === 'wait') {
+      progress.waitingFor = 'waiting for the signup page to change';
       await delay(2000, undefined, { signal });
       previousPassiveAction = 'wait';
       continue;
     }
+    progress.waitingFor = 'waiting for a broker action';
     if (args.action === 'scroll') {
       getResult(recordAction('scroll', await browser.scroll('down', scope, call)));
       previousPassiveAction = 'scroll';

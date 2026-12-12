@@ -796,7 +796,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
             await actions.setup(notify, [add], { ...(squire ? { squire } : {}), directory, registry: () => registry,
               ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
           }
-        }, { tty: true, log: false });
+        }, { tty: true, log: true });
         const nextSources = sources.filter(id => !skipped.has(id));
         const port = await table.wait('Updating local service', async () => {
           if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
@@ -805,9 +805,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           await actions.resumeBackground?.(port);
           await actions.checkService(port);
           return port;
-        }, { tty: true, log: false });
+        }, { tty: true, log: true });
         const unavailable: string[] = [];
-        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), { tty: true, log: false });
+        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), { tty: true, log: true });
         if (add === 'opencode' && unavailable.includes(add)) throw new Error('OpenCode did not answer through the local service. Run: usegrunt add opencode');
         table.set('source', add, unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
