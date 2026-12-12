@@ -1,0 +1,429 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
+import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
+import type { SignupBrowserInput } from './signup-browser.js';
+import { readOpenCodeCatalog } from './opencode-catalog.js';
+import { BrowserSquire } from './setup.js';
+import { SignupModels } from './signup-models.js';
+import { readVaultGrant } from './vault.js';
+
+const origin = 'https://provider.example';
+const page = { contextId: 'context', pageId: 'account', docGen: 4, origin };
+const reply = <T>(result: T) => ({ ok: true, result });
+const control = (ref: string, label: string, fields: Record<string, unknown> = {}) => ({
+  ref, tag: 'button', ariaLabel: label, visible: true, ...fields,
+});
+function fixture() {
+  const browser = {
+    currentPage: vi.fn(async () => reply(page)),
+    pages: vi.fn(async () => reply([page])),
+    observe: vi.fn(),
+    click: vi.fn(async () => reply({})),
+    type: vi.fn(async () => reply({ typed: true })),
+    scroll: vi.fn(),
+    vaultCaptureFromPage: vi.fn(async () => reply({ captured: true, stored: true })),
+    vaultOtp: vi.fn(),
+  };
+  const choose = vi.fn();
+  const input: SignupBrowserInput = {
+    browser: browser as unknown as SignupBrowserInput['browser'],
+    provider: 'provider', goal: 'Create a free account and capture an API key.', directory: '/tmp',
+    providerOrigins: new Set([origin]), facts: { key_name: 'grunt' }, expectsKey: true, choose,
+    signal: new AbortController().signal,
+  };
+  const select = (args: Record<string, unknown>) => ({ function: { name: 'browser_step', arguments: JSON.stringify(args) } });
+  return { browser, choose, input, select };
+}
+
+it('accepts consent and captures a key through native scoped calls without sending its value to inference', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe
+    .mockResolvedValueOnce(reply({ elements: [control('accept-ref', 'Accept all cookies')] }))
+    .mockResolvedValueOnce(reply({ elements: [
+      control('name-ref', 'Key name', { inputType: 'text' }),
+      control('key-ref', 'API key', { inputType: 'text', value: 'private-example-value', visibleText: 'private-example-value' }),
+    ] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  expect(await driveSignupBrowser(input)).toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledWith({ kind: 'ref', ref: 'accept-ref' }, expect.objectContaining({ docGen: 4 }), expect.anything());
+  expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'name-ref' }, 'grunt', expect.objectContaining({ pageId: 'account' }), expect.anything());
+  expect(browser.vaultCaptureFromPage).toHaveBeenCalledWith(expect.objectContaining({
+    expectedOrigin: origin, target: { kind: 'ref', ref: 'copy-ref' }, strategy: 'copy_click',
+  }), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain('private-example-value');
+  expect(choose.mock.calls[0]?.[0].tools[0].function.name).toBe('browser_step');
+});
+
+it('follows the provider-owned OAuth popup and ignores a model choice to upgrade', async () => {
+  const { browser, choose, input, select } = fixture();
+  const popup = { contextId: page.contextId, pageId: 'identity', docGen: 5, openerPageId: page.pageId, origin: 'https://accounts.google.com' };
+  browser.pages.mockResolvedValueOnce(reply([page, popup])).mockResolvedValue(reply([page]));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('google-ref', 'Continue')] }))
+    .mockResolvedValue(reply({ elements: [control('upgrade-ref', 'Upgrade to paid')] }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'payment' }));
+
+  expect(await driveSignupBrowser(input)).toEqual({ stopped: 'Provider requires payment' });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google-ref' },
+    expect.objectContaining({ pageId: 'identity', docGen: 5 }), expect.anything());
+});
+
+it('stops on the provider account suspension before requesting a model action', async () => {
+  const { browser, choose, input } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [], notices: [{ text: 'Your account has been suspended' }] }));
+  expect(await driveSignupBrowser(input)).toEqual({ refused: true, stopped: 'Provider refused the account' });
+  expect(choose).not.toHaveBeenCalled();
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
+it('opens the configured OAuth provider using the visible sign-in button', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [
+    control('github-ref', 'Continue with GitHub'), control('google-ref', 'Sign in with Google Google'),
+    control('upgrade-ref', 'Upgrade account'),
+  ] })).mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, oauth: 'google' })).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google-ref' }, expect.anything(), expect.anything());
+  expect(choose).toHaveBeenCalledOnce();
+});
+
+it('reports the active human-verification notice before proposing a signup action', async () => {
+  const { browser, choose, input } = fixture();
+  browser.observe.mockResolvedValue(reply({
+    elements: [control('google', 'Continue with Google')],
+    notices: [{ role: 'status', text: 'Verify you are human', framePath: '1' }],
+  }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires captcha' });
+  expect(choose).not.toHaveBeenCalled();
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
+it('requires broker capture before completing an API-key signup', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  browser.vaultCaptureFromPage.mockResolvedValueOnce(reply({ captured: true, stored: false }));
+  choose.mockResolvedValueOnce(select({ action: 'done' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(choose).toHaveBeenCalledTimes(3);
+  expect(browser.vaultCaptureFromPage).toHaveBeenCalledTimes(2);
+});
+
+it('opens and submits Token Harbor’s key form when its visible key list is empty', async () => {
+  const { browser, choose, input, select } = fixture();
+  const tokenHarbor = 'https://tokenharbor.ai';
+  const root = { children: [{ nodeType: 3, visible: true, value: 'No keys yet.', children: [] }] };
+  const name = control('name', 'Key name', { tag: 'input', inputType: 'text' });
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: tokenHarbor, url: `${tokenHarbor}/dashboard/api-keys` }));
+  browser.observe
+    .mockResolvedValueOnce(reply({ root, elements: [control('new', 'New Key\u00a0')] }))
+    .mockResolvedValueOnce(reply({ root, elements: [name, control('create', 'Create key', { disabled: true })] }))
+    .mockResolvedValueOnce(reply({ root, elements: [{ ...name, value: 'grunt' }, control('create', 'Create key')] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+    .resolves.toEqual({ captured: true });
+  expect(browser.observe).toHaveBeenCalledWith(expect.objectContaining({ mode: 'full' }), expect.anything());
+  expect(browser.click.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'new' }, { kind: 'ref', ref: 'create' }]);
+  expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'name' }, 'grunt', expect.anything(), expect.anything());
+});
+
+it('does not open a Token Harbor key form when the empty-state text is hidden', async () => {
+  const { browser, choose, input, select } = fixture();
+  const tokenHarbor = 'https://tokenharbor.ai';
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: tokenHarbor, url: `${tokenHarbor}/dashboard/api-keys` }));
+  browser.observe.mockResolvedValue(reply({
+    root: { children: [{ nodeType: 3, visible: false, value: 'No keys yet', children: [] }] },
+    elements: [control('new', 'New Key'), control('copy', 'Copy API key')],
+  }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 2 }));
+
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+    .resolves.toEqual({ captured: true });
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
+it('continues with the same browser after a consent button remains visible', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [control('consent', 'Accept all cookies'), control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 2 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledTimes(1);
+  expect(choose).toHaveBeenCalledTimes(1);
+});
+
+it('drives a verified provider sign-in origin without allowing key capture there', async () => {
+  const { browser, choose, input, select } = fixture();
+  const signIn = 'https://login.provider.example';
+  browser.currentPage.mockResolvedValueOnce(reply({ ...page, origin: signIn }));
+  browser.observe.mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, signinOrigins: new Set([signIn]) })).resolves.toEqual({ captured: true });
+  expect(choose).toHaveBeenCalledTimes(2);
+  expect(browser.vaultCaptureFromPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ expectedOrigin: origin }), expect.anything());
+});
+
+it('re-observes when the native broker rejects a stale document generation', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.currentPage.mockResolvedValueOnce(reply(page)).mockResolvedValue(reply({ ...page, docGen: 5 }));
+  browser.observe.mockResolvedValueOnce({ ok: false, error: { code: 'stale_doc_gen' } })
+    .mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.vaultCaptureFromPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ docGen: 5 }), expect.anything());
+});
+
+it('recognizes one Google identity when several controls expose the same address', async () => {
+  const { browser, choose, input, select } = fixture();
+  const account = { ...page, pageId: 'identity', docGen: 5, origin: 'https://accounts.google.com' };
+  browser.currentPage.mockResolvedValueOnce(reply(account)).mockResolvedValue(reply(page));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [
+    control('account-ref', 'fixture@example.org', { tag: 'div' }),
+    control('secondary-ref', 'Account fixture@example.org', { tag: 'span' }),
+  ] })).mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'account-ref' }, expect.objectContaining({ pageId: 'identity' }), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain('fixture@example.org');
+});
+
+it.each([false, true])('reads an email only for an unambiguous signed-in Google chooser (second account: %s)', async ambiguous => {
+  const { browser } = fixture();
+  const address = 'paired@example.org';
+  const close = vi.fn(async () => {});
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: 'https://accounts.google.com',
+    url: 'https://accounts.google.com/v3/signin/accountchooser' }));
+  browser.observe.mockResolvedValue(reply({ elements: [
+    control('account', address),
+    control('description', `Account ${address}`, { tag: 'span' }),
+    control('editable', 'email@example.net', { role: 'textbox', inputType: 'email' }),
+    ...(ambiguous ? [control('other-account', 'other@example.org')] : []),
+  ] }));
+  const open = vi.fn(async () => ({ ...browser, close }) as unknown as SquireClientSession);
+
+  await expect(readSignupEmail(open, new AbortController().signal)).resolves.toBe(ambiguous ? undefined : address);
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://accounts.google.com/AccountChooser', background: true }));
+  expect(browser.click).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it('types the account email only into the email field without including it in inference', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  browser.observe.mockResolvedValue(reply({ elements: [
+    control('nickname', 'Nickname', { inputType: 'text' }),
+    control('email', '회사 이메일', { inputType: 'text' }),
+  ] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'account_email' }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 2, fact: 'account_email' }))
+    .mockResolvedValueOnce(select({ action: 'done' }));
+
+  await expect(driveSignupBrowser({ ...input, expectsKey: false, facts: { account_email: address },
+    goal: `Enter ${address} to register the free account.` })).resolves.toEqual({});
+  expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('re-observes the signup page when a dialog intercepts typing', async () => {
+  const { browser, choose, input, select } = fixture();
+  const type = vi.fn().mockResolvedValue({ ok: false, error: { code: 'broker_execution_failed', message: 'target_occluded: intercepted' } });
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('name', 'Key name', { inputType: 'text' })] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, browser: { ...input.browser, type } })).resolves.toEqual({ captured: true });
+  expect(type).toHaveBeenCalledOnce();
+  expect(browser.observe).toHaveBeenCalledTimes(2);
+});
+
+it('waits for the enabled Google Allow control and resumes on the provider', async () => {
+  const { browser, choose, input, select } = fixture();
+  const consent = { ...page, pageId: 'consent', docGen: 5, origin: 'https://accounts.google.com',
+    url: 'https://accounts.google.com/signin/oauth/legacy/consent' };
+  browser.currentPage.mockResolvedValueOnce(reply(consent)).mockResolvedValueOnce(reply(consent)).mockResolvedValue(reply(page));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('unlabeled', '', { tag: 'a' })] }))
+    .mockResolvedValueOnce(reply({ elements: [
+      control('deny', 'Deny'), control('allow', '', { compactNames: { accessibleName: 'Allow' } }),
+    ] })).mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.observe).toHaveBeenNthCalledWith(1, expect.objectContaining({ pageId: 'consent', mode: 'full' }), expect.anything());
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'allow' }, expect.objectContaining({ pageId: 'consent' }), expect.anything());
+  expect(choose).toHaveBeenCalledOnce();
+});
+
+it.each([
+  { code: 'target_occluded', message: 'Control was covered' },
+  { code: 'broker_execution_failed', message: 'target_occluded: hit-test intercepted by another node' },
+])('re-observes an occluded control returned as $code and keeps device codes inside the native type call', async error => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('old-ref', 'Continue')] }))
+    .mockResolvedValueOnce(reply({ elements: [control('new-ref', 'Device code', { inputType: 'text' })] }))
+    .mockResolvedValue(reply({ elements: [control('continue-ref', 'Continue')] }));
+  browser.click.mockResolvedValueOnce({ ok: false, error } as never);
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'device_code' }))
+    .mockResolvedValueOnce(select({ action: 'done' }));
+  const code = 'FAKE-AB12';
+  await expect(driveSignupBrowser({ ...input, goal: `Enter ${code} to pair the free account.`,
+    expectsKey: false, facts: { device_code: code } })).resolves.toEqual({});
+  expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'new-ref' }, code, expect.anything(), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(code);
+});
+
+it.each(['Alias', 'Label (optional)', 'Name'])('fills the supplied key-name fact into %s on the current page', async label => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('field-ref', label, { inputType: 'text' })] }))
+    .mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+  await expect(driveSignupBrowser({ ...input, facts: { key_name: 'grunt-20261211-1550' } })).resolves.toEqual({ captured: true });
+  expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'field-ref' }, 'grunt-20261211-1550', expect.anything(), expect.anything());
+});
+
+it('avoids submitting the same unchanged signup form twice', async () => {
+  const { browser, choose, input, select } = fixture();
+  const form = reply({ elements: [control('send', 'Send verification code', { inputType: 'submit' })] });
+  browser.observe.mockResolvedValueOnce(form).mockResolvedValueOnce(form)
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('The form was already submitted with these controls.');
+      return select({ action: 'capture', control: 1 });
+    });
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'send' }, expect.anything(), expect.anything());
+});
+
+it('describes an unchanged signup page to the model after a scroll', async () => {
+  const { browser, choose, input, select } = fixture();
+  const signin = reply({ elements: [control('google', 'Continue with Google')] });
+  browser.observe.mockResolvedValueOnce(signin).mockResolvedValueOnce(signin)
+    .mockResolvedValue(reply({ elements: [control('key', 'Copy API key')] }));
+  browser.scroll.mockResolvedValue(reply({ scrolled: 'down' }));
+  choose.mockResolvedValueOnce(select({ action: 'scroll' })).mockImplementationOnce(async request => {
+    expect(request.messages[0].content).toContain('The same controls are visible after the previous scroll.');
+    return select({ action: 'click', control: 1 });
+  }).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.scroll).toHaveBeenCalledOnce();
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google' }, expect.anything(), expect.anything());
+});
+
+it('does not type an invented, unknown fact or a key name into a password field', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [control('field-ref', 'Password', { inputType: 'password' })] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'invented' }))
+    .mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'verification' }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires verification' });
+  expect(browser.type).not.toHaveBeenCalled();
+});
+
+it('includes a free short-context OpenCode model only for signup', async () => {
+  const models = {
+    'free-short': { id: 'free-short', limit: { context: 8000 }, cost: { input: 0, output: 0 } },
+    'free-large': { id: 'free-large', limit: { context: 200000 }, cost: { input: 0, output: 0 } },
+    'paid-short': { id: 'paid-short', limit: { context: 8000 }, cost: { input: 1, output: 0 } },
+  };
+  const fetcher = vi.fn(async () => Response.json({ opencode: { models } }));
+  const signal = new AbortController().signal;
+  expect(Object.keys((await readOpenCodeCatalog(signal, fetcher, 'signup')).models)).toEqual(['free-short', 'free-large']);
+  expect(Object.keys((await readOpenCodeCatalog(signal, fetcher)).models)).toEqual(['free-large']);
+});
+
+it('writes a Zro key only through the broker-bound capture sink and releases the session', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-native-signup-test-'));
+  const zroOrigin = 'https://zro.moonmath.ai';
+  const token = 'zro-example-native-key-validated';
+  const { browser, select } = fixture();
+  const close = vi.fn(async () => {});
+  const model = vi.spyOn(SignupModels.prototype, 'choose').mockResolvedValue(select({ action: 'capture', control: 1 }) as never);
+  const openSession = vi.fn(async (options: OpenClientSessionOptions) => {
+    const capture = options.captureDestination;
+    if (capture?.kind !== 'caller_sink' || !capture.sink) throw new Error('Missing caller sink');
+    const sink = capture.sink;
+    browser.currentPage.mockResolvedValue(reply({ ...page, origin: zroOrigin }));
+    browser.pages.mockResolvedValue(reply([{ ...page, origin: zroOrigin }]));
+    browser.observe.mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
+    return { ...browser, close, vaultCaptureFromPage: async (params: { operationId: string }) => {
+      await sink.store({ operationId: params.operationId, kind: 'api_key', name: 'zro', origin: zroOrigin,
+        fields: { api_key: token }, createOnly: true });
+      return reply({ captured: true, stored: true });
+    } } as unknown as SquireClientSession;
+  });
+  const squire = new BrowserSquire({ directory, signupRuntime: { connect: async () => ({ state: 'existing', openSession }) } });
+  try {
+    await squire.signup('zro', zroOrigin + '/overview', 'Sign in and capture one API key.');
+    expect(await readVaultGrant('zro', directory)).toMatchObject({ token });
+    expect(openSession).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledOnce();
+    expect(JSON.stringify(model.mock.calls)).not.toContain(token);
+  } finally {
+    model.mockRestore();
+    await squire.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('shares one broker connection and never opens a cancelled signup that was waiting for a browser slot', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-native-queue-test-'));
+  const releases: (() => void)[] = [];
+  const active: string[] = [];
+  const close = vi.fn(async () => {});
+  const { select } = fixture();
+  const model = vi.spyOn(SignupModels.prototype, 'choose').mockResolvedValue(select({ action: 'done' }) as never);
+  const openSession = vi.fn(async (options: OpenClientSessionOptions) => {
+    active.push(options.url);
+    return {
+      currentPage: async () => reply({ ...page, origin: new URL(options.url).origin }),
+      pages: async () => reply([]),
+      observe: async () => {
+        await new Promise<void>(resolve => { releases.push(resolve); });
+        return reply({ elements: [] });
+      },
+      close,
+    } as unknown as SquireClientSession;
+  });
+  const connect = vi.fn(async () => ({ state: 'existing' as const, openSession }));
+  const squire = new BrowserSquire({ directory, signupRuntime: { connect } });
+  const signup = (name: string) => squire.signup(name, `https://${name}.example`, 'Check the free account.');
+  const running = ['one', 'two', 'three'].map(signup);
+  try {
+    await vi.waitFor(() => expect(releases).toHaveLength(3));
+    const cancelled = expect(signup('queued')).rejects.toThrow('cancelled');
+    await squire.cancelSignup('queued');
+    await cancelled;
+    expect(openSession).toHaveBeenCalledTimes(3);
+    const next = signup('next');
+    releases[0]?.();
+    await vi.waitFor(() => expect(active).toContain('https://next.example'));
+    releases.slice(1).forEach(release => release());
+    await Promise.all([...running, next]);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(close).toHaveBeenCalledTimes(4);
+  } finally {
+    releases.forEach(release => release());
+    model.mockRestore();
+    await squire.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

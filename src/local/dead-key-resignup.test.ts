@@ -18,6 +18,7 @@ import { SourceRecovery } from './recovery.js';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup-squire.js';
 import { guardedSignupChoice } from './signup-mcp.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
@@ -296,105 +297,22 @@ describe('dead key detection, background resignup queue, and verification before
     expect(await hasDeadKey(directory, 'numes')).toBe(false);
   });
 
-  it('does not let a pre-existing dead vault key short-circuit BrowserSquire driveOnce checkCaptured', async () => {
-    await writeVaultEntry('kilo', { api_key: 'dead-existing-kilo', origin: 'https://api.kilo.ai', source: 'local' }, directory);
-    await recordDeadKey(directory, 'kilo', {
-      grant: { base_url: 'https://api.kilo.ai', token: 'dead-existing-kilo' },
-      httpStatus: 401
+  it.each(['missing', 'dead', 'existing'] as const)('requires a capture from this signup with a %s local key', async saved => {
+    if (saved !== 'missing') await writeVaultEntry('kilo', { api_key: 'existing-kilo-key', origin: 'https://api.kilo.ai', source: 'local' }, directory);
+    if (saved === 'dead') await recordDeadKey(directory, 'kilo', {
+      grant: { base_url: 'https://api.kilo.ai', token: 'existing-kilo-key' }, httpStatus: 401,
     });
-
-    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    squire.useBatchSignup();
-    let driveCalls = 0;
-    vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
-      if (name === 'list_credentials') {
-        return {
-          credentials: [{
-            service: 'kilo',
-            label: 'grunt',
-            reference: 'vault://grunt-local/kilo',
-            allowed_hosts: ['api.kilo.ai'],
-            field_names: ['api_key'],
-            auth_strategy: 'api_key'
-          }]
-        };
-      }
-      if (name === 'operate_drive') {
-        driveCalls++;
-        // First turn pauses on low_confidence; with the old checkCaptured bug this closed immediately as 'completed'.
-        if (driveCalls === 1) {
-          return {
-            status: 'low_confidence',
-            session_id: 'kilo-tab',
-            options: { k1: 'Continue with Google' },
-            observation: { url: 'https://app.kilo.ai/users/sign_in' }
-          };
-        }
-        expect(args.session_id).toBe('kilo-tab');
-        return {
-          status: 'complete',
-          session_id: 'kilo-tab',
-          captured: false,
-          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile',
-          done: 'Turnstile solved',
-          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
-        };
-      }
-      return {};
-    });
-
+    const planner = await signupPlanner({ directory, registry: () => legacyKiloRegistry, action: { action: 'done' },
+      url: 'https://app.kilo.ai/users/sign-in?state=private-callback-fixture' });
     try {
-      const result = await squire.runs.start({
-        service: 'kilo',
-        plan: 'free',
-        project_name: 'grunt',
-        category: 'ai',
-        cost_cents: 0,
-        recurrence: 'none'
-      });
-      // Must NOT return completed on turn 1 because of the pre-existing dead key,
-      // and must treat complete without captured key as dropped with last step reached.
-      expect(result.run.state).toBe('dropped');
-      expect(result.reason).toContain('signup completed without capturing a key');
-      expect(result.reason).toContain('app.kilo.ai/users/sign_in');
-    } finally {
-      await squire.close();
-    }
-  });
-
-  it('treats Squire complete without captured key on unsigned-in page as failure with last step reached', async () => {
-    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    vi.spyOn(squire, 'call').mockImplementation(async name => {
-      if (name === 'operate_drive') {
-        return {
-          status: 'complete',
-          session_id: 'kilo-early-stop',
-          captured: false,
-          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile',
-          done: 'Cloudflare Turnstile solved',
-          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'captcha_solved' }
-        };
-      }
-      if (name === 'list_credentials') return { credentials: [] };
-      return {};
-    });
-
-    try {
-      const result = await squire.runs.start({
-        service: 'kilo',
-        plan: 'free',
-        project_name: 'grunt',
-        category: 'ai',
-        cost_cents: 0,
-        recurrence: 'none'
+      const result = await planner.squire.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none',
       });
       expect(result.run.state).toBe('dropped');
-      expect(result.reason).toContain('signup completed without capturing a key');
-      expect(result.reason).toContain('app.kilo.ai/users/sign_in');
-      expect(result.reason).toContain('captcha_solved');
-    } finally {
-      await squire.close();
-    }
+      expect(result.reason).toContain('Signup completed without capturing a key (https://app.kilo.ai/users/sign-in)');
+      expect(result.reason).not.toContain('private-callback-fixture');
+      expect(planner.requests.length).toBeGreaterThan(1);
+    } finally { await planner.close(); }
   });
 
   it('does not mark a saved key dead on transient 5xx or timeout', async () => {
@@ -483,43 +401,18 @@ describe('dead key detection, background resignup queue, and verification before
     }
   });
 
-  it('asks Squire for a new Kilo key (not reusing the dead one) and allows replacement rotation controls', async () => {
+  it('asks the signup model to create a fresh key when the saved key was rejected', async () => {
     await writeVaultEntry('kilo', { api_key: 'revoked-kilo-key', origin: 'https://api.kilo.ai', source: 'local' }, directory);
     await recordDeadKey(directory, 'kilo', { grant: { base_url: 'https://api.kilo.ai', token: 'revoked-kilo-key' }, httpStatus: 401 });
-
-    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    let capturedGoal = '';
-    vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
-      if (name === 'operate_drive') {
-        capturedGoal = String(args.goal ?? '');
-        return { status: 'complete', captured: true, session_id: 'kilo-replace' };
-      }
-      if (name === 'list_credentials') return { credentials: [] };
-      return {};
-    });
-
+    const planner = await signupPlanner({ directory, registry: () => legacyKiloRegistry });
     try {
-      const result = await squire.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      await planner.squire.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none',
       });
-      expect(result.run.state).toBe('completed');
-      expect(capturedGoal).not.toContain('Reuse the existing profile API key without resetting it');
-      expect(capturedGoal).toContain('Do not recapture the rejected key');
-      expect(capturedGoal).toContain('create a new free API key');
-      // Guarded choices allow key regeneration/rotation ONLY when the full rejected key identity matches.
-      expect(guardedSignupChoice('btn', 'Regenerate grunt-free-kilo API key', { replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Regenerate grunt-free-kilo API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
-      expect(guardedSignupChoice('btn', 'Rotate API key for grunt-free-kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
-      expect(guardedSignupChoice('btn', 'Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-      expect(guardedSignupChoice('grunt', 'Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Rotate API key for production', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Upgrade plan', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Delete account', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Close account', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-      expect(guardedSignupChoice('btn', 'Cancel plan', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    } finally {
-      await squire.close();
-    }
+      const goal = String(planner.requests[0]?.messages[0]?.content);
+      expect(goal).toContain('Create a fresh API key for grunt. The previously saved key was rejected.');
+      expect(goal).not.toContain('revoked-kilo-key');
+    } finally { await planner.close(); }
   });
 
   it('classifies auth-invalid HTTP 403 as dead key (not account ban), account-ban 403 as refusal, and transient 503 without marking keys dead', async () => {
@@ -706,55 +599,13 @@ describe('dead key detection, background resignup queue, and verification before
     }
   });
 
-  it('rejects Squire complete when captured is absent and only an older vault entry exists without a dead-key marker', async () => {
-    // Older vault entry exists WITHOUT any dead-key marker.
-    await writeVaultEntry('kilo', { api_key: 'older-existing-kilo', origin: 'https://api.kilo.ai', source: 'local' }, directory);
-
-    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    vi.spyOn(squire, 'call').mockImplementation(async name => {
-      if (name === 'operate_drive') {
-        // Notice: `captured` is intentionally ABSENT (undefined).
-        return {
-          status: 'complete',
-          session_id: 'kilo-absent-captured',
-          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile',
-          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
-        };
-      }
-      if (name === 'list_credentials') {
-        return {
-          credentials: [{
-            service: 'kilo',
-            label: 'grunt',
-            reference: 'vault://grunt-local/kilo',
-            allowed_hosts: ['api.kilo.ai'],
-            field_names: ['api_key'],
-            auth_strategy: 'api_key'
-          }]
-        };
-      }
-      return {};
-    });
-
-    try {
-      const result = await squire.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
-      });
-      expect(result.run.state).toBe('dropped');
-      expect(result.reason).toContain('signup completed without capturing a key');
-      expect(result.reason).toContain('app.kilo.ai/users/sign_in');
-    } finally {
-      await squire.close();
-    }
-  });
-
   it('defers queued replacements to the next sync when session creation or pre-signup fails instead of looping continuously', async () => {
     await writeVaultEntry('kilo', { api_key: 'dead-kilo-retry', origin: 'https://api.kilo.ai', source: 'local' }, directory);
     await recordDeadKey(directory, 'kilo', { grant: { base_url: 'https://api.kilo.ai', token: 'dead-kilo-retry' }, httpStatus: 401 });
 
     let sessionCalls = 0;
     let setupCalls = 0;
-    let phase: 'no_session' | 'session_throw' | 'driver_throw' | 'succeed' = 'no_session';
+    let phase: 'no_session' | 'session_throw' | 'signup_throw' | 'succeed' = 'no_session';
     const recovery = new SourceRecovery({
       directory,
       maxOpenRoutes: 1,
@@ -767,16 +618,13 @@ describe('dead key detection, background resignup queue, and verification before
         if (phase === 'no_session') return undefined;
         if (phase === 'session_throw') throw new Error('broker unavailable');
         return {
-          squire: { useRegistry: () => {}, useSignupAgent: () => {}, close: async () => {} } as unknown as SetupSquire & { useRegistry: () => void; useSignupAgent: () => void; close: () => Promise<void> },
+          squire: { useRegistry: () => {}, close: async () => {} } as unknown as SetupSquire & { useRegistry: () => void; close: () => Promise<void> },
           signal: new AbortController().signal,
           close: async () => {}
         } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof SourceRecovery>[0]['beginSession']>>>;
       },
-      driver: async () => {
-        if (phase === 'driver_throw') throw new Error('driver selection failed');
-        return undefined;
-      },
       setup: async () => {
+        if (phase === 'signup_throw') throw new Error('signup unavailable');
         setupCalls++;
         await writeVaultEntry('kilo', { api_key: 'verified-kilo-after-defer', origin: 'https://api.kilo.ai', source: 'squire' }, directory);
         await clearDeadKeys(directory, 'kilo');
@@ -802,8 +650,8 @@ describe('dead key detection, background resignup queue, and verification before
       expect(setupCalls).toBe(0);
       expect(recovery.queuedResignups()).toEqual(['kilo']);
 
-      // Pre-signup failure 3: driver() throws after session creation -> attempts once and stops until next sync.
-      phase = 'driver_throw';
+      // The signup fails after session creation. Retry on the next sync.
+      phase = 'signup_throw';
       recovery.synced();
       await vi.waitFor(() => expect(sessionCalls).toBe(3));
       await new Promise(resolve => setTimeout(resolve, 60));
@@ -928,197 +776,33 @@ describe('dead key detection, background resignup queue, and verification before
     }
   });
 
-  it('rejects Squire complete on a fresh BrowserSquire when only a pre-existing remote vault entry exists and no capture fields are returned', async () => {
-    const remoteEntry = {
-      service: 'kilo',
-      label: 'grunt',
-      reference: 'vault://remote-preexisting-kilo-entry',
-      allowed_hosts: ['api.kilo.ai'],
-      field_names: ['api_key'],
-      auth_strategy: 'api_key'
-    };
-
-    // Ordinary signup via runs.start on a fresh BrowserSquire (no prior credentials.list call).
-    const squireRun = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    vi.spyOn(squireRun, 'call').mockImplementation(async name => {
-      if (name === 'operate_drive') {
-        return {
-          status: 'complete',
-          session_id: 'fresh-kilo-run',
-          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile'
-        };
-      }
-      if (name === 'list_credentials') return { credentials: [remoteEntry] };
-      return {};
+  it.each([false, true])('requires an exact rejected credential label before allowing rotation (present: %s)', async labeled => {
+    await recordDeadKey(directory, 'kilo', { reference: 'vault://dead-kilo', httpStatus: 401 });
+    const planner = await signupPlanner({ directory, registry: () => legacyKiloRegistry,
+      controls: ['Rotate API key for grunt_free_kilo', 'Rotate API key for grunt-free-kilo', 'Create new API key'],
+      action: turn => turn <= 3 ? { action: 'click', control: turn } : { action: 'blocked', wall: 'verification' },
     });
+    vi.spyOn(planner.squire.credentials, 'list').mockResolvedValue(labeled
+      ? [{ service: 'kilo', label: 'grunt-free-kilo', reference: 'vault://dead-kilo', field_names: ['api_key'] }]
+      : []);
     try {
-      const result = await squireRun.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      await planner.squire.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none',
       });
-      expect(result.run.state).toBe('dropped');
-      expect(result.reason).toContain('signup completed without capturing a key');
-      expect(result.reason).toContain('app.kilo.ai/users/sign_in');
-    } finally {
-      await squireRun.close();
-    }
-
-    // Custom-goal key-capture signup on a fresh BrowserSquire.
-    const squireCustom = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    vi.spyOn(squireCustom, 'call').mockImplementation(async name => {
-      if (name === 'operate_drive') {
-        return {
-          status: 'complete',
-          session_id: 'fresh-kilo-custom',
-          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
-        };
-      }
-      if (name === 'list_credentials') return { credentials: [remoteEntry] };
-      return {};
-    });
-    try {
-      await expect(squireCustom.signup('kilo', 'https://app.kilo.ai/profile', 'Sign in and capture a Kilo API key.'))
-        .rejects.toThrow(/signup completed without capturing a key.*app\.kilo\.ai\/users\/sign_in/);
-    } finally {
-      await squireCustom.close();
-    }
+      expect(planner.click.mock.calls.map(([target]) => target)).toEqual(labeled
+        ? [{ kind: 'ref', ref: '2' }, { kind: 'ref', ref: '3' }]
+        : [{ kind: 'ref', ref: '3' }]);
+    } finally { await planner.close(); }
   });
 
-  it('does not end signup early on unsigned-in needs_value when a fresh BrowserSquire only sees a pre-existing remote vault key', async () => {
-    const remoteEntry = {
-      service: 'kilo',
-      label: 'grunt',
-      reference: 'vault://remote-preexisting-kilo-entry',
-      allowed_hosts: ['api.kilo.ai'],
-      field_names: ['api_key'],
-      auth_strategy: 'api_key'
-    };
-
-    const squire = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    vi.spyOn(squire, 'call').mockImplementation(async name => {
-      if (name === 'operate_drive') {
-        return {
-          status: 'needs_value',
-          field: 'email',
-          session_id: 'fresh-kilo-needs-value',
-          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile',
-          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
-        };
-      }
-      if (name === 'list_credentials') return { credentials: [remoteEntry] };
-      return {};
-    });
-
+  it('does not count old remote metadata as a new capture for a custom goal', async () => {
+    const planner = await signupPlanner({ directory, registry: () => legacyKiloRegistry, action: { action: 'done' } });
+    vi.spyOn(planner.squire.credentials, 'list').mockResolvedValue([{
+      service: 'kilo', label: 'grunt', reference: 'vault://remote-kilo', field_names: ['api_key'],
+    }]);
     try {
-      const result = await squire.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
-      });
-      expect(result.run.state).toBe('dropped');
-      expect(result.run.state).not.toBe('completed');
-    } finally {
-      await squire.close();
-    }
-  });
-
-  it('blocks rotation in BrowserSquire harness when no label is tied to the rejected credential and permits rotation only for the exact rejected label', async () => {
-    // Case A: rejected key has NO dead credential label in Squire (even though signup facts/store label exist).
-    // The harness must block rotation and still allow creating a new API key.
-    await recordDeadKey(directory, 'kilo', {
-      grant: { base_url: 'https://api.kilo.ai', token: 'dead-unlabeled-kilo' },
-      httpStatus: 401
-    });
-    const squireUnlabeled = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    const clientA = (squireUnlabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
-    vi.spyOn(clientA, 'listTools').mockResolvedValue({ tools: [
-      { name: 'operate_drive', inputSchema: { type: 'object' } },
-      { name: 'operate_observe', inputSchema: { type: 'object' } }
-    ] });
-    vi.spyOn(squireUnlabeled, 'call').mockImplementation(async (name, args) => {
-      if (name === 'list_credentials') return { credentials: [] };
-      if (name === 'operate_drive') {
-        if (args.answer === 'create_new') return { status: 'complete', captured: true, session_id: 'kilo-unlabeled' };
-        return {
-          status: 'low_confidence',
-          session_id: 'kilo-unlabeled',
-          options: {
-            rotate_grunt: 'Rotate API key for grunt',
-            rotate_store: 'Rotate API key for Grunt Free',
-            create_new: 'Create new API key'
-          }
-        };
-      }
-      return {};
-    });
-    let agentACalled = false;
-    squireUnlabeled.useSignupAgent(async input => {
-      agentACalled = true;
-      expect(await input.call('operate_drive', {})).toMatchObject({ status: 'low_confidence' });
-      expect(await input.call('operate_drive', { answer: 'rotate_grunt' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['create_new', 'WAIT'] });
-      expect(await input.call('operate_drive', { answer: 'rotate_store' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['create_new', 'WAIT'] });
-      expect(await input.call('operate_drive', { answer: 'create_new' })).toMatchObject({ status: 'complete' });
-    });
-    try {
-      const resA = await squireUnlabeled.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
-      });
-      expect(agentACalled).toBe(true);
-      expect(resA.run.state).toBe('completed');
-    } finally {
-      await squireUnlabeled.close();
-    }
-
-    // Case B: rejected reference DOES carry its exact label ('grunt-free-kilo').
-    // Rotation is permitted ONLY for 'grunt-free-kilo' and still blocked for 'grunt_free_kilo'.
-    await clearDeadKeys(directory, 'kilo');
-    await recordDeadKey(directory, 'kilo', {
-      reference: 'vault://dead-labeled-kilo',
-      httpStatus: 401
-    });
-    const squireLabeled = new BrowserSquire({ directory, registry: () => legacyKiloRegistry });
-    const clientB = (squireLabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
-    vi.spyOn(clientB, 'listTools').mockResolvedValue({ tools: [
-      { name: 'operate_drive', inputSchema: { type: 'object' } },
-      { name: 'operate_observe', inputSchema: { type: 'object' } }
-    ] });
-    vi.spyOn(squireLabeled, 'call').mockImplementation(async (name, args) => {
-      if (name === 'list_credentials') {
-        return {
-          credentials: [{
-            service: 'kilo',
-            label: 'grunt-free-kilo',
-            reference: 'vault://dead-labeled-kilo',
-            field_names: ['api_key'],
-            auth_strategy: 'api_key'
-          }]
-        };
-      }
-      if (name === 'operate_drive') {
-        if (args.answer === 'rotate_exact') return { status: 'complete', captured: true, session_id: 'kilo-labeled' };
-        return {
-          status: 'low_confidence',
-          session_id: 'kilo-labeled',
-          options: {
-            rotate_underscore: 'Rotate API key for grunt_free_kilo',
-            rotate_exact: 'Rotate API key for grunt-free-kilo'
-          }
-        };
-      }
-      return {};
-    });
-    let agentBCalled = false;
-    squireLabeled.useSignupAgent(async input => {
-      agentBCalled = true;
-      expect(await input.call('operate_drive', {})).toMatchObject({ status: 'low_confidence' });
-      expect(await input.call('operate_drive', { answer: 'rotate_underscore' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['rotate_exact', 'WAIT'] });
-      expect(await input.call('operate_drive', { answer: 'rotate_exact' })).toMatchObject({ status: 'complete' });
-    });
-    try {
-      const resB = await squireLabeled.runs.start({
-        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
-      });
-      expect(agentBCalled).toBe(true);
-      expect(resB.run.state).toBe('completed');
-    } finally {
-      await squireLabeled.close();
-    }
+      await expect(planner.squire.signup('kilo', 'https://app.kilo.ai/profile', 'Sign in and capture a Kilo API key.'))
+        .rejects.toThrow('Signup completed without capturing a key');
+    } finally { await planner.close(); }
   });
 });

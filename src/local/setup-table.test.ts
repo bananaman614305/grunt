@@ -190,7 +190,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
     }),
     connectHarnesses: vi.fn(async () => []), setupFallbacks: signups,
     chooseHarness: chooseSetupHarness, connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
-    signupHarness: vi.fn(() => async () => {}), probeOperator: vi.fn(async () => true), createSquire: () => squire
+    createSquire: () => squire
   });
   const text = screen.text();
   const output = frames.join('');
@@ -218,10 +218,10 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   expect(positions.every(position => position >= 0)).toBe(true);
   expect(positions).toEqual([...positions].sort((a, b) => a - b));
   // Only providers that actually ran sit in the compact rail list (progressive display, no untouched nous row).
-  const kiloRow = at(/^│  kilo\s+✓ ready · operator$/);
+  const kiloRow = at(/^│  kilo\s+✓ ready$/);
   expect(kiloRow).toBeGreaterThan(positions.at(-1)!);
   expect(text.slice(kiloRow, kiloRow + 3)).toEqual([
-    expect.stringMatching(/^│  kilo\s+✓ ready · operator$/),
+    expect.stringMatching(/^│  kilo\s+✓ ready$/),
     expect.stringMatching(/^│  pollinations\s+✓ ready$/),
     expect.stringMatching(/^│  zro\s+✓ ready$/)
   ]);

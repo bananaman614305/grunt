@@ -14,7 +14,6 @@ import { recommendedAdapters, RETIRE_AFTER_FAILURES } from './routing.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
-import type { SignupAgent } from './signup-mcp.js';
 
 // Router loop behaviour from docs/router.md, tested on synthetic sources only.
 const dirs: string[] = [];
@@ -121,16 +120,15 @@ it('refuses an explicit model whose ended offer was removed from the feed', asyn
 });
 
 function pass(ids: string[], opened: number, succeeds: (id: string) => boolean) {
-  const order: { id: string; agent: boolean }[] = [];
+  const order: { id: string }[] = [];
   let open = opened;
-  const agent: SignupAgent = async () => {};
-  const setup = vi.fn(async (options: { adapters?: string[]; agent?: SignupAgent }) => {
+  const setup = vi.fn(async (options: { adapters?: string[] }) => {
     const id = options.adapters![0]!;
-    order.push({ id, agent: options.agent === agent });
+    order.push({ id });
     if (succeeds(id)) { open++; return { unavailable: [] }; }
     return { unavailable: [id] };
   });
-  return { order, setup, options: { candidates: async () => ids, open: async () => open, driver: async () => open > 0 ? agent : undefined, notify: () => {}, setup: setup as never } };
+  return { order, setup, options: { candidates: async () => ids, open: async () => open, notify: () => {}, setup: setup as never } };
 }
 
 it(`stops at N = ${MAX_OPEN_ROUTES} open routes when the registry lists more`, async () => {
@@ -141,12 +139,12 @@ it(`stops at N = ${MAX_OPEN_ROUTES} open routes when the registry lists more`, a
   expect(run.order.map(entry => entry.id)).toEqual(ids.slice(0, MAX_OPEN_ROUTES - 2));
 });
 
-it('lets the first route that signs up drive the rest, and makes at most N attempts per pass', async () => {
+it('makes at most N signup attempts even when the coding pool starts empty', async () => {
   const ids = ['tokenharbor', 'runcrate', 'beatapi', 'zro', 'kenari', 'numes', 'goedel', 'darus', 'openference', 'aperture-ai', 'millionseek', 'livekit'];
   const run = pass(ids, 0, id => id === 'runcrate');
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
   recovery.trigger(); await finished(recovery); await recovery.close();
-  expect(run.order).toEqual(ids.slice(0, MAX_OPEN_ROUTES).map((id, index) => ({ id, agent: index > 1 })));
+  expect(run.order).toEqual(ids.slice(0, MAX_OPEN_ROUTES).map(id => ({ id })));
 });
 
 it('moves last pass\'s failed signups to the end so they cannot starve the rest', async () => {
@@ -184,23 +182,6 @@ it('hot-adds a newly listed shipped adapter in the automatic pool, not in a manu
   manual.adopt({ ...legacyKiloRegistry, adapters: [...legacyKiloRegistry.adapters, nvidia] });
   expect(manual.sources.map(source => source.id)).toEqual(['kilo']);
   await Promise.all([automatic.close(), manual.close()]);
-});
-
-it('lets a background signup use the driver instead of dropping for a foreground signup', async () => {
-  const { BrowserSquire, setupProviders } = await import('./setup.js');
-  const agent = vi.fn<SignupAgent>(async run => { await run.call('operate_drive', {}); await run.call('operate_drive', {}); });
-  const squire = new BrowserSquire({ background: true, agent });
-  const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
-  vi.spyOn(client, 'listTools').mockResolvedValue({ tools: [{ name: 'operate_drive', inputSchema: { type: 'object' } }] });
-  let drives = 0;
-  vi.spyOn(squire, 'call').mockImplementation(async name => name !== 'operate_drive' ? {}
-    : ++drives === 1 ? { status: 'low_confidence', session_id: 'zro-tab', options: {} } : { status: 'complete', session_id: 'zro-tab' });
-  vi.spyOn(squire.credentials, 'list').mockImplementation(async () => drives > 1 ? [{ service: 'zro', reference: 'synthetic', field_names: ['api_key'] }] : []);
-  vi.spyOn(squire.credentials, 'grant').mockResolvedValue({ base_url: 'https://squire.test', token: 'synthetic' });
-  const result = await setupProviders(squire, { addGrant: async () => {} }, { providers: ['zro'], notify: () => {} });
-  expect(agent).toHaveBeenCalledOnce();
-  expect(result.dropped).toEqual([]);
-  await squire.close();
 });
 
 it('excludes a benched route from usable capacity even when its catalog stays available', async () => {
@@ -266,14 +247,13 @@ it('reaches every candidate across capped passes with persistent failures', asyn
   } finally { await recovery.close(); }
 });
 
-it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks recommendation after %s before opening the next route', async change => {
+it.each(['earlier signup', 'expiry'] as const)('rechecks recommendation after %s before opening the next route', async change => {
   let now = Date.parse('2026-11-20T23:59:59Z');
   const listed: Registry = { ...legacyKiloRegistry, adapters: ['runcrate', 'zro'].map(id => ({
     ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, fit: 'great', status: 'active', expires: '2026-11-20'
   })) };
   const dir = await consented(['runcrate', 'zro']);
   const recommended = () => recommendedAdapters(listed, now).map(adapter => adapter.id);
-  let drivers = 0;
   const setup = vi.fn(async (options: { adapters?: string[] }) => {
     if (options.adapters![0] === 'runcrate') {
       if (change === 'earlier signup') listed.adapters[1]!.status = 'inactive';
@@ -283,11 +263,7 @@ it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks rec
   });
   const recovery = new SourceRecovery({ directory: dir, candidates: async () => recommended(),
     eligible: id => recommended().includes(id), open: async () => 0,
-    driver: async () => {
-      await Promise.resolve();
-      if (++drivers === 2 && change === 'driver discovery') listed.adapters[1]!.status = 'inactive';
-      return undefined;
-    }, setup: setup as never, notify: () => {} });
+    setup: setup as never, notify: () => {} });
   try {
     recovery.trigger();
     await vi.waitFor(() => expect(setup).toHaveBeenCalledOnce(), { timeout: PASS_DEADLINE_MS });

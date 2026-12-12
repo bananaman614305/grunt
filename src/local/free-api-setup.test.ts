@@ -31,7 +31,7 @@ function runcrateBillingResponse(args: Record<string, unknown>) {
   if (url.endsWith('/api/v1/billing/payment-methods')) return { response: { status: 200, headers: {}, body: JSON.stringify({ data: [] }), truncated: false } };
   return { response: { status: 404, headers: {}, body: '{}', truncated: false } };
 }
-function squireCalls(provider: string, events: string[], drive?: (goal: string) => Record<string, unknown>) {
+function squireCalls(provider: string, events: string[], replaced: () => boolean = () => false) {
   vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
     if (String(url).endsWith('/v1/models')) return Response.json({ data: [{ id: RUNCRATE_DEEPSEEK }] });
     return new Response(null, { status: 404 });
@@ -39,10 +39,8 @@ function squireCalls(provider: string, events: string[], drive?: (goal: string) 
   return vi.spyOn(BrowserSquire.prototype, 'call').mockImplementation(async (name, args) => {
     events.push(name);
     const allowedHosts = provider === 'runcrate' ? ['api.runcrate.ai', 'www.runcrate.ai'] : undefined;
-    if (name === 'list_credentials') return { credentials: [{ service: provider, reference: `vault://${provider}`, field_names: ['api_key'], ...(allowedHosts ? { allowed_hosts: allowedHosts } : {}) }] };
-    if (name === 'operate_drive' && drive) return drive(String(args.goal));
-    if (name === 'operate_finish') return {};
-    if (name === 'grant_app_access') return { base_url: `https://egress.squire.test/${provider}`, token: 'synthetic-private-grant' };
+    if (name === 'list_credentials') return { credentials: [{ service: provider, reference: `vault://${provider}${replaced() ? '-replacement' : ''}`, field_names: ['api_key'], ...(allowedHosts ? { allowed_hosts: allowedHosts } : {}) }] };
+    if (name === 'grant_app_access') return { base_url: `https://egress.squire.test/${provider}`, token: replaced() ? 'synthetic-replacement-grant' : 'synthetic-private-grant' };
     if (name === 'use_credential') {
       const targetUrl = new URL(String((args.http as { url?: unknown } | undefined)?.url ?? ''));
       if (allowedHosts && !allowedHosts.includes(targetUrl.hostname)) throw new Error(`Host ${targetUrl.hostname} is not in credential allowed_hosts`);
@@ -79,22 +77,22 @@ it.each(['runcrate'] as const)('opens %s in the browser only after the provider 
   vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const events: string[] = [];
-  squireCalls(provider, events, goal => {
-    expect(goal).toContain('Use GitHub OAuth for the free path');
-    expect(goal).not.toContain('Prefer Google OAuth');
-    // Registry providers are vetted as free, so the browser goes straight to the key.
-    expect(goal).not.toContain('at least 30 days old');
-    expect(goal).not.toContain('automatic top-ups disabled');
-    expect(goal).toContain('Do not open or change billing settings');
-    expect(goal).not.toMatch(/free tokens|allowance|DeepSeek-V4.1-Flash/);
-    expect(goal).toContain('["api.runcrate.ai", "www.runcrate.ai"]');
-    expect(goal).toContain('Capture an existing key where the site shows its value');
-    return { session_id: `${provider}-session`, status: 'complete', captured: true };
+  let replaced = false;
+  squireCalls(provider, events, () => replaced);
+  const fake = new BrowserSquire({ directory });
+  const start = vi.spyOn(fake.runs, 'start').mockImplementation(async () => {
+    events.push('signup');
+    replaced = true;
+    return { run: { id: provider, state: 'completed' }, decision: 'silent' };
+  });
+  vi.spyOn(fake.credentials, 'list').mockImplementation(async () => {
+    const result = await fake.call('list_credentials', {});
+    return result.credentials as Awaited<ReturnType<typeof fake.credentials.list>>;
   });
   const lines: string[] = [];
-  await expect(setup(line => lines.push(line), [provider], { directory })).resolves.toEqual({});
-  expect(events.filter(name => name === 'operate_drive')).toHaveLength(1);
-  expect(events.indexOf('grant_app_access')).toBeLessThan(events.indexOf('operate_drive'));
+  await expect(setup(line => lines.push(line), [provider], { directory, squire: fake })).resolves.toEqual({});
+  expect(start).toHaveBeenCalledOnce();
+  expect(events.indexOf('grant_app_access')).toBeLessThan(events.indexOf('signup'));
   expect(lines).toContain(`${provider}: no saved key works; opening the provider site to capture working access`);
   expect(JSON.parse(await readFile(join(directory, `${provider}.json`), 'utf8'))).toMatchObject({ free_account_verified: true });
 });
@@ -106,9 +104,11 @@ it.each(['runcrate'] as const)('does not keep %s access when the browser refuses
   vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const events: string[] = [];
-  squireCalls(provider, events, () => ({ session_id: 'refused', status: 'refused', reason: 'Free plan requirements are not met' }));
-  await expect(setup(() => {}, [provider], { directory })).rejects.toThrow(`${provider} setup incomplete`);
-  expect(events.filter(name => name === 'operate_drive')).toHaveLength(1);
+  squireCalls(provider, events);
+  const fake = new BrowserSquire({ directory });
+  const start = vi.spyOn(fake.runs, 'start').mockResolvedValue({ run: { id: provider, state: 'dropped' }, decision: 'drop', reason: 'Free plan requirements are not met' });
+  await expect(setup(() => {}, [provider], { directory, squire: fake })).rejects.toThrow(`${provider} setup incomplete`);
+  expect(start).toHaveBeenCalledOnce();
   await expect(stat(join(directory, `${provider}.json`))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 

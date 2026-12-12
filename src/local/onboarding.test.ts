@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import type { SignupAgent } from './signup-mcp.js';
+import { SignupModels } from './signup-models.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { withTerminal } from './terminal.js';
 import { BrowserSquire } from './setup.js';
@@ -72,22 +73,18 @@ it('cancels queued jobs and waits for active work before closing shared resource
   await expect(pending).rejects.toThrow(); expect(entered).toEqual([0, 1]);
 });
 
-it('shares vault metadata and egress grants, then refreshes metadata after capture', async () => {
-  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
+it('shares vault metadata and egress grants', async () => {
+  const squire = new BrowserSquire({ directory: await directory(), registry: () => legacyKiloRegistry });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
     if (name === 'list_credentials') return { credentials: [{ service: 'kilo', reference: 'vault://kilo', field_names: ['api_key'] }] };
     if (name === 'grant_app_access') return { base_url: 'https://grant.test/kilo', token: 'synthetic-grant' };
-    if (name === 'operate_drive') return { status: 'complete', session_id: 'browser' };
-    if (name === 'operate_finish') return {};
     throw new Error('unexpected');
   });
   await Promise.all([squire.credentials.list(), squire.credentials.list()]);
   expect(call.mock.calls.filter(([name]) => name === 'list_credentials')).toHaveLength(1);
   await Promise.all([squire.credentials.grant('vault://kilo'), squire.credentials.grant('vault://kilo')]);
   expect(call.mock.calls.filter(([name]) => name === 'grant_app_access')).toHaveLength(1);
-  await squire.signup('kilo', 'https://app.kilo.ai/profile', 'capture');
-  await squire.credentials.list();
-  expect(call.mock.calls.filter(([name]) => name === 'list_credentials')).toHaveLength(2);
+  await squire.close();
 });
 
 it('does not cache failed grants', async () => {
@@ -116,31 +113,31 @@ it('serializes terminal ownership between interactive installers', async () => {
   expect(order).toEqual(['sudo', 'sudo done', 'brew']);
 });
 
-it('forwards acquisition cancellation to the owned signup operator', async () => {
+it('forwards acquisition cancellation to the signup model', async () => {
   const dir = await directory();
   await recordDataSharingConsent(dir, ['numes']);
   const controller = new AbortController();
   const release = deferred();
-  const agent = vi.fn<SignupAgent>(async () => { await release.promise; });
-  vi.spyOn(BrowserSquire.prototype, 'call').mockImplementation(async name => name === 'operate_drive'
-    ? { status: 'low_confidence', session_id: 'owned-numes', options: {} } : {});
+  const planner = await signupPlanner({ signal: controller.signal });
+  const choose = vi.spyOn(SignupModels.prototype, 'choose').mockImplementation(async (_request, signal) => {
+    await release.promise;
+    signal.throwIfAborted();
+    throw new Error('Expected cancellation');
+  });
   const pending = setupFallbacks({ directory: dir, adapters: ['numes'], background: true, acquire: true,
-    signal: controller.signal, agent, notify: () => {}, connect: async () => {}, run: async () => {},
-    setupProvider: async (_notify, _providers, options) => {
-      await options?.connect?.();
-      const squire = options!.squire as BrowserSquire;
-      const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
-      vi.spyOn(client, 'listTools').mockResolvedValue({ tools: [] });
-      await squire.signup('numes', 'https://numes.ai/dashboard', 'Complete the free signup');
+    signal: controller.signal, squire: planner.squire, notify: () => {}, connect: async () => {}, run: async () => {},
+    setupProvider: async () => {
+      await planner.squire.signup('numes', 'https://numes.ai/dashboard', 'Complete the free signup');
+      return {};
     }
   });
   const settled = pending.then(() => undefined, error => error);
   try {
-    await vi.waitFor(() => expect(agent).toHaveBeenCalledOnce());
-    const signal = agent.mock.calls[0]![0].signal;
+    await vi.waitFor(() => expect(choose).toHaveBeenCalledOnce());
+    const signal = choose.mock.calls[0]![1];
     controller.abort(new Error('Acquisition stopped'));
     expect(signal.aborted).toBe(true);
     release.resolve();
     expect(await settled).toBeInstanceOf(Error);
-  } finally { controller.abort(); release.resolve(); await settled; }
+  } finally { controller.abort(); release.resolve(); await settled; await planner.close(); }
 });

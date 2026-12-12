@@ -1,7 +1,7 @@
 import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -291,7 +291,7 @@ it('stops embedded signup connection immediately when the setup signal aborts', 
   await expect(connectSquire({ signal: controller.signal })).rejects.toThrow('connection closed');
 });
 
-it('keeps the signup session file apart from concurrent OpenCode setup and inherited provider grants', async () => {
+it('keeps the native Squire connection apart from concurrent OpenCode setup and inherited provider grants', async () => {
   const { connectSquire } = await import('./wizard.js');
   const { configureOpenCode } = await import('./harnesses.js');
   vi.stubEnv('XDG_CONFIG_HOME', join(directory, 'xdg'));
@@ -300,38 +300,23 @@ it('keeps the signup session file apart from concurrent OpenCode setup and inher
   await writeFile(provider, providerText, { mode: 0o600 });
   vi.stubEnv('OPENCODE_CONFIG', provider);
   const entered = deferred(), resume = deferred();
-  let seenOptions: Record<string, unknown> | undefined;
-  let seenSessionPath: string | undefined;
-  const ensureSession = vi.fn(async (options: { sessionPath?: string }) => {
-    seenOptions = options;
-    seenSessionPath = options.sessionPath;
+  const connect = vi.fn(async options => {
+    expect(options.directory).toBe(directory);
+    expect(options).not.toHaveProperty('profileDir');
     entered.resolve();
     await resume.promise;
-    return {
-      status: 'connected' as const,
-      session: {
-        apiBaseUrl: 'https://trusty-squire-api.fly.dev',
-        accountId: 'acct_isolated',
-        agentSessionToken: 'tok_isolated',
-        machineToken: 'mach_isolated',
-        savedAt: new Date().toISOString()
-      },
-      providers: ['google' as const],
-      browserLocation: { kind: 'host_screen' as const }
-    };
+    return { state: 'installed' as const, openSession: vi.fn() };
   });
-  const connecting = connectSquire({ directory, embeddedRuntime: { ensureSession } });
+  const connecting = connectSquire({ directory, signupRuntime: { connect } });
   await entered.promise;
   try { await configureOpenCode(19878); }
   finally { resume.resolve(); await connecting; }
-  expect(seenOptions).not.toHaveProperty('profileDir');
-  expect(seenSessionPath).toBe(join(directory, 'signup-session.json'));
   expect(process.env.OPENCODE_CONFIG).toBe(provider);
   expect(await readFile(provider, 'utf8')).toBe(providerText);
   const global = JSON.parse(await readFile(join(directory, 'xdg/opencode/opencode.json'), 'utf8'));
   expect(global.provider.grunt).toBeDefined();
   expect(global.mcp).toBeUndefined();
-  expect(ensureSession).toHaveBeenCalledOnce();
+  expect(connect).toHaveBeenCalledOnce();
 });
 
 it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving signups to the background (harness available: %s)', async available => {
@@ -420,67 +405,14 @@ it('starts the missing broker and opens Google sign-in from the wizard', async (
   const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
-  const sdk = new URL('../../node_modules/@trusty-squire/mcp/dist/signup.js', import.meta.url).href;
-  const pkg = join(directory, 'sdk');
-  const dist = join(pkg, 'dist');
-  const profile = join(directory, 'browser');
-  const socket = join(directory, 'missing.sock');
-  await mkdir(join(dist, 'install'), { recursive: true });
-  await mkdir(join(dist, 'bot'), { recursive: true });
-  await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }));
-  await writeFile(join(dist, 'bin.js'), 'export {};');
-  await writeFile(join(dist, 'bot', 'profile-path.js'), `export const currentProfileDir = () => ${JSON.stringify(profile)};`);
-  await writeFile(join(dist, 'install', 'broker-service.js'), `
-import { writeFile } from 'node:fs/promises';
-export async function installBrokerService(profile) {
-  await writeFile(new URL('../broker-started', import.meta.url), profile, { flag: 'wx' });
-}`);
-  await writeFile(join(dist, 'signup.js'), `
-import { existsSync } from 'node:fs';
-import { ensureSignupSession as ensure } from ${JSON.stringify(sdk)};
-const { connectBroker } = await import(new URL('bot/broker/discovery.js', ${JSON.stringify(sdk)}));
-export function ensureSignupSession(options) {
-  const started = Date.now();
-  let claimed = false;
-  let savedAt;
-  return ensure({ ...options, existingSession: null }, {
-    // The ceremony starts after signup preparation, even when the fixture is fast.
-    now: () => started + 1,
-    readProfileAccount: async () => null,
-    detectAsn: async () => null,
-    issueMachineToken: async () => ({ machine_token: 'fixture_machine' }),
-    installInitiate: async () => ({
-      confirm_url: 'https://example.invalid/confirm', setup_code: 'DEMO-2345'
-    }),
-    hasDisplay: () => false,
-    requestCeremony: async request => {
-      if (!existsSync(new URL('./broker-started', import.meta.url))) {
-        // Retain one real SDK socket attempt, then advance past its deadline.
-        const clock = Date.now;
-        let reads = 0;
-        Date.now = () => clock() + (reads++ > 2 ? 10001 : 0);
-        try { await connectBroker(${JSON.stringify(socket)}, { ceremony: true, onDemand: false }); }
-        finally { Date.now = clock; }
-      }
-      if (request.action === 'start') {
-        savedAt = request.finalize.baseSession.saved_at;
-        return { state: 'live', browser_location: { kind: 'virtual', url: 'https://example.invalid/browser' } };
-      }
-      return { state: claimed ? 'none' : 'live' };
-    },
-    sleep: async () => { claimed = true; },
-    readAccountSession: async () => claimed ? {
-      account_id: 'fixture', api_base_url: 'https://example.invalid', agent_session_token: 'fixture_session',
-      machine_token: 'fixture_machine', saved_at: savedAt
-    } : null,
-    detectProviders: async () => ['google']
+  const connect = vi.fn(async options => {
+    options.onBrokerStart?.();
+    await options.onSignInOpen?.({ browserLocation: { kind: 'virtual', url: 'https://example.invalid/browser' } });
+    return { state: 'installed' as const, openSession: vi.fn() };
   });
-}`);
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectSquire,
-    createSquire: (onSignInOpen, onBrokerStart) => new BrowserSquire({ directory, onSignInOpen, onBrokerStart,
-      squireOptions: { packagedDir: pkg, bundled: false, autoUpdate: false,
-        env: { ...process.env, TRUSTY_SQUIRE_PROFILE_DIR: profile, TRUSTY_SQUIRE_BROKER_SOCKET: socket } } }) });
-  expect(await readFile(join(dist, 'broker-started'), 'utf8')).toBe(profile);
+    createSquire: (onSignInOpen, onBrokerStart) => new BrowserSquire({ directory, onSignInOpen, onBrokerStart, signupRuntime: { connect } }) });
+  expect(connect).toHaveBeenCalledOnce();
   const output = write.mock.calls.map(([value]) => String(value)).join('');
   expect(output).toContain('Starting Trusty Squire browser service');
   expect(output).toContain('Trusty Squire (trustysquire.ai)');
@@ -491,89 +423,6 @@ export function ensureSignupSession(options) {
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
-it('says why the anonymous Kilo model cannot drive signups', async () => {
-  vi.stubEnv('PATH', '');
-  const stub = actions(['kilo', 'zro']);
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const { OperatorProbeFailure } = await import('./wizard.js');
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const probeOperator = vi.fn(async (_port: number, id: string) => {
-    if (id === 'kilo') throw new OperatorProbeFailure('tool-call probe was answered by opencode');
-    return false;
-  });
-  stub.setupFallbacks.mockImplementation(async options => {
-    const id = options.adapters![0]!;
-    await options.onSettled?.(id, true);
-    return { unavailable: [] };
-  });
-  stub.smokeTest.mockRejectedValueOnce(new Error('quota exhausted'));
-  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
-    signupHarness: vi.fn(() => async () => {}), probeOperator, createSquire: () => new BrowserSquire() });
-  const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('│  · Smoke test failed (quota exhausted); retrying');
-  expect(lines.map(line => line.replace(/^│\s+·?\s*/, '')).join(' ')).toContain('Operator kilo skipped (tool-call probe was answered by opencode)');
-  expect(lines).not.toContain('│  ✓ Signup model: grunt (kilo anonymous)');
-  expect(stub.smokeTest).toHaveBeenCalledTimes(2);
-});
-
-it('drives every later signup with a working anonymous Kilo model', async () => {
-  const stub = actions(['kilo', 'zro', 'tokenharbor', 'runcrate']);
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const squire = new BrowserSquire();
-  const useSignupAgent = vi.spyOn(squire, 'useSignupAgent');
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const probeOperator = vi.fn(async () => true);
-  stub.setupFallbacks.mockImplementation(async options => {
-    await options.onSettled?.(options.adapters![0]!, true);
-    return { unavailable: [] };
-  });
-  // Grunt does not answer at first, so setup keeps signing up with Kilo driving.
-  stub.smokeTest.mockRejectedValueOnce(new Error('quota exhausted'));
-  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
-    signupHarness: vi.fn(() => async () => {}), probeOperator, createSquire: () => squire });
-  const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('│  ✓ Signup model: grunt (kilo anonymous)');
-  expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['zro']]);
-  expect(lines.filter(line => /bootstrap: .* via Squire/.test(line))).toEqual([]);
-  expect(probeOperator).toHaveBeenCalledExactlyOnceWith(expect.any(Number), 'kilo', expect.any(AbortSignal));
-  expect(useSignupAgent).toHaveBeenCalledWith(expect.any(Function));
-});
-
-it('bootstraps with Jev, switches to a verified operator and re-bootstraps when its quota runs out', async () => {
-  vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const squire = new BrowserSquire();
-  let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
-  const events: string[] = [];
-  let instances = 0;
-  const stub = actions(['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor']);
-  stub.setupFallbacks.mockImplementation(async options => {
-    const id = options.adapters![0]!;
-    events.push(`${id}:${driver ? 'harness' : 'jev'}`);
-    if (id === 'kilo') expect(options.kiloAccount).toBe(true);
-    if (id === 'beatapi' && !events.includes('tokenharbor:harness')) {
-      await expect(driver!({ service: id, url: 'https://test.invalid', goal: 'test', tools: [], signal: new AbortController().signal, call: async () => ({}) })).rejects.toThrow('quota');
-      await options.onSettled?.(id, false, 'quota exhausted');
-      return { unavailable: [id] };
-    }
-    await options.onSettled?.(id, id !== 'kilo', id === 'kilo' ? 'provider refused' : undefined);
-    return { unavailable: id === 'kilo' ? [id] : [] };
-  });
-  const probeOperator = vi.fn(async (_port, id: string) => { events.push(`tool:${id}`); return true; });
-  const connectHarness = vi.fn(async () => ({ change: undefined, answer: 'ready' }));
-  // Grunt never answers through model grunt here, so every signup runs in the foreground.
-  stub.smokeTest.mockRejectedValue(new Error('grunt returned HTTP 503'));
-  await expect(wizard(undefined, {
-    ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, probeOperator, connectHarness,
-    signupHarness: () => { const instance = ++instances; return async () => { if (instance === 1) throw new Error('quota exhausted'); }; }
-  })).rejects.toThrow('Grunt did not answer a request through model grunt');
-  expect(events).toEqual(['kilo:jev', 'pollinations:jev', 'tool:pollinations', 'beatapi:harness', 'zro:jev', 'tool:zro', 'tokenharbor:harness', 'beatapi:harness']);
-  expect(connectHarness).toHaveBeenCalledTimes(2);
-});
 
 it('shows providers progressively as they start without dumping untouched waiting rows', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
@@ -589,7 +438,6 @@ it('shows providers progressively as they start without dumping untouched waitin
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const squire = new BrowserSquire();
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(() => {});
   const stub = actions(['kilo', 'pollinations', 'zro']);
   const first = deferred(), release = deferred();
   let kiloRuns = 0;
@@ -629,238 +477,6 @@ it('shows providers progressively as they start without dumping untouched waitin
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
-it('keeps sources queued behind the browser limit on waiting until a browser slot is granted', async () => {
-  const { BrowserSquire } = await import('./setup.js');
-  const { SetupTable } = await import('./setup-table.js');
-  const rows = new Map<string, string>();
-  const set = SetupTable.prototype.set;
-  vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
-    if (kind === 'source') rows.set(name, status);
-    return set.call(this, kind, name, status);
-  });
-  const squire = new BrowserSquire();
-  const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
-  const gates = new Map<string, ReturnType<typeof deferred>>();
-  const rpc = vi.spyOn(client, 'callTool').mockImplementation(async request => {
-    const { arguments: args } = request as { arguments: { service: string } };
-    const gate = deferred(); gates.set(args.service, gate);
-    await gate.promise;
-    return { content: [], structuredContent: {} };
-  });
-  vi.spyOn(client, 'close').mockResolvedValue();
-  const ids = ['kilo', 'pollinations', 'zro', 'tokenharbor'];
-  const stub = actions(ids);
-  stub.setupFallbacks.mockImplementation(async options => {
-    await Promise.all(options.adapters!.map(async id => {
-      options.onStarted?.(id);
-      await options.squire!.call('operate_drive', { service: id });
-      await options.onSettled?.(id, true);
-    }));
-    return { unavailable: [] };
-  });
-  const running = wizard(undefined, { ...stub, createSquire: () => squire });
-  try {
-    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(3));
-    const queued = ids.find(id => !gates.has(id))!;
-    expect(Object.fromEntries(rows)).toEqual(Object.fromEntries(ids.map(id => [id, id === queued ? 'waiting' : 'connecting'])));
-    gates.get([...gates.keys()][0]!)!.resolve();
-    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(4));
-    expect(rows.get(queued)).toBe('connecting');
-  } finally {
-    for (const id of ids) { await vi.waitFor(() => expect(gates.has(id)).toBe(true)); gates.get(id)!.resolve(); }
-    await running;
-  }
-  expect(Object.fromEntries(rows)).toEqual(Object.fromEntries(ids.map(id => [id, '✓ ready'])));
-});
-
-it.each([true, false])('uses an anonymous OpenCode operator before upgrading only with approval: %s', async approved => {
-  const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
-  try {
-    const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`);
-    await chmod(join(bin, 'opencode'), 0o755);
-    vi.stubEnv('PATH', bin);
-    const { HARNESSES } = await import('./harnesses.js');
-    const { BrowserSquire } = await import('./setup.js');
-    const squire = new BrowserSquire();
-    vi.spyOn(squire, 'useSignupAgent').mockImplementation(() => {});
-    vi.spyOn(console, 'log').mockImplementation(() => {});
-    const stub = actions(['zro', 'tokenharbor']);
-    if (approved) stub.approveDataSharing.mockResolvedValue({ approved: ['zro', 'tokenharbor', 'opencode'], skipped: [] });
-    stub.setupFallbacks.mockImplementation(async options => {
-      await options.onSettled?.(options.adapters![0]!, true);
-      return { unavailable: [] };
-    });
-    const signupHarness = vi.fn((_harness: unknown, _port: number, _run?: unknown, _model?: string) => async () => {});
-    const probeOperator = vi.fn(async () => true);
-    stub.smokeTest.mockRejectedValueOnce(new Error('quota exhausted'));
-    await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES.find(harness => harness.id === 'opencode'),
-      connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })), signupHarness, probeOperator, createSquire: () => squire });
-    expect(signupHarness.mock.calls.map(call => call[3])).toEqual(approved ? ['opencode/deepseek-v4.1-flash-free', undefined] : [undefined]);
-    expect(probeOperator).toHaveBeenCalledExactlyOnceWith(expect.any(Number), 'zro', expect.any(AbortSignal));
-  } finally { await rm(bin, { recursive: true, force: true }); }
-});
-
-it('does not reselect a free signup model after that model exhausts its quota', async () => {
-  const binary = join(directory, 'opencode');
-  await writeFile(binary, `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`, { mode: 0o755 });
-  vi.stubEnv('PATH', directory);
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const squire = new BrowserSquire();
-  let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
-  vi.spyOn(console, 'log').mockImplementation(() => {});
-  const stub = actions(['zro', 'tokenharbor']);
-  stub.approveDataSharing.mockResolvedValue({ approved: ['zro', 'tokenharbor', 'opencode'], skipped: [] });
-  const attempts: string[] = [];
-  stub.setupFallbacks.mockImplementation(async options => {
-    const id = options.adapters![0]!;
-    const agent = driver;
-    attempts.push(`${id}:${agent ? 'operator' : 'squire'}`);
-    if (agent) {
-      await expect(agent({
-        service: id, url: 'https://test.invalid', goal: 'test', tools: [],
-        signal: new AbortController().signal, call: async () => ({})
-      })).rejects.toThrow('quota exhausted');
-    }
-    await options.onSettled?.(id, id !== 'zro');
-    return { unavailable: id === 'zro' ? [id] : [] };
-  });
-  const signupHarness = vi.fn(() => async () => { throw new Error('quota exhausted'); });
-  await wizard(undefined, {
-    ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, signupHarness,
-    probeOperator: vi.fn(async () => false)
-  });
-  expect(attempts).toEqual(['zro:operator', 'tokenharbor:squire']);
-  expect(signupHarness).toHaveBeenCalledOnce();
-});
-
-it.each([true, false])('hands signups from an exhausted Pi operator to OpenCode only with approval: %s', async approved => {
-  const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
-  try {
-    const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`);
-    await chmod(join(bin, 'opencode'), 0o755);
-    vi.stubEnv('PATH', bin);
-    const { HARNESSES } = await import('./harnesses.js');
-    const { BrowserSquire } = await import('./setup.js');
-    const squire = new BrowserSquire();
-    let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
-    vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const drivers: string[] = [];
-    const stub = actions(['kilo', 'pollinations', 'zro']);
-    if (approved) stub.approveDataSharing.mockResolvedValue({ approved: ['kilo', 'pollinations', 'zro', 'opencode'], skipped: [] });
-    stub.setupFallbacks.mockImplementation(async options => {
-      const id = options.adapters![0]!;
-      if (id !== 'kilo') await driver?.({ service: id, url: 'https://test.invalid', goal: 'test', tools: [], signal: new AbortController().signal, call: async () => ({}) }).catch(() => {});
-      await options.onSettled?.(id, id === 'kilo');
-      return { unavailable: id === 'kilo' ? [] : [id] };
-    });
-    const signupHarness = vi.fn((harness: { id: string }, _port: number, _run?: unknown, anonymous?: string) => async () => {
-      drivers.push(`${harness.id}${anonymous ? ':free' : ''}`);
-      if (harness.id === 'pi') throw new Error('No tool-capable adapter is available');
-    });
-    stub.smokeTest.mockRejectedValue(new Error('grunt returned HTTP 503'));
-    await expect(wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, signupHarness,
-      probeOperator: vi.fn(async () => true), connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })) }))
-      .rejects.toThrow('Grunt did not answer a request through model grunt');
-    expect(drivers).toEqual(approved ? ['pi', 'opencode:free', 'opencode:free'] : ['pi']);
-    expect(log.mock.calls.map(call => String(call[0]))).not.toContain('… operator: no working anonymous model; using Squire');
-  } finally { await rm(bin, { recursive: true, force: true }); }
-});
-
-it.each([
-  ['missing', true], ['failed probe', true], ['deferred', true],
-  ['missing', false], ['failed probe', false], ['deferred', false]
-] as const)('selects OpenCode after provisioning from %s only with approval: %s', async (initial, approved) => {
-  const bin = join(directory, 'bin');
-  await mkdir(bin);
-  vi.stubEnv('PATH', bin);
-  const executable = join(bin, 'opencode');
-  const install = async (works: boolean) => {
-    await writeFile(executable, `#!${process.execPath}\n${works ? "console.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');" : 'process.exit(1);'}\n`);
-    await chmod(executable, 0o755);
-  };
-  if (initial === 'failed probe') await install(false);
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const squire = new BrowserSquire();
-  let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
-  vi.spyOn(console, 'log').mockImplementation(() => {});
-  const stub = actions(['opencode', 'zro']);
-  if (!approved) stub.approveDataSharing.mockResolvedValue({ approved: ['zro'], skipped: [] });
-  const attempts = new Map<string, number>();
-  const driven: string[] = [];
-  stub.setupFallbacks.mockImplementation(async options => {
-    const id = options.adapters![0]!;
-    const attempt = (attempts.get(id) ?? 0) + 1;
-    attempts.set(id, attempt);
-    if (initial === 'deferred' && attempt === 1) {
-      await options.onSettled?.(id, false, 'browser could not continue');
-      return { unavailable: [id] };
-    }
-    if (id === 'opencode') await install(true);
-    else await driver?.({ service: id, url: 'https://test.invalid', goal: 'test', tools: [], signal: new AbortController().signal, call: async () => ({}) });
-    await options.onSettled?.(id, true);
-    return { unavailable: [] };
-  });
-  // OpenCode answers but grunt does not yet, so setup goes on to the next signup.
-  stub.smokeTest.mockRejectedValueOnce(new Error('quota exhausted'));
-  const running = wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire,
-    probeOperator: vi.fn(async () => false),
-    signupHarness: (harness, _port, _run, anonymous) => async input => {
-      driven.push(`${input.service}:${harness.id}:${anonymous ? 'free' : 'router'}`);
-    }
-  });
-  // A signup that could not continue is not retried for a hand-off.
-  if (initial === 'deferred') await expect(running).rejects.toThrow('No adapters passed verification');
-  else await running;
-  expect(driven).toEqual(approved && initial !== 'deferred' ? ['zro:opencode:free'] : []);
-  expect(attempts.get('opencode')).toBe(1);
-});
-
-it.each([true, false])('walks every free harness model before Squire drives alone, with a Pi model answering: %s', async piAnswers => {
-  const bin = join(directory, 'bin'), pi = join(directory, 'pi-agent');
-  await mkdir(bin);
-  await mkdir(pi, { mode: 0o700 });
-  vi.stubEnv('PATH', bin);
-  vi.stubEnv('PI_CODING_AGENT_DIR', pi);
-  // OpenCode's free allowance is exhausted for every model; Pi's own provider answers or fails upstream.
-  const probes = join(directory, 'probes.log');
-  const record = `require('node:fs').appendFileSync(${JSON.stringify(probes)}, require('node:path').basename(process.argv[1]) + ' ' + process.argv.slice(2).filter(arg => /\\//.test(arg) || /free/.test(arg)).join(' ') + '\\n');`;
-  await writeFile(join(bin, 'opencode'), `#!${process.execPath}\n${record}\nconsole.error('AI_APICallError: Free usage limit reached'); setTimeout(() => {}, 60000);\n`, { mode: 0o755 });
-  await writeFile(join(bin, 'pi'), `#!${process.execPath}\n${record}\n${piAnswers ? "console.log('grunt is ready.');" : "console.error('upstream error'); process.exit(1);"}\n`, { mode: 0o755 });
-  const { HARNESSES } = await import('./harnesses.js');
-  const { BrowserSquire } = await import('./setup.js');
-  const squire = new BrowserSquire();
-  let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const stub = actions(['zro']);
-  stub.approveDataSharing.mockResolvedValue({ approved: ['zro', 'opencode'], skipped: [] });
-  const driven: string[] = [];
-  stub.setupFallbacks.mockImplementation(async options => {
-    await driver?.({ service: 'zro', url: 'https://test.invalid', goal: 'test', tools: [], signal: new AbortController().signal, call: async () => ({}) });
-    await options.onSettled?.('zro', true);
-    return { unavailable: [] };
-  });
-  const listFreeModels = vi.fn(async (reach: { openCode: boolean; pi: boolean }) => {
-    expect(reach).toEqual({ openCode: true, pi: true });
-    return [{ harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
-      { harness: 'pi' as const, model: 'openrouter/vendor/model:free' }];
-  });
-  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, listFreeModels,
-    probeOperator: vi.fn(async () => false),
-    signupHarness: (harness, _port, _run, model) => async () => { driven.push(`${harness.id}:${model ?? 'grunt'}`); } });
-  const lines = log.mock.calls.map(call => String(call[0]));
-  expect(listFreeModels).toHaveBeenCalledExactlyOnceWith({ openCode: true, pi: true }, undefined, expect.any(AbortSignal));
-  expect((await readFile(probes, 'utf8')).trim().split('\n')).toEqual(['opencode opencode/deepseek-v4.1-flash-free', 'opencode opencode/glm-free', 'pi vendor/model:free']);
-  expect(driven).toEqual(piAnswers ? ['pi:openrouter/vendor/model:free'] : []);
-  expect(lines).toContain(piAnswers ? '│  ✓ Signup model: openrouter/vendor/model:free (free)' : '│  · No anonymous driver; using Trusty Squire');
-});
 
 it('checks anonymous OpenCode before any signup, so its row shows the state its free-model check found', async () => {
   vi.stubEnv('PATH', '');
@@ -876,7 +492,6 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const squire = new BrowserSquire();
-  vi.spyOn(squire, 'useSignupAgent').mockImplementation(() => {});
   // The registry lists BeatAPI before OpenCode, as the owner's run did.
   const stub = actions(['kilo', 'beatapi', 'opencode']);
   const order: string[] = [];

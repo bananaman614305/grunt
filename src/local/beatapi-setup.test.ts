@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setupBeatAPI } from './beatapi-setup.js';
+import { SignupCaptchaRequired } from './setup-failure.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { BeatAPI } from './beatapi.js';
 import { RefusalSource, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
@@ -32,6 +33,13 @@ it('reuses fresh vault metadata after browser free-account/key verification', as
   expect((await readBeatAPIGrant(directory))).toMatchObject({ version: 2, lifetime_paid: 0, baseline_balance: 2, credit_provenance: 'signup', model: BEATAPI_MODEL, models: BEATAPI_MODELS });
   expect(f.fetcher.mock.calls.map(([url]) => String(url).split('/').at(-1))).toEqual(['usage', 'models']);
 });
+it('preserves the human verification stop from the signup browser', async () => {
+  const f = fixture();
+  f.squire.signup.mockRejectedValueOnce(new SignupCaptchaRequired());
+  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('Provider requires captcha');
+  expect(f.squire.credentials.grant).not.toHaveBeenCalled();
+});
+
 it('stores a newly captured key when none existed', async () => {
   const f = fixture(); f.squire.call.mockResolvedValueOnce({ credentials: [] }); await setupBeatAPI({ directory, ...f }); expect(f.squire.credentials.grant).toHaveBeenCalledWith(credential.reference);
 });

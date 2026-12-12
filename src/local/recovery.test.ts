@@ -712,7 +712,7 @@ describe('confirmed exhaustion and demand checks', () => {
     }
   });
 
-  it.each(['candidates', 'driver'] as const)('consumes a failed exhaustion pass epoch when %s rejects persistently while preserving newer signals', async failingDep => {
+  it('consumes a failed exhaustion pass epoch when candidate discovery rejects while preserving newer signals', async () => {
     const dir = await directory();
     const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
     let shouldFail = true;
@@ -722,29 +722,18 @@ describe('confirmed exhaustion and demand checks', () => {
     const rejectGate = new Promise<void>(resolve => { firstReject = resolve; });
     let depCalls = 0;
     const candidates = vi.fn(async () => {
-      if (failingDep === 'candidates') {
-        if (++depCalls === 1) { firstStarted(); await rejectGate; }
-        if (shouldFail) throw new Error('candidates unavailable');
-      }
+      if (++depCalls === 1) { firstStarted(); await rejectGate; }
+      if (shouldFail) throw new Error('candidates unavailable');
       return ['zro'];
-    });
-    const driver = vi.fn(async () => {
-      if (failingDep === 'driver') {
-        if (++depCalls === 1) { firstStarted(); await rejectGate; }
-        if (shouldFail) throw new Error('driver unavailable');
-      }
-      return undefined;
     });
     const setup = vi.fn(async () => ({ unavailable: [] }));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates,
       open: async () => RESERVE_CODING_ROUTES,
-      driver,
       notify: () => {},
       setup
     });
-    const dep = failingDep === 'candidates' ? candidates : driver;
     try {
       // Pass 1 starts for epoch 1; while it is paused, a newer exhausted() (epoch 2) arrives.
       recovery.exhausted();
@@ -752,10 +741,10 @@ describe('confirmed exhaustion and demand checks', () => {
       recovery.exhausted();
       firstReject();
       // Pass 1 consumes epoch 1; epoch 2 still launches once, consumes epoch 2 on rejection, and stops without spinning.
-      await vi.waitFor(() => expect(dep).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(candidates).toHaveBeenCalledTimes(2));
       await finished(dir);
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(dep).toHaveBeenCalledTimes(2);
+      expect(candidates).toHaveBeenCalledTimes(2);
       expect(setup).not.toHaveBeenCalled();
 
       // A subsequent exhaustion after the dependency recovers runs cleanly.

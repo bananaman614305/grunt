@@ -1,0 +1,337 @@
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
+import { isAccountRefusalText } from './provider-refusal.js';
+import { SetupRefusal, SIGNUP_CAPTCHA_REQUIRED } from './setup-failure.js';
+import { guardedSignupChoice } from './signup-mcp.js';
+import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
+import type { ModelRequest, ToolCall } from './source-contract.js';
+import { redactVaultSecrets } from './vault.js';
+
+type Browser = Pick<SquireClientSession, 'currentPage' | 'pages' | 'observe' | 'click' | 'type' | 'select' | 'scroll' | 'vaultCaptureFromPage' | 'vaultOtp'>;
+type Element = PageCapture['elements'][number];
+type Page = { contextId: string; pageId: string; docGen: number; origin: string; url?: string };
+type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'scroll' | 'wait' | 'done' | 'blocked';
+export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
+
+const actionTool = {
+  type: 'function',
+  function: {
+    name: 'browser_step',
+    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Stop at phone, payment, or human verification.',
+    parameters: {
+      type: 'object', additionalProperties: false, required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['click', 'type', 'select', 'capture', 'otp', 'scroll', 'wait', 'done', 'blocked'] },
+        control: { type: 'integer', minimum: 1 },
+        option: { type: 'integer', minimum: 1 },
+        fact: { type: 'string' },
+        wall: { type: 'string', enum: ['phone', 'payment', 'captcha', 'quota', 'verification', 'other'] },
+      },
+    },
+  },
+};
+
+function getResult<T>(reply: ClientRpcReply<T>): T {
+  if (!reply.ok || reply.result === undefined) {
+    const code = reply.error?.code;
+    const reason = code && /^[a-z_]{1,32}$/.test(code) ? `Squire browser request failed (${code})` : 'Squire browser response was missing';
+    throw new SetupRefusal(reason, reason);
+  }
+  return reply.result;
+}
+
+function pageState(result: Record<string, unknown>): Page {
+  const { contextId, pageId, docGen, origin } = result;
+  if (typeof contextId !== 'string' || typeof pageId !== 'string' || typeof docGen !== 'number' || typeof origin !== 'string') {
+    throw new Error('Squire did not return a current browser page');
+  }
+  return { contextId, pageId, docGen, origin, ...(typeof result.url === 'string' ? { url: result.url } : {}) };
+}
+
+function safeLabel(value: string) {
+  return redactVaultSecrets(value)
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
+    .replace(/https?:\/\/\S+/gi, '[link omitted]')
+    .replace(/\b[A-Za-z0-9_+=/-]{24,}\b/g, '[value omitted]')
+    .replace(/\p{C}/gu, ' ')
+    .trim().slice(0, 160);
+}
+
+function publicGoal(goal: string, facts: Readonly<Record<string, string>>) {
+  const safe = Object.entries(facts).reduce((text, [name, value]) => value && !['key_name', 'project_name', 'plan'].includes(name)
+    ? text.replaceAll(value, name) : text, goal);
+  return redactVaultSecrets(safe).replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
+    .replace(/https?:\/\/[^\s]+/gi, raw => URL.canParse(raw) ? new URL(raw).origin : '[link omitted]');
+}
+
+function publicPagePath(url: string | undefined) {
+  if (!url || !URL.canParse(url)) return '/';
+  return new URL(url).pathname.split('/').map(part => /^[a-z-]{0,22}$/i.test(part) ? part : '[page]').join('/');
+}
+
+function rawControlLabel(control: Element) {
+  const button = control.role === 'button' || control.role === 'link' || ['a', 'button'].includes(control.tag);
+  const accessible = control.compactNames;
+  const candidate = control.ariaLabel || control.labelText || control.placeholder
+    || accessible?.ariaLabel || accessible?.labelledByText || accessible?.labelText
+    || (button ? accessible?.accessibleName || accessible?.visibleText || control.visibleText : '') || control.title || control.name || '';
+  return candidate === control.value ? '' : candidate;
+}
+
+function signedInEmail(control: Element, label = rawControlLabel(control)) {
+  const field = ['textbox', 'combobox', 'searchbox'].includes(control.role ?? '')
+    || ['text', 'search', 'email', 'password'].includes(control.inputType ?? '');
+  return field ? undefined : label.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0]?.toLowerCase();
+}
+
+export async function readSignupEmail(open: OpenSignupBrowser, signal: AbortSignal): Promise<string | undefined> {
+  const call = { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) };
+  let browser: SquireClientSession | undefined;
+  try {
+    browser = await open({ url: 'https://accounts.google.com/AccountChooser', background: true, ...call });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { contextId, pageId, docGen, origin, url } = pageState(getResult(await browser.currentPage(call)));
+      if (origin !== 'https://accounts.google.com' || !/\/accountchooser$/i.test(publicPagePath(url))) return;
+      const reply = await browser.observe({ contextId, pageId, docGen, mode: 'ax', settlePage: true, maxElements: 60 }, call);
+      if (reply.ok) {
+        const entries = getResult(reply).elements.filter(control => control.ref && control.visible && !control.disabled);
+        const emails = new Set(entries.map(control => signedInEmail(control)).filter(Boolean));
+        if (emails.size > 0) return emails.size === 1 ? [...emails][0] : undefined;
+      } else if (!changedTarget(reply)) return;
+      await delay(650, undefined, call);
+    }
+  } catch {
+    signal.throwIfAborted();
+  } finally {
+    await browser?.close({ signal: AbortSignal.timeout(5000) }).catch(() => {});
+  }
+}
+
+function consentControl(control: Element, label: string) {
+  const consent = /\b(?:terms|privacy|consent|cookies?|data sharing|marketing|training|observability|retention|optional)\b/i;
+  return guardedSignupChoice('', label) && ((control.role === 'checkbox' || control.type === 'checkbox')
+    ? control.checked === false && consent.test(label)
+    : /^(?:accept|allow|agree to) all(?: cookies)?[.!]?$/i.test(label));
+}
+
+function visiblePageText(node: PageCapture['root'] | undefined, pattern: RegExp): boolean {
+  return Boolean(node && ((node.visible && node.nodeType === 3 && pattern.test(node.value.trim()))
+    || node.children?.some(child => visiblePageText(child, pattern))));
+}
+
+const identityOrigin = (origin: string) => origin === 'https://accounts.google.com' || origin === 'https://github.com';
+function changedTarget(reply: ClientRpcReply<unknown>) {
+  if (reply.ok || !reply.error) return false;
+  const { code, message } = reply.error;
+  // Squire 1.4 wraps the driver's click hit-test error in a generic RPC error.
+  return /^(?:target_occluded|target_stale|stale_doc_gen|stale_document|document_changed|stale_page_handle)$/.test(code)
+    || (code === 'broker_execution_failed' && message?.startsWith('target_occluded:') === true);
+}
+
+export interface SignupBrowserInput {
+  browser: Browser;
+  provider: string;
+  goal: string;
+  directory: string;
+  providerOrigins: ReadonlySet<string>;
+  signinOrigins?: ReadonlySet<string>;
+  facts: Readonly<Record<string, string>>;
+  replacementKeyNames?: readonly string[];
+  expectsKey: boolean;
+  oauth?: 'google' | 'github';
+  choose(request: ModelRequest, signal: AbortSignal): Promise<ToolCall>;
+  signal: AbortSignal;
+}
+
+export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ captured?: true; stopped?: string; refused?: true }> {
+  const { browser, signal } = input;
+  const call = { signal };
+  const goal = publicGoal(input.goal, input.facts);
+  const choiceOptions: GuardedSignupChoiceOptions = input.replacementKeyNames?.length
+    ? { allowKeyReplacement: true, replacementKeyNames: input.replacementKeyNames } : {};
+  const oauthLabel = input.oauth
+    ? new RegExp(`^(?:(?:continue|sign in|sign up|log in|register) with )?${input.oauth}(?: ${input.oauth})?$`, 'i') : undefined;
+  let prior = '';
+  let repeated = 0;
+  let feedback = '';
+  let reportedDone = false;
+  let previousPassiveAction: 'scroll' | 'wait' | undefined;
+  let previousSubmission: string | undefined;
+  const automaticClicks = new Set<string>();
+  while (true) {
+    signal.throwIfAborted();
+    const current = pageState(getResult(await browser.currentPage(call)));
+    const pages = getResult(await browser.pages(call));
+    const popup = pages.find(page => page.openerPageId === current.pageId
+      && typeof page.origin === 'string' && identityOrigin(page.origin));
+    const page = popup ? pageState(popup) : current;
+    const scope = { contextId: page.contextId, pageId: page.pageId, docGen: page.docGen };
+    const capturePage = input.providerOrigins.has(page.origin);
+    const providerPage = capturePage || input.signinOrigins?.has(page.origin) === true;
+    if (!providerPage && !identityOrigin(page.origin)) return { stopped: 'The browser left the provider sign-in origins' };
+    const path = publicPagePath(page.url);
+    const googleConsent = page.origin === 'https://accounts.google.com' && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
+    const tokenHarborKeys = capturePage && input.expectsKey && input.provider === 'tokenharbor'
+      && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
+    const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
+    if (changedTarget(observationReply)) continue;
+    const observation = getResult(observationReply);
+    const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
+    const notices = observation.notices?.map(notice => notice.text) ?? [];
+    if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
+      return { stopped: 'Provider refused the account', refused: true };
+    }
+    if (notices.some(notice => /\bverify (?:that )?you are human\b/i.test(notice))) {
+      return { stopped: SIGNUP_CAPTCHA_REQUIRED };
+    }
+    // The empty-state text and the key dialog are missing from Token Harbor's AX view.
+    const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
+    const controls = observation.elements.flatMap(control => {
+      const rawLabel = rawControlLabel(control);
+      const label = safeLabel(rawLabel);
+      return control.ref && control.visible && !control.disabled && label
+        ? [{ control, label, rawLabel, ref: control.ref }] : [];
+    });
+    const table = controls.map(({ control, label }, index) => [index + 1, control.inputType ?? control.role ?? control.tag,
+      providerPage ? label : 'Sign-in control', control.checked,
+      providerPage ? control.selectOptions?.map(option => safeLabel(option.text)) : undefined,
+      providerPage && ['text', 'email', 'number', 'search', 'textarea'].includes(control.inputType ?? '') ? Boolean(control.value) : undefined]);
+    const snapshot = JSON.stringify([page.origin, path, table]);
+    repeated = snapshot === prior ? repeated + 1 : 0;
+    prior = snapshot;
+    if (repeated >= 5) {
+      const reason = reportedDone ? 'Signup completed without capturing a key' : 'Signup page stopped progressing';
+      return { stopped: `${reason} (${page.origin}${path})` };
+    }
+    const click = async (item: { ref: string; label: string }) => {
+      const result = await browser.click({ kind: 'ref', ref: item.ref }, scope, call);
+      if (changedTarget(result)) {
+        feedback = 'The control was unavailable. The page below is the latest observation.';
+        await delay(750, undefined, { signal });
+        return false;
+      }
+      getResult(result);
+      feedback = providerPage ? `The last action clicked ${JSON.stringify(item.label)}.` : 'The account sign-in step was clicked.';
+      return true;
+    };
+
+    const clickKey = (label: string) => JSON.stringify([page.pageId, page.origin, path, label]);
+    const available = providerPage ? controls.filter(({ label }) => !automaticClicks.has(clickKey(label))) : [];
+    const tokenHarborKeyName = emptyKeyList ? input.facts.key_name : undefined;
+    const tokenHarborKeyNamed = tokenHarborKeyName && controls.some(({ control }) =>
+      control.tag === 'input' && control.inputType === 'text' && control.value === tokenHarborKeyName);
+    const tokenHarborKeyButton = tokenHarborKeyNamed ? /^\W*create key\W*$/i : /^\W*new key\W*$/i;
+    const automatic = available.find(({ control, label }) => consentControl(control, label))
+      ?? available.find(({ control, label }) => oauthLabel?.test(label) && ['button', 'link'].includes(control.role ?? control.tag))
+      ?? (emptyKeyList ? available.find(({ control, label }) => control.tag === 'button' && tokenHarborKeyButton.test(label)) : undefined);
+    if (automatic) {
+      if (await click(automatic)) automaticClicks.add(clickKey(automatic.label));
+      continue;
+    }
+    if (!providerPage) {
+      const identities = controls.flatMap(item => {
+        const address = signedInEmail(item.control, item.rawLabel);
+        return address ? [[address, item] as const] : [];
+      });
+      const continuation = controls.find(({ label }) => /^(?:continue|allow|authorize(?: [\w -]{1,60})?|approve|grant access)$/i.test(label));
+      const emails = new Set(identities.map(([address]) => address));
+      const target = continuation ?? (emails.size === 1 ? identities[0]?.[1] : undefined);
+      if (!target && googleConsent && repeated < 2) {
+        await delay(1500, undefined, { signal });
+        continue;
+      }
+      if (!target || !guardedSignupChoice('', target.label)) {
+        return { stopped: googleConsent ? 'Google consent controls unavailable' : 'Google or GitHub sign-in needs verification' };
+      }
+      await click(target);
+      continue;
+    }
+    const unchangedAfterAction = repeated > 0 && previousPassiveAction
+      ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
+    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction,
+      emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
+      `Known form facts: ${Object.keys(input.facts).join(', ')}`,
+      `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
+    const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
+      tools: [actionTool], expectedFunctionCall: { name: actionTool.function.name }, maxTokens: 384, stream: false }, signal);
+    let args: { action?: Action; control?: number; option?: number; fact?: string; wall?: string };
+    try { args = JSON.parse(selected.function.arguments) ?? {}; }
+    catch { feedback = 'The previous action was invalid.'; continue; }
+    previousPassiveAction = undefined;
+    const target = Number.isSafeInteger(args.control) ? controls[args.control! - 1] : undefined;
+    const ref = target ? { kind: 'ref' as const, ref: target.ref } : undefined;
+    const label = target?.label ?? '';
+    feedback = '';
+    if (args.action === 'blocked') {
+      const walls = new Set(['phone', 'payment', 'captcha', 'quota', 'verification']);
+      return { stopped: args.wall && walls.has(args.wall) ? `Provider requires ${args.wall}` : 'The signup could not advance' };
+    }
+    if (args.action === 'done') {
+      if (!input.expectsKey) return {};
+      reportedDone = true;
+      feedback = 'The browser must capture a key to finish signup.';
+      continue;
+    }
+    if (args.action === 'wait') {
+      await delay(2000, undefined, { signal });
+      previousPassiveAction = 'wait';
+      continue;
+    }
+    if (args.action === 'scroll') {
+      getResult(await browser.scroll('down', scope, call));
+      previousPassiveAction = 'scroll';
+      continue;
+    }
+    if (args.action === 'click' && target && guardedSignupChoice('', label, choiceOptions)) {
+      const submit = target.control.inputType === 'submit' || target.control.type === 'submit';
+      const submission = submit ? JSON.stringify([page.pageId, page.docGen, snapshot, label]) : undefined;
+      if (submission !== undefined && submission === previousSubmission) {
+        feedback = 'The form was already submitted with these controls. Wait for its response or choose a different control.';
+      } else if (await click(target) && submit) {
+        previousSubmission = submission;
+      }
+      continue;
+    }
+    if (args.action === 'type' && providerPage && ref && target && args.fact && Object.hasOwn(input.facts, args.fact)
+      && (['text', 'search', 'textarea'].includes(target.control.inputType ?? '')
+        || (target.control.inputType === 'email' && /(?:^|_)email$/.test(args.fact))
+        || (target.control.inputType === 'number' && input.facts[args.fact] === '0'))
+      && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
+      && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
+      const result = await browser.type(ref, input.facts[args.fact]!, scope, call);
+      if (changedTarget(result)) {
+        feedback = 'The field was unavailable. The page below is the latest observation.';
+        await delay(750, undefined, { signal });
+        continue;
+      }
+      getResult(result);
+      previousSubmission = undefined;
+      feedback = `The last action filled ${JSON.stringify(label)}.`;
+      continue;
+    }
+    if (args.action === 'select' && ref && target && Number.isSafeInteger(args.option)) {
+      const option = target.control.selectOptions?.[args.option! - 1];
+      if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
+        getResult(await browser.select(ref, option.text, scope, call));
+        previousSubmission = undefined;
+        continue;
+      }
+    }
+    if (args.action === 'otp' && providerPage && ref && /\b(?:verification|one.time|otp)\b/i.test(label)) {
+      const result = await browser.vaultOtp({ ...scope, topOrigin: page.origin, target: ref }, call);
+      if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
+      if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
+      getResult(result);
+      continue;
+    }
+    if (args.action === 'capture' && input.expectsKey && capturePage && ref
+      && /\b(?:copy|api key|access token|reveal|secret key)\b/i.test(label) && guardedSignupChoice('', label)) {
+      const reply = await browser.vaultCaptureFromPage({ ...scope, expectedOrigin: page.origin, target: ref,
+        strategy: /\bcopy\b/i.test(label) ? 'copy_click' : 'element', name: input.provider, fieldName: 'api_key',
+        operationId: randomUUID(), kind: 'api_key' }, call);
+      if (reply.ok && reply.result?.captured && reply.result.stored) return { captured: true };
+    }
+    feedback = 'The previous action was unavailable. Choose a current safe control.';
+  }
+}

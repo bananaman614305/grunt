@@ -6,7 +6,9 @@ import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
 import { configure } from './main.js';
 import { Nvidia, NVIDIA_DEEPSEEK, readNvidiaGrant, writeNvidiaGrant } from './nvidia.js';
-import { BrowserSquire, setup } from './setup.js';
+import { setup } from './setup.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
+import { defaultProviderOrigin } from './vault.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { bundledRegistry, validateRegistry } from '../registry.js';
 
@@ -85,12 +87,16 @@ it('provisions NVIDIA without a local aggregator and reuses valid access', async
 });
 
 it('requests free NVIDIA signup with Google reuse and host-scoped vault capture', async () => {
-  const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: 'nvidia-session' } : {});
-  await squire.runs.start({ service: 'nvidia', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ url: 'https://build.nvidia.com/settings/api-keys', goal: expect.stringContaining('Prefer Google OAuth') }));
-  const goal = String(call.mock.calls.find(([name]) => name === 'operate_drive')![1].goal);
-  expect(goal).toContain('api_hosts ["integrate.api.nvidia.com"]'); expect(goal).toContain('Never reset or rotate'); expect(goal).not.toMatch(/free model|free inference endpoint/);
+  const planner = await signupPlanner();
+  try {
+    await planner.squire.runs.start({ service: 'nvidia', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    expect(planner.openSession).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://build.nvidia.com/settings/api-keys' }));
+    const goal = String(planner.requests[0]?.messages[0]?.content);
+    expect(goal).toContain('Prefer Google sign-in');
+    expect(goal).toContain('Keep existing keys unchanged');
+    expect(goal).not.toMatch(/free model|free inference endpoint/);
+    expect(defaultProviderOrigin('nvidia')).toBe('https://integrate.api.nvidia.com');
+  } finally { await planner.close(); }
 });
 
 it('continues other setup jobs when NVIDIA needs attention', async () => {

@@ -138,11 +138,10 @@ async function browser(options: PerchSetupOptions, url: string, goal: string, si
 }
 async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expectedEmail?: string) {
   const paths = Perch.perchPaths(options.directory), run = options.processes?.command ?? runPerchCommand;
-  const temporary = await mkdtemp(join(paths.home, '.login-'));
+  const temporary = await Perch.createPerchWorkspace(options.directory, 'login-');
   const lifetime = new AbortController(), combined = AbortSignal.any([signal, lifetime.signal]);
   let pairing: Promise<void> | undefined, pairingURL: string | undefined;
   try {
-    await Perch.verifyPerchStartupIsolation(temporary);
     for (const name of ['settings', 'state', 'grants', 'telemetry', 'nativeHome', 'consent', 'splash', 'background']) await mkdir(join(temporary, name), { mode: 0o700 });
     // The unmodified CLI executes platform opener commands. Squire owns the
     // actual trusted HTTPS pairing page; suppress only the unmanaged launch.
@@ -176,7 +175,6 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
   if (!dataSharingAccepted('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
   const deadline = new AbortController(), signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const timer = setTimeout(() => deadline.abort(), 600000);
-  const paths = Perch.perchPaths(options.directory);
   const identify = options.identity ?? Perch.verifyPerchIdentity;
   const readMemory = options.verifyMemory ?? Perch.verifyPerchMemory;
   const configureMemory = options.configureMemory ?? Perch.configurePerchMemory;
@@ -188,7 +186,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       await (options.install ?? installPerch)(options.directory, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}), ...(options.processes ? { command: options.processes.command } : {}) });
     }
     stage = 'startup isolation check';
-    await Perch.verifyPerchStartupIsolation(paths.work);
+    await Perch.verifyPerchWorkspace(options.directory);
     stage = 'Starter receipt check';
     let saved: Perch.PerchFreePlanReceipt | undefined;
     try { saved = await Perch.readPerchFreePlanReceipt(options.directory); } catch { /* A fresh foreground check is required. */ }

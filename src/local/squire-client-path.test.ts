@@ -12,14 +12,16 @@ import {
   compareSemver,
   parseSemver,
   parseStableSemver,
-  probeSquireSignupEntry,
+  probeSquireClientEntry,
   resolveNpmCommand,
   resolveSquirePackage,
   squireBrokerRuntimeMarker,
   squireClientPath
 } from './squire-client-path.js';
 import type { SquireInstallRun } from './squire-client-path.js';
-import { loadEmbeddedSignupSdk, SQUIRE_KIT_TOO_OLD } from './signup-mcp.js';
+import { loadSquireClient } from './squire-connect.js';
+
+const loadClient = (...args: Parameters<typeof loadSquireClient>) => loadSquireClient(...args).then(result => result.client);
 
 let root: string;
 let configDir: string;
@@ -28,7 +30,7 @@ const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
 async function writeFakeSquirePackage(
   packageDir: string,
   version: string,
-  options: { name?: string; signupBody?: string; marker?: string } = {}
+  options: { name?: string; clientBody?: string; marker?: string } = {}
 ) {
   const distDir = join(packageDir, 'dist');
   await mkdir(distDir, { recursive: true });
@@ -43,8 +45,8 @@ async function writeFakeSquirePackage(
   );
   const marker = options.marker ?? `sdk-${version}`;
   await writeFile(
-    join(distDir, 'signup.js'),
-    options.signupBody ?? `export const SDK_MARKER = ${JSON.stringify(marker)};\nexport const SDK_VERSION = ${JSON.stringify(version)};\n`,
+    join(distDir, 'client.js'),
+    options.clientBody ?? `export function openSession() {}\nexport const SDK_MARKER = ${JSON.stringify(marker)};\nexport const SDK_VERSION = ${JSON.stringify(version)};\n`,
     { mode: 0o600 }
   );
   await writeFile(join(distDir, 'bin.js'), 'export default {};\n', { mode: 0o600 });
@@ -107,13 +109,13 @@ describe('semver helpers', () => {
 });
 
 describe('on-need @trusty-squire/mcp updates', () => {
-  it('refuses a kit that still runs signups in its own browser profile', async () => {
+  it('refuses a package without the native browser client', async () => {
     const packagedDir = join(root, 'packaged-profile-kit');
-    await writeFakeSquirePackage(packagedDir, '1.2.0', { signupBody: 'export const assertIsolatedProfileDir = dir => dir;\n' });
-    await expect(loadEmbeddedSignupSdk(configDir, { packagedDir, bundled: false, autoUpdate: false })).rejects.toThrow(SQUIRE_KIT_TOO_OLD);
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { clientBody: 'export const assertIsolatedProfileDir = dir => dir;\n' });
+    await expect(loadClient(configDir, { packagedDir, bundled: false, autoUpdate: false })).rejects.toThrow('must support the native browser client');
   });
 
-  it('installs a newer compatible 1.x release into a private managed directory and loads its signup.js', async () => {
+  it('installs a newer compatible 1.x release into a private managed directory and loads its client.js', async () => {
     const packagedDir = join(root, 'packaged-1.2.0');
     await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-1.2.0' });
 
@@ -161,7 +163,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
       expect(versionInfo.mode & 0o777).toBe(0o700);
     }
 
-    const sdk = await loadEmbeddedSignupSdk(configDir, {
+    const sdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -238,7 +240,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     const fetcher = vi.fn<typeof fetch>(async () => registryResponse(payload));
     const installer = createFakeInstaller();
 
-    const sdk = await loadEmbeddedSignupSdk(configDir, {
+    const sdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -258,7 +260,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     // 1. Network error
     const netFail = vi.fn<typeof fetch>(async () => { throw new Error('ENOTFOUND registry.npmjs.org'); });
     const installer = createFakeInstaller();
-    const first = await loadEmbeddedSignupSdk(configDir, {
+    const first = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher: netFail,
@@ -288,7 +290,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     const brokenInstall = vi.fn<SquireInstallRun>(async () => {
       throw new Error('npm exited with status 1');
     });
-    const third = await loadEmbeddedSignupSdk(configDir, {
+    const third = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher: newerAvailable,
@@ -329,10 +331,10 @@ describe('on-need @trusty-squire/mcp updates', () => {
       await writeFakeSquirePackage(
         join(prefix, 'node_modules', '@trusty-squire', 'mcp'),
         version,
-        { signupBody: 'throw new Error("broken managed signup module");\n' }
+        { clientBody: 'throw new Error("broken managed signup module");\n' }
       );
     });
-    const sdk = await loadEmbeddedSignupSdk(configDir, {
+    const sdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -392,7 +394,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
 
     // Offline bundled daemon resolves hinted path cleanly.
     expect(await squireClientPath(configDir, { bundled: true, packagedDir: null })).toBe(hintedBin);
-    const offlineSdk = await loadEmbeddedSignupSdk(configDir, {
+    const offlineSdk = await loadClient(configDir, {
       bundled: true,
       packagedDir: null,
       fetcher: vi.fn<typeof fetch>(async () => { throw new Error('offline'); }),
@@ -405,7 +407,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
       registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.6' })
     );
     const installer = createFakeInstaller();
-    const updatedSdk = await loadEmbeddedSignupSdk(configDir, {
+    const updatedSdk = await loadClient(configDir, {
       bundled: true,
       packagedDir: null,
       fetcher,
@@ -422,7 +424,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
 
     // Even if the CLI npx cache disappears, bundled daemon still loads from managed runtime.
     await rm(hintedDir, { recursive: true, force: true });
-    const afterCacheCleanup = await loadEmbeddedSignupSdk(configDir, {
+    const afterCacheCleanup = await loadClient(configDir, {
       bundled: true,
       packagedDir: null,
       autoUpdate: false
@@ -494,7 +496,7 @@ const distDir = join(pkgDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version, type: 'module' }));
 writeFileSync(join(distDir, 'bin.js'), 'export default {};\\n');
-writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.stringify('win-managed-' + version) + ';\\nexport const SDK_VERSION = ' + JSON.stringify(version) + ';\\n');
+writeFileSync(join(distDir, 'client.js'), 'export function openSession() {}\\nexport const SDK_MARKER = ' + JSON.stringify('win-managed-' + version) + ';\\nexport const SDK_VERSION = ' + JSON.stringify(version) + ';\\n');
 `,
       { mode: 0o600 }
     );
@@ -513,7 +515,7 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
     const fetcher = vi.fn<typeof fetch>(async () =>
       registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.8' })
     );
-    const sdk = await loadEmbeddedSignupSdk(configDir, {
+    const sdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -618,18 +620,18 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
 
     const crashingDir = join(root, 'packaged-segfault-1.2.0');
     await writeFakeSquirePackage(crashingDir, '1.2.0', {
-      signupBody: 'process.kill(process.pid, "SIGSEGV");\n'
+      clientBody: 'process.kill(process.pid, "SIGSEGV");\n'
     });
 
     // Direct probe catches real child SIGSEGV without crashing the parent process.
-    const directError = await probeSquireSignupEntry(join(crashingDir, 'dist', 'signup.js'))
+    const directError = await probeSquireClientEntry(join(crashingDir, 'dist', 'client.js'))
       .then(() => undefined, error => error);
     expect(directError).toBeInstanceOf(SquireNativeCrashError);
     expect((directError as SquireNativeCrashError).signal).toBe('SIGSEGV');
     expect((directError as SquireNativeCrashError).reason).toContain('SIGSEGV / Node ABI mismatch');
     expect((directError as SquireNativeCrashError).reason).toContain(SQUIRE_CRASH_RESET_COMMAND);
 
-    // When a managed copy segfaults in its probe, loadEmbeddedSignupSdk falls back to the healthy packaged copy.
+    // When a managed copy segfaults in its probe, loadClient falls back to the healthy packaged copy.
     const fetcher = vi.fn<typeof fetch>(async () =>
       registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.9' })
     );
@@ -637,10 +639,10 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
       await writeFakeSquirePackage(
         join(prefix, 'node_modules', '@trusty-squire', 'mcp'),
         version,
-        { signupBody: 'process.kill(process.pid, "SIGSEGV");\n' }
+        { clientBody: 'process.kill(process.pid, "SIGSEGV");\n' }
       );
     });
-    const fallbackSdk = await loadEmbeddedSignupSdk(configDir, {
+    const fallbackSdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -649,9 +651,9 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
     }) as unknown as { SDK_MARKER: string };
     expect(fallbackSdk.SDK_MARKER).toBe('packaged-healthy');
 
-    // When the packaged copy itself segfaults, loadEmbeddedSignupSdk rejects with SquireNativeCrashError instead of crashing.
+    // When the packaged copy itself segfaults, loadClient rejects with SquireNativeCrashError instead of crashing.
     await expect(
-      loadEmbeddedSignupSdk(configDir, {
+      loadClient(configDir, {
         packagedDir: crashingDir,
         bundled: false,
         autoUpdate: false
@@ -687,7 +689,7 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
     });
 
     // Install managed 1.2.8 (gets a matching node-abi.json marker); with a healthy packaged copy, fallback succeeds.
-    const fallbackSdk = await loadEmbeddedSignupSdk(configDir, {
+    const fallbackSdk = await loadClient(configDir, {
       packagedDir,
       bundled: false,
       fetcher,
@@ -697,7 +699,7 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
     expect(fallbackSdk.SDK_MARKER).toBe('packaged-abi-healthy');
 
     // With no healthy fallback (bundled daemon, no packaged/hinted copy), the typed ABI failure is preserved.
-    const err = await loadEmbeddedSignupSdk(configDir, {
+    const err = await loadClient(configDir, {
       packagedDir: null,
       bundled: true,
       autoUpdate: false

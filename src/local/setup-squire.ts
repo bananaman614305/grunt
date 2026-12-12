@@ -71,7 +71,7 @@ export type SquireCredentialExportResult =
   | { status: 'refused'; reason: string };
 
 // The browser adapter implements this narrow setup contract. It does not use
-// the SDK's legacy runs API: signup is driven by local operate_drive calls.
+// the SDK's legacy runs API. Grunt drives its own browser session.
 export interface SetupSquire extends SquireGrantSource {
   credentials: {
     list(): Promise<SquireCredential[]>;

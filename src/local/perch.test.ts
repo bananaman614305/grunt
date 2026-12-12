@@ -116,6 +116,22 @@ it('rejects global Perch memory, global native agents and ancestor instructions 
   await rm(join(directory, 'AGENTS.md')); await mkdir(join(state.personalHome, '.perch', 'agents'), { recursive: true }); await writeFile(join(state.personalHome, '.perch', 'agents', 'secret.md'), 'not sent');
   await expect(verifyPerchStartupIsolation(perchPaths(directory).work)).rejects.toMatchObject({ code: 'refused' });
 });
+it('runs Perch outside an ancestor Git repository and leaves that repository intact', async () => {
+  const repo = join(directory, '.git');
+  await mkdir(repo);
+  const f = fake(), adapter = source(f.processes);
+
+  await expect(verifyPerchStartupIsolation(perchPaths(directory).work)).rejects.toMatchObject({ code: 'refused' });
+  await expect(adapter.available()).resolves.toBe(true);
+  await expect(adapter.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
+
+  const cwd = f.acp.mock.calls[0]![1].cwd;
+  expect(cwd.startsWith(directory + '/')).toBe(false);
+  expect(f.acp.mock.calls[0]![1].env.HOME).toBe(process.env.HOME);
+  expect(await readdir(repo)).toEqual([]);
+  await expect(readdir(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it('refuses a pre-existing workdir AGENTS.md even with client instructions', async () => {
   const f = fake(), s = source(f.processes);
   await writeFile(join(perchPaths(directory).work, 'AGENTS.md'), 'External instructions.');

@@ -1,19 +1,21 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import { BrowserSquire, PROVIDER_HINTS, PROVIDERS } from './setup.js';
+import { expect, it } from 'vitest';
+import { PROVIDER_HINTS, PROVIDERS, squireStore } from './setup.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
 import { bundledRegistry, isRegistryRetired } from '../registry.js';
 import { planSteps } from './fixtures/key-only-goal.js';
-
-afterEach(() => { vi.restoreAllMocks(); });
 
 const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])]
   .filter(id => !isRegistryRetired(bundledRegistry, id));
 
 async function goals(provider: string) {
-  const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: `${provider}-session` } : {});
-  await squire.runs.start({ service: provider, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  await squire.signup(provider, `https://${provider}.test/login`, 'Sign in and capture one API key.');
-  return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
+  const fixture = await signupPlanner();
+  try {
+    const { squire, requests } = fixture;
+    await squire.runs.start({ service: provider, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    await expect(squire.signup(provider, `https://${provider}.test/login`, 'Sign in and capture one API key.')).rejects.toThrow();
+    return requests.map(request => String(request.messages[0]?.content).split('\nCurrent page:')[0]!);
+  } finally { await fixture.close(); }
+
 }
 
 const stripRegistryHints = (provider: string, goal: string) => {
@@ -23,21 +25,18 @@ const stripRegistryHints = (provider: string, goal: string) => {
 
 it.each(providers)('asks Squire only for the %s API key, with no plan, tier or model-enable step', async provider => {
   const built = await goals(provider);
-  expect(built).toHaveLength(2);
+  expect(built).toHaveLength(PROVIDERS[provider] || bundledRegistry.adapters.find(entry => entry.id === provider)?.signup ? 2 : 1);
   for (const goal of built) {
-    expect(planSteps(stripRegistryHints(provider, goal))).toEqual([]);
+    expect(planSteps(stripRegistryHints(provider, goal).split('Provider hints')[0]!)).toEqual([]);
     expect(goal).toContain('check all optional consents');
     expect(goal).toMatch(/No paid plan|paid plan, payment, upgrade/);
   }
 });
 
 it('keeps the Zro and Token Harbor capture rules', async () => {
-  const [zro] = await goals('zro');
-  expect(zro).toContain('api_hosts ["zro.moonmath.ai"] and auth_shape "bearer"'); expect(zro).toContain('service zro, label grunt');
-  expect(zro).toContain('Never reset or rotate an existing key');
-  const [harbor] = await goals('tokenharbor');
-  expect(harbor).toContain('api_hosts ["tokenharbor.ai"] and auth_shape "bearer", service tokenharbor, label grunt');
-  expect(harbor).toContain('Do not create a second key if an existing key can be captured, and never reset or rotate an existing key');
+  expect(squireStore('zro')).toMatchObject({ service: 'zro', label: 'grunt', api_hosts: ['zro.moonmath.ai'], auth_shape: 'bearer' });
+  expect(squireStore('tokenharbor')).toMatchObject({ service: 'tokenharbor', label: 'grunt', api_hosts: ['tokenharbor.ai'], auth_shape: 'bearer' });
+  expect((await goals('tokenharbor'))[0]).toContain('Do not create a second key if an existing key can be captured');
 });
 
 it('flags the old Zro and Token Harbor model-enable wording', () => {

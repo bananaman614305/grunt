@@ -2,7 +2,6 @@ import { mkdir, writeFile, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
-import type { SignupAgent } from './signup-mcp.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, findBundledOpenAiRoute, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -124,10 +123,8 @@ export async function setupFallbacks(options: {
   onSettled?: (id: string, available: boolean, reason?: string) => void | Promise<void>;
   onAccessReused?: (id: string) => void;
   onStarted?: (id: string) => void;
-  // Fallback operator for an owned background browser (the router's driver).
-  agent?: SignupAgent;
 }) {
-  const squire = options.squire ?? new BrowserSquire({ directory: options.directory, ...(options.signedUp ? { signedUp: options.signedUp } : {}), ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.agent ? { agent: options.agent } : {}), ...(options.registry ? { registry: options.registry } : {}) });
+  const squire = options.squire ?? new BrowserSquire({ directory: options.directory, ...(options.signedUp ? { signedUp: options.signedUp } : {}), ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
   if (options.registry && options.squire instanceof BrowserSquire) options.squire.useRegistry(options.registry);
   const owned = squire instanceof BrowserSquire && !options.squire;
   const reuseOnly = options.background === true && options.acquire !== true;
@@ -217,7 +214,7 @@ export async function setupFallbacks(options: {
           let credential = await findCredential();
           if (!credential) {
             await assertProviderNotRefused(options.directory, 'opencode');
-            await squire.signup('opencode', 'https://opencode.ai/auth', "Use the user's existing OpenCode account or sign up for free access. Use operate_extract to store an OpenCode Zen API key directly in this user's Squire vault under service opencode. Never include its value in your answer. No payment, paid plans, extra accounts or account switching. Stop if free access requires payment. Report human verification for browser handoff; do not bypass it.");
+            await squire.signup('opencode', 'https://opencode.ai/auth', "Use the user's existing OpenCode account or sign up for free access. Capture the OpenCode Zen API key directly for this free account. Never include its value in your answer. No payment, paid plans, extra accounts or account switching. Stop if free access requires payment. Stop if human verification is required.");
             credential = await findCredential();
           }
           if (!credential) throw new Error('No OpenCode access was created. Run: usegrunt add opencode');

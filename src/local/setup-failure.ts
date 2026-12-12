@@ -7,6 +7,11 @@ import { SourceError } from './source-contract.js';
 export class SetupRefusal extends Error {
   constructor(readonly reason: string, message: string) { super(message); }
 }
+export const SIGNUP_CAPTCHA_REQUIRED = 'Provider requires captcha';
+export class SignupCaptchaRequired extends SetupRefusal {
+  constructor() { super(SIGNUP_CAPTCHA_REQUIRED, SIGNUP_CAPTCHA_REQUIRED); }
+}
+
 export function setupFailureReason(error: unknown): string {
   if (error instanceof SetupRefusal) return error.reason;
   if (error instanceof SourceError) {
@@ -14,7 +19,7 @@ export function setupFailureReason(error: unknown): string {
       not_installed: 'required software unavailable', timeout: 'timed out', cancelled: 'cancelled', upstream: 'provider request failed' }[error.code];
   }
   if (!(error instanceof Error)) return 'setup failed';
-  if (/Squire login needs human verification|requires a complete SignupSession/i.test(error.message)) return 'Squire sign-in required';
+  if (/(?:Squire login|Google sign-in) needs human verification|requires a complete SignupSession/i.test(error.message)) return 'Squire sign-in required';
   if (/\b(?:noVNC|x11vnc|Xvfb|unshowable)\b/i.test(error.message)) return 'Squire sign-in browser unavailable';
   if (/\b(?:EPERM|EACCES|EROFS)\b|read.only file system/i.test(error.message)) return 'configuration write blocked';
   if (/no (?:eligible|tool-capable) adapter|model pool unavailable/i.test(error.message)) return 'model pool unavailable';
@@ -25,7 +30,7 @@ export function setupFailureReason(error: unknown): string {
   if (/needs? uv or Python/i.test(error.message)) return 'requires uv or a newer Python';
   if (/\b(?:not signed in|logged out|authentication|unauthorized|sign-in required)\b/i.test(error.message)) return 'sign-in required';
   if (/\b(?:timed out|timeout|did not answer)\b/i.test(error.message)) return 'timed out';
-  if (/Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt embedded signup|sign-in ceremony|unshowable/i.test(error.message)) return 'Squire unavailable';
+  if (/Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony|unshowable/i.test(error.message)) return 'Squire unavailable';
   if (/no verified Kilo credential/i.test(error.message)) return 'no verified Kilo credential';
   if (/release checksum|package integrity/i.test(error.message)) return 'download failed integrity check';
   if (/release download|package download/i.test(error.message)) return 'download failed';

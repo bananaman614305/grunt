@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, setup } from './setup.js';
+import { signupPlanner } from './fixtures/signup-planner.js';
+import { defaultProviderOrigin } from './vault.js';
 import { Sources } from './source.js';
 import type { SourceError } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
@@ -140,13 +142,16 @@ it.each([
   expect(JSON.parse(await readFile(join(path, 'tokenharbor.json'), 'utf8'))).toMatchObject(grant);
 });
 
-it('requests Google signup, free billing checks, vault capture and no paid account mutation', async () => {
-  const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: 'zro-session' } : {});
-  await squire.runs.start({ service: 'zro', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  const goal = String(call.mock.calls.find(([name]) => name === 'operate_drive')![1].goal);
-  expect(goal).toContain('Prefer Google OAuth'); expect(goal).toContain('Go straight to the API keys page'); expect(goal).not.toContain('no purchased usage-pack balance');
-  expect(goal).toContain('do not cancel, downgrade'); expect(goal).toContain('api_hosts ["zro.moonmath.ai"]');
+it('opens the Zro keys page with Google sign-in and keeps billing changes out of signup', async () => {
+  const planner = await signupPlanner();
+  try {
+    await planner.squire.runs.start({ service: 'zro', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    const goal = String(planner.requests[0]?.messages[0]?.content);
+    expect(goal).toContain('Prefer Google sign-in');
+    expect(goal).toContain('Go straight to the API keys page');
+    expect(goal).toContain('do not cancel, downgrade');
+    expect(defaultProviderOrigin('zro')).toBe('https://zro.moonmath.ai');
+  } finally { await planner.close(); }
 });
 
 it('overlaps all three API signup jobs on one Squire connection', async () => {
@@ -169,18 +174,15 @@ it('overlaps all three API signup jobs on one Squire connection', async () => {
 
 it('accepts consents on a shared Squire client after another provider sets up', async () => {
   const path = await directory();
-  const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
-    if (name === 'list_credentials') return { credentials: [{ service: 'zro', reference: 'vault://zro', field_names: ['api_key'] }] };
-    if (name === 'grant_app_access') return grant;
-    if (name === 'operate_drive') return { status: 'complete', session_id: 'provider-session' };
-    return {};
-  });
+  const planner = await signupPlanner();
+  vi.spyOn(planner.squire.credentials, 'list').mockResolvedValue([{ service: 'zro', reference: 'vault://zro', field_names: ['api_key'] }]);
+  vi.spyOn(planner.squire.credentials, 'grant').mockResolvedValue(grant);
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => response()));
-  await setup(() => {}, ['zro'], { squire, directory: path });
-  await squire.runs.start({ service: 'tokenharbor', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-  const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
-  expect(goals.at(-1)).toContain('Accept all provider Terms of Service and check all optional consents');
+  try {
+    await setup(() => {}, ['zro'], { squire: planner.squire, directory: path });
+    await planner.squire.runs.start({ service: 'tokenharbor', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    expect(String(planner.requests.at(-1)?.messages[0]?.content)).toContain('Accept all provider Terms of Service and check all optional consents');
+  } finally { await planner.close(); }
 });
 
 it('accepts Free-Pi terms by default so setup with an empty config directory gets past consent', async () => {
@@ -369,12 +371,16 @@ it('sets up every sharing service with its terms accepted by default', async () 
 
 
 it('accepts all consents in custom Kilo and OpenCode browser goals', async () => {
-  const squire = new BrowserSquire({ registry: () => legacyKiloRegistry });
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
-  for (const provider of ['kilo', 'opencode']) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
-  const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
-  expect(goals).toHaveLength(2);
-  for (const goal of goals) expect(goal).toContain('Accept all provider Terms of Service and check all optional consents');
+  const planner = await signupPlanner({ registry: () => legacyKiloRegistry, action: { action: 'done' } });
+  try {
+    for (const provider of ['kilo', 'opencode']) {
+      await planner.squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
+    }
+    expect(planner.requests).toHaveLength(2);
+    for (const request of planner.requests) {
+      expect(String(request.messages[0]?.content)).toContain('Accept all provider Terms of Service and check all optional consents');
+    }
+  } finally { await planner.close(); }
 });
 
 it('honors an explicit sharing opt-out in fallback setup on a reused Squire client', async () => {

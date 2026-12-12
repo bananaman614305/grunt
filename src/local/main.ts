@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
@@ -11,11 +11,10 @@ import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
 import { OBSERVATION_PATH } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
-import { SourceError, toolCapable } from './source-contract.js';
+import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
-import { accountParkedLocally, readProviderRefusal } from './provider-refusal.js';
-import { dataSharingAccepted } from './data-sharing.js';
+import { accountParkedLocally } from './provider-refusal.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -134,18 +133,6 @@ export function start(env = process.env) {
         errorCode: sources.errorCode(source.id)
       }));
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
-    },
-    // Driver candidates follow docs/router.md: a coding harness on model grunt,
-    // which the router sends to the best open tool-capable route, then each free
-    // model an installed harness CLI reaches on its own.
-    driver: async () => {
-      const request = { model: 'grunt', cwd: directory, messages: [], tools: [], stream: false };
-      const drivable = await Promise.all(sources.sources.filter(toolCapable).map(async source => await live(source) && sources.dispatchEligible(source.id, request)));
-      // Loaded on demand: the daemon's model API never needs harness code.
-      const { signupDriver } = await import('./harnesses.js');
-      const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(directory, 'opencode')
-        && dataSharingAccepted('opencode');
-      return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
     signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
