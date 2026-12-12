@@ -20,7 +20,8 @@ type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'email_otp' | 'v
 type SignupPhase = 'reading browser state' | 'observing the signup page' | 'waiting for the signup page to change'
   | 'waiting for browser verification' | 'waiting for a signup model' | 'waiting for a broker action';
 type SignupDiagnosticDetail = { waitingFor?: SignupPhase; blocker?: 'other' | 'missing reason' | 'unsupported reason'; blockerReason?: string | undefined };
-type DiagnosticModelChoice = { source: string; model: string | undefined; action?: Action; blockerReason?: string | undefined };
+type DiagnosticModelChoice = { source: string; model: string | undefined; action?: Action; blockerReason?: string | undefined;
+  control?: number; rejection?: 'invalid_control' | 'missing_fact' | 'unknown_fact' | 'incompatible_fact' | 'already_filled' };
 const verificationWaitMs = 15_000;
 const verificationPollMs = 1_000;
 export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
@@ -29,24 +30,27 @@ export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<S
 // locally installed SDK predates its typed convenience method.
 const verifyEmailMethod = 'vault.verifyEmail' as BrokerRpcMethod;
 
-const actionTool = {
-  type: 'function',
-  function: {
-    name: 'browser_step',
-    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone or payment. If a human-verification widget is visible, choose wait or continue with the signup form when its controls are ready.',
-    parameters: {
-      type: 'object', additionalProperties: false, required: ['action'],
-      properties: {
-        action: { type: 'string', enum: ['click', 'type', 'select', 'capture', 'otp', 'email_otp', 'verify_email', 'scroll', 'wait', 'done', 'blocked'] },
-        control: { type: 'integer', minimum: 1 },
-        option: { type: 'integer', minimum: 1 },
-        fact: { type: 'string' },
-        wall: { type: 'string', enum: ['phone', 'payment', 'quota', 'other'] },
-        reason: { type: 'string', description: 'For blocked, briefly describe what is preventing signup without including account details or secrets.' },
+function signupActionTool(factNames: string[]) {
+  return {
+    type: 'function',
+    function: {
+      name: 'browser_step',
+      description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. For type, supply both the control number and the exact fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone or payment. If a human-verification widget is visible, choose wait or continue with the signup form when its controls are ready.',
+      parameters: {
+        type: 'object', additionalProperties: false, required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['click', 'type', 'select', 'capture', 'otp', 'email_otp', 'verify_email', 'scroll', 'wait', 'done', 'blocked'] },
+          control: { type: 'integer', minimum: 1 },
+          option: { type: 'integer', minimum: 1 },
+          fact: { type: 'string', ...(factNames.length ? { enum: factNames } : {}),
+            description: 'The name of the known form fact to type. Use account_email for the signup email when available.' },
+          wall: { type: 'string', enum: ['phone', 'payment', 'quota', 'other'] },
+          reason: { type: 'string', description: 'For blocked, briefly describe what is preventing signup without including account details or secrets.' },
+        },
       },
     },
-  },
-};
+  };
+}
 
 function getResult<T>(reply: ClientRpcReply<T>): T {
   if (!reply.ok || reply.result === undefined) {
@@ -268,9 +272,13 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   const call = { signal };
   const signupEmail = signupEmailAddress(input.signupEmail ?? input.facts.account_email);
   const gmail = signupEmail ? { recipient: signupEmail, since: Date.now() } : undefined;
-  const goal = publicGoal(input.goal, input.facts);
-  const facts = Object.entries(input.facts);
-  const knownFacts = facts.map(([fact]) => fact).join(', ');
+  const formFacts = signupEmail && input.signupEmail && !Object.hasOwn(input.facts, 'account_email')
+    ? { ...input.facts, account_email: signupEmail } : input.facts;
+  const goal = publicGoal(input.goal, formFacts);
+  const facts = Object.entries(formFacts);
+  const factNames = Object.keys(formFacts);
+  const knownFacts = factNames.join(', ') || 'none';
+  const actionTool = signupActionTool(factNames);
   const choiceOptions: GuardedSignupChoiceOptions = input.replacementKeyNames?.length
     ? { allowKeyReplacement: true, replacementKeyNames: input.replacementKeyNames } : {};
   const oauthLabel = input.oauth
@@ -335,7 +343,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (await reobserveAfterChange(observationReply)) continue;
     const observation = getResult(observationReply);
-    const scrub = diagnosticTextScrubber(observation, input.facts);
+    const scrub = diagnosticTextScrubber(observation, formFacts);
     if (observations.length === 2) observations.shift();
     observations.push(diagnosticObservation(page, observation, scrub));
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
@@ -519,14 +527,34 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       }
       continue;
     }
-    const value = args.fact && Object.hasOwn(input.facts, args.fact) ? input.facts[args.fact] : undefined;
-    if (args.action === 'type' && providerPage && ref && target && args.fact && value !== undefined
-      && canTypeFact(target.control, label, args.fact, value)) {
+    if (args.action === 'type') {
+      if (!ref || !target) {
+        choice.rejection = 'invalid_control';
+        feedback = `Type rejected because the control number is missing or unavailable. Choose a current control number. Available fact names: ${knownFacts}.`;
+        continue;
+      }
+      const control = args.control!;
+      choice.control = control;
+      const requested = typeof args.fact === 'string' ? args.fact : undefined;
+      const fact = requested === 'signupEmail' && !Object.hasOwn(formFacts, requested) ? 'account_email' : requested;
+      const validFacts = facts.filter(([name, value]) => canTypeFact(target.control, label, name, value));
+      const match = validFacts.find(([name]) => name === fact);
+      if (!match) {
+        const [rejection, reason] = !fact ? ['missing_fact', 'the fact name was missing'] as const
+          : !Object.hasOwn(formFacts, fact) ? ['unknown_fact', 'the fact name is unknown'] as const
+            : ['incompatible_fact', 'the fact does not match the field'] as const;
+        choice.rejection = rejection;
+        const validNames = validFacts.map(([name]) => name).join(', ') || 'none';
+        feedback = `Type rejected for control ${control} because ${reason}. Valid fact names for this control: ${validNames}.`;
+        continue;
+      }
+      const [, value] = match;
       if (target.control.value === value) {
+        choice.rejection = 'already_filled';
         feedback = `${JSON.stringify(label)} is already filled. Submit or continue when the form is ready.`;
         continue;
       }
-      const result = recordAction('type', await browser.type(ref, value, scope, call), args.control);
+      const result = recordAction('type', await browser.type(ref, value, scope, call), control);
       if (await reobserveAfterChange(result)) continue;
       getResult(result);
       previousSubmission = undefined;
