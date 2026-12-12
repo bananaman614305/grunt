@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BrokerRpcMethod, ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
+import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
 import { isDiagnosticModel } from './diagnostic-types.js';
 import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 import { isAccountRefusalText } from './provider-refusal.js';
@@ -26,16 +26,18 @@ const verificationWaitMs = 15_000;
 const verificationPollMs = 1_000;
 export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
 
-// The wire method is available on Gmail-capable brokers, including when the
-// locally installed SDK predates its typed convenience method.
-const verifyEmailMethod = 'vault.verifyEmail' as BrokerRpcMethod;
-
 function signupActionTool(factNames: string[]) {
   return {
     type: 'function',
     function: {
       name: 'browser_step',
-      description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. For type, supply both the control number and the exact fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone or payment. If a human-verification widget is visible, choose wait or continue with the signup form when its controls are ready.',
+      description: [
+        'Take one action on the current signup page. Use only a current control number.',
+        'When a page notice says the account already exists, follow the site’s key recovery or sign-in path for that account.',
+        'Use verify_email to open an emailed recovery or verification link the site has sent, email_otp for an emailed code, and otp for an authenticator code.',
+        'For an API key copy button or visible key field, use capture. For type, supply both the control number and the exact fact name.',
+        'Stop at phone or payment. If a human-verification widget is visible, choose wait or continue with the signup form when its controls are ready.',
+      ].join(' '),
       parameters: {
         type: 'object', additionalProperties: false, required: ['action'],
         properties: {
@@ -351,8 +353,8 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     if (observations.length === 2) observations.shift();
     observations.push(diagnosticObservation(page, observation, scrub));
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
-    const notices = observation.notices?.map(notice => notice.text) ?? [];
-    if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
+    const notices = observation.notices ?? [];
+    if (providerPage && (query.some(isAccountRefusalText) || notices.some(({ text }) => isAccountRefusalText(text)))) {
       return { stopped: 'Provider refused the account', refused: true };
     }
     const widget = verificationWidget(observation);
@@ -375,13 +377,16 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       providerPage ? control.selectOptions?.map(option => safeLabel(option.text)) : undefined,
       providerPage && ['text', 'email', 'number', 'search', 'textarea'].includes(control.inputType ?? '') ? Boolean(control.value) : undefined]);
     const snapshot = JSON.stringify([page.origin, path, table]);
+    const providerNotices = providerPage
+      ? notices.filter(notice => !notice.framePath).slice(0, 12).map(notice => scrub(notice.text)).filter(Boolean) : [];
+    const progressSnapshot = JSON.stringify([snapshot, providerNotices]);
     const currentClickScope = JSON.stringify([page.pageId, page.docGen, snapshot]);
     if (currentClickScope !== clickScope) {
       clickScope = currentClickScope;
       successfulClicks.clear();
     }
-    repeated = snapshot === prior ? repeated + 1 : 0;
-    prior = snapshot;
+    repeated = progressSnapshot === prior ? repeated + 1 : 0;
+    prior = progressSnapshot;
     if (widget === 'pending' && (verificationWait || repeated >= 5)) {
       verificationWait ??= { page: verificationPage, deadline: performance.now() + verificationWaitMs };
       if (await waitForVerification(verificationWait.deadline)) {
@@ -465,6 +470,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick, filledFeedback,
       widget === 'pending' ? 'Browser verification is in progress.' : justVerified ? 'Browser verification reports success.' : '',
       emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
+      providerNotices.length ? `Visible page notices: ${JSON.stringify(providerNotices)}` : '',
       `Known form facts: ${knownFacts}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
     progress.waitingFor = 'waiting for a signup model';
@@ -580,7 +586,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     if ((args.action === 'otp' || args.action === 'email_otp') && providerPage && ref && target
       && (/\b(?:verification|one.time|otp|code)\b|인증번호/i.test(label) || target.control.autocomplete === 'one-time-code')) {
       if (args.action === 'email_otp' && !gmail) return { stopped: 'Signup email required for Gmail verification' };
-      const params = { ...scope, topOrigin: page.origin, target: ref, ...(args.action === 'email_otp' ? { gmail } : {}) };
+      const params = { ...scope, topOrigin: page.origin, target: ref, ...(args.action === 'email_otp' && gmail ? { gmail } : {}) };
       const result = recordAction(args.action, await browser.vaultOtp(params, call), args.control);
       if (await reobserveAfterChange(result)) continue;
       if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
@@ -591,7 +597,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     }
     if (args.action === 'verify_email' && providerPage) {
       if (!gmail) return { stopped: 'Signup email required for Gmail verification' };
-      const result = recordAction('verify_email', await browser.rpc<{ opened: boolean }>(verifyEmailMethod, { ...scope, topOrigin: page.origin, gmail }, call));
+      const result = recordAction('verify_email', await browser.rpc<{ opened: boolean }>('vault.verifyEmail', { ...scope, topOrigin: page.origin, gmail }, call));
       if (await reobserveAfterChange(result)) continue;
       if (result.ok && result.result?.opened === false) return { stopped: 'Provider verification link unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
