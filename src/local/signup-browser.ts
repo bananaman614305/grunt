@@ -221,6 +221,20 @@ function canTypeFact(control: Element, label: string, fact: string, value: strin
     && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label);
 }
 
+const createKeyLabel = /\b(?:add|create|generate|new)(?:\s+(?:a|an|new|api|access|secret))*\s+key\b/i;
+const keyNamePrompt = /\b(?:key\s+name|name\s+(?:(?:for|of|the|your|this|new|api)\s+)+key)\b/i;
+
+async function answerKeyNamePrompt(browser: Browser, scope: Pick<Page, 'contextId' | 'pageId' | 'docGen'>,
+  keyName: string, call: { signal: AbortSignal }) {
+  const pending = await browser.rpc<{ dialogs: { id?: unknown; message?: unknown; type?: unknown }[] }>('page.dialogs', scope, call);
+  const dialogs = pending.ok ? pending.result?.dialogs : undefined;
+  if (!Array.isArray(dialogs) || dialogs.length !== 1) return;
+  const [dialog] = dialogs;
+  if (dialog?.type !== 'prompt' || typeof dialog.id !== 'string' || typeof dialog.message !== 'string'
+    || !keyNamePrompt.test(dialog.message) || !guardedSignupChoice('', dialog.message)) return;
+  return browser.rpc('page.answerDialog', { ...scope, action: 'accept', dialogId: dialog.id, promptText: keyName }, call);
+}
+
 function visiblePageText(node: PageCapture['root'] | undefined, pattern: RegExp): boolean {
   return Boolean(node && ((node.visible && node.nodeType === 3 && pattern.test(node.value.trim()))
     || node.children?.some(child => visiblePageText(child, pattern))));
@@ -411,6 +425,12 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call), control);
       if (await reobserveAfterChange(result)) return false;
       getResult(result);
+      const keyName = formFacts.key_name;
+      if (capturePage && input.expectsKey && keyName && createKeyLabel.test(item.label)) {
+        // Native prompts block DOM observation until they are answered.
+        const answer = await answerKeyNamePrompt(browser, scope, keyName, call);
+        if (answer) getResult(recordAction('type', answer, control));
+      }
       successfulClicks.add(control);
       feedback = providerPage ? `The last action clicked ${JSON.stringify(item.label)}.` : 'The account sign-in step was clicked.';
       return true;
