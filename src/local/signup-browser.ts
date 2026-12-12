@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrokerRpcMethod, ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
+import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { SetupRefusal } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
@@ -81,6 +84,54 @@ function rawControlLabel(control: Element) {
     || accessible?.ariaLabel || accessible?.labelledByText || accessible?.labelText
     || (button ? accessible?.accessibleName || accessible?.visibleText || control.visibleText : '') || control.title || control.name || '';
   return candidate === control.value ? '' : candidate;
+}
+
+const diagnosticPathParts = new Set(['account', 'accountchooser', 'api-keys', 'auth', 'confirm', 'consent', 'dashboard', 'google',
+  'github', 'login', 'masuk', 'oauth', 'overview', 'recover', 'register', 'settings', 'sign-in', 'signin', 'sign-up', 'signup', 'verify']);
+const diagnosticReceiptCodes = new Set(['binding_mismatch', 'broker_execution_failed', 'broker_lost', 'cancelled', 'invalid_arguments',
+  'otp_ambiguous', 'otp_expired', 'otp_unavailable', 'outcome_unknown', 'stale_doc_gen', 'stale_lease', 'target_occluded', 'target_stale']);
+const diagnosticReceiptStatuses = new Set(['ok', 'refused', 'aborted', 'outcome_unknown', 'needs_owner_action']);
+
+function diagnosticObservation(page: Page, observation: PageCapture, facts: SignupBrowserInput['facts']) {
+  const secrets = [...new Set([...Object.values(facts), ...observation.elements.map(control => control.value)]
+    .filter((value): value is string => typeof value === 'string' && value.length > 0))].sort((a, b) => b.length - a.length);
+  const scrub = (value: string) => safeLabel(secrets.reduce((text, secret) => text.split(secret).join('[redacted]'), value)
+    .replace(/\b(?:password|passcode|token|api[ _-]?key|verification code|secret)(?:\s*[:=]|\s+is\s+).*/gi, '[redacted]')
+    .replace(/\b\d+(?:[ -]\d+)*\b/g, '[number omitted]'));
+  const path = publicPagePath(page.url).split('/').map(part => !part || diagnosticPathParts.has(part) ? part : '[page]').join('/');
+  let number = 0;
+  const controls = observation.elements.flatMap(control => {
+    if (!control.ref || !control.visible) return [];
+    const label = rawControlLabel(control);
+    const disabled = control.disabled === true;
+    const type = control.inputType ?? control.role ?? control.tag;
+    const actionable = !disabled && Boolean(safeLabel(label));
+    return [{ ...(actionable ? { number: ++number } : {}), type: /^[a-z-]{1,24}$/.test(type) ? type : 'control',
+      label: scrub(label), disabled }];
+  });
+  return { url: `${page.origin}${path}`, controls, notices: (observation.notices ?? []).slice(0, 12).map(notice => scrub(notice.text)) };
+}
+
+function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, control?: number) {
+  const code = reply.error?.code ?? reply.receipt?.code;
+  const status = reply.receipt?.status;
+  return { action, control, receipt: {
+    ok: reply.ok, status: status && diagnosticReceiptStatuses.has(status) ? status : undefined,
+    code: code && diagnosticReceiptCodes.has(code) ? code : undefined,
+  } };
+}
+
+async function writeSignupDiagnostic(directory: string, observations: ReturnType<typeof diagnosticObservation>[],
+  lastAction: ReturnType<typeof diagnosticAction> | undefined) {
+  const folder = resolve(directory, 'diagnostics');
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  const info = await lstat(folder);
+  if (!info.isDirectory() || !hasOwnerMode(info, 0o700)) return;
+  const canonical = await realpath(folder);
+  if (process.platform === 'win32' ? canonical.toLowerCase() !== folder.toLowerCase() : canonical !== folder) return;
+  const file = join(canonical, `signup-stall-${randomUUID()}.json`);
+  await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null }, null, 2)}\n`);
+  return file;
 }
 
 export function signupEmailAddress(value: string | undefined) {
@@ -174,6 +225,12 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   let previousSubmission: string | undefined;
   let selectedGooglePage: string | undefined;
   const automaticClicks = new Set<string>();
+  const observations: ReturnType<typeof diagnosticObservation>[] = [];
+  let lastAction: ReturnType<typeof diagnosticAction> | undefined;
+  const recordAction = <T>(action: Action, result: ClientRpcReply<T>, control?: number) => {
+    lastAction = diagnosticAction(action, result, control);
+    return result;
+  };
   while (true) {
     signal.throwIfAborted();
     const current = pageState(getResult(await browser.currentPage(call)));
@@ -193,6 +250,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (changedTarget(observationReply)) continue;
     const observation = getResult(observationReply);
+    if (observations.length === 2) observations.shift();
+    observations.push(diagnosticObservation(page, observation, input.facts));
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
     const notices = observation.notices?.map(notice => notice.text) ?? [];
     if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
@@ -214,11 +273,14 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     repeated = snapshot === prior ? repeated + 1 : 0;
     prior = snapshot;
     if (repeated >= 5) {
-      const reason = reportedDone ? 'Signup completed without capturing a key' : 'Signup page stopped progressing';
-      return { stopped: `${reason} (${page.origin}${path})` };
+      if (reportedDone) return { stopped: `Signup completed without capturing a key (${page.origin}${path})` };
+      const file = await writeSignupDiagnostic(input.directory, observations, lastAction).catch(() => undefined);
+      const reason = `Signup page stopped progressing (${observations.at(-1)?.url})`;
+      return { stopped: file ? `${reason}. Diagnostic file ${JSON.stringify(file)}` : reason };
     }
     const click = async (item: { ref: string; label: string }) => {
-      const result = await browser.click({ kind: 'ref', ref: item.ref }, scope, call);
+      const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call),
+        controls.findIndex(control => control.ref === item.ref) + 1);
       if (changedTarget(result)) {
         feedback = 'The control was unavailable. The page below is the latest observation.';
         await delay(750, undefined, { signal });
@@ -304,7 +366,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       continue;
     }
     if (args.action === 'scroll') {
-      getResult(await browser.scroll('down', scope, call));
+      getResult(recordAction('scroll', await browser.scroll('down', scope, call)));
       previousPassiveAction = 'scroll';
       continue;
     }
@@ -324,7 +386,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
         || (target.control.inputType === 'number' && input.facts[args.fact] === '0'))
       && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
       && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
-      const result = await browser.type(ref, input.facts[args.fact]!, scope, call);
+      const result = recordAction('type', await browser.type(ref, input.facts[args.fact]!, scope, call), args.control);
       if (changedTarget(result)) {
         feedback = 'The field was unavailable. The page below is the latest observation.';
         await delay(750, undefined, { signal });
@@ -338,7 +400,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     if (args.action === 'select' && ref && target && Number.isSafeInteger(args.option)) {
       const option = target.control.selectOptions?.[args.option! - 1];
       if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
-        getResult(await browser.select(ref, option.text, scope, call));
+        getResult(recordAction('select', await browser.select(ref, option.text, scope, call), args.control));
         previousSubmission = undefined;
         continue;
       }
@@ -347,7 +409,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       && (/\b(?:verification|one.time|otp|code)\b|인증번호/i.test(label) || target.control.autocomplete === 'one-time-code')) {
       if (args.action === 'email_otp' && !gmail) return { stopped: 'Signup email required for Gmail verification' };
       const params = { ...scope, topOrigin: page.origin, target: ref, ...(args.action === 'email_otp' ? { gmail } : {}) };
-      const result = await browser.vaultOtp(params, call);
+      const result = recordAction(args.action, await browser.vaultOtp(params, call), args.control);
       if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
@@ -355,7 +417,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     }
     if (args.action === 'verify_email' && providerPage) {
       if (!gmail) return { stopped: 'Signup email required for Gmail verification' };
-      const result = await browser.rpc<{ opened: boolean }>(verifyEmailMethod, { ...scope, topOrigin: page.origin, gmail }, call);
+      const result = recordAction('verify_email', await browser.rpc<{ opened: boolean }>(verifyEmailMethod, { ...scope, topOrigin: page.origin, gmail }, call));
       if (result.ok && result.result?.opened === false) return { stopped: 'Provider verification link unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
@@ -363,9 +425,9 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     }
     if (args.action === 'capture' && input.expectsKey && capturePage && ref
       && /\b(?:copy|api key|access token|reveal|secret key)\b/i.test(label) && guardedSignupChoice('', label)) {
-      const reply = await browser.vaultCaptureFromPage({ ...scope, expectedOrigin: page.origin, target: ref,
+      const reply = recordAction('capture', await browser.vaultCaptureFromPage({ ...scope, expectedOrigin: page.origin, target: ref,
         strategy: /\bcopy\b/i.test(label) ? 'copy_click' : 'element', name: input.provider, fieldName: 'api_key',
-        operationId: randomUUID(), kind: 'api_key' }, call);
+        operationId: randomUUID(), kind: 'api_key' }, call), args.control);
       if (reply.ok && reply.result?.captured && reply.result.stored) return { captured: true };
     }
     feedback = 'The previous action was unavailable. Choose a current safe control.';

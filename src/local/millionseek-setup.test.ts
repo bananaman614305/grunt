@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { setupFailureReason } from './setup-failure.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
 let directory: string;
@@ -43,8 +44,21 @@ it('uses the first of several scoped keys that passes the free check', async () 
 it('stops when no scoped key passes the free check', async () => {
   await recordDataSharingConsent(directory, ['millionseek']); vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
   const { options, squire } = fixture(); squire.call.mockResolvedValue({ credentials: [key(), { ...key(), reference: 'vault://synthetic/other' }] });
-  await expect(setupDeclarativeApi(millionseekAdapter, options)).rejects.toThrow('could not be verified'); expect(squire.credentials.grant).toHaveBeenCalledTimes(2);
+  const failure = await setupDeclarativeApi(millionseekAdapter, options).catch(error => error as unknown);
+  expect(failure).toBeInstanceOf(Error);
+  expect(setupFailureReason(failure)).toBe('Free model catalog or API key could not be verified');
+  expect(squire.credentials.grant).toHaveBeenCalledTimes(2);
   await expect(stat(join(directory, 'millionseek.json'))).rejects.toThrow();
+});
+it('reports when signup finishes without capturing a usable key', async () => {
+  await recordDataSharingConsent(directory, ['millionseek']);
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  const { options, squire } = fixture();
+  squire.call.mockResolvedValue({ credentials: [] });
+  const failure = await setupDeclarativeApi(millionseekAdapter, options).catch(error => error as unknown);
+  expect(failure).toBeInstanceOf(Error);
+  expect(setupFailureReason(failure)).toBe('No usable API key was captured');
+  expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 it('recaptures an existing account key once when every saved key returns unauthorized', async () => {
   await recordDataSharingConsent(directory, ['millionseek']);

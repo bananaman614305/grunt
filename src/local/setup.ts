@@ -110,7 +110,9 @@ function setupStopped(message: string, ...values: unknown[]): Error {
   const reason = setupReason(...values);
   return new Error(reason ? `${message}: ${reason}` : message);
 }
-export class SetupFailure extends Error {}
+export class SetupFailure extends SetupRefusal {
+  constructor(reason: string) { super(reason, reason); }
+}
 
 // The provider's own HTTP 401 or 403 to a request with the saved key.
 const rejectedStatus = (error: unknown) => error instanceof SourceError && [401, 403].includes(error.diagnostics?.httpStatus ?? 0) ? error.diagnostics!.httpStatus : undefined;

@@ -1494,7 +1494,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     }
     const service = legacyCredential && legacyCredential.service !== store.service ? [store.service, legacyCredential.service] : store.service;
     const result = await squire.call('list_credentials', { service, fields: 'summary' });
-    if (!Array.isArray(result.credentials)) throw new Error(`${adapter.id} vault lookup incomplete`);
+    if (!Array.isArray(result.credentials)) throw new SetupRefusal('Provider credential lookup incomplete', `${adapter.id} vault lookup incomplete`);
     const dedicated = (result.credentials as { service?: string; label?: string; reference?: string; allowed_hosts?: string[]; field_names?: string[]; auth_strategy?: string | null }[])
       .filter(item => item && (item.service === store.service && (item.label === store.label || store.service !== adapter.id)
         || legacyCredential && item.service === legacyCredential.service && item.label === legacyCredential.label));
@@ -1536,7 +1536,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   let matches = await select();
   const hadSavedKeys = matches.length > 0;
   const verify = async () => {
-    if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
+    if (!matches.length) throw new SetupRefusal('No usable API key was captured',
+      `${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
     let unauthorized = 0;
     const grant = await firstWorkingGrant(
       matches.map(item => item.reference!),
@@ -1577,7 +1578,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   }
   if (!grant) {
     const reason = keysRejected ? 'returned HTTP 401 for every saved key' : 'free catalog/grant could not be verified';
-    throw new Error(`${adapter.id} ${reason}. Run: usegrunt add ${adapter.id}`);
+    throw new SetupRefusal(keysRejected ? 'Saved API keys rejected (HTTP 401)' : 'Free model catalog or API key could not be verified',
+      `${adapter.id} ${reason}. Run: usegrunt add ${adapter.id}`);
   }
   signal?.throwIfAborted();
   await clearDeadKeys(directory, adapter.id).catch(() => {});
