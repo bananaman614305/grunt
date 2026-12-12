@@ -188,7 +188,7 @@ export function classifySourceError(error: unknown): ProviderFailureCause {
         : 'exhausted';
     }
     if (error.code === 'refused') {
-      if (/\b(?:expired|retired|promotion ended|offer ended|no longer lists)\b/i.test(error.message)) return 'offer_ended';
+      if (/\b(?:expired|retired|promotion ended|offer ended|no longer lists|no (?:admitted|allowlisted)|no remaining\b.*\badmitted)\b/i.test(error.message)) return 'offer_ended';
       if (/\b(?:not approved|consent)\b/i.test(error.message)) return 'unconfigured';
       return 'banned';
     }

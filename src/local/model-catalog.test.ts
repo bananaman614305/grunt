@@ -14,6 +14,7 @@ describe('historical registry repins', () => {
     ['darus', 'gtw/deepseek-v4.1-flash-1017-FREE'], // f7fd2ab
     ['darus', 'gtw/deepseek-v4.1-flash-1017-eco-FREE'], // 6e0aa0e
     ['darus', 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE'], // 4071c2b
+    ['darus', 'gtw/glm-5.3-flash-gatewayai-FREE'],
     ['orcarouter', 'deepseek/deepseek-v4.1-flash-free'], // 6809af6
     ['numes', 'z-ai/glm-5.3-flash:free'], // 6e0aa0e, before
     ['numes', 'deepseek/deepseek-v4.1-flash:free'], // 6e0aa0e, after
@@ -84,5 +85,6 @@ it('ranks the scored offers that pass the existing benchmark floor', () => {
   const allowed = 'deepseek/deepseek-v4.1-flash:free';
   const highest = 'z-ai/glm-5.4:free';
   expect(vanilla(() => best('orcarouter', ['tencent/hy4-preview-free', allowed, highest]))).toBe(highest);
-  expect(vanilla(() => best('darus', [highest, allowed]))).toBe(allowed);
+  expect(vanilla(() => best('darus', ['gtw/deepseek-v4-pro-0813-FREE', allowed, highest]))).toBe(highest);
+  expect(vanilla(() => best('openference', [highest, allowed]))).toBe(allowed);
 });

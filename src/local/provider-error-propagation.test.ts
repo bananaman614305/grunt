@@ -6,12 +6,13 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { parseStatus, renderDashboard } from './dashboard.js';
 import { configureCodex } from './harnesses.js';
 import { observeDaemon } from './observe.js';
-import { classifyHttpFailure } from './provider-error.js';
+import { classifyHttpFailure, classifySourceError } from './provider-error.js';
+import { dispatchGate } from '../model-gate.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { SourceStatus } from './source-status.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { withLegacyAdapters } from './fixtures/declarative-transport.js';
-import { Sources, SourceError, requestRefusal } from './source.js';
+import { Sources, SourceError, noModelRefusal, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -195,6 +196,16 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
   const fikraRow = sources.status().sources.find(s => s.id === 'fikra')!;
   expect(fikraRow).toMatchObject({ failureCause: 'offer_ended' });
   expect(sources.needsSignup('fikra')).toBe(false);
+
+  const catalogEmpty = noModelRefusal('darus has no admitted live model');
+  expect(catalogEmpty).toMatchObject({ code: 'refused', failureCause: 'offer_ended' });
+  expect(classifySourceError(catalogEmpty)).toBe('offer_ended');
+  expect(classifySourceError(new SourceError('refused', 'Numes has no admitted free model'))).toBe('offer_ended');
+  expect(classifySourceError(new SourceError('refused', 'OpenCode currently offers no allowlisted free models'))).toBe('offer_ended');
+  expect(classifySourceError(new SourceError('refused', 'account suspended'))).toBe('banned');
+  const gated = dispatchGate.run({ allowExperimental: false }, () => noModelRefusal('darus has no admitted live model'));
+  expect(gated).toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_model' } });
+  expect(gated.failureCause).toBeUndefined();
 });
 
 it('tracks pool state transitions (idle, working, switching, transient_error, globally_exhausted) and stays idle when ready routes remain', async () => {

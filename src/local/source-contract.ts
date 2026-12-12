@@ -98,8 +98,12 @@ export const requestRefusal = (message: string, failureReason: 'request_body' | 
   new SourceError('refused', message, undefined, undefined, { failureReason });
 // Inside a model-gate dispatch a pool can have no live model passing the gate.
 // That refuses this dispatch locally (the router tries another route) and never benches the route.
-export const noModelRefusal = (message: string) => dispatchGate.getStore()
-  ? requestRefusal(`${message} for this dispatch's model gate`, 'request_model') : new SourceError('refused', message);
+export const noModelRefusal = (message: string) => {
+  if (dispatchGate.getStore()) return requestRefusal(`${message} for this dispatch's model gate`, 'request_model');
+  const error = new SourceError('refused', message);
+  error.failureCause = 'offer_ended';
+  return error;
+};
 
 // Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.
 export class CatalogSizeRefusal extends SourceError {
