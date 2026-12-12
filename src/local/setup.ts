@@ -49,14 +49,14 @@ import {
 import type { VaultProvider } from './vault.js';
 import { persistCapturedCredential, SIGNUP_CONSENTS, vaultProviderForService } from './signup-mcp.js';
 import type { InMemoryCapturedGrant } from './signup-mcp.js';
-import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
+import { driveSignupBrowser, readSignupEmail, signupEmailAddress } from './signup-browser.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
 import { connectSignupBrowser } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
-import { SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired, setupFailureReason } from './setup-failure.js';
+import { SIGNUP_CAPTCHA_REQUIRED, SetupRefusal, SignupCaptchaRequired, setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
@@ -855,8 +855,13 @@ export class BrowserSquire implements SetupSquire {
       await this.connect();
       signal.throwIfAborted();
       const signupFacts = this.signupFacts.get(provider);
-      const needsEmail = !signupFacts?.account_email && /\b(?:Squire|supplied) e-?mail\b/i.test(instruction);
-      const email = needsEmail ? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal)) : undefined;
+      const requestedEmail = signupFacts?.account_email ?? gruntEnv('SIGNUP_EMAIL');
+      const configuredEmail = signupEmailAddress(requestedEmail);
+      if (requestedEmail?.trim() && !configuredEmail) {
+        throw new SetupRefusal('Signup email address is invalid', 'Signup email address is invalid');
+      }
+      const needsEmail = /\b(?:(?:Squire|supplied) e-?mail|verification e-?mail|e-?mail verification|read the inbox)\b/i.test(instruction);
+      const email = configuredEmail ?? (needsEmail ? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal)) : undefined);
       signal.throwIfAborted();
       const recorded = new Set<string>();
       const browser = await this.openSession!({
@@ -900,7 +905,8 @@ export class BrowserSquire implements SetupSquire {
           signinOrigins: new Set(SIGNUP_AUTH_ORIGINS[provider] ?? []),
           ...(compatible?.setup?.oauth ? { oauth: compatible.setup.oauth } : {}),
           replacementKeyNames,
-          facts: { key_name: 'grunt', ...(email ? { account_email: email } : {}), ...signupFacts, plan: 'free',
+          ...(email ? { signupEmail: email } : {}),
+          facts: { key_name: 'grunt', ...signupFacts, ...(email ? { account_email: email } : {}), plan: 'free',
             project_name: signupFacts?.key_name ?? 'grunt' },
           choose: (request, caller) => this.models.choose(request, caller),
         });
