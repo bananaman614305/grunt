@@ -3,9 +3,9 @@ import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -135,6 +135,10 @@ export async function assertPerchPrivateAuth(directory: string) {
   if (!st.isFile() || st.isSymbolicLink() || !hasOwnerMode(st, 0o600) || st.size < 1 || st.size > 65536) throw eligibilityError();
 }
 
+class PerchAncestorRepository extends SourceError {
+  constructor() { super('refused', 'The isolated Perch workspace has a Git repository ancestor'); }
+}
+
 /** No global instructions may make the native empty-workspace metadata nonempty. Never modify those files. */
 export async function verifyPerchStartupIsolation(work: string, personalHome = homedir()) {
   const projectMetadata = join(resolve(work), '.perch');
@@ -152,15 +156,63 @@ export async function verifyPerchStartupIsolation(work: string, personalHome = h
     try {
       const st = await lstat(path);
       if (path !== projectMetadata && !path.endsWith('/.git') && st.isDirectory() && !st.isSymbolicLink() && !(await readdir(path)).length) continue;
+      if (path.endsWith('/.git') && dirname(path) !== resolve(work)) throw new PerchAncestorRepository();
       throw new SourceError('refused', 'Perch has external startup instructions or configuration; this isolated route is unavailable');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
 }
 
+async function checkedPerchWorkspace(location: string) {
+  const workspace = await mkdtemp(location);
+  try {
+    await verifyPerchStartupIsolation(workspace);
+    return workspace;
+  } catch (error) {
+    await rm(workspace, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export async function createPerchWorkspace(directory: string, prefix = 'request-') {
+  const { work } = perchPaths(directory);
+  await perchPrivateDirectory(work);
+  try {
+    await verifyPerchStartupIsolation(work);
+    return await checkedPerchWorkspace(join(work, prefix));
+  } catch (error) {
+    if (!(error instanceof PerchAncestorRepository)) throw error;
+  }
+
+  // The managed directory can sit under a dotfiles repository. Preserve
+  // Perch's startup checks by placing its working directory outside that tree.
+  const runtimeDirectory = process.platform === 'linux' && process.getuid ? `/run/user/${process.getuid()}` : undefined;
+  const candidates = [runtimeDirectory, tmpdir(), ...(process.platform === 'linux' ? ['/var/tmp'] : [])];
+  for (const candidate of new Set(candidates)) {
+    if (!candidate) continue;
+    const parent = await realpath(candidate).catch(() => undefined);
+    if (!parent) continue;
+    try { return await checkedPerchWorkspace(join(parent, `grunt-perch-${prefix}`)); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!(error instanceof PerchAncestorRepository) && !['EACCES', 'EPERM', 'EROFS', 'ENOENT'].includes(code ?? '')) throw error;
+    }
+  }
+  throw new PerchAncestorRepository();
+}
+
+export async function verifyPerchWorkspace(directory: string) {
+  try {
+    await verifyPerchStartupIsolation(perchPaths(directory).work);
+  } catch (error) {
+    if (!(error instanceof PerchAncestorRepository)) throw error;
+    const workspace = await createPerchWorkspace(directory);
+    await rm(workspace, { recursive: true, force: true });
+  }
+}
+
 const defaultProcesses: PerchProcesses = { command: runPerchCommand, acp: openPerchACP, memory: runPerchMemorySettings };
 async function requestWorkspace(directory: string) {
-  const p = perchPaths(directory); await perchPrivateDirectory(p.work);
-  const request = await mkdtemp(join(p.work, 'request-'));
+  const request = await createPerchWorkspace(directory);
   try {
     for (const name of ['workspace', 'settings', 'state', 'grants', 'telemetry', 'nativeHome', 'consent', 'splash', 'background']) await perchPrivateDirectory(join(request, name), true);
     await writeFile(join(request, 'settings', 'cli-settings.json'), JSON.stringify({ version: 1, language: 'en', chatMode: 'ask',
@@ -304,7 +356,7 @@ export class Perch implements Source {
       // Keep any plan receipt so setup can still check the same account on login.
       throw new SourceError('not_installed', 'Perch native login is missing; run usegrunt setup');
     }
-    await verifyPerchStartupIsolation(perchPaths(this.directory).work);
+    await verifyPerchWorkspace(this.directory);
     return readPerchFreePlanReceipt(this.directory);
   }
   async available() { return this.track((async () => { try {
