@@ -188,8 +188,12 @@ export async function readSignupEmail(open: OpenSignupBrowser, signal: AbortSign
       const reply = await browser.observe({ contextId, pageId, docGen, mode: 'ax', settlePage: true, maxElements: 60 }, call);
       if (reply.ok) {
         const entries = getResult(reply).elements.filter(control => control.ref && control.visible && !control.disabled);
-        const emails = new Set(entries.map(control => signedInEmail(control)).filter(Boolean));
-        if (emails.size > 0) return emails.size === 1 ? [...emails][0] : undefined;
+        for (const control of entries) {
+          const label = rawControlLabel(control);
+          if (/\bsigned out\b/i.test(label)) continue;
+          const email = signupEmailAddress(signedInEmail(control, label));
+          if (email) return email;
+        }
       } else if (!changedTarget(reply)) return;
       await delay(650, undefined, call);
     }

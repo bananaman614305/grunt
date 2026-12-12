@@ -365,6 +365,7 @@ it('uses GRUNT_SIGNUP_EMAIL from the normal BrowserSquire signup entry point', a
   vi.stubEnv('GRUNT_SIGNUP_EMAIL', ' Paired@Example.ORG ');
   try {
     await squire.signup('fixture', origin, 'Sign in to the provider.');
+    expect(openSession).toHaveBeenCalledOnce();
     expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'configured' }, expect.anything(), expect.anything());
     expect(JSON.stringify(choose.mock.calls)).not.toContain('paired@example.org');
   } finally {
@@ -375,24 +376,69 @@ it('uses GRUNT_SIGNUP_EMAIL from the normal BrowserSquire signup entry point', a
   }
 });
 
-it.each([false, true])('reads an email only for an unambiguous signed-in Google chooser (second account: %s)', async ambiguous => {
+it.each([false, true])('reads the first signed-in Google chooser email (second account: %s)', async multipleAccounts => {
   const { browser } = fixture();
   const address = 'paired@example.org';
   const close = vi.fn(async () => {});
   browser.currentPage.mockResolvedValue(reply({ ...page, origin: 'https://accounts.google.com',
     url: 'https://accounts.google.com/v3/signin/accountchooser' }));
   browser.observe.mockResolvedValue(reply({ elements: [
+    control('signed-out', 'inactive@example.org Signed out'),
+    control('editable', 'email@example.net', { role: 'textbox', inputType: 'email' }),
     control('account', address),
     control('description', `Account ${address}`, { tag: 'span' }),
-    control('editable', 'email@example.net', { role: 'textbox', inputType: 'email' }),
-    ...(ambiguous ? [control('other-account', 'other@example.org')] : []),
+    ...(multipleAccounts ? [control('other-account', 'other@example.org')] : []),
   ] }));
   const open = vi.fn(async () => ({ ...browser, close }) as unknown as SquireClientSession);
 
-  await expect(readSignupEmail(open, new AbortController().signal)).resolves.toBe(ambiguous ? undefined : address);
+  await expect(readSignupEmail(open, new AbortController().signal)).resolves.toBe(address);
   expect(open).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://accounts.google.com/AccountChooser', background: true }));
   expect(browser.click).not.toHaveBeenCalled();
   expect(close).toHaveBeenCalledOnce();
+});
+
+it('uses the same discovered email for an unhinted signup form and Google OAuth', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-email-test-'));
+  const address = 'paired@example.org';
+  const other = control('other', 'other@example.org');
+  const paired = control('paired', address);
+  const google = { ...page, pageId: 'google', origin: 'https://accounts.google.com', url: 'https://accounts.google.com/v3/signin/accountchooser' };
+  const chooser = fixture();
+  chooser.browser.currentPage.mockResolvedValue(reply(google));
+  chooser.browser.observe.mockResolvedValue(reply({ elements: [paired, other] }));
+  const form = fixture();
+  form.browser.observe.mockResolvedValue(reply({ elements: [control('email', 'Email', { inputType: 'email' })] }));
+  const oauth = fixture();
+  oauth.browser.currentPage.mockResolvedValueOnce(reply(google)).mockResolvedValue(reply(page));
+  oauth.browser.observe.mockResolvedValueOnce(reply({ elements: [other, paired] })).mockResolvedValue(reply({ elements: [] }));
+  const model = vi.spyOn(SignupModels.prototype, 'choose')
+    .mockResolvedValueOnce(form.select({ action: 'type', control: 1, fact: 'account_email' }))
+    .mockResolvedValue(form.select({ action: 'done' }));
+  const chooserUrl = `${google.origin}/AccountChooser`;
+  const oauthUrl = `${origin}/oauth`;
+  const sessions = new Map([[chooserUrl, chooser], [oauthUrl, oauth], [origin, form]]);
+  const openSession = vi.fn(async ({ url }: OpenClientSessionOptions) => {
+    const { browser } = sessions.get(url)!;
+    return { ...browser, close: async () => {} } as unknown as SquireClientSession;
+  });
+  const squire = new BrowserSquire({ directory, signupRuntime: { connect: async () => ({ state: 'existing', openSession }) } });
+  vi.stubEnv('GRUNT_SIGNUP_EMAIL', undefined);
+  try {
+    await squire.signup('form', origin, 'Create a free account.');
+    expect(model.mock.calls[0]?.[0].tools[0]).toMatchObject({
+      function: { parameters: { properties: { fact: { enum: expect.arrayContaining(['account_email']) } } } },
+    });
+    expect(form.browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
+    await squire.signup('oauth', oauthUrl, 'Sign in with Google.');
+    expect(oauth.browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'paired' }, expect.anything(), expect.anything());
+    expect(openSession.mock.calls.map(([{ url }]) => url)).toEqual([chooserUrl, origin, oauthUrl]);
+    expect(JSON.stringify(model.mock.calls)).not.toContain(address);
+  } finally {
+    vi.unstubAllEnvs();
+    model.mockRestore();
+    await squire.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 it('types the account email only into the email field without including it in inference', async () => {
@@ -815,6 +861,10 @@ it('writes a Zro key only through the broker-bound capture sink and releases the
   const close = vi.fn(async () => {});
   const model = vi.spyOn(SignupModels.prototype, 'choose').mockResolvedValue(select({ action: 'capture', control: 1 }) as never);
   const openSession = vi.fn(async (options: OpenClientSessionOptions) => {
+    if (options.url === 'https://accounts.google.com/AccountChooser') {
+      return { currentPage: async () => reply({ ...page, origin: 'https://accounts.google.com', url: 'https://accounts.google.com/signin' }),
+        close } as unknown as SquireClientSession;
+    }
     const capture = options.captureDestination;
     if (capture?.kind !== 'caller_sink' || !capture.sink) throw new Error('Missing caller sink');
     const sink = capture.sink;
@@ -831,8 +881,8 @@ it('writes a Zro key only through the broker-bound capture sink and releases the
   try {
     await squire.signup('zro', zroOrigin + '/overview', 'Sign in and capture one API key.');
     expect(await readVaultGrant('zro', directory)).toMatchObject({ token });
-    expect(openSession).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
+    expect(openSession.mock.calls.map(([{ url }]) => url)).toEqual(['https://accounts.google.com/AccountChooser', zroOrigin + '/overview']);
+    expect(close).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(model.mock.calls)).not.toContain(token);
   } finally {
     model.mockRestore();
@@ -869,14 +919,15 @@ it('shares one broker connection and never opens a cancelled signup that was wai
     const cancelled = expect(signup('queued')).rejects.toThrow('cancelled');
     await squire.cancelSignup('queued');
     await cancelled;
-    expect(openSession).toHaveBeenCalledTimes(3);
+    expect(active).toEqual(expect.arrayContaining(['https://one.example', 'https://two.example', 'https://three.example']));
+    expect(openSession).toHaveBeenCalledTimes(4);
     const next = signup('next');
     releases[0]?.();
     await vi.waitFor(() => expect(active).toContain('https://next.example'));
     releases.slice(1).forEach(release => release());
     await Promise.all([...running, next]);
     expect(connect).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledTimes(4);
+    expect(close).toHaveBeenCalledTimes(5);
   } finally {
     releases.forEach(release => release());
     model.mockRestore();

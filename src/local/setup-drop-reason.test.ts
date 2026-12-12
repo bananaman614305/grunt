@@ -12,9 +12,11 @@ it.each([
 ])('records the native $provider account refusal and skips an ordinary retry', async ({ provider, url, notice }) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-native-drop-test-'));
   const close = vi.fn(async () => {});
+  const chooserUrl = 'https://accounts.google.com/AccountChooser';
   const openSession = vi.fn(async (input: OpenClientSessionOptions) => ({
     currentPage: async () => ({
-      ok: true, result: { contextId: 'c', pageId: 'p', docGen: 1, url: input.url, origin: new URL(input.url).origin },
+      ok: true, result: { contextId: 'c', pageId: 'p', docGen: 1,
+        url: input.url === chooserUrl ? 'https://accounts.google.com/signin' : input.url, origin: new URL(input.url).origin },
     }),
     pages: async () => ({ ok: true, result: [] }),
     observe: async () => ({ ok: true, result: { elements: [], notices: [{ text: notice }] } }),
@@ -26,8 +28,8 @@ it.each([
     await expect(signup()).rejects.toThrow(`${provider} refused this account`);
     await expect(readProviderRefusal(directory, provider)).resolves.toMatchObject({ reason: 'account banned' });
     await expect(signup()).rejects.toThrow(`usegrunt add ${provider} --force`);
-    expect(openSession).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
+    expect(openSession.mock.calls.map(([input]) => input.url)).toEqual([chooserUrl, url]);
+    expect(close).toHaveBeenCalledTimes(2);
   } finally { await squire.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
