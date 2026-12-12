@@ -2054,7 +2054,69 @@ it.each(['account', 'modelsHeaders'] as const)('reports the same replay-safe mod
     const second = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
     await vi.advanceTimersByTimeAsync(from === 'modelsHeaders' ? 10_000 : 5_000);
     const [firstErr, secondErr] = await Promise.all([first, second]);
-    for (const err of [firstErr, secondErr]) {
+    // A late caller arriving while the timed-out read still holds the slot also receives the retained models timeout.
+    const lateErr = await source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    for (const err of [firstErr, secondErr, lateErr]) {
+      expect(err).toBeInstanceOf(SourceError);
+      expect(err).toMatchObject({
+        code: 'timeout',
+        replay: 'safe',
+        failureCause: 'transient',
+        diagnostics: { transport: 'http', httpMethod: 'GET', endpointLabel: 'models', failureReason: 'deadline' }
+      });
+      expect(canReplay(err as SourceError)).toBe(true);
+    }
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/models'))).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    await source.close();
+  }
+});
+
+it('retains the models timeout for a late caller arriving during cooperative timeout cleanup', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const adapter = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      account: { path: '/v1/account', equals: { status: 'free' } },
+      dailyQuota: { from: 'modelsHeaders', limit: 'limit', used: 'used', remaining: 'remaining', reset: 'reset', tokens: 1000 }
+    }
+  });
+  await approve(adapter);
+  const modelsStarted = Promise.withResolvers<void>();
+  let latePending: Promise<unknown> | undefined;
+  const fetcher = vi.fn<typeof fetch>((input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/account')) {
+      return Promise.resolve(Response.json({ status: 'free' }));
+    }
+    if (url.endsWith('/v1/models')) {
+      modelsStarted.resolve();
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal!.reason);
+          // Join while the cooperatively aborted flight is unwinding before MetadataFlights releases the slot.
+          latePending = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+        }, { once: true });
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-cleanup-timeout-token' })
+  });
+  try {
+    const first = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    await modelsStarted.promise;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const firstErr = await first;
+    expect(latePending).toBeDefined();
+    const lateErr = await latePending;
+    for (const err of [firstErr, lateErr]) {
       expect(err).toBeInstanceOf(SourceError);
       expect(err).toMatchObject({
         code: 'timeout',

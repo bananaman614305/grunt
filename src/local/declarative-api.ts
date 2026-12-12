@@ -529,7 +529,6 @@ export class DeclarativeApi implements Source {
   readonly supportsFunctionTools = true;
   private readonly shutdown = new AbortController();
   private readonly metadata = new MetadataFlights();
-  private readonly flightEndpoints = new Map<string, { endpoint: 'account' | 'models'; waiters: number; started: boolean; settled: boolean }>();
   private quota?: DailyAllowance;
   private observed?: ObservedQuota;
   private cached: { key: string; at: number; evidence: PreflightEvidence } | undefined;
@@ -705,7 +704,7 @@ export class DeclarativeApi implements Source {
       const metadata = await read(signal);
       if (Array.isArray(metadata.body.data)) this.catalog = { key, until: this.now + MODEL_CATALOG_TTL_MS, metadata };
       return metadata;
-    }, caller);
+    }, caller, undefined, () => this.metadataTimeout('models'));
   }
 
   private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
@@ -933,47 +932,16 @@ export class DeclarativeApi implements Source {
       return this.selectVerifiedAccess(cached.evidence, rejected);
     }
     const flightKey = JSON.stringify([key, availability && Boolean(config.account?.availabilityOnly), rejected !== undefined || staleContext]);
-    caller?.throwIfAborted();
-    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-    let state = this.flightEndpoints.get(flightKey);
-    if (!state || state.settled) {
-      const initialEndpoint: 'account' | 'models' = config.dailyQuota.from !== 'account' && config.account
-        ? 'account'
-        : config.modelsEndpoint ? 'models' : 'account';
-      state = { endpoint: initialEndpoint, waiters: 0, started: false, settled: false };
-      this.flightEndpoints.set(flightKey, state);
-    }
-    const shared = state;
-    shared.waiters++;
-    let evidence: PreflightEvidence | undefined;
-    try {
-      evidence = await this.metadata.run(
-        flightKey,
-        async signal => {
-          shared.started = true;
-          try {
-            return await this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext, endpoint => { shared.endpoint = endpoint; });
-          } finally {
-            shared.settled = true;
-            if (this.flightEndpoints.get(flightKey) === shared) this.flightEndpoints.delete(flightKey);
-          }
-        },
-        caller,
-        config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000
-      );
-    } catch (error) {
-      caller?.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-      if (error instanceof SourceError && error.code === 'timeout' && !error.diagnostics) {
-        throw this.metadataTimeout(shared.endpoint);
-      }
-      throw error;
-    } finally {
-      shared.waiters--;
-      if (!shared.started && shared.waiters === 0 && this.flightEndpoints.get(flightKey) === shared) {
-        this.flightEndpoints.delete(flightKey);
-      }
-    }
+    let pendingEndpoint: 'account' | 'models' = config.dailyQuota.from !== 'account' && config.account
+      ? 'account'
+      : config.modelsEndpoint ? 'models' : 'account';
+    const evidence = await this.metadata.run(
+      flightKey,
+      signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext, endpoint => { pendingEndpoint = endpoint; }),
+      caller,
+      config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000,
+      () => this.metadataTimeout(pendingEndpoint)
+    );
     if (evidence && config.preflightCacheMs) this.cached = { key, at: this.now, evidence };
     return evidence && this.selectVerifiedAccess(evidence, rejected);
   }
@@ -1470,7 +1438,6 @@ export class DeclarativeApi implements Source {
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
-    this.flightEndpoints.clear();
     this.catalog = undefined;
     const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
     this.retiringClients.clear();
