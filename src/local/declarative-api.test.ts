@@ -2018,6 +2018,59 @@ it.each(['account', 'models'] as const)('classifies internal 5s preflight timeou
   }
 });
 
+it.each(['account', 'modelsHeaders'] as const)('reports the same replay-safe models timeout to concurrent callers sharing a stalled GET /v1/models (dailyQuota.from=%s)', async from => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const adapter = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      account: { path: '/v1/account', equals: { status: 'free' } },
+      dailyQuota: { from, limit: 'limit', used: 'used', remaining: 'remaining', reset: 'reset', tokens: 1000 }
+    }
+  });
+  await approve(adapter);
+  const modelsStarted = Promise.withResolvers<void>();
+  const fetcher = vi.fn<typeof fetch>((input) => {
+    const url = String(input);
+    if (url.endsWith('/v1/account')) {
+      return Promise.resolve(Response.json({ status: 'free', limit: 1000, used: 0, remaining: 1000, reset: new Date(NOW + 3600_000).toISOString() }));
+    }
+    if (url.endsWith('/v1/models')) {
+      modelsStarted.resolve();
+      // Keep the stalled fetch unsettled so the shared MetadataFlights deadline rejects both waiters.
+      return new Promise<Response>(() => {});
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    directory,
+    adapter: () => adapter,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-timeout-token' })
+  });
+  try {
+    const first = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    await modelsStarted.promise;
+    const second = source.complete(sampleRequest('promo-free'), new AbortController().signal).catch(error => error);
+    await vi.advanceTimersByTimeAsync(from === 'modelsHeaders' ? 10_000 : 5_000);
+    const [firstErr, secondErr] = await Promise.all([first, second]);
+    for (const err of [firstErr, secondErr]) {
+      expect(err).toBeInstanceOf(SourceError);
+      expect(err).toMatchObject({
+        code: 'timeout',
+        replay: 'safe',
+        failureCause: 'transient',
+        diagnostics: { transport: 'http', httpMethod: 'GET', endpointLabel: 'models', failureReason: 'deadline' }
+      });
+      expect(canReplay(err as SourceError)).toBe(true);
+    }
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/models'))).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    await source.close();
+  }
+});
+
 it('lets caller cancellation win during hanging metadata preflight without provider penalty', async () => {
   const adapter = promoAdapter({
     declarative: withoutCatalog({ account: { path: '/v1/account', equals: { status: 'free' } } })
