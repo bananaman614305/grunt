@@ -36,10 +36,11 @@ export async function signupPlanner(options: {
   const choose = vi.spyOn(SignupModels.prototype, 'choose').mockImplementation(async request => {
     requests.push(request);
     const action = typeof options.action === 'function' ? options.action(requests.length) : options.action;
-    return {
+    const call = {
       id: 'step', type: 'function',
       function: { name: 'browser_step', arguments: JSON.stringify(action ?? { action: 'blocked', wall: 'other' }) },
     } satisfies ToolCall;
+    return { call, source: 'fixture', model: 'fixture' };
   });
   const squire = new BrowserSquire({
     directory, signupRuntime: { connect: async () => ({ state: 'existing', openSession }) },

@@ -36,7 +36,9 @@ function fixture() {
     providerOrigins: new Set([origin]), facts: { key_name: 'grunt' }, expectsKey: true, choose,
     signal: new AbortController().signal,
   };
-  const select = (args: Record<string, unknown>) => ({ function: { name: 'browser_step', arguments: JSON.stringify(args) } });
+  const select = (args: Record<string, unknown>, source = 'antseed', model = 'glm-5.3-flash') => ({
+    source, model, call: { id: 'step', type: 'function' as const, function: { name: 'browser_step', arguments: JSON.stringify(args) } },
+  });
   return { browser, choose, input, select };
 }
 
@@ -104,7 +106,86 @@ it('keeps driving when a human-verification notice is shown, leaving the check t
     notices: [{ role: 'status', text: 'Verify you are human', framePath: '1' }],
   })).mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy API key')] }));
   choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
-  await expect(driveSignupBrowser(input)).resolves.not.toEqual({ stopped: 'Provider requires captcha' });
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+});
+
+const verificationNotice = (text: string) => ({ role: 'status', text, framePath: '1' });
+
+it.each(['Verify you are human', 'Success!'])('re-observes after a model blocker with widget status %s', async status => {
+  const { browser, choose, input, select } = fixture();
+  const form = [control('name', 'Name', { inputType: 'text' })];
+  const widget = (text: string) => reply({ elements: form, notices: [verificationNotice(text), verificationNotice('Cloudflare')] });
+  browser.observe.mockResolvedValueOnce(widget(status));
+  if (status === 'Verify you are human') browser.observe.mockResolvedValueOnce(widget(status));
+  browser.observe.mockResolvedValueOnce(widget('Success!'))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'blocked', wall: 'other', reason: status }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('Browser verification reports success.');
+      return select({ action: 'type', control: 1, fact: 'key_name' });
+    }).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(choose).toHaveBeenCalledTimes(3);
+  expect(choose.mock.calls[0]?.[0].tools[0].function.description).toContain('choose wait or continue with the signup form');
+  expect(browser.type).toHaveBeenCalledOnce();
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
+it.each(['captcha', 'verification'])('treats a model %s blocker as a request to wait for a fresh observation', async wall => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'blocked', wall }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.observe).toHaveBeenCalledTimes(2);
+});
+
+it('re-observes after a blocker immediately following a successful widget that disappeared', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({
+    elements: [control('name', 'Name', { inputType: 'text' })],
+    notices: [verificationNotice('Success!'), verificationNotice('Cloudflare')],
+  })).mockResolvedValueOnce(reply({ elements: [] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.observe).toHaveBeenCalledTimes(3);
+});
+
+it('bounds verification polling and records the model choices if the form never progresses', async () => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-widget-'));
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [], notices: [verificationNotice('Verify you are human')] }));
+  choose.mockResolvedValueOnce(select({ action: 'wait' }))
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other', reason: 'The widget is still pending.' }, 'ollama', 'gemma4:e4b'));
+  vi.useFakeTimers();
+  try {
+    const result = driveSignupBrowser({ ...input, directory });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(choose).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toMatchObject({ stopped: expect.stringContaining('after waiting for browser verification') });
+    const folder = join(directory, 'diagnostics');
+    const [file] = await readdir(folder);
+    expect(JSON.parse(await readFile(join(folder, file!), 'utf8'))).toMatchObject({
+      lastAction: null,
+      blockerReason: 'The widget is still pending.',
+      modelChoices: [
+        { source: 'antseed', model: 'glm-5.3-flash', action: 'wait' },
+        { source: 'ollama', model: 'gemma4:e4b', action: 'blocked' },
+      ],
+    });
+    expect(browser.click).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 it('requires broker capture before completing an API-key signup', async () => {
@@ -449,9 +530,9 @@ it.each([false, true])('repeats a previously successful link click only after th
   choose.mockResolvedValueOnce(select({ action: 'click', control: 1 })).mockImplementationOnce(async request => {
     expect(request.messages[0].content.includes('Do not repeat that click.')).toBe(!navigated);
     return select({ action: 'click', control: 1 });
-  }).mockResolvedValueOnce(select({ action: 'blocked', wall: 'verification' }));
+  }).mockResolvedValueOnce(select({ action: 'blocked', wall: 'phone' }));
 
-  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires verification' });
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires phone' });
   expect(browser.click.mock.calls.map(([target]) => target)).toEqual(navigated
     ? [{ kind: 'ref', ref: 'first-ref' }, { kind: 'ref', ref: 'new-ref' }]
     : [{ kind: 'ref', ref: 'first-ref' }]);
@@ -466,9 +547,9 @@ it('writes diagnostics for an unclassified blocker with safe counts of tabs open
     openedPages: [{ url: `${origin}/login?secret=private-popup-query`, pageId: 'private-popup-id' }], closedPages: [],
   } }));
   choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
-    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other' }));
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other', reason: 'The form is unavailable for private@example.org and has private-form-value.' }, 'aihorde', 'koboldcpp/Qwen4-35B-A3B'));
   try {
-    const result = await driveSignupBrowser({ ...input, directory, browser: { ...input.browser, click } });
+    const result = await driveSignupBrowser({ ...input, directory, facts: { private_value: 'private-form-value' }, browser: { ...input.browser, click } });
     const folder = join(directory, 'diagnostics');
     const files = await readdir(folder);
     expect(files).toHaveLength(1);
@@ -477,9 +558,14 @@ it('writes diagnostics for an unclassified blocker with safe counts of tabs open
     const contents = await readFile(file, 'utf8');
     const diagnostic = JSON.parse(contents);
     expect(diagnostic.blocker).toBe('other');
+    expect(diagnostic.blockerReason).toBe('The form is unavailable for [email omitted] and has [redacted].');
+    expect(diagnostic.modelChoices).toMatchObject([
+      { source: 'antseed', model: 'glm-5.3-flash', action: 'click' },
+      { source: 'aihorde', model: 'koboldcpp/Qwen4-35B-A3B', action: 'blocked' },
+    ]);
     expect(diagnostic.observations).toHaveLength(2);
     expect(diagnostic.lastAction).toEqual({ action: 'click', control: 1, receipt: { ok: true, status: 'ok', openedTabs: 1, closedTabs: 0 } });
-    expect(contents).not.toMatch(/private-popup-query|private-popup-id/);
+    expect(contents).not.toMatch(/private-popup-query|private-popup-id|private@example\.org|private-form-value/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -507,10 +593,10 @@ it('writes one slow signup snapshot before an outstanding model response finishe
     expect(contents).not.toContain('secret@example.com');
     await vi.advanceTimersByTimeAsync(120000);
     expect(onSlow).toHaveBeenCalledOnce();
-    choice.resolve(select({ action: 'blocked', wall: 'verification' }));
-    await expect(result).resolves.toEqual({ stopped: 'Provider requires verification' });
+    choice.resolve(select({ action: 'blocked', wall: 'phone' }));
+    await expect(result).resolves.toEqual({ stopped: 'Provider requires phone' });
   } finally {
-    choice.resolve(select({ action: 'blocked', wall: 'verification' }));
+    choice.resolve(select({ action: 'blocked', wall: 'phone' }));
     await result.catch(() => undefined);
     vi.useRealTimers();
     await rm(directory, { recursive: true, force: true });
@@ -554,6 +640,7 @@ it('reports a private diagnostic with the last two observations and the last bro
         { url: `${origin}/login/[page]`, controls, notices: ['[redacted]'] },
       ],
       lastAction: { action: 'type', control: 1, receipt: { ok: true, status: 'ok' } },
+      modelChoices: Array.from({ length: 5 }, () => ({ source: 'antseed', model: 'glm-5.3-flash', action: 'type' })),
     });
     expect(contents).not.toMatch(/First observation|PRIVATE-label|existing-value-secret|path-secret|fragment-secret|query-secret|person@example\.com|O4YQ|ref-secret|private-broker-message|private-link/);
     expect(type).toHaveBeenCalledOnce();
@@ -569,8 +656,8 @@ it('does not type an invented, unknown fact or a key name into a password field'
   browser.observe.mockResolvedValue(reply({ elements: [control('field-ref', 'Password', { inputType: 'password' })] }));
   choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'invented' }))
     .mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
-    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'verification' }));
-  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires verification' });
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'phone' }));
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires phone' });
   expect(browser.type).not.toHaveBeenCalled();
 });
 
