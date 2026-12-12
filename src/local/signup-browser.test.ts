@@ -440,6 +440,50 @@ it('describes an unchanged signup page to the model after a scroll', async () =>
   expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google' }, expect.anything(), expect.anything());
 });
 
+it.each([false, true])('repeats a previously successful link click only after the document changes (%s)', async navigated => {
+  const { browser, choose, input, select } = fixture();
+  const login = { ...page, url: `${origin}/login` };
+  browser.currentPage.mockResolvedValueOnce(reply(login)).mockResolvedValue(reply({ ...login, docGen: navigated ? 5 : page.docGen }));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('first-ref', 'SIGN IN', { role: 'link' })] }))
+    .mockResolvedValue(reply({ elements: [control('new-ref', 'SIGN IN', { role: 'link' })] }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 })).mockImplementationOnce(async request => {
+    expect(request.messages[0].content.includes('Do not repeat that click.')).toBe(!navigated);
+    return select({ action: 'click', control: 1 });
+  }).mockResolvedValueOnce(select({ action: 'blocked', wall: 'verification' }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Provider requires verification' });
+  expect(browser.click.mock.calls.map(([target]) => target)).toEqual(navigated
+    ? [{ kind: 'ref', ref: 'first-ref' }, { kind: 'ref', ref: 'new-ref' }]
+    : [{ kind: 'ref', ref: 'first-ref' }]);
+});
+
+it('writes diagnostics for an unclassified blocker with safe counts of tabs opened by the action', async () => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-blocked-'));
+  const { browser, choose, input, select } = fixture();
+  browser.currentPage.mockResolvedValue(reply({ ...page, url: `${origin}/signup` }));
+  browser.observe.mockResolvedValue(reply({ elements: [control('start', 'SIGN IN', { role: 'link' })] }));
+  const click = vi.fn(async () => ({ ...reply({}), receipt: { status: 'ok',
+    openedPages: [{ url: `${origin}/login?secret=private-popup-query`, pageId: 'private-popup-id' }], closedPages: [],
+  } }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'blocked', wall: 'other' }));
+  try {
+    const result = await driveSignupBrowser({ ...input, directory, browser: { ...input.browser, click } });
+    const folder = join(directory, 'diagnostics');
+    const files = await readdir(folder);
+    expect(files).toHaveLength(1);
+    const file = join(folder, files[0]!);
+    expect(result.stopped).toBe(`Signup driver reported a blocker without a supported reason (${origin}/signup). Diagnostic file ${JSON.stringify(file)}`);
+    const contents = await readFile(file, 'utf8');
+    const diagnostic = JSON.parse(contents);
+    expect(diagnostic.observations).toHaveLength(2);
+    expect(diagnostic.lastAction).toEqual({ action: 'click', control: 1, receipt: { ok: true, status: 'ok', openedTabs: 1, closedTabs: 0 } });
+    expect(contents).not.toMatch(/private-popup-query|private-popup-id/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('reports a private diagnostic with the last two observations and the last broker receipt when setup stalls', async () => {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-stall-'));
   const { browser, choose, select } = fixture();

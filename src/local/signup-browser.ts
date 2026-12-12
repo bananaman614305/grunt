@@ -118,6 +118,8 @@ function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, contro
   return { action, control, receipt: {
     ok: reply.ok, status: status && diagnosticReceiptStatuses.has(status) ? status : undefined,
     code: code && diagnosticReceiptCodes.has(code) ? code : undefined,
+    openedTabs: reply.receipt?.openedPages?.length,
+    closedTabs: reply.receipt?.closedPages?.length,
   } };
 }
 
@@ -224,12 +226,19 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   let previousPassiveAction: 'scroll' | 'wait' | undefined;
   let previousSubmission: string | undefined;
   let selectedGooglePage: string | undefined;
+  let clickScope = '';
+  const successfulClicks = new Set<number>();
   const automaticClicks = new Set<string>();
   const observations: ReturnType<typeof diagnosticObservation>[] = [];
   let lastAction: ReturnType<typeof diagnosticAction> | undefined;
   const recordAction = <T>(action: Action, result: ClientRpcReply<T>, control?: number) => {
     lastAction = diagnosticAction(action, result, control);
     return result;
+  };
+  const stopWithDiagnostic = async (message: string) => {
+    const file = await writeSignupDiagnostic(input.directory, observations, lastAction).catch(() => undefined);
+    const reason = `${message} (${observations.at(-1)?.url})`;
+    return { stopped: file ? `${reason}. Diagnostic file ${JSON.stringify(file)}` : reason };
   };
   while (true) {
     signal.throwIfAborted();
@@ -270,23 +279,31 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       providerPage ? control.selectOptions?.map(option => safeLabel(option.text)) : undefined,
       providerPage && ['text', 'email', 'number', 'search', 'textarea'].includes(control.inputType ?? '') ? Boolean(control.value) : undefined]);
     const snapshot = JSON.stringify([page.origin, path, table]);
+    const currentClickScope = JSON.stringify([page.pageId, page.docGen, snapshot]);
+    if (currentClickScope !== clickScope) {
+      clickScope = currentClickScope;
+      successfulClicks.clear();
+    }
     repeated = snapshot === prior ? repeated + 1 : 0;
     prior = snapshot;
     if (repeated >= 5) {
       if (reportedDone) return { stopped: `Signup completed without capturing a key (${page.origin}${path})` };
-      const file = await writeSignupDiagnostic(input.directory, observations, lastAction).catch(() => undefined);
-      const reason = `Signup page stopped progressing (${observations.at(-1)?.url})`;
-      return { stopped: file ? `${reason}. Diagnostic file ${JSON.stringify(file)}` : reason };
+      return stopWithDiagnostic('Signup page stopped progressing');
     }
     const click = async (item: { ref: string; label: string }) => {
-      const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call),
-        controls.findIndex(control => control.ref === item.ref) + 1);
+      const control = controls.findIndex(control => control.ref === item.ref) + 1;
+      if (successfulClicks.has(control)) {
+        feedback = 'That click already succeeded and the same document and controls are still visible.';
+        return false;
+      }
+      const result = recordAction('click', await browser.click({ kind: 'ref', ref: item.ref }, scope, call), control);
       if (changedTarget(result)) {
         feedback = 'The control was unavailable. The page below is the latest observation.';
         await delay(750, undefined, { signal });
         return false;
       }
       getResult(result);
+      successfulClicks.add(control);
       feedback = providerPage ? `The last action clicked ${JSON.stringify(item.label)}.` : 'The account sign-in step was clicked.';
       return true;
     };
@@ -336,7 +353,9 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     }
     const unchangedAfterAction = repeated > 0 && previousPassiveAction
       ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
-    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction,
+    const unchangedAfterClick = successfulClicks.size && lastAction?.action === 'click'
+      ? 'The same document and controls are still visible after the last click. Do not repeat that click.' : '';
+    const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick,
       emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
       `Known form facts: ${Object.keys(input.facts).join(', ')}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
@@ -352,7 +371,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     feedback = '';
     if (args.action === 'blocked') {
       const walls = new Set(['phone', 'payment', 'captcha', 'quota', 'verification']);
-      return { stopped: args.wall && walls.has(args.wall) ? `Provider requires ${args.wall}` : 'The signup could not advance' };
+      if (args.wall && walls.has(args.wall)) return { stopped: `Provider requires ${args.wall}` };
+      return stopWithDiagnostic('Signup driver reported a blocker without a supported reason');
     }
     if (args.action === 'done') {
       if (!input.expectsKey) return {};
@@ -394,6 +414,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       }
       getResult(result);
       previousSubmission = undefined;
+      successfulClicks.clear();
       feedback = `The last action filled ${JSON.stringify(label)}.`;
       continue;
     }
@@ -402,6 +423,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
         getResult(recordAction('select', await browser.select(ref, option.text, scope, call), args.control));
         previousSubmission = undefined;
+        successfulClicks.clear();
         continue;
       }
     }
@@ -413,6 +435,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
+      successfulClicks.clear();
       continue;
     }
     if (args.action === 'verify_email' && providerPage) {
@@ -421,6 +444,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       if (result.ok && result.result?.opened === false) return { stopped: 'Provider verification link unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
+      successfulClicks.clear();
       continue;
     }
     if (args.action === 'capture' && input.expectsKey && capturePage && ref
