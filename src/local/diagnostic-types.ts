@@ -293,7 +293,8 @@ export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointL
     if (streaming) liveness?.awaitAcceptance();
     try {
       const response = await fetcher(input, init);
-      if (response.status === 200) liveness?.accept();
+      const isSse = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') ?? false;
+      if (response.status === 200 && !isSse) liveness?.accept();
       const retry = quotaRetryAfter(response.headers.get('retry-after'));
       recordTransport({ ...base, httpStatus: response.status, durationMs: Math.max(0, performance.now() - started), outcome: response.ok ? 'passed' : 'failed',
         ...(!response.ok ? { errorCode: response.status === 401 ? 'logged_out' : response.status === 403 ? 'refused' : [402, 429].includes(response.status) ? 'quota' : 'upstream' } as const : {}),
@@ -303,7 +304,7 @@ export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointL
       const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
       const cancelled = providerLiveness()?.caller.aborted;
       recordTransport({ ...base, durationMs: Math.max(0, performance.now() - started), outcome: cancelled ? 'cancelled' : 'failed',
-        errorCode: cancelled ? 'cancelled' : networkCode === 'ETIMEDOUT' ? 'timeout' : 'upstream',
+        errorCode: cancelled ? 'cancelled' : networkCode === 'ETIMEDOUT' || errorName === 'TimeoutError' ? 'timeout' : 'upstream',
         ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {}) });
       throw error;
     }

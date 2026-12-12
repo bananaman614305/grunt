@@ -93,7 +93,21 @@ export async function readPromotionalStream(response: Response, model: string | 
     throw invalid('stream_format', 'Expected SSE', 'expected_sse');
   }
   const liveness = providerLiveness();
-  if (response.status === 200) liveness?.accept();
+  let accepted = false;
+  const acceptLiveness = () => {
+    if (!liveness || accepted || response.status !== 200) return;
+    accepted = true;
+    liveness.accept();
+  };
+  const markLivenessOutput = () => {
+    if (!liveness) return;
+    if (!accepted && response.status === 200) {
+      accepted = true;
+      liveness.accept();
+    } else {
+      liveness.activity();
+    }
+  };
   const checkModel = observe?.verifyModel ?? (model !== undefined ? (value: unknown) => value === model : undefined);
   const requireModel = checkModel !== undefined;
   const reader = observed('stream_read', () => response.body!.getReader()), decoder = new TextDecoder();
@@ -201,8 +215,10 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (busyDelay !== undefined || isStreamQuotaError(errObj)) {
         const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
         const message = busyDelay === undefined ? 'Provider rate limited the stream' : 'Provider upstream is busy';
-        throw rateLimit(new SourceError('quota', message, retry, undefined,
+        const error = rateLimit(new SourceError('quota', message, retry, undefined,
           { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format', streamCause: 'error_event' }));
+        if (!hasVisibleOutput) error.replay = 'safe';
+        throw error;
       }
       throw invalid('stream_format', 'Stream failed', 'error_event');
     }
@@ -323,8 +339,8 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (hasReasoning) trackReasoningOnly();
     }
     if (progressing) {
-      // Only model output renews the liveness window.
-      liveness?.activity();
+      // Only model output accepts an SSE stream and renews its liveness window.
+      markLivenessOutput();
       if (!requireModel || seenModel) {
         try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ }
       }
@@ -375,6 +391,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);
+    acceptLiveness();
     if (checkingQuotaNotice && text) flushText(text);
     return truncated ? truncatedCompletion(text, usage, finishReason, reasoning ? { reasoning } : undefined) : completion(text, reasoning, result, usage, finishReason);
   } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await cancelReader(); observed('stream_cleanup', () => reader.releaseLock()); }

@@ -58,7 +58,7 @@ import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { AccountParkingError, classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, rateLimit, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
+import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
@@ -704,7 +704,7 @@ export class DeclarativeApi implements Source {
       const metadata = await read(signal);
       if (Array.isArray(metadata.body.data)) this.catalog = { key, until: this.now + MODEL_CATALOG_TTL_MS, metadata };
       return metadata;
-    }, caller);
+    }, caller, undefined, () => this.metadataTimeout('models'));
   }
 
   private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
@@ -894,6 +894,18 @@ export class DeclarativeApi implements Source {
     throw grant ? attachCredentialFingerprint(failure, grant) : failure;
   }
 
+  private metadataTimeout(endpoint: 'account' | 'models'): SourceError {
+    const failure = new SourceError('timeout', `${this.id} ${endpoint} check timed out`, undefined, undefined, {
+      transport: 'http',
+      httpMethod: 'GET',
+      endpointLabel: endpoint,
+      failureReason: 'deadline'
+    });
+    failure.replay = 'safe';
+    failure.failureCause = 'transient';
+    return failure;
+  }
+
   private async verifiedAccess(caller?: AbortSignal, availability = false, rejected?: string): Promise<VerifiedAccess | undefined> {
     const adapter = this.entry();
     if (!adapter || declarativeRetired(adapter, this.now)) return undefined;
@@ -920,8 +932,25 @@ export class DeclarativeApi implements Source {
       return this.selectVerifiedAccess(cached.evidence, rejected);
     }
     const flightKey = JSON.stringify([key, availability && Boolean(config.account?.availabilityOnly), rejected !== undefined || staleContext]);
-    const evidence = await this.metadata.run(flightKey, signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext), caller,
-      config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000);
+    caller?.throwIfAborted();
+    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+    let pendingEndpoint: 'account' | 'models' = config.dailyQuota.from !== 'account' && config.account
+      ? 'account'
+      : config.modelsEndpoint ? 'models' : 'account';
+    let evidence: PreflightEvidence | undefined;
+    try {
+      evidence = await this.metadata.run(
+        flightKey,
+        signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext, endpoint => { pendingEndpoint = endpoint; }),
+        caller,
+        config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000,
+        () => this.metadataTimeout(pendingEndpoint)
+      );
+    } catch (error) {
+      caller?.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+      throw error;
+    }
     if (evidence && config.preflightCacheMs) this.cached = { key, at: this.now, evidence };
     return evidence && this.selectVerifiedAccess(evidence, rejected);
   }
@@ -964,7 +993,7 @@ export class DeclarativeApi implements Source {
       ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
-  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, refreshCatalog = false): Promise<PreflightEvidence | undefined> {
+  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, refreshCatalog = false, onEndpoint?: (endpoint: 'account' | 'models') => void): Promise<PreflightEvidence | undefined> {
     const config = adapter.declarative;
     const quota = config.dailyQuota;
     let allowance: DailyAllowance | undefined;
@@ -974,16 +1003,28 @@ export class DeclarativeApi implements Source {
     let catalogBody: Record<string, unknown> | undefined;
     const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number, requestSignal = caller) => {
       if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
-      const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(requestSignal ? [requestSignal] : [])]);
-      const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, endpoint)(`${grant.base_url}${path}`, {
-        method: 'GET',
-        redirect: 'error',
-        signal,
-        headers: { Authorization: `Bearer ${grant.token}`, 'User-Agent': 'grunt' }
-      });
-      if (!response.ok) return await this.responseFailure(response, endpoint, adapter, undefined, grant);
-      if (maxBytes === undefined) await response.body?.cancel();
-      return { headers: response.headers, body: maxBytes === undefined ? {} : await readBoundedJson(response, signal, maxBytes) };
+      onEndpoint?.(endpoint);
+      const timeout = AbortSignal.timeout(5000);
+      const signal = AbortSignal.any([this.shutdown.signal, timeout, ...(requestSignal ? [requestSignal] : [])]);
+      try {
+        const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, endpoint)(`${grant.base_url}${path}`, {
+          method: 'GET',
+          redirect: 'error',
+          signal,
+          headers: { Authorization: `Bearer ${grant.token}`, 'User-Agent': 'grunt' }
+        });
+        if (!response.ok) return await this.responseFailure(response, endpoint, adapter, undefined, grant);
+        if (maxBytes === undefined) await response.body?.cancel();
+        return { headers: response.headers, body: maxBytes === undefined ? {} : await readBoundedJson(response, signal, maxBytes) };
+      } catch (error) {
+        caller?.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+        if (timeout.aborted || (error instanceof Error && error.name === 'TimeoutError') || (error instanceof SourceError && error.code === 'timeout')) {
+          throw this.metadataTimeout(endpoint);
+        }
+        requestSignal?.throwIfAborted();
+        throw error;
+      }
     };
     const checkAccount = async () => {
       const check = config.account;
@@ -995,16 +1036,30 @@ export class DeclarativeApi implements Source {
       if (quota?.from === 'account') allowance = this.observeDailyQuota(quota, account.body, account.headers);
       return true;
     };
-    const publicOffer = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
+    const publicOffer = config.freeOfferGate ? (onEndpoint?.('account'), await this.checkPublicOffer(adapter, caller)) : undefined;
     if (config.freeOfferGate && !publicOffer) return undefined;
     const offerDeadline = publicOffer?.deadline;
     if (publicOffer) fixedModel = publicOffer.model;
     if (quota?.from !== 'account' && !await checkAccount()) return undefined;
     const path = config.modelsEndpoint;
     if (path) {
-      const { body: catalog, headers } = quota || config.catalog?.freshness
-        ? await read(path, 'models', MODELS_MAX_BYTES)
-        : await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, refreshCatalog);
+      let catalogResult: { body: Record<string, unknown>; headers: Headers };
+      if (quota || config.catalog?.freshness) {
+        catalogResult = await read(path, 'models', MODELS_MAX_BYTES);
+      } else {
+        onEndpoint?.('models');
+        try {
+          catalogResult = await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, refreshCatalog);
+        } catch (error) {
+          caller?.throwIfAborted();
+          if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+          if (error instanceof SourceError && error.code === 'timeout' && !error.diagnostics) {
+            throw this.metadataTimeout('models');
+          }
+          throw error;
+        }
+      }
+      const { body: catalog, headers } = catalogResult;
       if (!Array.isArray(catalog.data)) return undefined;
       catalogBody = catalog;
       const rows = catalog.data.map(object);
@@ -1056,10 +1111,22 @@ export class DeclarativeApi implements Source {
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
     const gate = adapter.declarative.freeOfferGate!;
-    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
-    const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, 'account')(gate.url, { redirect: 'error', signal });
-    if (!response.ok) { await response.body?.cancel(); return; }
-    const body = await readBoundedJson(response, signal, MODELS_MAX_BYTES);
+    const timeout = AbortSignal.timeout(5000);
+    const signal = AbortSignal.any([this.shutdown.signal, timeout, ...(caller ? [caller] : [])]);
+    let response: Response;
+    let body: Record<string, unknown>;
+    try {
+      response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, 'account')(gate.url, { redirect: 'error', signal });
+      if (!response.ok) { await response.body?.cancel(); return; }
+      body = await readBoundedJson(response, signal, MODELS_MAX_BYTES);
+    } catch (error) {
+      caller?.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+      if (timeout.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+        throw this.metadataTimeout('account');
+      }
+      throw error;
+    }
     const instant = (path: string) => {
       const value = metadataValue(body, path);
       return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
@@ -1156,6 +1223,7 @@ export class DeclarativeApi implements Source {
       verified = await this.verifiedAccess(caller, false, rejected);
     } catch (error) {
       caller.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
       if (error instanceof SourceError) throw error;
       // No stored key is a missing sign-up, not an unverifiable offer.
       if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
@@ -1358,14 +1426,20 @@ export class DeclarativeApi implements Source {
       const streamCause = completionStreamCause;
       const networkCode = extractNetworkCode(error);
       const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
-      throw new SourceError('upstream', `${this.id} returned ${description}`, undefined, undefined, reason || streamCause || networkCode ? {
+      const failure = new SourceError('upstream', `${this.id} returned ${description}`, undefined, undefined, reason || streamCause || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
         ...(streamCause ? { streamCause } : {}),
         ...(networkCode ? { networkCode } : {}),
+        ...(streamingResponse && streamCause === 'error_event' ? { httpStatus: 200 } : {}),
         transport: 'http',
         httpMethod: 'POST',
         endpointLabel: 'chat.completions'
       } : undefined);
+      if (streamCause === 'error_event') {
+        failure.failureCause = 'transient';
+        if (!hasEmittedStreamText()) failure.replay = 'safe';
+      }
+      throw failure;
     } finally {
       deadline.clear();
     }
