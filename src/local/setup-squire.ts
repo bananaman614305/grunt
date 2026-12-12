@@ -86,11 +86,7 @@ export interface SetupSquire extends SquireGrantSource {
 
 export interface SquireBrowserCapabilities {
   call(name: string, args: Record<string, unknown>, connectionCheck?: boolean): Promise<Record<string, unknown>>;
-  signup(service: string, url: string, goal: string, facts?: Record<string, string>, options?: SquireSignupOptions): Promise<void>;
-}
-
-export interface SquireSignupOptions {
-  captureApiKey?: boolean;
+  signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void>;
 }
 
 export type SquireSetupClient = SetupSquire & {

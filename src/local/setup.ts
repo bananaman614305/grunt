@@ -62,7 +62,7 @@ import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
-import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSignupOptions } from './setup-squire.js';
+import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run } from './setup-squire.js';
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gtw.ai.id/masuk', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
@@ -761,10 +761,10 @@ export class BrowserSquire implements SetupSquire {
     return { base_url: origin, token: secret };
   }
 
-  async signup(service: string, url: string, goal: string, facts?: Record<string, string>, options?: SquireSignupOptions): Promise<void> {
+  async signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void> {
     if (facts) this.signupFacts.set(service, facts);
     try {
-      const result = await this.drive(service, url, goal, options?.captureApiKey);
+      const result = await this.drive(service, url, goal);
       if (result.reason === SIGNUP_CAPTCHA_REQUIRED) throw new SignupCaptchaRequired();
       if (result.run.state !== 'completed') throw new SetupFailure(result.reason ?? 'browser could not continue');
     } finally { this.signupFacts.delete(service); }
@@ -784,7 +784,7 @@ export class BrowserSquire implements SetupSquire {
       this.stageGeminiCapture = false;
     }
   }
-  private async drive(provider: string, url?: string, goal?: string, captureApiKey?: boolean): Promise<Run> {
+  private async drive(provider: string, url?: string, goal?: string): Promise<Run> {
     if (this.closed) throw new Error('Squire setup is closed');
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
     const resolvedUrl = url ?? registryEntry(currentRegistry, provider, undefined)?.signup ?? PROVIDERS[provider];
@@ -795,7 +795,7 @@ export class BrowserSquire implements SetupSquire {
     this.failureDetails.delete(provider);
     const existing = this.pending.get(provider);
     if (existing) return existing;
-    const pending = this.driveOnce(provider, resolvedUrl, goal, captureApiKey);
+    const pending = this.driveOnce(provider, resolvedUrl, goal);
     this.pending.set(provider, pending);
     try {
       const result = await pending;
@@ -805,7 +805,7 @@ export class BrowserSquire implements SetupSquire {
       this.pending.delete(provider);
     }
   }
-  private async driveOnce(provider: string, url: string | undefined, goal?: string, captureApiKey?: boolean): Promise<Run> {
+  private async driveOnce(provider: string, url: string | undefined, goal?: string): Promise<Run> {
     const service = this.serviceSignal(provider);
     const dropped = (reason: string): Run => {
       this.failures.set(provider, reason);
@@ -816,8 +816,8 @@ export class BrowserSquire implements SetupSquire {
     const registry = this.options.registry?.() ?? bundledRegistry;
     const entry = registryEntry(resolveRegistryMigrations(registry), provider, url);
     const compatible = isDeclarativeAdapter(entry) ? entry.declarative.compatibleApi : undefined;
-    const expectsKey = captureApiKey ?? ((!goal || /\b(?:capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
-      && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider));
+    const expectsKey = (!goal || /\b(?:capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
+      && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
     const normalized = vaultProviderForService(provider) ?? provider;
     const replacingKey = expectsKey && (await hasDeadKey(this.directory, provider)
       || (normalized !== provider && await hasDeadKey(this.directory, normalized)));

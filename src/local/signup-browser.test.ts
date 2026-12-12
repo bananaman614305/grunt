@@ -965,26 +965,6 @@ it('writes a Zro key only through the broker-bound capture sink and releases the
   }
 });
 
-it('requires a captured key when requested regardless of goal wording', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'grunt-declarative-signup-'));
-  const { browser, select } = fixture();
-  browser.observe.mockResolvedValue(reply({ elements: [control('copy-ref', 'Copy key')] }));
-  const model = vi.spyOn(SignupModels.prototype, 'choose')
-    .mockResolvedValueOnce(select({ action: 'done' }))
-    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
-  const openSession = async () => ({ ...browser, close: async () => {} }) as unknown as SquireClientSession;
-  const squire = new BrowserSquire({ directory,
-    signupRuntime: { connect: async () => ({ state: 'existing', openSession }) } });
-  try {
-    await squire.signup('fixture', origin, 'Sign in, create a key named grunt, and capture it.', undefined, { captureApiKey: true });
-    expect(browser.vaultCaptureFromPage).toHaveBeenCalledOnce();
-  } finally {
-    model.mockRestore();
-    await squire.close();
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
 it('shares one broker connection and never opens a cancelled signup that was waiting for a browser slot', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-native-queue-test-'));
   const releases: (() => void)[] = [];
