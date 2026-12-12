@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -6,6 +6,7 @@ import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squi
 import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
 import type { SignupBrowserInput } from './signup-browser.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
+import { setupFailureReason } from './setup-failure.js';
 import { BrowserSquire } from './setup.js';
 import { SignupModels } from './signup-models.js';
 import { readVaultGrant } from './vault.js';
@@ -437,6 +438,53 @@ it('describes an unchanged signup page to the model after a scroll', async () =>
   await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
   expect(browser.scroll).toHaveBeenCalledOnce();
   expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'google' }, expect.anything(), expect.anything());
+});
+
+it('reports a private diagnostic with the last two observations and the last broker receipt when setup stalls', async () => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-stall-'));
+  const { browser, choose, select } = fixture();
+  const typedValue = 'PRIVATE-label';
+  const current = { ...page, url: `${origin}/login/path-secret#fragment-secret?token=query-secret` };
+  browser.currentPage.mockResolvedValue(reply(current));
+  const elements = [control('field-ref-secret', `Name ${typedValue}`, { inputType: 'text', value: 'existing-value-secret' }),
+    control('disabled-ref-secret', 'Continue with Google', { disabled: true })];
+  for (const text of ['First observation', 'Second observation', 'Third observation', 'Fourth observation',
+    `Please verify your email at person@example.com. ${typedValue}`, 'Verification code is O4YQ']) {
+    browser.observe.mockResolvedValueOnce(reply({ elements, notices: [{ text }] }));
+  }
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValue(select({ action: 'type', control: 1, fact: 'unknown' }));
+  const type = vi.fn(async () => ({ ...reply({ typed: true }), receipt: {
+    status: 'ok', message: 'private-broker-message', shareUrl: 'https://squire.example/private-link',
+  } }));
+  const model = vi.spyOn(SignupModels.prototype, 'choose').mockImplementation(choose);
+  const openSession = async () => ({ ...browser, type, close: async () => {} }) as unknown as SquireClientSession;
+  const squire = new BrowserSquire({ directory, signupRuntime: { connect: async () => ({ state: 'existing', openSession }) } });
+  try {
+    const failure = await squire.signup('fixture', origin, 'Sign in and capture an API key.', { key_name: typedValue }).catch(error => error as unknown);
+    const folder = join(directory, 'diagnostics');
+    const files = await readdir(folder);
+    expect(files).toHaveLength(1);
+    const file = join(folder, files[0]!);
+    expect(setupFailureReason(failure)).toBe(`Signup page stopped progressing (${origin}/login/[page]). Diagnostic file ${JSON.stringify(file)}`);
+    if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
+    const contents = await readFile(file, 'utf8');
+    const controls = [{ number: 1, type: 'text', label: 'Name [redacted]', disabled: false },
+      { type: 'button', label: 'Continue with Google', disabled: true }];
+    expect(JSON.parse(contents)).toEqual({
+      observations: [
+        { url: `${origin}/login/[page]`, controls, notices: ['Please verify your email at [email omitted]. [redacted]'] },
+        { url: `${origin}/login/[page]`, controls, notices: ['[redacted]'] },
+      ],
+      lastAction: { action: 'type', control: 1, receipt: { ok: true, status: 'ok' } },
+    });
+    expect(contents).not.toMatch(/First observation|PRIVATE-label|existing-value-secret|path-secret|fragment-secret|query-secret|person@example\.com|O4YQ|ref-secret|private-broker-message|private-link/);
+    expect(type).toHaveBeenCalledOnce();
+  } finally {
+    model.mockRestore();
+    await squire.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 it('does not type an invented, unknown fact or a key name into a password field', async () => {
