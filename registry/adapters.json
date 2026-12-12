@@ -176,9 +176,7 @@
       "install": "builtin:darus",
       "signup": "https://gtw.ai.id/masuk",
       "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free).",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "millionseek",
@@ -620,7 +618,7 @@
       "disclosure": "Prompts, code, tool definitions and tool results pass through GatewayAI (Darus) and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the catalog-listed free offer with Protect Balance enabled and stops when daily free tokens run out.",
       "policyVersion": "2026-11-20",
       "policyUrl": "https://gtw.ai.id/dokumentasi",
-      "name": "GatewayAI (Darus) daily free DeepSeek V4.1 Flash",
+      "name": "GatewayAI (Darus) daily free models",
       "reuseAccountKey": true
     },
     "millionseek": {

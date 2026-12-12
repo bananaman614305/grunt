@@ -111,6 +111,7 @@ it.each([
 it.each([
   'darus/deepseek-v4.1-flash-1017-FREE',
   'gtw/deepseek-v4.1-flash-1017-eco-FREE',
+  'gtw/glm-5.3-flash-gatewayai-FREE',
   DARUS_MODEL
 ])('dispatches the live Darus catalog ID %s without a registry change', async model => {
   const fetcher = transport(status(), { ...offer(), id: model }, { ...response(), model });
@@ -202,4 +203,44 @@ it('routes requests through the exact GatewayAI model and rechecks Protect Balan
     expect(fetcher.mock.calls.slice(after).map(([url]) => String(url))).toContain('https://gtw.ai.id/v1/tpd');
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/chat/completions'))).toHaveLength(1);
   } finally { await sources.close(); }
+});
+it('routes GatewayAI free GLM when DeepSeek is paid-only and classifies an empty admitted catalog as offer_ended', async () => {
+  await recordDataSharingConsent(directory, ['darus']);
+  await writePrivateProviderGrant('darus', grant, directory);
+  const glmModel = 'gtw/glm-5.3-flash-gatewayai-FREE';
+  let models: unknown[] = [
+    { id: DARUS_MODEL, free: false, owned_by: 'GatewayAI' },
+    { id: glmModel, free: true, owned_by: 'GatewayAI' }
+  ];
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/v1/tpd')
+    ? Response.json({ status: status() })
+    : String(url).endsWith('/v1/models')
+      ? Response.json({ data: models })
+      : Response.json({ ...response(), model: glmModel }));
+  mockDeclarativeFetch(fetcher);
+  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
+  const app = createLocalApp(sources, { cwd: directory });
+  try {
+    const ok = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request().messages })
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('x-grunt-source')).toBe('darus');
+    const completion = fetcher.mock.calls.find(([url]) => String(url).endsWith('/v1/chat/completions'));
+    expect(JSON.parse(String(completion?.[1]?.body))).toMatchObject({ model: glmModel });
+  } finally { await sources.close(); }
+
+  models = [{ id: DARUS_MODEL, free: false, owned_by: 'GatewayAI' }];
+  const emptySources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
+  const emptyApp = createLocalApp(emptySources, { cwd: directory });
+  try {
+    const emptyRes = await emptyApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request().messages })
+    });
+    expect(emptyRes.status).toBe(429);
+    const row = emptySources.status().sources.find(entry => entry.id === 'darus')!;
+    expect(row).toMatchObject({ state: 'unavailable', errorCode: 'refused', failureCause: 'offer_ended' });
+    expect(row.detail).toContain('free offer ended');
+    expect(emptySources.needsSignup('darus')).toBe(false);
+  } finally { await emptySources.close(); }
 });

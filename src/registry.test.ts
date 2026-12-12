@@ -238,7 +238,7 @@ it('upgrades the frozen Darus pin to the current catalog selector', () => {
     const migrated = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')!;
     expect(migrated).not.toHaveProperty('model');
     expect(migrated).toMatchObject({
-      modelFamilies: ['DeepSeek V4.1 Flash'], signup: 'https://gtw.ai.id/masuk',
+      modelFamilies: 'scored', signup: 'https://gtw.ai.id/masuk',
       declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: { free: true, owned_by: 'GatewayAI' } } }
     });
     expect(migrated.declarative?.catalog?.equals).not.toHaveProperty('id');
