@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type * as Prompts from '@clack/prompts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BrowserSquire } from './setup.js';
+import { SetupTable } from './setup-table.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
@@ -563,10 +564,14 @@ it.each([[], ['freebuff', 'apinex']])('keeps an explicitly empty or retired-only
 });
 
 it('adds Zro while preserving saved OpenCode routing', async () => {
+  const wait = vi.spyOn(SetupTable.prototype, 'wait');
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('zro', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro']);
+  for (const stage of ['Setting up zro', 'Updating local service', 'Verifying zro']) {
+    expect(wait).toHaveBeenCalledWith(stage, expect.any(Function), { tty: true, log: true });
+  }
 });
 
 it('gives add the live registry hints, as setup has', async () => {

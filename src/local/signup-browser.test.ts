@@ -476,10 +476,43 @@ it('writes diagnostics for an unclassified blocker with safe counts of tabs open
     expect(result.stopped).toBe(`Signup driver reported a blocker without a supported reason (${origin}/signup). Diagnostic file ${JSON.stringify(file)}`);
     const contents = await readFile(file, 'utf8');
     const diagnostic = JSON.parse(contents);
+    expect(diagnostic.blocker).toBe('other');
     expect(diagnostic.observations).toHaveLength(2);
     expect(diagnostic.lastAction).toEqual({ action: 'click', control: 1, receipt: { ok: true, status: 'ok', openedTabs: 1, closedTabs: 0 } });
     expect(contents).not.toMatch(/private-popup-query|private-popup-id/);
   } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('writes one slow signup snapshot before an outstanding model response finishes', async () => {
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-progress-'));
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [control('field', 'Email', { inputType: 'email', value: 'secret@example.com' })] }));
+  const waiting = Promise.withResolvers<void>();
+  const choice = Promise.withResolvers<ReturnType<typeof select>>();
+  const reported = Promise.withResolvers<{ phase: string; file: string | undefined }>();
+  const onSlow = vi.fn((phase: string, file: string | undefined) => reported.resolve({ phase, file }));
+  choose.mockImplementation(() => { waiting.resolve(); return choice.promise; });
+  vi.useFakeTimers();
+  const result = driveSignupBrowser({ ...input, directory, onSlow });
+  try {
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(120000);
+    const { phase, file } = await reported.promise;
+    expect(phase).toBe('waiting for a signup model');
+    expect(file).toBeDefined();
+    const contents = await readFile(file!, 'utf8');
+    expect(JSON.parse(contents)).toMatchObject({ waitingFor: phase, lastAction: null, observations: [{ url: `${origin}/` }] });
+    expect(contents).not.toContain('secret@example.com');
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(onSlow).toHaveBeenCalledOnce();
+    choice.resolve(select({ action: 'blocked', wall: 'verification' }));
+    await expect(result).resolves.toEqual({ stopped: 'Provider requires verification' });
+  } finally {
+    choice.resolve(select({ action: 'blocked', wall: 'verification' }));
+    await result.catch(() => undefined);
+    vi.useRealTimers();
     await rm(directory, { recursive: true, force: true });
   }
 });

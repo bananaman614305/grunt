@@ -911,6 +911,8 @@ export class BrowserSquire implements SetupSquire {
           facts: { key_name: 'grunt', ...signupFacts, ...(email ? { account_email: email } : {}), plan: 'free',
             project_name: signupFacts?.key_name ?? 'grunt' },
           choose: (request, caller) => this.models.choose(request, caller),
+          ...(!this.options.background ? { onSlow: (phase, file) => console.error(
+            `${provider} signup is still ${phase}.${file ? ` Diagnostic file ${JSON.stringify(file)}` : ''}`) } : {}),
         });
         if (result.refused) throw await recordProviderRefusal(this.directory, entry?.id ?? provider, new Error('provider account banned'));
         if (result.stopped) return dropped(result.stopped);
