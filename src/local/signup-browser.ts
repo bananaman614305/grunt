@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrokerRpcMethod, ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
 import { isAccountRefusalText } from './provider-refusal.js';
-import { SetupRefusal, SIGNUP_CAPTCHA_REQUIRED } from './setup-failure.js';
+import { SetupRefusal } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
 import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
 import type { ModelRequest, ToolCall } from './source-contract.js';
@@ -197,9 +197,6 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     const notices = observation.notices?.map(notice => notice.text) ?? [];
     if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
       return { stopped: 'Provider refused the account', refused: true };
-    }
-    if (notices.some(notice => /\bverify (?:that )?you are human\b/i.test(notice))) {
-      return { stopped: SIGNUP_CAPTCHA_REQUIRED };
     }
     // The empty-state text and the key dialog are missing from Token Harbor's AX view.
     const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
