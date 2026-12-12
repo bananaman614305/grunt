@@ -119,6 +119,42 @@ it('requires broker capture before completing an API-key signup', async () => {
   expect(browser.vaultCaptureFromPage).toHaveBeenCalledTimes(2);
 });
 
+it('opens and submits Token Harbor’s key form when its visible key list is empty', async () => {
+  const { browser, choose, input, select } = fixture();
+  const tokenHarbor = 'https://tokenharbor.ai';
+  const root = { children: [{ nodeType: 3, visible: true, value: 'No keys yet.', children: [] }] };
+  const name = control('name', 'Key name', { tag: 'input', inputType: 'text' });
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: tokenHarbor, url: `${tokenHarbor}/dashboard/api-keys` }));
+  browser.observe
+    .mockResolvedValueOnce(reply({ root, elements: [control('new', 'New Key\u00a0')] }))
+    .mockResolvedValueOnce(reply({ root, elements: [name, control('create', 'Create key', { disabled: true })] }))
+    .mockResolvedValueOnce(reply({ root, elements: [{ ...name, value: 'grunt' }, control('create', 'Create key')] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+    .resolves.toEqual({ captured: true });
+  expect(browser.observe).toHaveBeenCalledWith(expect.objectContaining({ mode: 'full' }), expect.anything());
+  expect(browser.click.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'new' }, { kind: 'ref', ref: 'create' }]);
+  expect(browser.type).toHaveBeenCalledWith({ kind: 'ref', ref: 'name' }, 'grunt', expect.anything(), expect.anything());
+});
+
+it('does not open a Token Harbor key form when the empty-state text is hidden', async () => {
+  const { browser, choose, input, select } = fixture();
+  const tokenHarbor = 'https://tokenharbor.ai';
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: tokenHarbor, url: `${tokenHarbor}/dashboard/api-keys` }));
+  browser.observe.mockResolvedValue(reply({
+    root: { children: [{ nodeType: 3, visible: false, value: 'No keys yet', children: [] }] },
+    elements: [control('new', 'New Key'), control('copy', 'Copy API key')],
+  }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 2 }));
+
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+    .resolves.toEqual({ captured: true });
+  expect(browser.click).not.toHaveBeenCalled();
+});
+
 it('continues with the same browser after a consent button remains visible', async () => {
   const { browser, choose, input, select } = fixture();
   browser.observe.mockResolvedValue(reply({ elements: [control('consent', 'Accept all cookies'), control('copy-ref', 'Copy API key')] }));
@@ -200,6 +236,19 @@ it('types the account email only into the email field without including it in in
     goal: `Enter ${address} to register the free account.` })).resolves.toEqual({});
   expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
   expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('re-observes the signup page when a dialog intercepts typing', async () => {
+  const { browser, choose, input, select } = fixture();
+  const type = vi.fn().mockResolvedValue({ ok: false, error: { code: 'broker_execution_failed', message: 'target_occluded: intercepted' } });
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('name', 'Key name', { inputType: 'text' })] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, browser: { ...input.browser, type } })).resolves.toEqual({ captured: true });
+  expect(type).toHaveBeenCalledOnce();
+  expect(browser.observe).toHaveBeenCalledTimes(2);
 });
 
 it('waits for the enabled Google Allow control and resumes on the provider', async () => {

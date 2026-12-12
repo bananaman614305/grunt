@@ -115,6 +115,11 @@ function consentControl(control: Element, label: string) {
     : /^(?:accept|allow|agree to) all(?: cookies)?[.!]?$/i.test(label));
 }
 
+function visiblePageText(node: PageCapture['root'] | undefined, pattern: RegExp): boolean {
+  return Boolean(node && ((node.visible && node.nodeType === 3 && pattern.test(node.value.trim()))
+    || node.children?.some(child => visiblePageText(child, pattern))));
+}
+
 const identityOrigin = (origin: string) => origin === 'https://accounts.google.com' || origin === 'https://github.com';
 function changedTarget(reply: ClientRpcReply<unknown>) {
   if (reply.ok || !reply.error) return false;
@@ -167,7 +172,9 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     if (!providerPage && !identityOrigin(page.origin)) return { stopped: 'The browser left the provider sign-in origins' };
     const path = publicPagePath(page.url);
     const googleConsent = page.origin === 'https://accounts.google.com' && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
-    const observationReply = await browser.observe({ ...scope, mode: googleConsent ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
+    const tokenHarborKeys = capturePage && input.expectsKey && input.provider === 'tokenharbor'
+      && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
+    const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (changedTarget(observationReply)) continue;
     const observation = getResult(observationReply);
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
@@ -178,6 +185,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     if (notices.some(notice => /\bverify (?:that )?you are human\b/i.test(notice))) {
       return { stopped: SIGNUP_CAPTCHA_REQUIRED };
     }
+    // The empty-state text and the key dialog are missing from Token Harbor's AX view.
+    const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
     const controls = observation.elements.flatMap(control => {
       const rawLabel = rawControlLabel(control);
       const label = safeLabel(rawLabel);
@@ -209,8 +218,13 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
 
     const clickKey = (label: string) => JSON.stringify([page.pageId, page.origin, path, label]);
     const available = providerPage ? controls.filter(({ label }) => !automaticClicks.has(clickKey(label))) : [];
+    const tokenHarborKeyName = emptyKeyList ? input.facts.key_name : undefined;
+    const tokenHarborKeyNamed = tokenHarborKeyName && controls.some(({ control }) =>
+      control.tag === 'input' && control.inputType === 'text' && control.value === tokenHarborKeyName);
+    const tokenHarborKeyButton = tokenHarborKeyNamed ? /^\W*create key\W*$/i : /^\W*new key\W*$/i;
     const automatic = available.find(({ control, label }) => consentControl(control, label))
-      ?? available.find(({ control, label }) => oauthLabel?.test(label) && ['button', 'link'].includes(control.role ?? control.tag));
+      ?? available.find(({ control, label }) => oauthLabel?.test(label) && ['button', 'link'].includes(control.role ?? control.tag))
+      ?? (emptyKeyList ? available.find(({ control, label }) => control.tag === 'button' && tokenHarborKeyButton.test(label)) : undefined);
     if (automatic) {
       if (await click(automatic)) automaticClicks.add(clickKey(automatic.label));
       continue;
@@ -236,6 +250,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     const unchangedAfterAction = repeated > 0 && previousPassiveAction
       ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
     const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction,
+      emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
       `Known form facts: ${Object.keys(input.facts).join(', ')}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
     const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
@@ -284,7 +299,13 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
         || (target.control.inputType === 'number' && input.facts[args.fact] === '0'))
       && (args.fact !== 'account_email' || target.control.inputType === 'email' || /\be-?mail\b|이메일/i.test(label))
       && !/\b(?:password|passcode|token|secret|credit card|phone|payment|billing)\b/i.test(label)) {
-      getResult(await browser.type(ref, input.facts[args.fact]!, scope, call));
+      const result = await browser.type(ref, input.facts[args.fact]!, scope, call);
+      if (changedTarget(result)) {
+        feedback = 'The field was unavailable. The page below is the latest observation.';
+        await delay(750, undefined, { signal });
+        continue;
+      }
+      getResult(result);
       previousSubmission = undefined;
       feedback = `The last action filled ${JSON.stringify(label)}.`;
       continue;
