@@ -26,6 +26,7 @@ function fixture() {
     scroll: vi.fn(),
     vaultCaptureFromPage: vi.fn(async () => reply({ captured: true, stored: true })),
     vaultOtp: vi.fn(),
+    rpc: vi.fn(),
   };
   const choose = vi.fn();
   const input: SignupBrowserInput = {
@@ -201,6 +202,75 @@ it('recognizes one Google identity when several controls expose the same address
   expect(JSON.stringify(choose.mock.calls)).not.toContain('fixture@example.org');
 });
 
+it('selects the configured Google identity before continuing on its consent page', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  const google = { ...page, pageId: 'google', origin: 'https://accounts.google.com', url: 'https://accounts.google.com/v3/signin/accountchooser' };
+  const consent = { ...google, docGen: 5, url: 'https://accounts.google.com/signin/oauth/legacy/consent' };
+  browser.currentPage.mockResolvedValueOnce(reply(google)).mockResolvedValueOnce(reply(consent)).mockResolvedValue(reply(page));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [
+    control('other', 'Other account: another@example.org'), control('continue', 'Continue'), control('paired', address),
+  ] })).mockResolvedValueOnce(reply({ elements: [control('allow', 'Allow')] }))
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  choose.mockResolvedValue(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, signupEmail: address })).resolves.toEqual({ captured: true });
+  expect(browser.click.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'paired' }, { kind: 'ref', ref: 'allow' }]);
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it.each([undefined, 'missing@example.org'])('stops at a multi-account Google chooser without a matching identity (%s)', async signupEmail => {
+  const { browser, choose, input } = fixture();
+  browser.currentPage.mockResolvedValue(reply({ ...page, origin: 'https://accounts.google.com' }));
+  browser.observe.mockResolvedValue(reply({ elements: [
+    control('first', 'first@example.org'), control('second', 'second@example.org'), control('continue', 'Continue'),
+  ] }));
+
+  await expect(driveSignupBrowser({ ...input, ...(signupEmail ? { signupEmail } : {}) }))
+    .resolves.toEqual({ stopped: 'Google or GitHub sign-in needs verification' });
+  expect(browser.click).not.toHaveBeenCalled();
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('stops if Google consent shows a different account after choosing the signup identity', async () => {
+  const { browser, choose, input } = fixture();
+  const address = 'paired@example.org';
+  const google = { ...page, pageId: 'google', origin: 'https://accounts.google.com', url: 'https://accounts.google.com/v3/signin/accountchooser' };
+  browser.currentPage.mockResolvedValueOnce(reply(google))
+    .mockResolvedValue(reply({ ...google, docGen: 5, url: 'https://accounts.google.com/signin/oauth/legacy/consent' }));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('paired', address)] }))
+    .mockResolvedValue(reply({ elements: [control('changed-account', 'another@example.org'), control('allow', 'Allow')] }));
+
+  await expect(driveSignupBrowser({ ...input, signupEmail: address }))
+    .resolves.toEqual({ stopped: 'Google sign-in account does not match the signup email' });
+  expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'paired' }, expect.anything(), expect.anything());
+  expect(choose).not.toHaveBeenCalled();
+});
+
+it('uses GRUNT_SIGNUP_EMAIL from the normal BrowserSquire signup entry point', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-email-test-'));
+  const { browser, select, choose } = fixture();
+  const google = { ...page, pageId: 'google', origin: 'https://accounts.google.com', url: 'https://accounts.google.com/v3/signin/accountchooser' };
+  browser.currentPage.mockResolvedValueOnce(reply(google)).mockResolvedValue(reply(page));
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('default', 'other@example.org'), control('configured', 'paired@example.org')] }))
+    .mockResolvedValue(reply({ elements: [] }));
+  choose.mockResolvedValue(select({ action: 'done' }));
+  const model = vi.spyOn(SignupModels.prototype, 'choose').mockImplementation(choose);
+  const openSession = vi.fn(async () => ({ ...browser, close: async () => {} }) as unknown as SquireClientSession);
+  const squire = new BrowserSquire({ directory, signupRuntime: { connect: async () => ({ state: 'existing', openSession }) } });
+  vi.stubEnv('GRUNT_SIGNUP_EMAIL', ' Paired@Example.ORG ');
+  try {
+    await squire.signup('fixture', origin, 'Sign in to the provider.');
+    expect(browser.click).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'configured' }, expect.anything(), expect.anything());
+    expect(JSON.stringify(choose.mock.calls)).not.toContain('paired@example.org');
+  } finally {
+    vi.unstubAllEnvs();
+    model.mockRestore();
+    await squire.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it.each([false, true])('reads an email only for an unambiguous signed-in Google chooser (second account: %s)', async ambiguous => {
   const { browser } = fixture();
   const address = 'paired@example.org';
@@ -236,6 +306,48 @@ it('types the account email only into the email field without including it in in
     goal: `Enter ${address} to register the free account.` })).resolves.toEqual({});
   expect(browser.type).toHaveBeenCalledExactlyOnceWith({ kind: 'ref', ref: 'email' }, address, expect.anything(), expect.anything());
   expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it.each(['otp', 'email_otp'])('scopes %s to the live provider and uses Gmail only for email codes', async action => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('code', 'Verification code', { inputType: 'text' })] }))
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  browser.vaultOtp.mockResolvedValue({ ...reply({ injected: true }), receipt: { status: 'succeeded' } });
+  choose.mockResolvedValueOnce(select({ action, control: 1 })).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, signupEmail: address })).resolves.toEqual({ captured: true });
+  expect(browser.vaultOtp).toHaveBeenCalledExactlyOnceWith({
+    contextId: page.contextId, pageId: page.pageId, docGen: page.docGen, topOrigin: origin,
+    target: { kind: 'ref', ref: 'code' }, ...(action === 'email_otp' ? { gmail: { recipient: address, since: expect.any(Number) } } : {}),
+  }, expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('opens a provider verification link through the broker without disclosing its URL', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  browser.observe.mockResolvedValueOnce(reply({ elements: [], notices: [{ text: 'Check your email to verify your account' }] }))
+    .mockResolvedValue(reply({ elements: [control('copy', 'Copy API key')] }));
+  browser.rpc.mockResolvedValue({ ...reply({ opened: true }), receipt: { status: 'succeeded' } });
+  choose.mockResolvedValueOnce(select({ action: 'verify_email' })).mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, signupEmail: address })).resolves.toEqual({ captured: true });
+  expect(browser.rpc).toHaveBeenCalledExactlyOnceWith('vault.verifyEmail', {
+    contextId: page.contextId, pageId: page.pageId, docGen: page.docGen, topOrigin: origin,
+    gmail: { recipient: address, since: expect.any(Number) },
+  }, expect.anything());
+  expect(browser.click).not.toHaveBeenCalled();
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
+it('requires a signup address before opening a verification email', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValue(reply({ elements: [] }));
+  choose.mockResolvedValue(select({ action: 'verify_email' }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ stopped: 'Signup email required for Gmail verification' });
+  expect(browser.rpc).not.toHaveBeenCalled();
 });
 
 it('re-observes the signup page when a dialog intercepts typing', async () => {

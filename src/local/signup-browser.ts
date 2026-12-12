@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
+import type { BrokerRpcMethod, ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { SetupRefusal, SIGNUP_CAPTCHA_REQUIRED } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
@@ -8,21 +8,25 @@ import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
 import type { ModelRequest, ToolCall } from './source-contract.js';
 import { redactVaultSecrets } from './vault.js';
 
-type Browser = Pick<SquireClientSession, 'currentPage' | 'pages' | 'observe' | 'click' | 'type' | 'select' | 'scroll' | 'vaultCaptureFromPage' | 'vaultOtp'>;
+type Browser = Pick<SquireClientSession, 'currentPage' | 'pages' | 'observe' | 'click' | 'type' | 'select' | 'scroll' | 'vaultCaptureFromPage' | 'vaultOtp' | 'rpc'>;
 type Element = PageCapture['elements'][number];
 type Page = { contextId: string; pageId: string; docGen: number; origin: string; url?: string };
-type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'scroll' | 'wait' | 'done' | 'blocked';
+type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'email_otp' | 'verify_email' | 'scroll' | 'wait' | 'done' | 'blocked';
 export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
+
+// The wire method is available on Gmail-capable brokers, including when the
+// locally installed SDK predates its typed convenience method.
+const verifyEmailMethod = 'vault.verifyEmail' as BrokerRpcMethod;
 
 const actionTool = {
   type: 'function',
   function: {
     name: 'browser_step',
-    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Stop at phone, payment, or human verification.',
+    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone, payment, or human verification.',
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['click', 'type', 'select', 'capture', 'otp', 'scroll', 'wait', 'done', 'blocked'] },
+        action: { type: 'string', enum: ['click', 'type', 'select', 'capture', 'otp', 'email_otp', 'verify_email', 'scroll', 'wait', 'done', 'blocked'] },
         control: { type: 'integer', minimum: 1 },
         option: { type: 'integer', minimum: 1 },
         fact: { type: 'string' },
@@ -51,7 +55,7 @@ function pageState(result: Record<string, unknown>): Page {
 
 function safeLabel(value: string) {
   return redactVaultSecrets(value)
-    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
+    .replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
     .replace(/https?:\/\/\S+/gi, '[link omitted]')
     .replace(/\b[A-Za-z0-9_+=/-]{24,}\b/g, '[value omitted]')
     .replace(/\p{C}/gu, ' ')
@@ -61,7 +65,7 @@ function safeLabel(value: string) {
 function publicGoal(goal: string, facts: Readonly<Record<string, string>>) {
   const safe = Object.entries(facts).reduce((text, [name, value]) => value && !['key_name', 'project_name', 'plan'].includes(name)
     ? text.replaceAll(value, name) : text, goal);
-  return redactVaultSecrets(safe).replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
+  return redactVaultSecrets(safe).replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
     .replace(/https?:\/\/[^\s]+/gi, raw => URL.canParse(raw) ? new URL(raw).origin : '[link omitted]');
 }
 
@@ -79,10 +83,17 @@ function rawControlLabel(control: Element) {
   return candidate === control.value ? '' : candidate;
 }
 
+export function signupEmailAddress(value: string | undefined) {
+  const email = value?.trim().toLowerCase();
+  return email && /^[\w.+%-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(email) ? email : undefined;
+}
+
 function signedInEmail(control: Element, label = rawControlLabel(control)) {
   const field = ['textbox', 'combobox', 'searchbox'].includes(control.role ?? '')
     || ['text', 'search', 'email', 'password'].includes(control.inputType ?? '');
-  return field ? undefined : label.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0]?.toLowerCase();
+  if (field) return;
+  const emails = new Set(label.toLowerCase().match(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/g));
+  return emails.size === 1 ? [...emails][0] : undefined;
 }
 
 export async function readSignupEmail(open: OpenSignupBrowser, signal: AbortSignal): Promise<string | undefined> {
@@ -137,6 +148,7 @@ export interface SignupBrowserInput {
   providerOrigins: ReadonlySet<string>;
   signinOrigins?: ReadonlySet<string>;
   facts: Readonly<Record<string, string>>;
+  signupEmail?: string;
   replacementKeyNames?: readonly string[];
   expectsKey: boolean;
   oauth?: 'google' | 'github';
@@ -147,6 +159,8 @@ export interface SignupBrowserInput {
 export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ captured?: true; stopped?: string; refused?: true }> {
   const { browser, signal } = input;
   const call = { signal };
+  const signupEmail = signupEmailAddress(input.signupEmail ?? input.facts.account_email);
+  const gmail = signupEmail ? { recipient: signupEmail, since: Date.now() } : undefined;
   const goal = publicGoal(input.goal, input.facts);
   const choiceOptions: GuardedSignupChoiceOptions = input.replacementKeyNames?.length
     ? { allowKeyReplacement: true, replacementKeyNames: input.replacementKeyNames } : {};
@@ -158,6 +172,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
   let reportedDone = false;
   let previousPassiveAction: 'scroll' | 'wait' | undefined;
   let previousSubmission: string | undefined;
+  let selectedGooglePage: string | undefined;
   const automaticClicks = new Set<string>();
   while (true) {
     signal.throwIfAborted();
@@ -171,7 +186,8 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
     const providerPage = capturePage || input.signinOrigins?.has(page.origin) === true;
     if (!providerPage && !identityOrigin(page.origin)) return { stopped: 'The browser left the provider sign-in origins' };
     const path = publicPagePath(page.url);
-    const googleConsent = page.origin === 'https://accounts.google.com' && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
+    const googlePage = page.origin === 'https://accounts.google.com';
+    const googleConsent = googlePage && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
     const tokenHarborKeys = capturePage && input.expectsKey && input.provider === 'tokenharbor'
       && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
@@ -236,7 +252,19 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       });
       const continuation = controls.find(({ label }) => /^(?:continue|allow|authorize(?: [\w -]{1,60})?|approve|grant access)$/i.test(label));
       const emails = new Set(identities.map(([address]) => address));
-      const target = continuation ?? (emails.size === 1 ? identities[0]?.[1] : undefined);
+      let target = continuation ?? (emails.size === 1 ? identities[0]?.[1] : undefined);
+      if (googlePage && signupEmail) {
+        if (googleConsent) {
+          if (emails.size && (emails.size !== 1 || !emails.has(signupEmail))) {
+            return { stopped: 'Google sign-in account does not match the signup email' };
+          }
+          target = emails.has(signupEmail) || selectedGooglePage === page.pageId ? continuation : undefined;
+        } else {
+          target = identities.find(([address]) => address === signupEmail)?.[1];
+        }
+      } else if (googlePage && !googleConsent && emails.size > 0) {
+        target = emails.size === 1 ? identities[0]?.[1] : undefined;
+      }
       if (!target && googleConsent && repeated < 2) {
         await delay(1500, undefined, { signal });
         continue;
@@ -244,7 +272,7 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
       if (!target || !guardedSignupChoice('', target.label)) {
         return { stopped: googleConsent ? 'Google consent controls unavailable' : 'Google or GitHub sign-in needs verification' };
       }
-      await click(target);
+      if (await click(target) && googlePage && !googleConsent && signupEmail) selectedGooglePage = page.pageId;
       continue;
     }
     const unchangedAfterAction = repeated > 0 && previousPassiveAction
@@ -318,9 +346,20 @@ export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ c
         continue;
       }
     }
-    if (args.action === 'otp' && providerPage && ref && /\b(?:verification|one.time|otp)\b/i.test(label)) {
-      const result = await browser.vaultOtp({ ...scope, topOrigin: page.origin, target: ref }, call);
+    if ((args.action === 'otp' || args.action === 'email_otp') && providerPage && ref && target
+      && (/\b(?:verification|one.time|otp|code)\b|인증번호/i.test(label) || target.control.autocomplete === 'one-time-code')) {
+      if (args.action === 'email_otp' && !gmail) return { stopped: 'Signup email required for Gmail verification' };
+      const params = { ...scope, topOrigin: page.origin, target: ref, ...(args.action === 'email_otp' ? { gmail } : {}) };
+      const result = await browser.vaultOtp(params, call);
       if (result.ok && result.result?.injected === false) return { stopped: 'Provider verification code unavailable' };
+      if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
+      getResult(result);
+      continue;
+    }
+    if (args.action === 'verify_email' && providerPage) {
+      if (!gmail) return { stopped: 'Signup email required for Gmail verification' };
+      const result = await browser.rpc<{ opened: boolean }>(verifyEmailMethod, { ...scope, topOrigin: page.origin, gmail }, call);
+      if (result.ok && result.result?.opened === false) return { stopped: 'Provider verification link unavailable' };
       if (result.receipt.status === 'needs_owner_action') return { stopped: 'Provider requires verification' };
       getResult(result);
       continue;
