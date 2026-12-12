@@ -500,6 +500,61 @@ it('can refill a signup field if the provider replaces the intended value', asyn
   expect(browser.type.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'name' }, { kind: 'ref', ref: 'replacement' }]);
 });
 
+it('follows email recovery when MillionSeek reports an existing account after signup', async () => {
+  const { browser, choose, input, select } = fixture();
+  const address = 'paired@example.org';
+  const providerOrigin = 'https://100milionseek.top';
+  const signup = { ...page, origin: providerOrigin, url: `${providerOrigin}/signup` };
+  const recovery = { ...signup, docGen: 5, url: `${providerOrigin}/recover` };
+  const recovered = { ...recovery, docGen: 6 };
+  const accountNotice = 'This inbox already has an account. Sign in with its key.';
+  const recoveryLink = 'Lost your key? Get a new one by email.';
+  const signupForm = {
+    elements: [
+      control('sign-in', 'Sign in', { role: 'link' }),
+      control('email', 'Email', { tag: 'input', inputType: 'email', value: address }),
+      control('submit', 'Create my key', { type: 'submit' }),
+      control('recover', recoveryLink, { role: 'link' }),
+    ],
+    notices: [verificationNotice('Cloudflare'), verificationNotice('Success!')],
+  };
+  browser.currentPage.mockResolvedValueOnce(reply(signup)).mockResolvedValueOnce(reply(signup))
+    .mockResolvedValueOnce(reply(recovery)).mockResolvedValueOnce(reply(recovery)).mockResolvedValue(reply(recovered));
+  browser.pages.mockResolvedValue(reply([]));
+  browser.observe.mockResolvedValueOnce(reply(signupForm))
+    .mockResolvedValueOnce(reply({ ...signupForm, notices: [...signupForm.notices, { role: 'alert', text: accountNotice }] }))
+    .mockResolvedValueOnce(reply({ elements: [control('send', 'Email me a new key', { type: 'submit' })] }))
+    .mockResolvedValueOnce(reply({ elements: [], notices: [{ text: `We sent a key recovery link to ${address}.` }] }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy key')] }));
+  browser.rpc.mockResolvedValue({ ...reply({ opened: true }), receipt: { status: 'ok' } });
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 3 }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain(accountNotice);
+      expect(request.messages[0].content).toContain(recoveryLink);
+      expect(request.tools[0].function.description).toContain('follow the site’s key recovery or sign-in path');
+      return select({ action: 'click', control: 4 });
+    })
+    .mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockImplementationOnce(async request => {
+      expect(request.messages[0].content).toContain('We sent a key recovery link');
+      expect(request.tools[0].function.description).toContain('verify_email to open an emailed recovery');
+      return select({ action: 'verify_email' });
+    })
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser({ ...input, provider: 'millionseek', providerOrigins: new Set([providerOrigin]),
+    signupEmail: address })).resolves.toEqual({ captured: true });
+  expect(browser.click.mock.calls.map(([target]) => target.ref)).toEqual(['submit', 'recover', 'send']);
+  expect(browser.rpc).toHaveBeenCalledExactlyOnceWith('vault.verifyEmail', {
+    contextId: page.contextId, pageId: page.pageId, docGen: recovery.docGen, topOrigin: providerOrigin,
+    gmail: { recipient: address, since: expect.any(Number) },
+  }, expect.anything());
+  expect(browser.vaultCaptureFromPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    expectedOrigin: providerOrigin, docGen: recovered.docGen, target: { kind: 'ref', ref: 'copy' }, strategy: 'copy_click',
+  }), expect.anything());
+  expect(JSON.stringify(choose.mock.calls)).not.toContain(address);
+});
+
 it.each(['otp', 'email_otp'])('scopes %s to the live provider and uses Gmail only for email codes', async action => {
   const { browser, choose, input, select } = fixture();
   const address = 'paired@example.org';
@@ -788,10 +843,10 @@ it('reports a private diagnostic with the last two observations and the last bro
   browser.currentPage.mockResolvedValue(reply(current));
   const elements = [control('field-ref-secret', `Name ${typedValue}`, { inputType: 'text', value: 'existing-value-secret' }),
     control('disabled-ref-secret', 'Continue with Google', { disabled: true })];
-  for (const text of ['First observation', 'Second observation', 'Third observation', 'Fourth observation',
-    `Please verify your email at person@example.com. ${typedValue}`, 'Verification code is O4YQ']) {
-    browser.observe.mockResolvedValueOnce(reply({ elements, notices: [{ text }] }));
-  }
+  browser.observe.mockResolvedValueOnce(reply({ elements, notices: [{ text: 'First observation' }] }))
+    .mockResolvedValue(reply({ elements, notices: [
+      { text: `Please verify your email at person@example.com. ${typedValue}` }, { text: 'Verification code is O4YQ' },
+    ] }));
   choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
     .mockResolvedValue(select({ action: 'type', control: 1, fact: 'unknown' }));
   const type = vi.fn(async () => ({ ...reply({ typed: true }), receipt: {
@@ -811,15 +866,14 @@ it('reports a private diagnostic with the last two observations and the last bro
     const contents = await readFile(file, 'utf8');
     const controls = [{ number: 1, type: 'text', label: 'Name [redacted]', disabled: false },
       { type: 'button', label: 'Continue with Google', disabled: true }];
+    const lastObservation = { url: `${origin}/login/[page]`, controls,
+      notices: ['Please verify your email at [email omitted]. [redacted]', '[redacted]'] };
     expect(JSON.parse(contents)).toEqual({
-      observations: [
-        { url: `${origin}/login/[page]`, controls, notices: ['Please verify your email at [email omitted]. [redacted]'] },
-        { url: `${origin}/login/[page]`, controls, notices: ['[redacted]'] },
-      ],
+      observations: [lastObservation, lastObservation],
       lastAction: { action: 'type', control: 1, receipt: { ok: true, status: 'ok' } },
       modelChoices: [
         { source: 'antseed', model: 'glm-5.3-flash', action: 'type', control: 1 },
-        ...Array.from({ length: 4 }, () => ({ source: 'antseed', model: 'glm-5.3-flash', action: 'type', control: 1, rejection: 'unknown_fact' })),
+        ...Array.from({ length: 5 }, () => ({ source: 'antseed', model: 'glm-5.3-flash', action: 'type', control: 1, rejection: 'unknown_fact' })),
       ],
     });
     expect(contents).not.toMatch(/First observation|PRIVATE-label|existing-value-secret|path-secret|fragment-secret|query-secret|person@example\.com|O4YQ|ref-secret|private-broker-message|private-link/);
