@@ -862,8 +862,7 @@ export class BrowserSquire implements SetupSquire {
       if (requestedEmail?.trim() && !configuredEmail) {
         throw new SetupRefusal('Signup email address is invalid', 'Signup email address is invalid');
       }
-      const needsEmail = /\b(?:(?:Squire|supplied) e-?mail|verification e-?mail|e-?mail verification|read the inbox)\b/i.test(instruction);
-      const email = configuredEmail ?? (needsEmail ? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal)) : undefined);
+      const email = configuredEmail ?? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal));
       signal.throwIfAborted();
       const recorded = new Set<string>();
       const browser = await this.openSession!({
