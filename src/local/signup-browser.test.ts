@@ -28,7 +28,7 @@ function fixture() {
     scroll: vi.fn(),
     vaultCaptureFromPage: vi.fn(async () => reply({ captured: true, stored: true })),
     vaultOtp: vi.fn(),
-    rpc: vi.fn(),
+    rpc: vi.fn().mockResolvedValue(reply({})),
   };
   const choose = vi.fn();
   const input: SignupBrowserInput = {
@@ -63,6 +63,26 @@ it('accepts consent and captures a key through native scoped calls without sendi
   }), expect.anything());
   expect(JSON.stringify(choose.mock.calls)).not.toContain('private-example-value');
   expect(choose.mock.calls[0]?.[0].tools[0].function.name).toBe('browser_step');
+});
+
+it('answers a native key name prompt before observing the page again', async () => {
+  const { browser, choose, input, select } = fixture();
+  browser.observe.mockResolvedValueOnce(reply({ elements: [control('new-key', 'New API key')] }))
+    .mockImplementationOnce(async () => {
+      expect(browser.rpc.mock.calls.at(-1)?.[0]).toBe('page.answerDialog');
+      return reply({ elements: [control('copy-key', 'Copy key')] });
+    });
+  browser.rpc.mockResolvedValueOnce(reply({ dialogs: [{ id: 'prompt-id', type: 'prompt', message: 'Name for the new key:' }] }));
+  choose.mockResolvedValueOnce(select({ action: 'click', control: 1 }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+  expect(browser.rpc).toHaveBeenNthCalledWith(1, 'page.dialogs',
+    { contextId: 'context', pageId: 'account', docGen: 4 }, expect.anything());
+  expect(browser.rpc).toHaveBeenNthCalledWith(2, 'page.answerDialog',
+    { contextId: 'context', pageId: 'account', docGen: 4, dialogId: 'prompt-id', action: 'accept', promptText: 'grunt' },
+    expect.anything());
+  expect(browser.click).toHaveBeenCalledOnce();
 });
 
 it('follows the provider-owned OAuth popup and ignores a model choice to upgrade', async () => {

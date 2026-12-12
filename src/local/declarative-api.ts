@@ -1602,7 +1602,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     await squire.signup(
       store.service,
       recover ? new URL('/recover', adapter.signup).href : adapter.signup,
-      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value.${adapter.model ? ` If key restrictions are offered, restrict it to ${adapter.model}.` : ''}${setupInstructions ? ` ${setupInstructions}` : ''}`,
+      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture the API key directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value.${adapter.model ? ` If key restrictions are offered, restrict it to ${adapter.model}.` : ''}${setupInstructions ? ` ${setupInstructions}` : ''}`,
       ...(setupKeyName ? [{ ...(adapter.model ? { model: adapter.model } : {}), key_name: setupKeyName }] as const : [])
     );
   };

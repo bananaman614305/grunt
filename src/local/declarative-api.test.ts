@@ -567,6 +567,7 @@ it('sets up a declarative adapter via Squire using registry signup, hints, and d
   });
   expect(result.unavailable).toEqual([]);
   expect(squire.signup).toHaveBeenCalledOnce();
+  expect(squire.signup).toHaveBeenCalledWith(promo.id, promo.signup, expect.stringContaining('Capture the API key directly into Squire'));
   expect((await stat(join(directory, 'promo-free.json'))).mode & 0o777).toBe(0o600);
   expect(await readDeclarativeProviderGrant(promo.id, directory)).toEqual({ base_url: PROMO_ORIGIN, token: 'synthetic-squire-token' });
 
