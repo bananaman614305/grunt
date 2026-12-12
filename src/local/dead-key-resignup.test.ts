@@ -780,7 +780,7 @@ describe('dead key detection, background resignup queue, and verification before
     await recordDeadKey(directory, 'kilo', { reference: 'vault://dead-kilo', httpStatus: 401 });
     const planner = await signupPlanner({ directory, registry: () => legacyKiloRegistry,
       controls: ['Rotate API key for grunt_free_kilo', 'Rotate API key for grunt-free-kilo', 'Create new API key'],
-      action: turn => turn <= 3 ? { action: 'click', control: turn } : { action: 'blocked', wall: 'verification' },
+      action: turn => turn <= 3 ? { action: 'click', control: turn } : { action: 'blocked', wall: 'phone' },
     });
     vi.spyOn(planner.squire.credentials, 'list').mockResolvedValue(labeled
       ? [{ service: 'kilo', label: 'grunt-free-kilo', reference: 'vault://dead-kilo', field_names: ['api_key'] }]

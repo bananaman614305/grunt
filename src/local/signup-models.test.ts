@@ -29,8 +29,9 @@ it('honors anonymous Retry-After and falls back to the zero-price pinned buyer w
   const models = new SignupModels('/tmp', () => bundledRegistry);
   try {
     const signal = new AbortController().signal;
-    await expect(models.choose(request, signal)).resolves.toMatchObject({ id: 'step-1' });
-    await expect(models.choose(request, signal)).resolves.toMatchObject({ id: 'step-1' });
+    const choice = { call: { id: 'step-1' }, source: 'antseed', model: 'free-model' };
+    await expect(models.choose(request, signal)).resolves.toMatchObject(choice);
+    await expect(models.choose(request, signal)).resolves.toMatchObject(choice);
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([anonymous, pinned, pinned]);
     const requests = fetcher.mock.calls as unknown as [string, RequestInit][];
     expect(requests[0]?.[1].headers).not.toHaveProperty('Authorization');

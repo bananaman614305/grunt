@@ -5,7 +5,7 @@ import { readBoundedJson } from './http-transport.js';
 import { openCodeApp } from './opencode-app.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { selectedReply } from './selected-chat.js';
+import { object, selectedReply } from './selected-chat.js';
 import { SignupAntseed } from './signup-antseed.js';
 import type { SignupOffer } from './signup-antseed.js';
 import { SourceError } from './source-contract.js';
@@ -18,7 +18,9 @@ const ollama: SignupOffer = { endpoint: 'http://127.0.0.1:11434/v1/chat/completi
 let pollinationsNext = 0;
 const cooldowns = new Map<string, number>();
 
-async function send(offer: SignupOffer, request: ModelRequest, signal: AbortSignal, timeout: number): Promise<ToolCall | undefined> {
+export type SignupModelChoice = { call: ToolCall; source: string; model: string };
+
+async function send(source: string, offer: SignupOffer, request: ModelRequest, signal: AbortSignal, timeout: number): Promise<SignupModelChoice | undefined> {
   const now = Date.now();
   const bucket = offer.headers['x-antseed-pin-peer'] ?? offer.endpoint;
   if ((cooldowns.get(bucket) ?? 0) > now || (offer === pollinations && now < pollinationsNext)) return;
@@ -42,7 +44,10 @@ async function send(offer: SignupOffer, request: ModelRequest, signal: AbortSign
     }
     if (offer === pollinations) pollinationsNext = Date.now() + 45000;
     const content = await readBoundedJson(response, deadline, 128 * 1024);
-    return selectedReply('signup', content, request, model => typeof model === 'string' && Boolean(model)).calls?.[0];
+    const model = object(content).model;
+    if (typeof model !== 'string' || !model) return;
+    const call = selectedReply('signup', content, request, value => value === model).calls?.[0];
+    if (call) return { call, source, model };
   } catch { signal.throwIfAborted(); }
 }
 
@@ -55,20 +60,20 @@ export class SignupModels {
     this.buyer = new SignupAntseed(directory);
   }
 
-  async choose(request: ModelRequest, signal: AbortSignal): Promise<ToolCall> {
+  async choose(request: ModelRequest, signal: AbortSignal): Promise<SignupModelChoice> {
     signal.throwIfAborted();
     this.buyer.start();
-    const initial = await send(pollinations, request, signal, 18000);
+    const initial = await send('pollinations', pollinations, request, signal, 18000);
     if (initial) return initial;
     for (const offer of await this.buyer.offers(signal)) {
-      const call = await send(offer, request, signal, 12000);
+      const call = await send('antseed', offer, request, signal, 12000);
       if (call) return call;
     }
-    const anonymous = await send(horde, request, signal, 30000);
+    const anonymous = await send('aihorde', horde, request, signal, 30000);
     if (anonymous) return anonymous;
     const opencode = await this.openCode(request, signal);
     if (opencode) return opencode;
-    const local = await send(ollama, request, signal, 90000);
+    const local = await send('ollama', ollama, request, signal, 90000);
     if (local) return local;
     throw new SourceError('upstream', 'No verified free signup model returned a browser action');
   }
@@ -91,7 +96,7 @@ export class SignupModels {
         const source = openCodeApp(this.directory, undefined, this.registry, model);
         try {
           const call = await trySource(source, workspace);
-          if (call) return call;
+          if (call) return { call, source: source.id, model };
         } finally {
           await source.close();
         }

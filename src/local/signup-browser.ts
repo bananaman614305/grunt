@@ -3,12 +3,14 @@ import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BrokerRpcMethod, ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
+import { isDiagnosticModel } from './diagnostic-types.js';
 import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { SetupRefusal } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
 import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
-import type { ModelRequest, ToolCall } from './source-contract.js';
+import type { SignupModelChoice } from './signup-models.js';
+import type { ModelRequest } from './source-contract.js';
 import { redactVaultSecrets } from './vault.js';
 
 type Browser = Pick<SquireClientSession, 'currentPage' | 'pages' | 'observe' | 'click' | 'type' | 'select' | 'scroll' | 'vaultCaptureFromPage' | 'vaultOtp' | 'rpc'>;
@@ -16,8 +18,11 @@ type Element = PageCapture['elements'][number];
 type Page = { contextId: string; pageId: string; docGen: number; origin: string; url?: string };
 type Action = 'click' | 'type' | 'select' | 'capture' | 'otp' | 'email_otp' | 'verify_email' | 'scroll' | 'wait' | 'done' | 'blocked';
 type SignupPhase = 'reading browser state' | 'observing the signup page' | 'waiting for the signup page to change'
-  | 'waiting for a signup model' | 'waiting for a broker action';
-type SignupDiagnosticDetail = { waitingFor?: SignupPhase; blocker?: 'other' | 'missing reason' | 'unsupported reason' };
+  | 'waiting for browser verification' | 'waiting for a signup model' | 'waiting for a broker action';
+type SignupDiagnosticDetail = { waitingFor?: SignupPhase; blocker?: 'other' | 'missing reason' | 'unsupported reason'; blockerReason?: string | undefined };
+type DiagnosticModelChoice = { source: string; model: string | undefined; action?: Action; blockerReason?: string | undefined };
+const verificationWaitMs = 15_000;
+const verificationPollMs = 1_000;
 export type OpenSignupBrowser = (options: OpenClientSessionOptions) => Promise<SquireClientSession>;
 
 // The wire method is available on Gmail-capable brokers, including when the
@@ -28,7 +33,7 @@ const actionTool = {
   type: 'function',
   function: {
     name: 'browser_step',
-    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone, payment, or human verification.',
+    description: 'Take one action on the current signup page. Use only a current control number. For an API key copy button or visible key field, use capture. To type a known value, choose its fact name. Use email_otp for a code the site sent by email, verify_email when the site asks to open its emailed verification link, and otp for an authenticator code. Stop at phone or payment. If a human-verification widget is visible, choose wait or continue with the signup form when its controls are ready.',
     parameters: {
       type: 'object', additionalProperties: false, required: ['action'],
       properties: {
@@ -36,7 +41,8 @@ const actionTool = {
         control: { type: 'integer', minimum: 1 },
         option: { type: 'integer', minimum: 1 },
         fact: { type: 'string' },
-        wall: { type: 'string', enum: ['phone', 'payment', 'captcha', 'quota', 'verification', 'other'] },
+        wall: { type: 'string', enum: ['phone', 'payment', 'quota', 'other'] },
+        reason: { type: 'string', description: 'For blocked, briefly describe what is preventing signup without including account details or secrets.' },
       },
     },
   },
@@ -95,12 +101,15 @@ const diagnosticReceiptCodes = new Set(['binding_mismatch', 'broker_execution_fa
   'otp_ambiguous', 'otp_expired', 'otp_unavailable', 'outcome_unknown', 'stale_doc_gen', 'stale_lease', 'target_occluded', 'target_stale']);
 const diagnosticReceiptStatuses = new Set(['ok', 'refused', 'aborted', 'outcome_unknown', 'needs_owner_action']);
 
-function diagnosticObservation(page: Page, observation: PageCapture, facts: SignupBrowserInput['facts']) {
+function diagnosticTextScrubber(observation: PageCapture, facts: SignupBrowserInput['facts']) {
   const secrets = [...new Set([...Object.values(facts), ...observation.elements.map(control => control.value)]
     .filter((value): value is string => typeof value === 'string' && value.length > 0))].sort((a, b) => b.length - a.length);
-  const scrub = (value: string) => safeLabel(secrets.reduce((text, secret) => text.split(secret).join('[redacted]'), value)
+  return (value: string) => safeLabel(secrets.reduce((text, secret) => text.split(secret).join('[redacted]'), value)
     .replace(/\b(?:password|passcode|token|api[ _-]?key|verification code|secret)(?:\s*[:=]|\s+is\s+).*/gi, '[redacted]')
     .replace(/\b\d+(?:[ -]\d+)*\b/g, '[number omitted]'));
+}
+
+function diagnosticObservation(page: Page, observation: PageCapture, scrub: ReturnType<typeof diagnosticTextScrubber>) {
   const path = publicPagePath(page.url).split('/').map(part => !part || diagnosticPathParts.has(part) ? part : '[page]').join('/');
   let number = 0;
   const controls = observation.elements.flatMap(control => {
@@ -115,6 +124,18 @@ function diagnosticObservation(page: Page, observation: PageCapture, facts: Sign
   return { url: `${page.origin}${path}`, controls, notices: (observation.notices ?? []).slice(0, 12).map(notice => scrub(notice.text)) };
 }
 
+function verificationWidget(observation: PageCapture) {
+  const notices = observation.notices ?? [];
+  if (notices.some(({ text }) => /\bverif(?:y|ying) (?:that )?you are human\b/i.test(text))) return 'pending';
+  const frames = new Set(observation.elements.filter(({ frameOrigin }) => frameOrigin === 'https://challenges.cloudflare.com')
+    .map(({ framePath }) => framePath));
+  for (const notice of notices) {
+    if (notice.framePath && /\b(?:cloudflare|turnstile)\b/i.test(notice.text)) frames.add(notice.framePath);
+  }
+  if (notices.some(({ text, framePath }) => framePath && frames.has(framePath) && /\bsuccess!(?:\s|$)/i.test(text))) return 'succeeded';
+  if (frames.size) return 'pending';
+}
+
 function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, control?: number) {
   const code = reply.error?.code ?? reply.receipt?.code;
   const status = reply.receipt?.status;
@@ -126,8 +147,7 @@ function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, contro
   } };
 }
 
-async function writeSignupDiagnostic(directory: string, observations: ReturnType<typeof diagnosticObservation>[],
-  lastAction: ReturnType<typeof diagnosticAction> | undefined, detail?: SignupDiagnosticDetail) {
+async function writeSignupDiagnostic(directory: string, progress: SignupProgress, detail?: SignupDiagnosticDetail) {
   const folder = resolve(directory, 'diagnostics');
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const info = await lstat(folder);
@@ -135,7 +155,8 @@ async function writeSignupDiagnostic(directory: string, observations: ReturnType
   const canonical = await realpath(folder);
   if (process.platform === 'win32' ? canonical.toLowerCase() !== folder.toLowerCase() : canonical !== folder) return;
   const file = join(canonical, `signup-stall-${randomUUID()}.json`);
-  await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null, ...detail }, null, 2)}\n`);
+  const { observations, lastAction, modelChoices } = progress;
+  await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null, modelChoices, ...detail }, null, 2)}\n`);
   return file;
 }
 
@@ -208,7 +229,7 @@ export interface SignupBrowserInput {
   replacementKeyNames?: readonly string[];
   expectsKey: boolean;
   oauth?: 'google' | 'github';
-  choose(request: ModelRequest, signal: AbortSignal): Promise<ToolCall>;
+  choose(request: ModelRequest, signal: AbortSignal): Promise<SignupModelChoice>;
   onSlow?(phase: SignupPhase, file: string | undefined): void;
   signal: AbortSignal;
 }
@@ -217,15 +238,16 @@ type SignupProgress = {
   waitingFor: SignupPhase;
   observations: ReturnType<typeof diagnosticObservation>[];
   lastAction?: ReturnType<typeof diagnosticAction>;
+  modelChoices: DiagnosticModelChoice[];
 };
 
 export async function driveSignupBrowser(input: SignupBrowserInput): Promise<{ captured?: true; stopped?: string; refused?: true }> {
-  const progress: SignupProgress = { waitingFor: 'reading browser state', observations: [] };
+  const progress: SignupProgress = { waitingFor: 'reading browser state', observations: [], modelChoices: [] };
   const report = input.onSlow;
   let running = true;
   const timer = report && setTimeout(() => {
     const phase = progress.waitingFor;
-    void writeSignupDiagnostic(input.directory, progress.observations, progress.lastAction, { waitingFor: phase })
+    void writeSignupDiagnostic(input.directory, progress, { waitingFor: phase })
       .catch(() => undefined).then(file => { if (running) report(phase, file); }).catch(() => {});
   }, 120000).unref();
   try { return await driveSignupSteps(input, progress); }
@@ -250,6 +272,8 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
   let previousSubmission: string | undefined;
   let selectedGooglePage: string | undefined;
   let clickScope = '';
+  let verificationWait: { document: string; deadline: number } | undefined;
+  let lastVerifiedDocument: string | undefined;
   const successfulClicks = new Set<number>();
   const automaticClicks = new Set<string>();
   const { observations } = progress;
@@ -258,9 +282,16 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     return result;
   };
   const stopWithDiagnostic = async (message: string, detail?: SignupDiagnosticDetail) => {
-    const file = await writeSignupDiagnostic(input.directory, observations, progress.lastAction, detail).catch(() => undefined);
+    const file = await writeSignupDiagnostic(input.directory, progress, detail).catch(() => undefined);
     const reason = `${message} (${observations.at(-1)?.url})`;
     return { stopped: file ? `${reason}. Diagnostic file ${JSON.stringify(file)}` : reason };
+  };
+  const waitForVerification = async (deadline: number) => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    progress.waitingFor = 'waiting for browser verification';
+    await delay(Math.min(verificationPollMs, remaining), undefined, call);
+    return true;
   };
   while (true) {
     signal.throwIfAborted();
@@ -283,13 +314,20 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (changedTarget(observationReply)) continue;
     const observation = getResult(observationReply);
+    const scrub = diagnosticTextScrubber(observation, input.facts);
     if (observations.length === 2) observations.shift();
-    observations.push(diagnosticObservation(page, observation, input.facts));
+    observations.push(diagnosticObservation(page, observation, scrub));
     const query = page.url && URL.canParse(page.url) ? [...new URL(page.url).searchParams.values()] : [];
     const notices = observation.notices?.map(notice => notice.text) ?? [];
     if (providerPage && [...query, ...notices].some(isAccountRefusalText)) {
       return { stopped: 'Provider refused the account', refused: true };
     }
+    const widget = verificationWidget(observation);
+    const document = JSON.stringify(scope);
+    const justVerified = widget === 'succeeded' || lastVerifiedDocument === document;
+    lastVerifiedDocument = widget === 'succeeded' ? document : undefined;
+    if (verificationWait?.document !== document) verificationWait = undefined;
+    if (widget === 'pending' && verificationWait && await waitForVerification(verificationWait.deadline)) continue;
     // The empty-state text and the key dialog are missing from Token Harbor's AX view.
     const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
     const controls = observation.elements.flatMap(control => {
@@ -377,30 +415,48 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       continue;
     }
     const unchangedAfterAction = repeated > 0 && previousPassiveAction
-      ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or report the verification prompt if one is blocking signup.` : '';
+      ? `The same controls are visible after the previous ${previousPassiveAction}. Choose an available control or wait for browser verification.` : '';
     const unchangedAfterClick = successfulClicks.size && progress.lastAction?.action === 'click'
       ? 'The same document and controls are still visible after the last click. Do not repeat that click.' : '';
     const content = [goal, `Current page: ${page.origin}${path}`, feedback, unchangedAfterAction, unchangedAfterClick,
+      widget === 'pending' ? 'Browser verification is in progress.' : justVerified ? 'Browser verification reports success.' : '',
       emptyKeyList ? 'The provider reports that this account has no keys yet.' : '',
       `Known form facts: ${Object.keys(input.facts).join(', ')}`,
       `Visible browser controls: ${JSON.stringify(table)}`].filter(Boolean).join('\n');
     progress.waitingFor = 'waiting for a signup model';
     const selected = await input.choose({ model: 'signup', cwd: input.directory, messages: [{ role: 'user', content }],
       tools: [actionTool], expectedFunctionCall: { name: actionTool.function.name }, maxTokens: 384, stream: false }, signal);
-    let args: { action?: Action; control?: number; option?: number; fact?: string; wall?: string };
-    try { args = JSON.parse(selected.function.arguments) ?? {}; }
+    const choice: DiagnosticModelChoice = { source: selected.source, model: isDiagnosticModel(selected.model) ? selected.model : undefined };
+    progress.modelChoices.push(choice);
+    let args: { action?: Action; control?: number; option?: number; fact?: string; wall?: string; reason?: string };
+    try { args = JSON.parse(selected.call.function.arguments) ?? {}; }
     catch { feedback = 'The previous action was invalid.'; continue; }
+    if (args.action && actionTool.function.parameters.properties.action.enum.includes(args.action)) choice.action = args.action;
+    if (args.action === 'blocked' && typeof args.reason === 'string') choice.blockerReason = scrub(args.reason) || undefined;
     previousPassiveAction = undefined;
     const target = Number.isSafeInteger(args.control) ? controls[args.control! - 1] : undefined;
     const ref = target ? { kind: 'ref' as const, ref: target.ref } : undefined;
     const label = target?.label ?? '';
     feedback = '';
-    if (args.action === 'blocked') {
-      const walls = new Set(['phone', 'payment', 'captcha', 'quota', 'verification']);
-      if (args.wall && walls.has(args.wall)) return { stopped: `Provider requires ${args.wall}` };
-      const blocker = args.wall === 'other' ? 'other' : args.wall == null ? 'missing reason' : 'unsupported reason';
-      return stopWithDiagnostic('Signup driver reported a blocker without a supported reason', { blocker });
+    const verificationObserved = widget === 'pending' || justVerified;
+    const verificationBlocked = args.action === 'blocked' && (verificationObserved || args.wall === 'captcha' || args.wall === 'verification');
+    if (verificationBlocked || (args.action === 'wait' && verificationObserved)) {
+      verificationWait ??= { document, deadline: performance.now() + verificationWaitMs };
+      if (await waitForVerification(verificationWait.deadline)) {
+        prior = '';
+        continue;
+      }
+      return stopWithDiagnostic('Signup page stopped progressing after waiting for browser verification', { blockerReason: choice.blockerReason });
     }
+    if (args.action === 'blocked') {
+      if (args.wall === 'phone' || args.wall === 'payment' || args.wall === 'quota') {
+        const message = `Provider requires ${args.wall}`;
+        return choice.blockerReason ? stopWithDiagnostic(message, { blockerReason: choice.blockerReason }) : { stopped: message };
+      }
+      const blocker = args.wall === 'other' ? 'other' : args.wall == null ? 'missing reason' : 'unsupported reason';
+      return stopWithDiagnostic('Signup driver reported a blocker without a supported reason', { blocker, blockerReason: choice.blockerReason });
+    }
+    if (!verificationObserved && args.action !== 'wait') verificationWait = undefined;
     if (args.action === 'done') {
       if (!input.expectsKey) return {};
       reportedDone = true;
