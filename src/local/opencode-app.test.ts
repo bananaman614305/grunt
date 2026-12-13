@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { parseAcpUsage } from './acp-client.js';
+import { parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
 import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
@@ -73,6 +73,13 @@ it('validates GRUNT_ACP_USAGE lines strictly and ignores malformed values', () =
   expect(parseAcpUsage('GRUNT_ACP_USAGE {"inputTokens":-1,"outputTokens":5}')).toBeUndefined();
   expect(parseAcpUsage('GRUNT_ACP_USAGE {"inputTokens":1.5,"outputTokens":5}')).toBeUndefined();
   expect(parseAcpUsage('GRUNT_ACP_USAGE ' + 'x'.repeat(4096))).toBeUndefined();
+  expect(parseAcpUsageEvent('GRUNT_ACP_USAGE {"id":"bad","inputTokens":10,"outputTokens":2}')).toBeUndefined();
+  expect(parseAcpUsageEvent('GRUNT_ACP_USAGE {"id":0,"inputTokens":10,"outputTokens":2}')).toBeUndefined();
+  expect(parseAcpUsageEvent('GRUNT_ACP_USAGE {"id":-3,"inputTokens":10,"outputTokens":2}')).toBeUndefined();
+  expect(parseAcpUsageEvent('GRUNT_ACP_USAGE {"id":1.5,"inputTokens":10,"outputTokens":2}')).toBeUndefined();
+  expect(parseAcpUsageEvent('GRUNT_ACP_USAGE {"id":2,"inputTokens":10,"outputTokens":2}')).toEqual({
+    type: 'usage', id: 2, usage: { inputTokens: 10, outputTokens: 2 }
+  });
 });
 
 it('emits GRUNT_ACP_USAGE from openCodeRuntimePlugin across SSE, JSON, Responses, Anthropic, and step-finish fallback without double-emitting', async () => {
@@ -519,6 +526,193 @@ it('waits for delayed OpenCode ACP tool-turn usage (>300ms) and prevents late fr
     expect(finishes).toEqual([
       expect.objectContaining({ source: 'opencode', inputTokens: 200, outputTokens: 20 }),
       expect.objectContaining({ source: 'opencode', inputTokens: 300, outputTokens: 30 })
+    ]);
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+}, 20000);
+
+it('bounds read-ahead and propagates cancellation, skips echoed-request 400 retries, and meters nested response.usage in OpenCode plugin', async () => {
+  const dir = await makeTemp('grunt-opencode-backpressure-');
+  const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
+  const driverPath = join(dir, 'driver.mjs');
+  await writeFile(pluginPath, openCodeRuntimePlugin, { mode: 0o600 });
+  await writeFile(driverPath, `
+import pluginFactory from ${JSON.stringify(pluginPath)};
+const encoder = new TextEncoder();
+let pulled = 0;
+let cancelled = false;
+let mode = 'backpressure';
+const calls = [];
+
+globalThis.fetch = async (_url, init) => {
+  calls.push(mode);
+  if (mode === 'backpressure') {
+    const chunk = encoder.encode('data: {"choices":[{"delta":{"content":"' + 'x'.repeat(65000) + '"}}]}\\n\\n');
+    let remaining = 128;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        pulled++;
+        if (remaining-- > 0) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() { cancelled = true; }
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
+  if (mode === 'echo-400') {
+    return Response.json({
+      error: { type: 'invalid_request_error', message: 'Context length exceeded' },
+      request: { stream: true, stream_options: { include_usage: true } }
+    }, { status: 400 });
+  }
+  const nested = JSON.stringify({
+    response: {
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'z'.repeat(2_200_000) }] }],
+      usage: { input_tokens: 321, output_tokens: 54 }
+    }
+  });
+  return new Response(new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < nested.length; i += 65537) controller.enqueue(encoder.encode(nested.slice(i, i + 65537)));
+      controller.close();
+    }
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+
+const plugin = await pluginFactory({ directory: ${JSON.stringify(dir)} });
+const cfg = { provider: { opencode: {} } };
+plugin.config(cfg);
+const f = cfg.provider.opencode.options.fetch;
+
+// 1. Unread 8 MiB SSE body must not pull ahead; cancelling must propagate immediately.
+const unread = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+await new Promise(resolve => setTimeout(resolve, 40));
+const pulledBeforeCancel = pulled;
+await unread.body.cancel('stop');
+plugin['tool.execute.after']({ tool: 'grunt_read' });
+
+// 2. Context-length 400 echoing stream_options must NOT retry.
+mode = 'echo-400';
+const echoed = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (echoed.status !== 400) throw new Error('expected 400');
+await echoed.json();
+plugin['tool.execute.after']({ tool: 'grunt_read' });
+
+// 3. Large nested response.usage JSON body must meter 321/54.
+mode = 'nested-json';
+const nestedRes = await f('https://opencode.ai/zen/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'm', stream: false }) });
+const nestedJson = await nestedRes.json();
+if (nestedJson.response.output[0].content[0].text.length !== 2_200_000) throw new Error('truncated nested JSON');
+process.stdout.write(JSON.stringify({ pulledBeforeCancel, cancelled, calls }));
+`, { mode: 0o600 });
+
+  const run = await promisify(execFile)(process.execPath, [driverPath], { encoding: 'utf8', timeout: 10000 });
+  const result = JSON.parse(run.stdout);
+  expect(result.pulledBeforeCancel).toBeLessThanOrEqual(2);
+  expect(result.cancelled).toBe(true);
+  expect(result.calls).toEqual(['backpressure', 'echo-400', 'nested-json']);
+  const usages = run.stderr.split('\n').map(parseAcpUsage).filter(Boolean);
+  expect(usages).toEqual([{ inputTokens: 321, outputTokens: 54 }]);
+});
+
+it('keeps post-USAGE_END step-finish fallback usage eligible on OpenCode ACP tool sessions, deduplicates wire usage, and ignores malformed IDs', async () => {
+  const backend = await sandbox.detectSandboxBackend();
+  if (!backend || backend.kind !== 'bwrap') return;
+
+  const configDir = await makeTemp('grunt-opencode-fallback-');
+  const diagDir = await makeTemp('grunt-opencode-fallback-diag-');
+  await chmod(diagDir, 0o700);
+  const store = await DiagnosticsStore.open({ directory: diagDir });
+
+  const acpScript = [
+    '#!/usr/bin/env node',
+    'const readline = require("node:readline");',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'let server;',
+    'rl.on("line", async line => {',
+    '  if (!line.trim()) return;',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
+    '  } else if (msg.method === "session/new") {',
+    '    server = msg.params.mcpServers[0];',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_fallback" } }));',
+    '  } else if (msg.method === "session/prompt") {',
+    '    // Turn 1: stream ends without wire usage, then step-finish fallback arrives after USAGE_END.',
+    '    console.error("GRUNT_ACP_USAGE_START 1");',
+    '    console.error("GRUNT_ACP_USAGE_END 1");',
+    '    console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: "bad", inputTokens: 777, outputTokens: 77 }));',
+    '    console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 1, inputTokens: 150, outputTokens: 15 }));',
+    '    // Duplicate for id 1 must be deduplicated.',
+    '    console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 1, inputTokens: 150, outputTokens: 15 }));',
+    '    const response = await fetch(server.url, {',
+    '      method: "POST",',
+    '      headers: { ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])), Accept: "application/json, text/event-stream", "Content-Type": "application/json" },',
+    '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "lookup", arguments: { query: "q" } } })',
+    '    });',
+    '    const toolText = (await response.json()).result.content[0].text;',
+    '    // Turn 2: stream ends without wire usage, then step-finish fallback arrives after USAGE_END.',
+    '    console.error("GRUNT_ACP_USAGE_START 2");',
+    '    console.error("GRUNT_ACP_USAGE_END 2");',
+    '    console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 2, inputTokens: 260, outputTokens: 26 }));',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_fallback", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + toolText } } } }));',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
+    '  }',
+    '});'
+  ].join('\n') + '\n';
+
+  const srcDir = await makeTemp('grunt-opencode-fallback-pack-');
+  await writeFile(join(srcDir, 'mock-opencode'), acpScript, { mode: 0o755 });
+  const tarPath = join(srcDir, 'mock-opencode.tar.gz');
+  execFileSync('tar', ['-czf', tarPath, '-C', srcDir, 'mock-opencode']);
+  const archiveBytes = await readFile(tarPath);
+
+  const adapter: DeclarativeAppAdapter = {
+    id: 'opencode', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'],
+    model: 'deepseek-v4.1-flash-free', install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'archive', urls: { 'linux-x64': 'https://releases.opencode.example/fb.tar.gz', 'linux-arm64': 'https://releases.opencode.example/fb.tar.gz' }, bin: 'mock-opencode' },
+      auth: { type: 'none' }, transport: { type: 'acp', args: ['acp'] }, mcpToolProxy: 'acp-http',
+      disclosure: 'Fallback OpenCode ACP fixture.', policyVersion: '2026-11-15', policyUrl: 'https://opencode.example/privacy', name: 'OpenCode'
+    }
+  };
+  await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  await setupDeclarativeApp(adapter, { directory: configDir, squire: {}, notify: () => {}, background: true, backend, fetcher: async () => new Response(archiveBytes, { status: 200 }) });
+
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool, { cwd: configDir });
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }];
+  try {
+    const first = await send({ model: 'opencode', messages: [{ role: 'user', content: 'q' }], tools });
+    expect(first.status).toBe(200);
+    const firstJson = await first.json();
+    expect(firstJson.usage).toEqual({ prompt_tokens: 150, completion_tokens: 15, total_tokens: 165 });
+    const [call] = firstJson.choices[0].message.tool_calls;
+
+    const second = await send({
+      model: 'opencode', tools,
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'res' }
+      ]
+    });
+    expect(second.status).toBe(200);
+    const secondJson = await second.json();
+    expect(secondJson.usage).toEqual({ prompt_tokens: 260, completion_tokens: 26, total_tokens: 286 });
+
+    const events = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=50')).json();
+    const finishes = events.events.filter((e: { type: string }) => e.type === 'attempt.finish');
+    expect(finishes).toEqual([
+      expect.objectContaining({ source: 'opencode', inputTokens: 150, outputTokens: 15 }),
+      expect.objectContaining({ source: 'opencode', inputTokens: 260, outputTokens: 26 })
     ]);
   } finally {
     await pool.close();

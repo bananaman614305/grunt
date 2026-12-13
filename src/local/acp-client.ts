@@ -45,8 +45,11 @@ export function parseAcpUsageEvent(line: string): AcpUsageEvent | undefined {
     if (!usage) return undefined;
     const rawId = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>).id : undefined;
-    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : undefined;
-    return { type: 'usage', usage, ...(id === undefined ? {} : { id }) };
+    if (rawId !== undefined) {
+      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0) return undefined;
+      return { type: 'usage', usage, id: rawId };
+    }
+    return { type: 'usage', usage };
   } catch {
     return undefined;
   }

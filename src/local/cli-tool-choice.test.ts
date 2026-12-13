@@ -294,3 +294,63 @@ it('captures top-level usage incrementally from JSON responses larger than 2 MiB
     { inputTokens: 1500, outputTokens: 720, cachedInputTokens: 300, reasoningTokens: 90 }
   ]);
 });
+
+it('does not retry a 400 error that merely echoes stream_options in the request payload, and captures nested response.usage from large JSON', async () => {
+  const seenUsage: unknown[] = [];
+  const calls: Record<string, unknown>[] = [];
+  let mode: 'echo-400' | 'nested-json' = 'echo-400';
+  const bigNested = JSON.stringify({
+    response: {
+      id: 'resp_nested',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: 'x'.repeat(2_200_000) }] }],
+      usage: { input_tokens: 321, output_tokens: 54 }
+    }
+  });
+  const encoder = new TextEncoder();
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    calls.push(JSON.parse(String(init?.body)));
+    if (mode === 'echo-400') {
+      return Response.json({
+        error: { type: 'invalid_request_error', message: 'Maximum context length is 8192 tokens.' },
+        request: { model: request.model, stream: true, stream_options: { include_usage: true } }
+      }, { status: 400 });
+    }
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < bigNested.length; i += 65537) {
+          controller.enqueue(encoder.encode(bigNested.slice(i, i + 65537)));
+        }
+        controller.close();
+      }
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    onUsage: usage => seenUsage.push(usage)
+  }, AbortSignal.timeout(5000), async base => {
+    const echoed = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(echoed.status).toBe(400);
+    await echoed.json();
+
+    mode = 'nested-json';
+    const nested = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: false })
+    });
+    expect(nested.status).toBe(200);
+    const parsed = await nested.json() as { response: { id: string } };
+    expect(parsed.response.id).toBe('resp_nested');
+  }, fetcher);
+
+  expect(calls).toHaveLength(2);
+  expect(seenUsage).toEqual([{ inputTokens: 321, outputTokens: 54 }]);
+});

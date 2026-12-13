@@ -869,3 +869,126 @@ const rpc = (method, params) => new Promise((resolve, reject) => {
     }
   }
 );
+
+it.skipIf(process.platform === 'win32')('waits for a delayed second response on the same Vibe tool turn and enforces aggregate output budget when export omits usage', async () => {
+  const f = await fixture('answer', '', { mcpToolProxy: true });
+  const diagDir = await mkdtemp(join(tmpdir(), 'mistral-vibe-multi-cap-diag-')); directories.push(diagDir);
+  await chmod(diagDir, 0o700);
+  const store = await DiagnosticsStore.open({ directory: diagDir });
+  await writeFile(f.paths.binary, `#!${process.execPath}\n${String.raw`
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
+const args = process.argv.slice(2), arg = n => args[args.indexOf(n) + 1];
+const apiBase = JSON.parse(process.env.VIBE_PROVIDERS)[0].api_base;
+const alias = 'zai-glm-5-3-flash', wire = 'zai-glm-5-3-flash-vibe-free';
+const rpc = (method, params) => new Promise((resolve, reject) => {
+  const socket = net.createConnection(arg('--agent-socket'));
+  let body = '';
+  socket.once('error', reject);
+  socket.once('connect', () => socket.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n'));
+  socket.on('data', chunk => body += chunk);
+  socket.once('end', () => { const { result, error } = JSON.parse(body); if (error) reject(new Error(error.message)); else resolve(result); });
+});
+(async () => {
+  const { tools } = await rpc('agent/initialize', { protocolVersion: 2 });
+  const wireTools = tools.map(t => ({ type: 'function', function: { name: t.name, parameters: t.inputSchema } }));
+  // First response in turn 1 settles immediately (90/9), second response in turn 1 streams delayed usage (600/60).
+  const res1a = await fetch(apiBase + '/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: wire, stream: true, messages: [{ role: 'user', content: 'step1a' }], tools: wireTools })
+  });
+  await res1a.text();
+  const res1b = await fetch(apiBase + '/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: wire, stream: true, messages: [{ role: 'user', content: 'step1b' }], tools: wireTools })
+  });
+  const reader1b = res1b.body.getReader();
+  await reader1b.read();
+  const drain1b = (async () => { while (!(await reader1b.read()).done) {} })();
+  const toolOut = await rpc('tools/call', { name: tools[0].namespace + '.' + tools[0].name, input: { path: 'a.ts' } });
+  await drain1b;
+  const res2 = await fetch(apiBase + '/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: wire, stream: true, messages: [{ role: 'user', content: 'step2' }, { role: 'tool', content: toolOut.output }], tools: wireTools })
+  });
+  await res2.text();
+  const history = [
+    { type: 'message', role: 'user', generationStatus: 'completed', content: [{ type: 'text', text: 'go' }] },
+    { type: 'effect', id: 'effect-1', detail: { kind: 'tool', toolName: 'grunt.grunt_read_file' }, state: { status: 'completed', decision: 'execute' } },
+    { type: 'message', role: 'assistant', generationStatus: 'completed', content: [{ type: 'text', text: 'done:' + toolOut.output }] }
+  ];
+  const config = {
+    active_model: alias,
+    models: { [alias]: { name: wire, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144 } },
+    compaction_model: { name: wire, provider: 'mistral' },
+    providers: [{ name: 'mistral', api_base: apiBase }]
+  };
+  // Export omits usage; budget check must still sum prior tool output (69) + final output (31) = 100 > cap*2 (90).
+  const exported = { exit_code: 0, outcome: 'finished', config, usage: null, error: null };
+  fs.mkdirSync(arg('--output-dir'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(arg('--output-dir'), 'export.json'), JSON.stringify(exported), { mode: 0o600 });
+  process.stdout.write(JSON.stringify(history), () => process.exit(0));
+})().catch(() => process.exit(1));
+`}`, { mode: 0o700 });
+
+  const realFetch = globalThis.fetch;
+  const encoder = new TextEncoder();
+  let callNum = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url !== `${MISTRAL_VIBE_API}/chat/completions`) return realFetch(input, init);
+    callNum++;
+    if (callNum === 1) {
+      return new Response('data: {"choices":[],"usage":{"prompt_tokens":90,"completion_tokens":9}}\n\ndata: [DONE]\n\n', {
+        status: 200, headers: { 'content-type': 'text/event-stream' }
+      });
+    }
+    if (callNum === 2) {
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"finish_reason":"tool_calls"}]}\n\n'));
+          setTimeout(() => {
+            controller.enqueue(encoder.encode('data: {"choices":[],"usage":{"prompt_tokens":600,"completion_tokens":60}}\n\ndata: [DONE]\n\n'));
+            controller.close();
+          }, 150);
+        }
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return new Response('data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":31}}\n\ndata: [DONE]\n\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
+  }));
+
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
+  } } }];
+  const pool = new Sources([f.source], { registry: () => bundledRegistry });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool);
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    const first = await send({ model: 'mistral-vibe', max_tokens: 45, messages: [{ role: 'user', content: 'go' }], tools });
+    expect(first.status).toBe(200);
+    const firstJson = await first.json();
+    expect(firstJson.usage).toEqual({ prompt_tokens: 690, completion_tokens: 69, total_tokens: 759 });
+    const [call] = firstJson.choices[0].message.tool_calls;
+
+    const second = await send({
+      model: 'mistral-vibe',
+      max_tokens: 45,
+      tools,
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'ok' }
+      ]
+    });
+    expect(second.status).toBe(503);
+    expect(await second.json()).toMatchObject({ error: { code: 'upstream', message: expect.stringContaining('aggregate output budget') } });
+  } finally {
+    vi.unstubAllGlobals();
+    await pool.close();
+    await store.close();
+  }
+});

@@ -327,12 +327,19 @@ export class MistralVibe implements Source {
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
       const finalTurnUsage = endpoint ? endpoint.currentUsage?.() : proxyUsage;
       const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools, apiBase, finalTurnUsage);
+      const exportRawUsage = object(object(exported).usage);
+      const hasExportOutput = Number.isSafeInteger(exportRawUsage.output_tokens) && Number(exportRawUsage.output_tokens) >= 0;
+      const prior = endpoint?.priorToolUsage?.();
+      const aggregateOutput = hasExportOutput
+        ? Number(exportRawUsage.output_tokens)
+        : finalTurnUsage
+          ? (prior?.total?.outputTokens ?? 0) + finalTurnUsage.outputTokens
+          : completion.outputTokens;
       const budget = cap === undefined ? undefined : cap * (1 + (endpoint?.completedToolTurns() ?? 0));
-      if (budget !== undefined && completion.outputTokens! > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
+      if (budget !== undefined && aggregateOutput !== undefined && aggregateOutput > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
       if (endpoint && endpoint.completedToolTurns() > 0) {
         if (finalTurnUsage) return withUsageCounts(completion, finalTurnUsage, true);
-        const prior = endpoint.priorToolUsage?.();
         const delta = prior?.complete && prior.total ? subtractUsageCounts(completion, prior.total) : undefined;
         const { inputTokens: _i, outputTokens: _o, cachedInputTokens: _c, reasoningTokens: _r, ...withoutUsage } = completion;
         const existingEnding = endingOf(completion);

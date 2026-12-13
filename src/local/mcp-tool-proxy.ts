@@ -26,6 +26,7 @@ const mismatch = () => requestRefusal('Tool results do not match the paused CLI 
 export interface UsageTracker {
   record(usage: UsageCounts): void;
   end(): void;
+  active(): boolean;
 }
 export interface PriorToolUsage {
   complete: boolean;
@@ -282,7 +283,15 @@ class Session {
     const gen = this.turnGeneration;
     this.pendingByTurn.set(gen, (this.pendingByTurn.get(gen) ?? 0) + 1);
     let recorded = false;
-    let ended = false;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      const remaining = (this.pendingByTurn.get(gen) ?? 1) - 1;
+      if (remaining <= 0) this.pendingByTurn.delete(gen);
+      else this.pendingByTurn.set(gen, remaining);
+      if (gen === this.turnGeneration && remaining <= 0) this.notifyUsageWaiters();
+    };
     return {
       record: usage => {
         if (recorded || gen !== this.turnGeneration) return;
@@ -290,16 +299,10 @@ class Session {
         if (!valid) return;
         recorded = true;
         this.turnUsage = addUsageCounts(this.turnUsage, valid);
-        this.notifyUsageWaiters();
+        settle();
       },
-      end: () => {
-        if (ended) return;
-        ended = true;
-        const remaining = (this.pendingByTurn.get(gen) ?? 1) - 1;
-        if (remaining <= 0) this.pendingByTurn.delete(gen);
-        else this.pendingByTurn.set(gen, remaining);
-        if (gen === this.turnGeneration && remaining <= 0) this.notifyUsageWaiters();
-      }
+      end: () => settle(),
+      active: () => gen === this.turnGeneration
     };
   }
 
@@ -308,7 +311,7 @@ class Session {
   }
 
   private waitForTurnUsage(): Promise<void> {
-    if (this.turnUsage || this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
+    if (this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
       return Promise.resolve();
     }
     return new Promise<void>(resolve => {
@@ -320,7 +323,7 @@ class Session {
         resolve();
       };
       const check = () => {
-        if (this.turnUsage || this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
+        if (this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
           done();
           return;
         }
@@ -355,7 +358,7 @@ class Session {
       recordUsage: usage => this.recordUsage(usage),
       beginUsage: () => this.beginUsage(),
       currentUsage: () => this.turnUsage,
-      hasPendingUsage: () => this.pendingForCurrentTurn() > 0 && !this.turnUsage,
+      hasPendingUsage: () => this.pendingForCurrentTurn() > 0,
       priorToolUsage: () => this.priorToolUsage()
     }, this.lifetime.signal);
     await this.finish(result);
@@ -401,7 +404,7 @@ class Session {
       recordUsage: usage => this.recordUsage(usage),
       beginUsage: () => this.beginUsage(),
       currentUsage: () => this.turnUsage,
-      hasPendingUsage: () => this.pendingForCurrentTurn() > 0 && !this.turnUsage,
+      hasPendingUsage: () => this.pendingForCurrentTurn() > 0,
       priorToolUsage: () => this.priorToolUsage()
     }, this.lifetime.signal);
     await this.finish(result);
@@ -413,7 +416,7 @@ class Session {
       : (this.expected && !this.completedToolTurns && result.finishReason !== 'length')) {
       throw new SourceError('upstream', 'CLI did not satisfy tool choice');
     }
-    if (!this.turnUsage && this.pendingForCurrentTurn() > 0) {
+    if (this.pendingForCurrentTurn() > 0) {
       await this.waitForTurnUsage();
     }
     if (this.lifetime.signal.aborted) return;
@@ -443,11 +446,11 @@ class Session {
     if (!this.queued.length || this.issued.length || this.batch || this.waitingForUsage) return;
     this.batch = setTimeout(() => {
       this.batch = undefined;
-      if (this.turnUsage || this.pendingForCurrentTurn() === 0) {
+      if (this.pendingForCurrentTurn() === 0) {
         this.flushToolTurn();
         return;
       }
-      // Wait within the turn deadline for the active turn's upstream response usage.
+      // Wait within the turn deadline for every contributing upstream response in this turn.
       this.waitingForUsage = true;
       void this.waitForTurnUsage().finally(() => {
         this.waitingForUsage = false;

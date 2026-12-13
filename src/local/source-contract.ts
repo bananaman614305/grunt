@@ -536,8 +536,8 @@ export function subtractUsageCounts(
   };
 }
 
-// Incrementally extract top-level usage/usageMetadata/type fields from a JSON
-// object stream in bounded memory so multi-megabyte responses remain metered.
+// Incrementally extract top-level and `response`-nested usage/usageMetadata/type fields
+// from a JSON object stream in bounded memory so multi-megabyte responses remain metered.
 export function createJsonUsageScanner() {
   const maxKeyChars = 32;
   const maxFieldChars = 16384;
@@ -545,13 +545,16 @@ export function createJsonUsageScanner() {
   let depth = 0;
   let inString = false;
   let escaped = false;
-  let expectingKey = false;
-  let readingKey = false;
+  const expectingKey: [boolean, boolean] = [false, false];
+  const waitingColon: [boolean, boolean] = [false, false];
+  const currentKey: [string, string] = ['', ''];
+  let readingKeyLevel: -1 | 0 | 1 = -1;
   let keyBuf = '';
   let keyOversized = false;
-  let currentKey = '';
-  let waitingColon = false;
-  let capturingObj: 'usage' | 'usageMetadata' | undefined;
+  let enteringResponse = false;
+  let inResponseObject = false;
+  let capturingObj: 'usage' | 'usageMetadata' | 'response.usage' | 'response.usageMetadata' | undefined;
+  let captureTargetDepth = 0;
   let captureStarted = false;
   let captureBuf = '';
   let captureOversized = false;
@@ -561,6 +564,10 @@ export function createJsonUsageScanner() {
   let rootType: string | undefined;
   let usageObj: unknown;
   let usageMetadataObj: unknown;
+  let responseUsageObj: unknown;
+  let responseUsageMetadataObj: unknown;
+
+  const activeLevel = (): -1 | 0 | 1 => depth === 1 ? 0 : depth === 2 && inResponseObject ? 1 : -1;
 
   const write = (chunk: string) => {
     if (rootState === 'other') return;
@@ -571,7 +578,7 @@ export function createJsonUsageScanner() {
         if (ch === '{') {
           rootState = 'object';
           depth = 1;
-          expectingKey = true;
+          expectingKey[0] = true;
         } else {
           rootState = 'other';
           return;
@@ -584,7 +591,7 @@ export function createJsonUsageScanner() {
             if (captureBuf.length < maxFieldChars) captureBuf += ch;
             else { captureOversized = true; captureBuf = ''; }
           }
-        } else if (depth === 1 && !inString && ch === '{') {
+        } else if (depth === captureTargetDepth && !inString && ch === '{') {
           captureStarted = true;
           captureBuf = '{';
           captureOversized = false;
@@ -593,8 +600,8 @@ export function createJsonUsageScanner() {
       if (inString) {
         if (escaped) {
           escaped = false;
-          if (readingKey && !keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
-          else if (readingKey) keyOversized = true;
+          if (readingKeyLevel !== -1 && !keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
+          else if (readingKeyLevel !== -1) keyOversized = true;
           else if (readingType && typeBuf.length < maxKeyChars) typeBuf += ch;
           continue;
         }
@@ -604,10 +611,10 @@ export function createJsonUsageScanner() {
         }
         if (ch === '"') {
           inString = false;
-          if (readingKey) {
-            readingKey = false;
-            currentKey = keyOversized ? '' : keyBuf;
-            waitingColon = true;
+          if (readingKeyLevel !== -1) {
+            currentKey[readingKeyLevel] = keyOversized ? '' : keyBuf;
+            waitingColon[readingKeyLevel] = true;
+            readingKeyLevel = -1;
           } else if (readingType) {
             readingType = false;
             capturingType = false;
@@ -615,7 +622,7 @@ export function createJsonUsageScanner() {
           }
           continue;
         }
-        if (readingKey) {
+        if (readingKeyLevel !== -1) {
           if (!keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
           else keyOversized = true;
         } else if (readingType && typeBuf.length < maxKeyChars) {
@@ -625,28 +632,41 @@ export function createJsonUsageScanner() {
       }
       if (ch === '"') {
         inString = true;
-        if (depth === 1 && expectingKey) {
-          expectingKey = false;
-          readingKey = true;
+        const level = activeLevel();
+        if (level !== -1 && expectingKey[level]) {
+          expectingKey[level] = false;
+          readingKeyLevel = level;
           keyBuf = '';
           keyOversized = false;
         } else if (depth === 1 && capturingType) {
           readingType = true;
           typeBuf = '';
-        } else if (depth === 1 && capturingObj && !captureStarted) {
-          capturingObj = undefined;
+        } else {
+          if (depth === 1 && enteringResponse) enteringResponse = false;
+          if (capturingObj && !captureStarted && depth === captureTargetDepth) capturingObj = undefined;
         }
         continue;
       }
       if (ch === '{' || ch === '[') {
         if (depth === 1 && capturingType) capturingType = false;
-        if (depth === 1 && capturingObj && !captureStarted && ch === '[') capturingObj = undefined;
+        if (depth === 1 && enteringResponse) {
+          enteringResponse = false;
+          if (ch === '{') {
+            inResponseObject = true;
+            expectingKey[1] = true;
+            waitingColon[1] = false;
+            currentKey[1] = '';
+          }
+        }
+        if (capturingObj && !captureStarted && depth === captureTargetDepth && ch === '[') {
+          capturingObj = undefined;
+        }
         depth++;
         continue;
       }
       if (ch === '}' || ch === ']') {
         depth--;
-        if (capturingObj && captureStarted && depth === 1 && ch === '}') {
+        if (capturingObj && captureStarted && depth === captureTargetDepth && ch === '}') {
           const field = capturingObj;
           capturingObj = undefined;
           captureStarted = false;
@@ -654,12 +674,20 @@ export function createJsonUsageScanner() {
             try {
               const parsed: unknown = JSON.parse(captureBuf);
               if (field === 'usage') usageObj = parsed;
-              else usageMetadataObj = parsed;
+              else if (field === 'usageMetadata') usageMetadataObj = parsed;
+              else if (field === 'response.usage') responseUsageObj = parsed;
+              else responseUsageMetadataObj = parsed;
             } catch { /* Ignore malformed usage object. */ }
           }
           captureBuf = '';
-        } else if (capturingObj && !captureStarted && depth === 0) {
+        } else if (capturingObj && !captureStarted && depth < captureTargetDepth) {
           capturingObj = undefined;
+        }
+        if (inResponseObject && depth === 1 && ch === '}') {
+          inResponseObject = false;
+          expectingKey[1] = false;
+          waitingColon[1] = false;
+          currentKey[1] = '';
         }
         if (depth <= 0) {
           rootState = 'other';
@@ -667,36 +695,51 @@ export function createJsonUsageScanner() {
         }
         continue;
       }
-      if (depth === 1) {
-        if (ch === ':' && waitingColon) {
-          waitingColon = false;
-          if (currentKey === 'usage' || currentKey === 'usageMetadata') {
-            capturingObj = currentKey;
+      const level = activeLevel();
+      if (level !== -1) {
+        if (ch === ':' && waitingColon[level]) {
+          waitingColon[level] = false;
+          const key = currentKey[level];
+          if (key === 'usage' || key === 'usageMetadata') {
+            capturingObj = level === 0 ? key : (key === 'usage' ? 'response.usage' : 'response.usageMetadata');
+            captureTargetDepth = depth;
             captureStarted = false;
             captureBuf = '';
             captureOversized = false;
-          } else if (currentKey === 'type') {
+          } else if (level === 0 && key === 'type') {
             capturingType = true;
             readingType = false;
             typeBuf = '';
+          } else if (level === 0 && key === 'response') {
+            enteringResponse = true;
           }
         } else if (ch === ',') {
-          if (capturingObj && !captureStarted) capturingObj = undefined;
-          capturingType = false;
-          waitingColon = false;
-          expectingKey = true;
-          currentKey = '';
+          if (capturingObj && !captureStarted && depth === captureTargetDepth) capturingObj = undefined;
+          if (level === 0) {
+            capturingType = false;
+            enteringResponse = false;
+          }
+          waitingColon[level] = false;
+          expectingKey[level] = true;
+          currentKey[level] = '';
         }
       }
     }
   };
 
   const result = () => {
-    if (usageObj === undefined && usageMetadataObj === undefined) return undefined;
+    const hasNested = responseUsageObj !== undefined || responseUsageMetadataObj !== undefined;
+    if (usageObj === undefined && usageMetadataObj === undefined && !hasNested) return undefined;
     return {
       ...(rootType === undefined ? {} : { type: rootType }),
       ...(usageObj === undefined ? {} : { usage: usageObj }),
-      ...(usageMetadataObj === undefined ? {} : { usageMetadata: usageMetadataObj })
+      ...(usageMetadataObj === undefined ? {} : { usageMetadata: usageMetadataObj }),
+      ...(hasNested ? {
+        response: {
+          ...(responseUsageObj === undefined ? {} : { usage: responseUsageObj }),
+          ...(responseUsageMetadataObj === undefined ? {} : { usageMetadata: responseUsageMetadataObj })
+        }
+      } : {})
     };
   };
 

@@ -442,4 +442,22 @@ describe('blocking MCP calls', () => {
     }, signal);
     expect(second).toEqual({ text: 'done', inputTokens: 300, outputTokens: 30 });
   });
+
+  it('waits for every contributing response in a multi-response tool turn before flushing', async () => {
+    const tools = ['read_file'].map(name => ({ type: 'function' as const, function: { name, parameters: { type: 'object' } } }));
+    const base = { ...request, tools };
+    const first = await proxy.startNative(base, signal, 5000, async endpoint => {
+      const firstResponse = endpoint.beginUsage?.();
+      firstResponse?.record({ inputTokens: 90, outputTokens: 9 });
+      firstResponse?.end();
+      const delayedResponse = endpoint.beginUsage?.();
+      setTimeout(() => {
+        delayedResponse?.record({ inputTokens: 600, outputTokens: 60 });
+        delayedResponse?.end();
+      }, 120);
+      await endpoint.callTool('read_file', {});
+      return { text: 'done' };
+    });
+    expect(first).toMatchObject({ finishReason: 'tool_calls', inputTokens: 690, outputTokens: 69 });
+  });
 });

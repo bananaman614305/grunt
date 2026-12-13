@@ -780,6 +780,9 @@ export class DeclarativeApp implements Source {
             onUsageStart: id => {
               if (!dispatched) return;
               if (endpoint?.beginUsage) {
+                if (trackers.size > 64) {
+                  for (const [key, tracker] of trackers) if (!tracker.active()) trackers.delete(key);
+                }
                 if (!trackers.has(id)) trackers.set(id, endpoint.beginUsage());
               } else if (!endpoint) {
                 pendingAcpIds.add(id);
@@ -792,6 +795,7 @@ export class DeclarativeApp implements Source {
                 else endpoint.recordUsage(usage);
               } else {
                 if (id !== undefined) {
+                  pendingAcpIds.delete(id);
                   if (recordedAcpIds.has(id)) return;
                   recordedAcpIds.add(id);
                 }
@@ -800,11 +804,8 @@ export class DeclarativeApp implements Source {
               onUsageWake?.();
             },
             onUsageEnd: id => {
-              const tracker = trackers.get(id);
-              if (tracker) {
-                trackers.delete(id);
-                tracker.end();
-              }
+              // Keep the tracker until the turn settles so post-stream fallbacks (e.g. step-finish) remain eligible.
+              trackers.get(id)?.end();
               pendingAcpIds.delete(id);
               onUsageWake?.();
             },
@@ -863,35 +864,34 @@ export class DeclarativeApp implements Source {
             }
             const hasUsage = () => Boolean(endpoint ? endpoint.currentUsage?.() : acpUsage);
             const hasPendingResponse = () => endpoint ? Boolean(endpoint.hasPendingUsage?.()) : pendingAcpIds.size > 0;
-            if (!hasUsage()) {
-              if (hasPendingResponse()) {
-                await new Promise<void>(resolve => {
-                  let done = false;
-                  const finish = () => {
-                    if (done) return;
-                    done = true;
-                    onUsageWake = undefined;
-                    runSignal.removeEventListener('abort', finish);
-                    resolve();
-                  };
-                  onUsageWake = () => { if (hasUsage() || !hasPendingResponse()) finish(); };
-                  runSignal.addEventListener('abort', finish, { once: true });
-                  if (runSignal.aborted || hasUsage() || !hasPendingResponse()) finish();
-                });
-              } else {
-                await new Promise<void>(resolve => {
-                  const finish = () => {
-                    clearTimeout(timer);
-                    onUsageWake = undefined;
-                    runSignal.removeEventListener('abort', finish);
-                    resolve();
-                  };
-                  const timer = setTimeout(finish, 25);
-                  onUsageWake = finish;
-                  runSignal.addEventListener('abort', finish, { once: true });
-                  if (runSignal.aborted) finish();
-                });
-              }
+            if (hasPendingResponse()) {
+              await new Promise<void>(resolve => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  onUsageWake = undefined;
+                  runSignal.removeEventListener('abort', finish);
+                  resolve();
+                };
+                onUsageWake = () => { if (!hasPendingResponse()) finish(); };
+                runSignal.addEventListener('abort', finish, { once: true });
+                if (runSignal.aborted || !hasPendingResponse()) finish();
+              });
+            }
+            if (!hasUsage() && !runSignal.aborted) {
+              await new Promise<void>(resolve => {
+                const finish = () => {
+                  clearTimeout(timer);
+                  onUsageWake = undefined;
+                  runSignal.removeEventListener('abort', finish);
+                  resolve();
+                };
+                const timer = setTimeout(finish, 25);
+                onUsageWake = finish;
+                runSignal.addEventListener('abort', finish, { once: true });
+                if (runSignal.aborted || hasUsage()) finish();
+              });
             }
             if (result.stopReason === 'max_tokens') {
               return withUsageCounts(withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false)), acpUsage);
