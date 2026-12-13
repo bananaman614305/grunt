@@ -2782,6 +2782,7 @@ it('Pi with reasoning:true preserves streamed reasoning_content across multi-tur
 
 it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs is absent, and installs tools/grammars idempotently', async () => {
   expect(PI_SESSION_EXTENSION_SOURCE.startsWith('// Managed by Grunt:')).toBe(true);
+  expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('\r');
   expect(PI_SESSION_EXTENSION_SOURCE).toContain(JSON.stringify(NO_TOOL_SOURCE));
   for (const moduleFile of [PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_TOOLS_MODULE_FILE]) {
     expect(PI_SESSION_EXTENSION_SOURCE).toContain(`import('./${moduleFile}')`);
