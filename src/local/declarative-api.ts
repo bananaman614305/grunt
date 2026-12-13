@@ -57,7 +57,7 @@ import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDead
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { AccountParkingError, classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, rateLimit, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, guardToolCalls, lengthLimited, rateLimit, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -1183,9 +1183,10 @@ export class DeclarativeApi implements Source {
     if (!this.entry()?.declarative.compatibleApi?.liveHealthProbe) return this.available(caller);
     try {
       const signal = AbortSignal.any([...(caller ? [caller] : []), AbortSignal.timeout(30000)]);
-      await this.complete({ model: this.id, cwd: this.options.directory ?? configRoot(), messages: [{ role: 'user', content: 'Reply with one word: ready' }],
-        tools: [], stream: false, maxTokens: 16 }, signal);
-      return true;
+      const probe: ModelRequest = { model: this.id, cwd: this.options.directory ?? configRoot(), messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+        tools: [], stream: false, maxTokens: 16 };
+      const reply = guardToolCalls(await this.complete(probe, signal), probe);
+      return reply.text.trim().length > 0 && !reply.calls?.length;
     } catch (error) {
       caller?.throwIfAborted();
       if (error instanceof AccountParkingError || error instanceof SourceError && error.code === 'quota') throw error;

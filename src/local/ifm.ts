@@ -11,7 +11,7 @@ import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { claimsToolCallFinish, completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
 
@@ -283,7 +283,16 @@ export class Ifm implements Source {
       });
       const text = reply.text.replace(/^\n+/, '');
       // Nothing but reasoning is an empty answer; the router treats it as a bad sample, not a reply.
-      if (!text && !calls.length) throw new Error('Empty answer');
+      if (!text && !calls.length) {
+        const ended = endingOf(reply);
+        if (claimsToolCallFinish(ended?.finish) || claimsToolCallFinish(ended?.providerFinish)) {
+          throw new SourceError('upstream', 'IFM ended in a tool call but returned none', undefined, undefined, {
+            transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
+            httpStatus: response.status, failureReason: 'response_tools'
+          });
+        }
+        throw new Error('Empty answer');
+      }
       const answer = { text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}) };
       if (reasoning !== undefined) this.memory.remember(answer, reasoning);
       const ended = endingOf(reply), final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };

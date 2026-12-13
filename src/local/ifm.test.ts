@@ -7,9 +7,10 @@ import { Ifm, ifmDuration, ifmRetryAfter, IFM_MODEL } from './ifm.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import type { ModelRequest } from './source.js';
-import { endingOf, guardToolCalls } from './source.js';
-import { decode } from './api.js';
-import { localRequestRefusal } from './routing-history.js';
+import { endingOf, guardToolCalls, Sources } from './source.js';
+import { createLocalApp, decode } from './api.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { RoutingHistory, generalHold, localRequestRefusal, toolHold } from './routing-history.js';
 import { ifmSchema } from './ifm.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
@@ -462,4 +463,45 @@ it('records a content-free ending, and a tool_calls ending without a call is an 
   const claimed = await source(api(() => Response.json(reply({ content: 'I will call it' }, { choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: 'I will call it' } }] })))).complete(ask(), AbortSignal.timeout(5000));
   expect(endingOf(claimed)).toEqual({ finish: 'tool_calls', providerFinish: 'tool_calls', toolCalls: false });
   expect(() => guardToolCalls(claimed, {})).toThrow(expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } }));
+});
+
+it.each(['sse', 'json'] as const)('classifies empty tool_calls finish through IFM (%s) as response_tools with 30s tool-only bench', async mode => {
+  await approved();
+  const emptySse = [
+    `data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 17, completion_tokens: 2 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const ifmFetcher = api(() => mode === 'sse'
+    ? new Response(emptySse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    : Response.json(reply({ content: null }, { choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null } }] })));
+  const ifm = source(ifmFetcher);
+  const ifmAdapter = { ...localOptInAdapters.find(a => a.id === 'ifm')!, fit: 'possible' as const, weight: 0.5, status: 'working' as const };
+  const journal = await DiagnosticsStore.open({ directory });
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([ifm], { registry: () => ({ ...bundledRegistry, adapters: [ifmAdapter] }), localOptIns: new Set(['ifm']), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ifm', cwd: directory, messages: [{ role: 'user', content: 'run probe' }], tools: [tool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(503);
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'ifm')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'response_tools', httpStatus: 200
+    });
+    const backoff = (await history.snapshot()).backoff.find(b => b.source === 'ifm')?.value;
+    expect(backoff).toBeDefined();
+    expect(generalHold(backoff)).toBeUndefined();
+    const hold = toolHold(backoff);
+    expect(hold).toBeDefined();
+    expect(hold!.until - hold!.at).toBe(30_000);
+  } finally {
+    await pool.close();
+    await history.close();
+    await journal.close();
+  }
 });
