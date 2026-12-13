@@ -24,7 +24,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteServedContext } from '../model-gate.js';
+import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -249,6 +249,27 @@ export function servesEnoughContext(offer: Record<string, unknown>, route?: stri
   if (route && typeof offer.id === 'string') noteServedContext(route, offer.id, served);
   return served === undefined || served >= MIN_SERVED_CONTEXT;
 }
+export function isCompatibleCatalogOffer(
+  adapter: DeclarativeAdapter,
+  row: Record<string, unknown>,
+  now = Date.now(),
+  noteRoute?: string
+): boolean {
+  const config = adapter.declarative.compatibleApi;
+  if (!config || typeof row.id !== 'string') return false;
+  const verify = !adapter.model && !adapter.models ? undefined : servedModelCheck(config);
+  if (verify && !verify(row.id)) return false;
+  if (row.is_free === false || row.free === false) return false;
+  const accountCovered = config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none'
+    ? servedModelCheck(config) : undefined;
+  const freeOk = accountCovered
+    ? accountCovered(row.id) || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, now)
+    : adapter.declarative.zeroPriceCheck === 'none' && !hasNonZeroMonetaryField(row)
+      || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, now);
+  if (!freeOk) return false;
+  return servesEnoughContext(row, noteRoute);
+}
+
 // Verify a single /models catalog entry carries positive zero-price proof and no paid pricing fields.
 export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now(), nestedFreeFlag = false): boolean {
   if (offer.is_free !== undefined && offer.is_free !== true) return false;
@@ -721,20 +742,9 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
-    const accountCovered = config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none'
-      ? servedModelCheck(config) : undefined;
-    const verify = !adapter.model && !adapter.models ? undefined : servedModelCheck(config);
-    const liveRows = data.map(object).filter(row => {
-      if (typeof row.id !== 'string' || row.id === rejected) return false;
-      if (verify && !verify(row.id)) return false;
-      if (!servesEnoughContext(row, this.id)) return false;
-      if (row.is_free === false || row.free === false) return false;
-      if (accountCovered) {
-        return accountCovered(row.id) || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
-      }
-      return adapter.declarative.zeroPriceCheck === 'none' && !hasNonZeroMonetaryField(row)
-        || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
-    });
+    const verifiedRows = data.map(object).filter(row => isCompatibleCatalogOffer(adapter, row, this.now, this.id));
+    noteLiveOffers(this.id, verifiedRows.map(row => String(row.id)));
+    const liveRows = rejected ? verifiedRows.filter(row => row.id !== rejected) : verifiedRows;
     const selected = preferredLiveModel(adapter, undefined, liveRows.map(row => String(row.id)), this.options.registry?.());
     if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
@@ -1074,21 +1084,25 @@ export class DeclarativeApi implements Source {
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
-        if (!servesEnoughContext(row, this.id)) return false;
+        let freeOk: boolean;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
           if (typeof row.price_label === 'string' && /^\d+(?:\.\d+)?x\s+price$/i.test(row.price_label.trim())) {
             delete priceFields.price_label;
           }
-          return !hasNonZeroMonetaryField(priceFields);
+          freeOk = !hasNonZeroMonetaryField(priceFields);
+        } else {
+          freeOk = (config.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
+            || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
         }
-        return (config.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
-          || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
+        if (!freeOk) return false;
+        return servesEnoughContext(row, this.id);
       });
       candidates = offers.map(offer => {
         const limits = extractCatalogTokenLimits(offer);
         return { model: String(offer.id), ...(limits ? { limits } : {}) };
       });
+      noteLiveOffers(this.id, candidates.map(entry => entry.model));
       if (!candidates.length) throw noModelRefusal(`${this.id} has no admitted live model`);
       if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);
     }

@@ -11,7 +11,7 @@ import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createActivityTimeout } from './http-transport.js';
-import { noteServedContext } from '../model-gate.js';
+import { noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
@@ -381,6 +381,7 @@ export class Nous implements Source {
         noteServedContext(this.id, row.id, Number(row.context_length));
         return [row.id];
       });
+      noteLiveOffers(this.id, candidates);
       const selected = preferredLiveModel(this.id, undefined, candidates, this.options.registry?.());
       if (!selected) {
         throw new SourceError('refused', 'Nous no longer lists the required model with free pricing, context and tool support');

@@ -3,7 +3,7 @@ import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCall
 import type { ValidateFunction } from 'ajv';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
-import { modelKey } from '../model-gate.js';
+import { modelKey, noteLiveOffers } from '../model-gate.js';
 import type { Registry } from '../registry.js';
 import { constants } from 'node:fs';
 
@@ -126,6 +126,7 @@ export class FreePi implements Source {
     const models = Array.isArray(catalog.models) ? catalog.models.map(object) : [];
     const live = models.flatMap(({ id, free, stats_id }) => typeof id === 'string' && free === true && typeof stats_id === 'string'
       && modelKey(stats_id) === modelKey(id) && models.filter(model => model.id === id).length === 1 ? [id] : []);
+    noteLiveOffers(this.id, live);
     const selected = preferredLiveModel(this.id, undefined, live, this.options.registry?.());
     if (!selected) throw new SourceError('refused', 'Free-Pi verified free model offer is unavailable');
     const account = await this.read('/me/stats', signal, token);

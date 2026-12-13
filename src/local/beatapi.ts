@@ -21,7 +21,7 @@ import {
 import { abortable, readBoundedJson } from './http-transport.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
 import { catalogModelOrder } from './model-catalog.js';
-import { modelKey } from '../model-gate.js';
+import { modelKey, noteLiveOffers } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
@@ -230,7 +230,9 @@ async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: t
   }
 }
 async function readBeatAPIFreeModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
-  return (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+  const models = (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+  noteLiveOffers('beatapi', models);
+  return models;
 }
 // Enforce the same verified free-catalog policy for setup and dispatch while
 // keeping provider-side key restrictions: every reachable offer on the key must

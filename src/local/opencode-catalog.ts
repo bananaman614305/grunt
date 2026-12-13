@@ -1,4 +1,4 @@
-import { MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readBoundedJson } from './http-transport.js';
 import { quotaObject as record } from './quota-timing.js';
@@ -34,6 +34,7 @@ export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch, 
     if (purpose === 'coding' && typeof context === 'number') noteServedContext('opencode', id, context);
     return purpose === 'signup' || typeof context !== 'number' || context >= MIN_SERVED_CONTEXT;
   }));
+  if (purpose === 'coding') noteLiveOffers('opencode', Object.keys(models));
   if (!Object.keys(models).length) throw new SourceError('upstream', 'OpenCode currently offers no free models');
   return { ...provider, models };
 }

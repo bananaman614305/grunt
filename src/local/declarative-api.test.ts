@@ -2318,3 +2318,73 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
     await postSource.close();
   }
 });
+
+it('builds catalog /v1/status from the latest verified free offers only, falling back to registry context when omitted', async () => {
+  const { forgetServedContexts } = await import('../model-gate.js');
+  const { createLocalApp } = await import('./api.js');
+  forgetServedContexts();
+  const entry = bundledDeclarativeEntry('orcarouter')!;
+  const registry = { ...bundledRegistry, adapters: [entry] };
+  await approve(entry);
+  let now = NOW;
+  let rows: Record<string, unknown>[] = [
+    // Higher-scoring paid offer must NOT leak into /v1/status.
+    { id: 'moonshotai/kimi-k3.1-pro', context_length: 262144, is_free: false, pricing: { prompt: '0.001', completion: '0.002' } },
+    // Lower-scoring free offer omits live context_length and falls back to registry context.
+    { id: 'deepseek/deepseek-v4.1-flash-free', is_free: true, pricing: { prompt: '0', completion: '0' } }
+  ];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith(entry.declarative.modelsEndpoint!)) {
+      return Response.json({ data: rows });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    return new Response(
+      `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { role: 'assistant', content: `ok ${model}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0 } })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    );
+  });
+  const source = new DeclarativeApi(entry.id, {
+    directory,
+    adapter: () => entry,
+    registry: () => registry,
+    loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-orca-token' }),
+    fetcher,
+    now: () => now
+  });
+  const pool = new Sources([source], { registry: () => registry, now: () => now });
+  const app = createLocalApp(pool);
+  try {
+    const first = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(first.status).toBe(200);
+    expect(first.headers.get('X-Grunt-Model')).toBe('deepseek/deepseek-v4.1-flash-free');
+
+    const status1 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    // Reports DeepSeek (100) using registry context fallback, never paid Kimi (111.7).
+    expect(status1.sources[0]?.admission).toMatchObject({ score: 100 });
+
+    // Catalog refresh removes DeepSeek and leaves only an unscored free offer.
+    rows = [{ id: 'acme/unscored-free', context_length: 200_000, is_free: true, pricing: { prompt: '0', completion: '0' } }];
+    now += 600_000;
+    const second = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: entry.id, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-Grunt-Model')).toBe('acme/unscored-free');
+
+    const status2 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    // Removed DeepSeek offer is no longer reported in /v1/status.
+    expect(status2.sources[0]?.admission).toMatchObject({ score: 0 });
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+    await source.close();
+  }
+});

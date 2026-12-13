@@ -166,6 +166,15 @@ it('requires exact-credential billing verification for both direct vault keys an
     .rejects.toBeInstanceOf(RuncrateVerificationError);
   await expect(verifyRuncrateDirectGrant(direct2, { fetcher: makeBillingFetcher({ models: { data: [{ id: 'other-model' }] } }) }))
     .rejects.toBeInstanceOf(RuncrateVerificationError);
+  await expect(verifyRuncrateDirectGrant(direct2, {
+    fetcher: makeBillingFetcher({ models: { data: [{ id: 'tencent/hy4-preview-free', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }] } })
+  })).rejects.toBeInstanceOf(RuncrateVerificationError);
+
+  // Setup verification applies the named-request score rule (allows verified score-0 free offers).
+  const verifiedUnscored = await verifyRuncrateDirectGrant(direct2, {
+    fetcher: makeBillingFetcher({ models: { data: [{ id: 'other-model', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }] } })
+  });
+  expect(verifiedUnscored).toMatchObject({ free_account_verified: true, key_topups_disabled: true });
 
   const verified2 = await verifyRuncrateDirectGrant(direct2, { fetcher: makeBillingFetcher() });
   expect(verified2).toMatchObject({

@@ -34,13 +34,19 @@ export function catalogModelOrder(
   return eligible.map(entry => entry.model);
 }
 
-export function preferredLiveModel(source: string | Adapter, preferred: readonly string[] | undefined, live: readonly string[], registry: Registry = bundledRegistry) {
+export function preferredLiveModel(
+  source: string | Adapter,
+  preferred: readonly string[] | undefined,
+  live: readonly string[],
+  registry: Registry = bundledRegistry,
+  contexts?: Readonly<Record<string, number>>
+) {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return undefined;
   if (!adapter.model && !adapter.models) {
-    return catalogModelOrder(adapter, preferred ? live.filter(model => preferred.includes(model)) : live, registry)[0];
+    return catalogModelOrder(adapter, preferred ? live.filter(model => preferred.includes(model)) : live, registry, contexts)[0];
   }
-  const admitted = admittedModels(adapter, registry);
+  const admitted = contexts ? catalogModelOrder(adapter, live, registry, contexts) : admittedModels(adapter, registry);
   const target = preferred ?? adapter.models ?? (adapter.model ? [adapter.model] : []);
   const liveSet = new Set(live);
   const admittedSet = new Set(admitted);

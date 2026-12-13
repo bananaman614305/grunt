@@ -206,10 +206,17 @@ export function findModelRecord(model: string, records: readonly ModelRecord[]):
 // that reads the provider's list again, and is admitted only if the new limit qualifies.
 export const SERVED_CONTEXT_TTL_MS = 60_000;
 const servedContexts = new Map<string, { tokens: number; at: number }>();
+const liveOffers = new Map<string, string[]>();
 const servedKey = (route: string, model: string) => `${route}\n${model}`;
 export function servedModelIds(route: string): string[] {
   const prefix = `${route}\n`;
   return [...servedContexts.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+}
+export function noteLiveOffers(route: string, models: readonly string[]) {
+  liveOffers.set(route, [...new Set(models)]);
+}
+export function liveOfferIds(route: string): string[] {
+  return liveOffers.get(route) ?? servedModelIds(route);
 }
 export function noteServedContext(route: string, model: string, tokens: number | undefined) {
   if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), { tokens, at: Date.now() });
@@ -223,7 +230,7 @@ export function servedContext(route: string, model: string): number | undefined 
   const reading = servedContextReading(route, model);
   return reading && !reading.stale ? reading.tokens : undefined;
 }
-export function forgetServedContexts() { servedContexts.clear(); }
+export function forgetServedContexts() { servedContexts.clear(); liveOffers.clear(); }
 
 function rawRecordScore(routeId: string | undefined, record: ModelRecord | undefined): number {
   if (!record) return 0;

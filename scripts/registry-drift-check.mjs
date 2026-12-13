@@ -832,16 +832,25 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    // The route can serve only its configured pool; catalog routes require at least one
-    // positively scored live offer, carrying probe-supplied context through the score check.
+    // Apply the route's free-offer checks before scoring: exclude expired offers and,
+    // unless the route uses zeroPriceCheck: "none" (account-level billing checks),
+    // exclude explicitly paid offers before checking pool/score eligibility.
     const isCatalog = !adapter.model && !adapter.models;
+    const skipCatalogPriceCheck = zeroPriceCheckMode(registry, adapter) === 'none';
+    const paidSet = skipCatalogPriceCheck || !Array.isArray(result.paid) ? undefined : new Set(result.paid);
+    const expiredSet = Array.isArray(result.expired) ? new Set(result.expired) : undefined;
+    const freeOffers = hasCompleteCatalog(result)
+      ? result.models.filter(id => !paidSet?.has(id) && !expiredSet?.has(id))
+      : [];
     const eligible = hasCompleteCatalog(result)
       ? (isCatalog
-          ? dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, result.models, registry, result.contexts))
-          : catalogModelOrder(adapter, result.models, registry, result.contexts))
+          ? dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, freeOffers, registry, result.contexts))
+          : catalogModelOrder(adapter, freeOffers, registry, result.contexts))
       : [];
     if (!report.retirement && hasCompleteCatalog(result) && !eligible.length) {
-      report.retirement = 'complete catalog contains no model from the route\'s pool';
+      report.retirement = paidSet && result.models.some(id => paidSet.has(id))
+        ? 'configured models became paid'
+        : 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({

@@ -1,5 +1,5 @@
 import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations, selectableModels } from '../registry.js';
-import { dispatchGate, servedContext, servedModelIds } from '../model-gate.js';
+import { dispatchGate, liveOfferIds, servedContext } from '../model-gate.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -368,7 +368,7 @@ export class Sources {
       const source = this.sources.find(candidate => candidate.id === row.id);
       const adapter = router?.adapter(row.id);
       const catalogModels = adapter && !adapter.model && !adapter.models
-        ? catalogModelOrder(adapter, servedModelIds(row.id), this.routing?.registry()) : [];
+        ? catalogModelOrder(adapter, liveOfferIds(row.id), this.routing?.registry()) : [];
       const models = catalogModels.length ? catalogModels : selectableModels(adapter);
       row.contextWindows = models.map(model => {
         const tokens = servedContext(row.id, model);

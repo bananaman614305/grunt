@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { BENCHMARK_BOARDS, dispatchGate, effectiveModelScore, evaluateModel, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type BenchmarkBoard, type ModelEvaluation, type ModelRecord } from './model-gate.js';
+import { BENCHMARK_BOARDS, dispatchGate, effectiveModelScore, evaluateModel, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type BenchmarkBoard, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -414,7 +414,7 @@ export function modelEvaluations(source: string | Adapter, registry: Registry = 
   if (!adapter) return [];
   const records = registry.modelScores ?? bundledModels;
   const models = !adapter.model && !adapter.models
-    ? servedModelIds(adapter.id)
+    ? liveOfferIds(adapter.id)
     : selectableModels(adapter);
   return models
     .map(model => {

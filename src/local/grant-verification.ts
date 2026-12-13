@@ -1,9 +1,9 @@
-import type { DeclarativeAdapter, DeclarativeBillingCheck } from '../registry.js';
+import { bundledRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
-import { dispatchGate } from '../model-gate.js';
+import { isCompatibleCatalogOffer } from './declarative-api.js';
 import { preferredLiveModel } from './model-catalog.js';
-import { SourceError } from './source-contract.js';
+import { extractCatalogTokenLimits, SourceError } from './source-contract.js';
 import { validateGrantReceipt, validateProviderGrant } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, providerVerificationOrigins, validateDirectOrigin, validateProviderRequestUrl } from './vault.js';
 
@@ -111,14 +111,16 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
     }
     const url = `${grant.base_url}${catalogAvailabilityPath}`;
     const models = object(await read(direct ? validateProviderRequestUrl(id, url, 'direct') : url, 'models', direct ? [] : [401, 403]))?.data;
-    const offered = Array.isArray(models) ? models.flatMap(row => {
-      const model = object(row)?.id;
-      return typeof model === 'string' ? [model] : [];
+    const rows = Array.isArray(models) ? models.flatMap(entry => {
+      const row = object(entry);
+      return row && isCompatibleCatalogOffer(adapter, row) ? [row] : [];
     }) : [];
-    const verifiedModel = adapter.model || adapter.models
-      ? preferredLiveModel(adapter, undefined, offered)
-      : dispatchGate.run({ automatic: true }, () => preferredLiveModel(adapter, undefined, offered));
-    if (!verifiedModel) {
+    const offered = rows.map(row => String(row.id));
+    const contexts = Object.fromEntries(rows.flatMap(row => {
+      const tokens = extractCatalogTokenLimits(row)?.contextWindow;
+      return tokens === undefined ? [] : [[String(row.id), tokens]];
+    }));
+    if (!preferredLiveModel(adapter, undefined, offered, bundledRegistry, contexts)) {
       throw new GrantVerificationError(`${id} key does not have access to ${adapter.model ?? 'an eligible catalog model'}`);
     }
     return newGrantProof(adapter, grant);
