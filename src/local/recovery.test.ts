@@ -1307,4 +1307,161 @@ describe('concurrent background signups', () => {
       await capRecovery.close();
     }
   });
+
+  it('rechecks open count when a worker settles during an overlapping health check', async () => {
+    const dir = await directory();
+    let openCount = 1;
+    let openCalls = 0;
+    let secondOpenEntered!: () => void;
+    const secondOpenStarted = new Promise<void>(resolve => { secondOpenEntered = resolve; });
+    let releaseSecondOpen!: (count: number) => void;
+    const secondOpenGate = new Promise<number>(resolve => { releaseSecondOpen = resolve; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let firstSettled!: () => void;
+    const firstDone = new Promise<void>(resolve => { firstSettled = resolve; });
+
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'zro') await firstGate;
+      openCount++;
+      return { unavailable: [] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'livekit'],
+      open: async () => {
+        openCalls++;
+        if (openCalls === 2) {
+          secondOpenEntered();
+          return await secondOpenGate;
+        }
+        return openCount;
+      },
+      maxOpenRoutes: 2,
+      concurrency: 3,
+      notify: () => {},
+      settled: id => { if (id === 'zro') firstSettled(); },
+      setup
+    });
+    try {
+      recovery.trigger();
+      // Worker 1 starts zro; worker 2 enters open() while zro is still in flight (stale snapshot = 1).
+      await secondOpenStarted;
+      expect(adapters(setup)).toEqual(['zro']);
+      // Complete zro while worker 2's open() is still pending so openCount rises to 2 and in-flight drops to 0.
+      releaseFirst();
+      await firstDone;
+      // Give zro's worker finally block a turn to decrement in-flight before worker 2 receives the stale count.
+      await new Promise(resolve => setTimeout(resolve, 10));
+      releaseSecondOpen(1);
+      await finished(dir);
+      expect(openCount).toBe(2);
+      expect(adapters(setup)).toEqual(['zro']);
+    } finally {
+      releaseFirst?.();
+      releaseSecondOpen?.(openCount);
+      await recovery.close();
+    }
+  });
+
+  it('accounts for pending exhaustion signups after exhaustion clears and ordinary reserve limits resume', async () => {
+    const dir = await directory();
+    let openCount = 2;
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    let fastSettled!: () => void;
+    const fastDone = new Promise<void>(resolve => { fastSettled = resolve; });
+
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'runcrate') await slowGate;
+      openCount++;
+      return { unavailable: [] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'livekit', 'beatapi'],
+      open: async () => openCount,
+      maxOpenRoutes: 4,
+      concurrency: 2,
+      notify: () => {},
+      settled: id => { if (id === 'zro') fastSettled(); },
+      setup
+    });
+    try {
+      // Exhaustion launches zro and runcrate concurrently; zro succeeds first (openCount 2 -> 3) and clears exhaustion,
+      // while runcrate is still running toward slot 4.
+      recovery.exhausted();
+      await fastDone;
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(adapters(setup)).toEqual(['zro', 'runcrate']);
+      releaseSlow();
+      await finished(dir);
+      expect(openCount).toBe(4);
+      expect(adapters(setup)).toEqual(['zro', 'runcrate']);
+    } finally {
+      releaseSlow?.();
+      await recovery.close();
+    }
+  });
+
+  it('does not miss confirmed exhaustion delivered between deciding to wait and registering the wakeup', async () => {
+    const dir = await directory();
+    let openCalls = 0;
+    let secondOpenEntered!: () => void;
+    const secondOpenStarted = new Promise<void>(resolve => { secondOpenEntered = resolve; });
+    let releaseSecondOpen!: (count: number) => void;
+    const secondOpenGate = new Promise<number>(resolve => { releaseSecondOpen = resolve; });
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    let backupOpened = false;
+
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'perch') {
+        await slowGate;
+        return { unavailable: ['perch'] };
+      }
+      backupOpened = true;
+      return { unavailable: [] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro'],
+      open: async () => {
+        openCalls++;
+        if (openCalls === 2) {
+          secondOpenEntered();
+          return await secondOpenGate;
+        }
+        return 1;
+      },
+      maxOpenRoutes: 2,
+      concurrency: 2,
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.trigger();
+      await secondOpenStarted;
+      expect(adapters(setup)).toEqual(['perch']);
+      // Resolve worker 2's open() with 1 so claimNext() returns { kind: 'wait' }, then fire exhausted()
+      // in the microtask gap before worker 2 registers in waitForStateChange().
+      releaseSecondOpen(1);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      recovery.exhausted();
+      // Backup zro must launch and open while perch is still blocked on slowGate.
+      await vi.waitFor(() => expect(backupOpened).toBe(true));
+      expect(adapters(setup)).toEqual(['perch', 'zro']);
+      releaseSlow();
+      await finished(dir);
+    } finally {
+      releaseSecondOpen?.(1);
+      releaseSlow?.();
+      await recovery.close();
+    }
+  });
 });

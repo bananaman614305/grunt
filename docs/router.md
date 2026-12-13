@@ -30,16 +30,19 @@ enables acquisition.
 - **Cap.** A route counts toward the warm reserve when it is a tool-capable ordinary coding route, reports `available()`, is permitted by the router (registry, setup
   and cooldown checks), and is not exhausted or near-depleted (`quotaObserved`
   below 20% remaining when `limit > 0`, or zero remaining when no limit is
-  reported). Normal reserve passes run signups one at a time and stop as soon as
+  reported). Normal reserve passes run a bounded concurrent worker pool sharing
+  one `BrowserSquire` session per pass (default concurrency 3, configurable with
+  `GRUNT_BACKGROUND_SIGNUP_CONCURRENCY` and capped at 6) and stop as soon as
   N healthy coding routes are open (default N = 4, or `GRUNT_MAX_OPEN_ROUTES`)
-  or N signup attempts have been made; they do not close routes already opened
-  by setup or earlier use. Untried candidates come first; failed candidates
+  or N signup attempts have been made; they account for in-flight openings so
+  workers do not over-open past N and do not close routes already opened by
+  setup or earlier use. Untried candidates come first; failed candidates
   rotate to the end after each attempt, so repeated failures can't starve the rest.
   When a real automatic request hits confirmed pool exhaustion (`PoolExhaustedError`
   / zero eligible routes), recovery runs an exhaustion pass that bypasses the
   reserve cap and decouples failed attempts from N, trying eligible non-failed
-  candidates until at least one usable route opens (or all eligible candidates
-  for that pass have been tried).
+  candidates concurrently until at least one usable route opens (or all eligible
+  candidates for that pass have been tried).
 - **Signup driver.** Before each background signup, Grunt checks for an open
   tool-capable route eligible for private signup traffic. It launches the first
   installed harness on `PATH` (Pi, Codex, OpenCode, Claude Code) on model

@@ -298,16 +298,19 @@ export class SourceRecovery {
       let nextIndex = 0;
       let inFlight = 0;
       let inFlightReserve = 0;
+      let settleEpoch = 0;
+      let stateVersion = 0;
       let passDone = false;
       const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
 
       const waiters: (() => void)[] = [];
       const wakeWaiters = () => {
+        stateVersion++;
         while (waiters.length) waiters.shift()!();
       };
       this.wakePass = wakeWaiters;
-      const waitForStateChange = () => new Promise<void>(resolve => {
-        if (signal.aborted || passDone) { resolve(); return; }
+      const waitForStateChange = (sinceVersion: number) => new Promise<void>(resolve => {
+        if (signal.aborted || passDone || stateVersion !== sinceVersion) { resolve(); return; }
         const onAbort = () => {
           const index = waiters.indexOf(wake);
           if (index !== -1) waiters.splice(index, 1);
@@ -358,7 +361,7 @@ export class SourceRecovery {
             isReused: () => boolean;
             outcomePromise: Promise<{ unavailable: string[] }>;
           }
-        | { kind: 'wait' }
+        | { kind: 'wait'; version: number }
         | { kind: 'stop' };
 
       let claimChain: Promise<void> = Promise.resolve();
@@ -381,7 +384,7 @@ export class SourceRecovery {
           if (nextIndex >= ordered.length) return { kind: 'stop' };
           const id = ordered[nextIndex]!;
           const replaceKey = queuedSet.has(id);
-          let countedReserve = false;
+          const countedReserve = !replaceKey;
           if (!needsExhaustionOpen() && !replaceKey) {
             if (attempts >= reserveTarget) {
               if (inFlight === 0) {
@@ -390,8 +393,9 @@ export class SourceRecovery {
                 wakeWaiters();
                 return { kind: 'stop' };
               }
-              return { kind: 'wait' };
+              return { kind: 'wait', version: stateVersion };
             }
+            const settleBefore = settleEpoch;
             const openCount = await this.options.open();
             if (signal.aborted) {
               stoppedEarly = true;
@@ -399,6 +403,8 @@ export class SourceRecovery {
               wakeWaiters();
               return { kind: 'stop' };
             }
+            // If any worker settled while open() was running, recheck against a fresh count.
+            if (settleEpoch !== settleBefore) continue;
             // Re-check exhaustion after awaiting open() so an exhausted() arriving during the await is preserved.
             if (!needsExhaustionOpen()) {
               if (openCount + inFlightReserve >= reserveTarget) {
@@ -408,9 +414,8 @@ export class SourceRecovery {
                   wakeWaiters();
                   return { kind: 'stop' };
                 }
-                return { kind: 'wait' };
+                return { kind: 'wait', version: stateVersion };
               }
-              countedReserve = true;
             }
           }
           signal.throwIfAborted();
@@ -482,7 +487,7 @@ export class SourceRecovery {
             const claim = await claimNext();
             if (claim.kind === 'stop') return;
             if (claim.kind === 'wait') {
-              await waitForStateChange();
+              await waitForStateChange(claim.version);
               continue;
             }
             const { id, replaceKey, countedReserve, attemptSyncEpoch, getReason, isReused, outcomePromise } = claim;
@@ -514,6 +519,7 @@ export class SourceRecovery {
             } finally {
               if (replaceKey) this.activeResignups.delete(id);
               if (this.activeOpenings.delete(id)) this.emitOpening();
+              settleEpoch++;
               inFlight--;
               if (countedReserve) inFlightReserve--;
               wakeWaiters();
