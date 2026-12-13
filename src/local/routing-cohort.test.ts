@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { posterior } from './bandit.js';
+import { DEFAULT_TPS, DEFAULT_TTFT_MS, HALF_LIFE, posterior } from './bandit.js';
 import { SourceStatus } from './source-status.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -21,9 +21,10 @@ function fixture() {
   return { status, record };
 }
 
+const COLD_NORMALIZER = 2 * (DEFAULT_TTFT_MS / 1000 + 20 / DEFAULT_TPS);
 const score = (status: SourceStatus, id: string, workload?: RoutingWorkload) => {
   const p = posterior(status.localEvidence(id, workload));
-  return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
+  return COLD_NORMALIZER * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
 };
 
 it.each(routingWorkloads)('does not borrow unrelated completed-call cost for a cold %s cohort', async workload => {
@@ -52,9 +53,9 @@ it('keeps matching failure cost authoritative while excluding quota waits from p
   expect(failed).toBeLessThan(healthy);
   const losses = f.status.localEvidence('kilo', 'interactive-tools').losses;
   await f.record('interactive-tools', 60000, 'quota');
-  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-60000 / 1500000), 8);
+  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-60000 / HALF_LIFE), 8);
   for (let i = 0; i < 5; i++) await f.record('background-text', 250);
-  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-61250 / 1500000), 8);
+  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-61250 / HALF_LIFE), 8);
 });
 
 it('prefers long high-throughput replies with prompt first output over short slow generation', async () => {

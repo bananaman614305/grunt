@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ErrorCode } from './source-contract.js';
-import type { Prior } from './bandit.js';
+import { DEFAULT_TPS, DEFAULT_TTFT_MS, type Prior } from './bandit.js';
 import { readBoundedJson } from './http-transport.js';
 
 const PUBLIC_URL = 'https://grunt.run/v4/signals.json';
@@ -42,11 +42,16 @@ export class FleetSignals {
     if (!route) return;
     const p = route.prior;
     if (p && Number.isInteger(p.distinctInstalls) && p.distinctInstalls >= 3 &&
-      [p.alpha, p.beta, p.toolAlpha, p.toolBeta, p.ttftP50Ms, p.tpsP50].every(n => Number.isFinite(n) && n > 0 && n < 1e9)) return p;
+      [p.alpha, p.beta, p.toolAlpha, p.toolBeta, p.ttftP50Ms, p.tpsP50].every(n => Number.isFinite(n) && n > 0 && n < 1e9)) {
+      if (p.alpha <= 1 && p.toolAlpha <= 1) {
+        return { ...p, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS };
+      }
+      return p;
+    }
     if (p) return;
     return { alpha: 1 + route.fleetMultiplier, beta: 2 - route.fleetMultiplier,
       toolAlpha: 1 + route.toolMultiplier * route.fleetMultiplier, toolBeta: 2 - route.toolMultiplier * route.fleetMultiplier,
-      distinctInstalls: route.fast.distinctInstalls, ttftP50Ms: 1000, tpsP50: 20 };
+      distinctInstalls: route.fast.distinctInstalls, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS };
   }
   private route(id: string) {
     if (this.now() - this.generated <= MAX_AGE) return this.routes.get(id);

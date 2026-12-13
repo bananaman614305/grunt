@@ -3,7 +3,6 @@
     "id": "kenari",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -16,7 +15,6 @@
     "id": "aperture-ai",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -29,7 +27,6 @@
     "id": "reflection-beam",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -40,7 +37,6 @@
     "id": "omi",
     "kind": "agent",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -111,7 +107,6 @@
     "id": "copilot",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -178,7 +173,6 @@
     "id": "exaone",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -203,7 +197,6 @@
     "id": "inferall",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -228,7 +221,6 @@
     "id": "anyapi",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -253,7 +245,6 @@
     "id": "orcarouter",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -278,7 +269,6 @@
     "id": "opper",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -311,7 +301,6 @@
     "id": "zai",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text"
     ],
@@ -335,7 +324,6 @@
     "id": "cloudflare",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text",
       "image"
@@ -348,7 +336,6 @@
     "id": "gemini",
     "kind": "model",
     "tier": "experimental",
-    "weight": 0.007692307692307693,
     "modalities": [
       "text",
       "image"

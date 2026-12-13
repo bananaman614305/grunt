@@ -681,9 +681,6 @@ it('allows adding and preserving a declarative:app provider arriving only throug
   syncedApp.model = 'deepseek-v4.1-flash-free';
   syncedApp.id = 'omi-synced';
   synced.adapters.push(syncedApp);
-  const active = synced.adapters.filter(adapter => adapter.status !== 'inactive');
-  const totalWeight = active.reduce((sum, adapter) => sum + adapter.weight, 0);
-  if (totalWeight > 1) for (const adapter of active) adapter.weight /= totalWeight;
 
   await writeFile(join(consentDir, 'registry.json'), JSON.stringify({ registry: synced, etag: '"synced-omi"' }), { mode: 0o600 });
   await writeFile(join(consentDir, 'installed-sources.json'), JSON.stringify(['opencode', 'omi-synced']), { mode: 0o600 });

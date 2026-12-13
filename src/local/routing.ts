@@ -26,10 +26,21 @@ const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
 // sent an explicit quota hint, and any success clears the bench (docs/router.md).
 export { RETIRE_AFTER_FAILURES, MAX_BENCH_SECONDS } from './routing-history.js';
 export { scoutRetired } from '../registry.js';
-// Recommend active routes by registry weight.
-export function recommendedAdapters(registry: Registry, now = Date.now()) {
-  return registry.adapters.filter(adapter => !scoutRetired(adapter, now))
-    .sort((a, b) => b.weight - a.weight);
+// Recommend active routes ordered by observed fleet reliability prior when available,
+// falling back to registry order (never static weights).
+export function recommendedAdapters(registry: Registry, now = Date.now(), fleetPrior?: (id: string) => Prior | undefined) {
+  const active = registry.adapters.filter(adapter => !scoutRetired(adapter, now));
+  if (!fleetPrior) return active;
+  const reliability = (id: string) => {
+    const prior = fleetPrior(id);
+    if (!prior) return 0.5;
+    const total = prior.alpha + prior.beta;
+    return total > 0 ? prior.alpha / total : 0.5;
+  };
+  return active
+    .map((adapter, index) => ({ adapter, index, score: reliability(adapter.id) }))
+    .sort((a, b) => (b.score - a.score) || (a.index - b.index))
+    .map(({ adapter }) => adapter);
 }
 
 // A first draw whose ready sources are all busy waits at most this long for the admission checks of sources that
@@ -48,7 +59,7 @@ export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const GATE_MISS_MS = 60_000;
 // A route whose admission read said no (with no real success since its last failure)
 // stays in the draw at a small share instead of being blocked by metadata alone.
-const METADATA_DENIED_WEIGHT = 0.1;
+const METADATA_DENIED_PENALTY = 0.1;
 const backupUnavailable = Symbol('backup eligibility changed');
 // An admission check denied the route for a reason only a real request can confirm (a quota or allowance
 // read, a refused or failed metadata call). Missing setup or sign-in still keeps the route out.
@@ -870,7 +881,7 @@ export class StickyRouter {
             : ready;
           const pool = alternatives.length ? alternatives : ready;
           selected = drawPosterior(pool, route => ({
-            weight: route.metadataDenied ? METADATA_DENIED_WEIGHT : 1,
+            ...(route.metadataDenied ? { metadataPenalty: METADATA_DENIED_PENALTY } : {}),
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
           }), toolsRequired, random);
@@ -931,7 +942,6 @@ export class StickyRouter {
             const backupPool = preferredBackups.length ? preferredBackups : backups;
             const random = this.options.random ?? Math.random;
             const source = drawPosterior(backupPool, candidate => ({
-              weight: 1,
               local: observation.localEvidence(candidate.id, workload),
               prior: this.options.fleetPrior?.(candidate.id)
             }), toolsRequired, random);

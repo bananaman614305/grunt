@@ -8,7 +8,7 @@ import type { SourceError } from '../source.js';
 export async function cooldownsAfter(id: string, failures: SourceError[]) {
   let now = 1_000_000;
   const status = new SourceStatus([id], () => now);
-  const adapter = { ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 1 };
+  const adapter = { ...bundledRegistry.adapters.find(a => a.id === id)! };
   const router = new StickyRouter([{ id, available: async () => true, complete: vi.fn(async () => ({ text: 'ok' })) }],
     { registry: () => ({ ...bundledRegistry, adapters: [adapter] }), observation: status, now: () => now, random: () => 0 });
   const seen: number[] = [];

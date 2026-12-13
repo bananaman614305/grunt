@@ -316,7 +316,6 @@ export interface DeclarativeAppConfig {
 export interface Adapter {
   id: string;
   kind: 'agent' | 'model';
-  weight: number;
   modalities: ('text' | 'image')[];
   install: string;
   signup?: string;
@@ -389,10 +388,8 @@ export type ModelFamily = ModelRecord;
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelRecords(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
-// Routing weight does not affect the installed configuration exercised by the probe.
 export function qualificationFingerprint(adapter: Adapter): string {
-  const { weight: _weight, ...settings } = adapter;
-  const serialized = JSON.stringify(settings, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+  const serialized = JSON.stringify(adapter, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   return createHash('sha256').update(serialized).digest('hex');
 }
@@ -450,7 +447,7 @@ export function admittedModels(source: string | Adapter, registry: Registry = bu
     .map(entry => entry.model);
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
-export const ADAPTER_FIELDS = ['id', 'kind', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
+export const ADAPTER_FIELDS = ['id', 'kind', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
   'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
@@ -505,10 +502,10 @@ const retiredMigrationDefaults: Readonly<Record<string, { signup?: string; expir
 };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
 export const localOptInAdapters: readonly Adapter[] = [
-  { id: 'crowllm', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
-  { id: 'antseed-vikey', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:antseed-vikey' },
-  // Unverified price, terms and quality: the same low weight as the other opt-ins, and only by explicit selection.
-  { id: 'ifm', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
+  { id: 'crowllm', kind: 'model', modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
+  { id: 'antseed-vikey', kind: 'model', modalities: ['text'], install: 'builtin:antseed-vikey' },
+  // Unverified price, terms and quality: opt-in only by explicit selection.
+  { id: 'ifm', kind: 'model', modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
 ];
 export const localOptInAdapterIds = new Set(localOptInAdapters.map(adapter => adapter.id));
 // Keep retired IDs as tombstones for saved selections and explicit requests.
@@ -696,7 +693,6 @@ export const DECLARATIVE_RULES = {
 export const ADAPTER_RULES = {
   id: `must match ${ID_PATTERN}`,
   kind: `must be one of ${KINDS.join(', ')}; a shipped adapter keeps its shipped kind and a declarative adapter must be model`,
-  weight: 'must be a number greater than 0 and at most 1',
   modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter must include text, and a declarative adapter must be text only`,
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
@@ -1213,7 +1209,6 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   const modalities = Array.isArray(a.modalities) ? a.modalities as unknown[] : undefined;
   check(id, 'id');
   check(KINDS.includes(a.kind as never), 'kind');
-  check(typeof a.weight === 'number' && Number.isFinite(a.weight) && a.weight > 0 && a.weight <= 1, 'weight');
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || promoted || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
@@ -1382,36 +1377,21 @@ export function validateRegistry(value: unknown): Registry {
         : Object.hasOwn(registry, 'modelFamilies')
           ? decodeLegacyModelRecords(registry.modelFamilies)
           : bundledModels;
-  let adapterWeights: Record<string, number> | undefined;
-  if (Object.hasOwn(registry, 'adapterWeights')) {
-    const rawWeights = record(registry.adapterWeights);
-    if (!rawWeights) return fail();
-    adapterWeights = {};
-    for (const [adapterId, weight] of Object.entries(rawWeights)) {
-      if (!ID_PATTERN.test(adapterId) || typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0 || weight > 1) return fail();
-      adapterWeights[adapterId] = weight;
-    }
-  }
   const skipped = new Set<string>();
-  let activeWeight = 0;
   for (const item of registry.adapters as unknown[]) {
     const entry = record(item);
     const config = record(entry?.declarativeApp);
     const transport = record(config?.transport);
     const future = entry?.install === DECLARATIVE_APP_INSTALL && typeof transport?.type === 'string'
       && ID_PATTERN.test(transport.type) && !declarativeAppTransportTypes.has(transport.type);
-    const weightOverride = typeof entry?.id === 'string' && adapterWeights && Object.hasOwn(adapterWeights, entry.id)
-      ? adapterWeights[entry.id] : undefined;
-    const restored = entry && weightOverride !== undefined ? { ...entry, weight: weightOverride } : item;
     // Check the rest of the entry with an inert known transport. Unknown entries
-    // cannot reach setup, routing, or a sandbox, but still count towards feed weights.
-    const checked = future ? { ...(record(restored) ?? entry), declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : restored;
+    // cannot reach setup, routing, or a sandbox.
+    const checked = future ? { ...entry, declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : item;
     if (adapterErrors(checked, models).length) return fail();
-    const a = restored as Adapter;
+    const a = item as Adapter;
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
     if (future) skipped.add(a.id);
-    if (a.status !== 'inactive') activeWeight += a.weight;
   }
   for (const [field, allowed] of [['declarativeMigrations', originalMigrations], ['openAiMigrations', currentMigrations]] as const) {
     if (!(field in registry)) continue;
@@ -1445,7 +1425,6 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(id);
     }
   }
-  if (activeWeight > 1 + 1e-9) return fail();
   if ('candidates' in registry) {
     if (!Array.isArray(registry.candidates) || registry.candidates.length > CANDIDATES_MAX) return fail();
     for (const item of registry.candidates as unknown[]) {
@@ -1466,11 +1445,9 @@ export function validateRegistry(value: unknown): Registry {
   delete rawResult.scoredCatalogAdapters;
   delete rawResult.adapterWeights;
   for (const adapter of result.adapters) {
-    if (adapterWeights && Object.hasOwn(adapterWeights, adapter.id)) {
-      adapter.weight = adapterWeights[adapter.id]!;
-    }
     // Strip legacy compatibility fields so live routing uses only the canonical shape.
     delete (adapter as unknown as Record<string, unknown>).tier;
+    delete (adapter as unknown as Record<string, unknown>).weight;
     delete (adapter as unknown as Record<string, unknown>).modelFamilies;
     delete (adapter as unknown as Record<string, unknown>).toolQualified;
     if (!adapter.model && adapter.models?.[0] && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))) adapter.model = adapter.models[0];
@@ -1482,15 +1459,8 @@ export function validateRegistry(value: unknown): Registry {
 }
 // An adapter whose offer has ended (its `expires` day is over, UTC) is left out
 // of the published registry and the packaged copy, so clients never see it.
-// Remaining active adapters scale proportionally to preserve total active weight.
 function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
   const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
-  const before = registry.adapters.filter(adapter => adapter.status !== 'inactive').reduce((sum, adapter) => sum + adapter.weight, 0);
-  const remaining = kept.filter(adapter => adapter.status !== 'inactive');
-  const after = remaining.reduce((sum, adapter) => sum + adapter.weight, 0);
-  if (after > 0 && Math.abs(after - before) > 1e-12) {
-    for (const adapter of remaining) adapter.weight = Math.min(1, adapter.weight * before / after);
-  }
   return { ...structuredClone(registry), adapters: kept };
 }
 const expiry = ({ expires }: Pick<Adapter, 'expires'>) => expires === undefined ? Infinity : Date.parse(expires) + 24 * 60 * 60 * 1000;
@@ -1572,11 +1542,14 @@ export function catalogPolicyErrors(registry: Registry): (RegistryError & { adap
 // Local HTTP and terminal UI apps live in the app registry overlay.
 export function validateLegacyRegistry(value: unknown): Registry {
   const raw = record(value);
+  if (raw && Object.hasOwn(raw, 'adapterWeights')) {
+    throw new Error('Canonical registry must not declare legacy adapterWeights');
+  }
   if (raw && Array.isArray(raw.adapters)) {
     for (const item of raw.adapters) {
       const entry = record(item);
-      if (entry && (Object.hasOwn(entry, 'tier') || Object.hasOwn(entry, 'modelFamilies'))) {
-        throw new Error(`Canonical adapter ${String(entry.id ?? '')} must not declare legacy tier or modelFamilies fields`);
+      if (entry && (Object.hasOwn(entry, 'tier') || Object.hasOwn(entry, 'weight') || Object.hasOwn(entry, 'modelFamilies'))) {
+        throw new Error(`Canonical adapter ${String(entry.id ?? '')} must not declare legacy tier, weight, or modelFamilies fields`);
       }
     }
   }
@@ -1587,10 +1560,6 @@ export function validateLegacyRegistry(value: unknown): Registry {
   const policyErrors = catalogPolicyErrors(registry);
   if (policyErrors.length) {
     throw new Error(`Catalog policy violation (${policyErrors[0]!.adapterId}): ${policyErrors[0]!.rule}`);
-  }
-  const activeWeight = registry.adapters.filter(adapter => adapter.status !== 'inactive').reduce((sum, adapter) => sum + adapter.weight, 0);
-  if (registry.adapters.some(adapter => adapter.status !== 'inactive') && Math.abs(activeWeight - 1) > 1e-6) {
-    throw new Error(`Active adapter weights must sum to 1.0 (got ${activeWeight})`);
   }
   return registry;
 }
@@ -1604,27 +1573,46 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
   if (!entries.length && overlay.published === undefined) return publishedRegistry(base, now);
   if (typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
     || !Number.isFinite(Date.parse(overlay.published))
-    || entries.some(entry => adapterErrors(entry).length || !requiresV5Transport(entry as Adapter))) {
+    || entries.some(entry => {
+      const item = record(entry);
+      return !item || Object.hasOwn(item, 'tier') || Object.hasOwn(item, 'weight') || Object.hasOwn(item, 'modelFamilies')
+        || adapterErrors(entry).length || !requiresV5Transport(entry as Adapter);
+    })) {
     throw new Error('Invalid v5 app registry');
   }
   const adapters = [...base.adapters, ...entries as Adapter[]].map(adapter => ({ ...adapter }));
-  const active = adapters.filter(adapter => adapter.status !== 'inactive');
-  const total = active.reduce((sum, adapter) => sum + adapter.weight, 0);
-  if (total > 1 + 1e-9) {
-    for (const adapter of active) adapter.weight /= total;
-  }
   // An older client may have cached the same base publication. Give the
   // extended feed a newer timestamp so it can replace that strict subset.
   const result = { ...base, adapters, published: new Date(Math.max(Date.parse(base.published), Date.parse(overlay.published)) + 1).toISOString() };
   return publishedRegistry(validateRegistry(result), now);
 }
 
+// Synthesize uniform legacy compatibility weights strictly at export boundaries
+// so already-released clients expecting 0.8 stable / 0.2 experimental tier weights stay valid.
+function legacyUniformWeights(adapters: readonly Adapter[]): Map<string, number> {
+  const activeCounts = { stable: 0, experimental: 0 };
+  for (const adapter of adapters) {
+    if (adapter.status !== 'inactive') activeCounts[legacyTierOf(adapter.id)]++;
+  }
+  const hasBothTiers = activeCounts.stable > 0 && activeCounts.experimental > 0;
+  const weights = new Map<string, number>();
+  for (const adapter of adapters) {
+    const tier = legacyTierOf(adapter.id);
+    if (adapter.status === 'inactive') {
+      weights.set(adapter.id, 1 / Math.max(1, adapters.length));
+    } else {
+      const tierTotal = hasBothTiers ? LEGACY_TIER_TOTALS[tier] : 1;
+      weights.set(adapter.id, tierTotal / activeCounts[tier]);
+    }
+  }
+  return weights;
+}
+
 // Released readers retain their original routing preference for surviving providers.
 const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
 function legacyLabels(registry: Registry, kiloPool = false): Registry {
   const { modelScores: _scores, ...feed } = registry;
-  const totals = { stable: 0, experimental: 0 };
-  for (const adapter of feed.adapters) totals[legacyTierOf(adapter.id)] += adapter.weight;
+  const uniformWeights = legacyUniformWeights(feed.adapters);
   const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
   return { ...feed, ...(candidates ? { candidates } : {}), adapters: feed.adapters.map(adapter => {
     const tier = legacyTierOf(adapter.id);
@@ -1632,9 +1620,7 @@ function legacyLabels(registry: Registry, kiloPool = false): Registry {
     const { model: _primary, ...pool } = adapter;
     const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
     const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
-    const weight = totals[tier] > 0 && Math.abs(totals[tier] - LEGACY_TIER_TOTALS[tier]) >= 1e-9
-      ? entry.weight * LEGACY_TIER_TOTALS[tier] / totals[tier]
-      : entry.weight;
+    const weight = uniformWeights.get(adapter.id)!;
     return { ...entry, tier, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' } as Adapter;
   }) };
 }
@@ -1835,22 +1821,21 @@ const LEGACY_ADAPTER_MODEL_FAMILIES: Readonly<Record<string, string[]>> = {
 const LEGACY_QUIZ_ONLY_ROUTES = new Set(['exaone']);
 
 export interface PublishedV10Registry extends Omit<Registry, 'adapters'> {
-  adapters: (Adapter & { tier: 'stable' | 'experimental'; modelFamilies?: string[] | 'scored' })[];
+  adapters: (Adapter & { tier: 'stable' | 'experimental'; weight: number; modelFamilies?: string[] | 'scored' })[];
   modelFamilies: {
     family: string;
     benchmark?: { board: BenchmarkBoard; score: number; reference: number; url: string; checkedAt: string };
     context?: { tokens: number; url: string; checkedAt: string };
   }[];
   modelScores: ModelRecord[];
-  adapterWeights: Record<string, number>;
 }
 
 // Compatibility projection for `--publish-v10`:
-// - Released v10 clients read legacy `adapters` (`tier`, normalized 0.8/0.2 tier
+// - Released v10 clients read legacy `adapters` (`tier`, synthesized uniform 0.8/0.2 tier
 //   weights, legacy `modelFamilies`) and legacy `modelFamilies` records (only
 //   `family`, `benchmark`, `context`).
-// - Current clients decode `modelScores` and `adapterWeights` directly, stripping
-//   the synthesized legacy `tier` and `modelFamilies` fields cleanly.
+// - Current clients decode `modelScores` directly, stripping the synthesized legacy
+//   `tier`, `weight`, and `modelFamilies` fields (and any historical `adapterWeights`) cleanly.
 export function projectV10Compat(feed: Registry): PublishedV10Registry {
   const modelScores = feed.modelScores ?? bundledModels;
   const legacyModelFamilies = modelScores.map(record => {
@@ -1888,19 +1873,11 @@ export function projectV10Compat(feed: Registry): PublishedV10Registry {
     }
   }
 
-  const adapterWeights: Record<string, number> = {};
-  const tierTotals = { stable: 0, experimental: 0 };
-  for (const adapter of feed.adapters) {
-    adapterWeights[adapter.id] = adapter.weight;
-    tierTotals[legacyTierOf(adapter.id)] += adapter.weight;
-  }
-  const hasBothTiers = tierTotals.stable > 0 && tierTotals.experimental > 0;
+  const uniformWeights = legacyUniformWeights(feed.adapters);
 
   const adapters = feed.adapters.map(adapter => {
     const tier = legacyTierOf(adapter.id);
-    const weight = hasBothTiers
-      ? adapter.weight * LEGACY_TIER_TOTALS[tier] / tierTotals[tier]
-      : adapter.weight;
+    const weight = uniformWeights.get(adapter.id)!;
     let modelFamilies: string[] | 'scored' | undefined;
     if (LEGACY_QUIZ_ONLY_ROUTES.has(adapter.id)) {
       const routeFamilies = quizFamiliesByRoute.get(adapter.id);
@@ -1922,8 +1899,7 @@ export function projectV10Compat(feed: Registry): PublishedV10Registry {
     ...feed,
     adapters,
     modelFamilies: legacyModelFamilies,
-    modelScores,
-    adapterWeights
+    modelScores
   };
 }
 

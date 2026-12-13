@@ -765,9 +765,6 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     delete (zai as unknown as Record<string, unknown>).tier;
     registry.retired = registry.retired?.filter(id => id !== zai.id) ?? [];
     registry.adapters.push(zai);
-    const active = registry.adapters.filter(a => a.status !== 'inactive');
-    const total = active.reduce((sum, a) => sum + a.weight, 0);
-    if (total > 1) for (const a of active) a.weight /= total;
     registry.modelScores!.push({ family: 'Historical Z.ai', score: 0, aliases: [zai.model!] });
     zai.declarative = {
       ...zai.declarative!,

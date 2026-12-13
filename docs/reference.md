@@ -129,12 +129,12 @@ each subagent's model calls arrive as ordinary requests. Pi has no subagents.
 
 - **Each subagent is its own task.** A task is keyed by the working directory
   and the user turns it holds, and a subagent starts from its own prompt, so
-  Grunt draws a source for it by weight like any new task. Parallel subagents
+  Grunt draws an eligible source for it via Thompson sampling like any new task. Parallel subagents
   therefore spread across sources and run concurrently.
 - **Stickiness.** A subagent stays on its source for its whole run, including
   tool results and retries, and moves, with a handoff, only when that source
   returns a 429, fails past tolerance or loses its login. Managed pools always
-  route by weight and stay sticky. A source with no registry entry, such as
+  select eligible (`score > 0`) routes via Thompson sampling and stay sticky. A source with no registry entry, such as
   explicitly enabled Codex, is a last resort: it runs only when named as a model
   or after every routed source fails.
 - **Notifications.** Codex reports a finished subagent to its orchestrator as a
@@ -686,8 +686,8 @@ Free capacity and request limits are unpublished. See the
 ### IFM K2 Horizon experimental source
 
 IFM (MBZUAI's Institute of Foundation Models) serves `IFM/K2-Horizon-375B-A23B` at `https://api.ifm.ai/v1`, an
-OpenAI-compatible API. Grunt ships an adapter for it as a local opt-in, not a registry entry: nothing enrolls it, it has
-the same low routing weight as the other opt-in sources (0.01), and naming it (`npx usegrunt add ifm` or `GRUNT_OPT_IN_SOURCES=ifm`) is the only way to select it. Setup never
+OpenAI-compatible API. Grunt ships an adapter for it as a local opt-in, not a registry entry: nothing enrolls it,
+and naming it (`npx usegrunt add ifm` or `GRUNT_OPT_IN_SOURCES=ifm`) is the only way to select it. Setup never
 signs up. You create the account and one key yourself, store it in Trusty Squire as service `ifm`, label `Grunt Free`,
 host `api.ifm.ai`, and Grunt connects it through a scoped grant.
 
@@ -1376,10 +1376,9 @@ Codex default back at grunt, which would create a routing loop.
 
 ### Sources and app sessions
 
-The bundled registry has three stable adapters in relative proportions 6:8:5:
-OpenCode at `0.25263157894736843`, Kilo at `0.3368421052631579`, and Zro at
-`0.21052631578947367`. Stable weights total 0.8. Experimental sources share the
-remaining 0.2 equally. All bundled adapters accept text input.
+Active bundled adapters have no static routing weights; automatic routing selects
+among eligible (`score > 0`) routes purely via Thompson sampling (`drawPosterior`).
+All bundled adapters accept text input.
 Kilo, Zro, Token Harbor, Runcrate, LiveKit, BeatAPI, Nous, Kenari, Numes,
 Darus, Aperture, Fikra, Openference, Reflection Beam,
 100milionseek and Free-Pi forward function tool definitions and return
@@ -1487,14 +1486,14 @@ daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
 The static compatibility projections omit API adapters that require the newer
 catalog or vault-host fields, including Opper.
-`validateRegistry` checks the entire document. Each active adapter carries a
-positive `weight` summing to `1.0` across active adapters (no `tier` split or
-`modelFamilies` field in canonical `registry/adapters.json`). `--publish-v10`
-synthesizes legacy `tier` weights and `modelFamilies` alongside canonical
-`modelScores` and `adapterWeights` so released v10 clients remain compatible.
-Clients with transport-aware validation skip entries with future `declarative:app`
-transport types and redistribute remaining active weights. Unknown adapter
-identifiers are ignored locally and cannot install new code.
+`validateRegistry` checks the entire document. Canonical `registry/adapters.json`
+and `registry/v5-apps.json` carry no `weight`, `tier`, or `modelFamilies` fields
+(rejected by canonical validation). `--publish-v10` synthesizes uniform legacy
+`tier` weights (`0.8` stable / `0.2` experimental) and `modelFamilies` alongside
+canonical `modelScores` strictly at the export boundary so released v10 clients
+remain compatible; current clients strip legacy `tier`, `weight`, and `modelFamilies`
+on decode. Clients with transport-aware validation skip entries with future
+`declarative:app` transport types. Unknown adapter identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.
 
@@ -1593,7 +1592,7 @@ Removing a registry entry disables it without uninstalling its files. `GRUNT_CON
 
 An explicit `GRUNT_SOURCES` list that includes Codex keeps its configured order.
 Codex requires opt-in and is outside the curated registry. When an existing
-automatic pool includes Codex, the routed sources retain weighted, sticky
+automatic pool includes Codex, the routed sources retain Thompson-sampled, sticky
 routing. Select model `codex` to use it directly. Model `grunt` tries it after
 every routed source fails.
 

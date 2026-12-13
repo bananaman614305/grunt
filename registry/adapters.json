@@ -5,7 +5,6 @@
     {
       "id": "opencode",
       "kind": "agent",
-      "weight": 0.16,
       "modalities": [
         "text"
       ],
@@ -14,7 +13,6 @@
     {
       "id": "zro",
       "kind": "model",
-      "weight": 0.2,
       "modalities": [
         "text"
       ],
@@ -26,7 +24,6 @@
     {
       "id": "tokenharbor",
       "kind": "model",
-      "weight": 0.29,
       "modalities": [
         "text",
         "image"
@@ -39,7 +36,6 @@
     {
       "id": "runcrate",
       "kind": "model",
-      "weight": 0.22,
       "modalities": [
         "text",
         "image"
@@ -50,7 +46,6 @@
     {
       "id": "mistral-vibe",
       "kind": "agent",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -62,7 +57,6 @@
     {
       "id": "livekit",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -74,7 +68,6 @@
     {
       "id": "beatapi",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -85,7 +78,6 @@
     {
       "id": "perch",
       "kind": "agent",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -97,7 +89,6 @@
     {
       "id": "nous",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -109,7 +100,6 @@
     {
       "id": "numes",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -119,7 +109,6 @@
     {
       "id": "openference",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -130,7 +119,6 @@
     {
       "id": "darus",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -141,7 +129,6 @@
     {
       "id": "millionseek",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -152,7 +139,6 @@
     {
       "id": "freepi",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -163,7 +149,6 @@
     {
       "id": "exaone",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -186,7 +171,6 @@
     {
       "id": "orcarouter",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -209,7 +193,6 @@
     {
       "id": "cheapllm",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -233,7 +216,6 @@
     {
       "id": "cloudflare",
       "kind": "model",
-      "weight": 0.01,
       "modalities": [
         "text",
         "image"
