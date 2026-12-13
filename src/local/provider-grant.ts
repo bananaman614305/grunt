@@ -1,5 +1,6 @@
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, disabledAdapters, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
@@ -17,11 +18,51 @@ import {
   validateDirectOrigin,
   validateProviderEndpoint,
   validateVaultToken,
+  withNamedLock,
   writeVaultEntry
 } from './vault.js';
 import type { VaultEntrySource, VaultProvider } from './vault.js';
 
 export const providerGrantDirectory = () => configRoot();
+const SQUIRE_GRANT_LABEL = 'Grunt';
+
+type SquireGrantCall = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+export async function standingSquireGrant(directory: string, reference: string, call: SquireGrantCall): Promise<FreeApiGrant> {
+  const id = createHash('sha256').update(reference).digest('hex');
+  const location = join(directory, 'squire-grants');
+  return withNamedLock(location, id, async () => {
+    const { grants } = await call('list_app_access', { active_only: true });
+    if (!Array.isArray(grants)) throw new Error('Squire did not return app grant metadata');
+    const active = grants.filter(grant => grant?.label === SQUIRE_GRANT_LABEL && grant.credential_ref === reference
+      && grant.status === 'active' && !grant.revoked_at
+      && (grant.expires_at == null || Date.parse(grant.expires_at) > Date.now()));
+    if (active.length) {
+      const saved = await readGrantFile(id, location).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return undefined;
+      }) as { grant_id?: string } | undefined;
+      if (!saved?.grant_id || !active.some(grant => grant.grant_id === saved.grant_id)) {
+        throw new Error('The active Grunt Squire grant has no matching local token. Revoke it in Squire before creating a replacement');
+      }
+      return validateSquireEgressGrant(saved);
+    }
+    const result = await call('grant_app_access', { reference, label: SQUIRE_GRANT_LABEL });
+    if (typeof result.grant_id !== 'string' || !result.grant_id) {
+      throw new Error('Squire returned an invalid egress grant');
+    }
+    const grant = validateSquireEgressGrant(result);
+    await writeGrantFile(id, { ...grant, grant_id: result.grant_id }, location);
+    return grant;
+  });
+}
+
+function validateSquireEgressGrant(value: unknown): FreeApiGrant {
+  const grant = validateProviderGrant(value);
+  if (!isSquireEgressEndpoint(new URL(grant.base_url))) throw new Error('Squire returned an invalid egress endpoint');
+  return grant;
+}
+
 export const LOCAL_VAULT_REFERENCE_PREFIX = 'vault://grunt-local/';
 export function localVaultReference(provider: string): string {
   return `${LOCAL_VAULT_REFERENCE_PREFIX}${provider}`;
