@@ -1542,7 +1542,11 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   });
 
   signal?.throwIfAborted();
-  if (await probeSource().available(signal)) {
+  if (await probeSource().available(signal).catch(error => {
+    signal?.throwIfAborted();
+    if (error instanceof SourceError && error.code === 'quota') return true;
+    throw error;
+  })) {
     notify(`${adapter.id}: declarative free route reused`);
     return 'reused';
   }
@@ -1613,19 +1617,28 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     if (!matches.length) throw new SetupRefusal('No usable API key was captured',
       `${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
     let unauthorized = 0;
+    let deferred: (FreeApiGrant & { storedInVault: boolean }) | undefined;
     const grant = await firstWorkingGrant(
       matches.map(item => item.reference!),
       async reference => migratedAdapters.has(adapter.id)
         ? resolveSquireGrant(adapter.id, reference, squire, { directory, background: options.background, ...(signal ? { signal } : {}) })
         : { ...await squire.credentials.grant(reference), storedInVault: false },
       candidate => withAvailabilityFailureCapture(async slot => {
-        const available = await probeSource(async () => candidate).available(signal);
-        if (!available && slot.error?.diagnostics?.httpStatus === 401) unauthorized++;
+        const available = await probeSource(async () => candidate).available(signal).catch(error => {
+          signal?.throwIfAborted();
+          if (!(error instanceof SourceError) || error.code !== 'quota') throw error;
+          slot.error = error;
+          return false;
+        });
+        if (slot.error?.diagnostics?.httpStatus === 401) unauthorized++;
+        // Keep validated grants through an inconclusive provider response. Every
+        // request still checks that the route offers a free model.
+        if (slot.error?.code === 'quota' || slot.error?.code === 'timeout') deferred ??= candidate;
         return available;
       }),
       signal
     );
-    return { grant, keysRejected: unauthorized === matches.length };
+    return { grant: grant ?? deferred, keysRejected: unauthorized === matches.length };
   };
   let capturedStaged = false;
   const captureAndVerify = async (recover: boolean) => {
