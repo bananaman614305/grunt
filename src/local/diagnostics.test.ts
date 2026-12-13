@@ -741,3 +741,69 @@ it('excludes an adapter that receives a required choice but does not convey it',
     expect(finish?.dispatchedToolCallPassed).toBeUndefined();
   } finally { await pool.close(); }
 });
+
+it('backfills partially metered and multi-late attempts once per response and exposes corrections to the eval cursor', async () => {
+  const value = await store();
+  const { diagnosticTotals } = await import('../eval/diagnostics.mjs') as {
+    diagnosticTotals: (callers: string[], since: number) => { read(event: unknown): void; get(caller: string): Record<string, unknown> };
+  };
+  const liveEval = diagnosticTotals(['eval-backfill'], 0);
+  let cursor = '0';
+  const drainCursor = async (totals: { read(event: unknown): void }, after: string) => {
+    const page = await value.list({ after, limit: 500 });
+    for (const ev of page.events) totals.read(ev);
+    return page.nextCursor ?? after;
+  };
+
+  // Attempt 1: partially metered (90/9), then receives late response (125/13) + duplicate (125/13).
+  const req1 = randomUUID(), att1 = randomUUID();
+  value.record(event({ requestId: req1, type: 'request.start', caller: 'eval-backfill' }));
+  value.record(event({ requestId: req1, attemptId: att1, type: 'attempt.start', source: 'opencode' }));
+  value.record(event({ requestId: req1, attemptId: att1, type: 'attempt.finish', source: 'opencode', outcome: 'passed', inputTokens: 90, outputTokens: 9, cachedInputTokens: 20, reasoningTokens: 2 }));
+  value.record(event({ requestId: req1, type: 'request.finish', source: 'opencode', outcome: 'passed' }));
+
+  // Attempt 2: initially unmetered, then receives two distinct late responses (90/9 and 125/13) + duplicate of first.
+  const req2 = randomUUID(), att2 = randomUUID();
+  value.record(event({ requestId: req2, type: 'request.start', caller: 'eval-backfill' }));
+  value.record(event({ requestId: req2, attemptId: att2, type: 'attempt.start', source: 'opencode' }));
+  value.record(event({ requestId: req2, attemptId: att2, type: 'attempt.finish', source: 'opencode', outcome: 'passed' }));
+  value.record(event({ requestId: req2, type: 'request.finish', source: 'opencode', outcome: 'passed' }));
+
+  cursor = await drainCursor(liveEval, cursor);
+  expect(liveEval.get('eval-backfill')).toMatchObject({ attempts: 2, metered: 1, inputTokens: 90, outputTokens: 9 });
+
+  value.recordAttemptUsage(req1, att1, { inputTokens: 125, outputTokens: 13, cachedInputTokens: 30, reasoningTokens: 3 }, 'resp-1b');
+  value.recordAttemptUsage(req1, att1, { inputTokens: 125, outputTokens: 13, cachedInputTokens: 30, reasoningTokens: 3 }, 'resp-1b');
+  value.recordAttemptUsage(req2, att2, { inputTokens: 90, outputTokens: 9 }, 'resp-2a');
+  value.recordAttemptUsage(req2, att2, { inputTokens: 125, outputTokens: 13 }, 'resp-2b');
+  value.recordAttemptUsage(req2, att2, { inputTokens: 90, outputTokens: 9 }, 'resp-2a');
+  await value.flush();
+
+  await drainCursor(liveEval, cursor);
+  expect(liveEval.get('eval-backfill')).toMatchObject({ attempts: 2, metered: 2, inputTokens: 430, outputTokens: 44 });
+
+  const freshEval = diagnosticTotals(['eval-backfill'], 0);
+  await drainCursor(freshEval, '0');
+  expect(freshEval.get('eval-backfill')).toMatchObject({ attempts: 2, metered: 2, inputTokens: 430, outputTokens: 44 });
+
+  const finishes = (await value.list({ limit: 50 })).events.filter(e => e.type === 'attempt.finish');
+  expect(finishes).toEqual([
+    expect.objectContaining({ attemptId: att1, inputTokens: 215, outputTokens: 22, cachedInputTokens: 50, reasoningTokens: 5 }),
+    expect.objectContaining({ attemptId: att2, inputTokens: 215, outputTokens: 22 })
+  ]);
+
+  const metrics = await value.metrics();
+  const bucket = metrics.buckets.find(b => b.dimensions.type === 'attempt.finish' && b.dimensions.source === 'opencode');
+  expect(bucket).toMatchObject({
+    count: 2,
+    inputTokens: 430,
+    outputTokens: 44,
+    cachedInputTokens: 50,
+    uncachedInputTokens: 165,
+    unknownCachedInput: 1,
+    reasoningTokens: 5,
+    unknownReasoning: 1,
+    unknownInput: 0,
+    unknownOutput: 0
+  });
+});

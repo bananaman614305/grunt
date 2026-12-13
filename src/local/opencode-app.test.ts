@@ -734,31 +734,40 @@ const calls = [];
 globalThis.fetch = async (_url, init) => {
   const body = JSON.parse(init.body);
   calls.push({ mode, hasStreamOptions: Boolean(body.stream_options) });
-  if (mode === 'truncated-echo') {
-    return new Response(new ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode('{"error":{"type":"invalid_request_error","message":"Context length exceeded"},"request":{"messages":[{"role":"user","content":"Unknown field: stream_options '));
-        for (let i = 0; i < 10; i++) controller.enqueue(encoder.encode('q'.repeat(16384)));
-        controller.enqueue(encoder.encode('"}]}}'));
-        controller.close();
-      }
-    }), { status: 400, headers: { 'content-type': 'application/json' } });
-  }
-  if (body.stream_options?.include_usage === true) {
-    return Response.json({ error: 'Unknown field: stream_options' }, { status: 400 });
-  }
-  return new Response('data: {"choices":[],"\\\\u0075sage":{"prompt_tokens":88,"completion_tokens":12}}\\n\\ndata: [DONE]\\n\\n', {
-    status: 200, headers: { 'content-type': 'text/event-stream' }
-  });
+    if (mode === 'truncated-echo') {
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":{"type":"invalid_request_error","message":"Context length exceeded"},"request":{"messages":[{"role":"user","content":"Unknown field: stream_options '));
+          for (let i = 0; i < 10; i++) controller.enqueue(encoder.encode('q'.repeat(16384)));
+          controller.enqueue(encoder.encode('"}]}}'));
+          controller.close();
+        }
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (mode === 'malformed-detail') {
+      return new Response('{"detail":[}]}', { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (mode === 'policy-code') {
+      return Response.json({ error: { code: 'content_policy', message: 'Unknown field: stream_options' } }, { status: 400 });
+    }
+    if (body.stream_options?.include_usage === true) {
+      return Response.json({ error: 'Unknown field: stream_options' }, { status: 400 });
+    }
+    return new Response('data: {"choices":[],"\\\\u0075sage":{"prompt_tokens":88,"completion_tokens":12}}\\n\\ndata: [DONE]\\n\\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
 };
 const plugin = await pluginFactory({ directory: ${JSON.stringify(dir)} });
 const cfg = { provider: { opencode: {} } };
 plugin.config(cfg);
 const f = cfg.provider.opencode.options.fetch;
-const r1 = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
-if (r1.status !== 400) throw new Error('expected 400');
-await r1.text();
-plugin['tool.execute.after']({ tool: 'grunt_read' });
+for (const nextMode of ['truncated-echo', 'malformed-detail', 'policy-code']) {
+  mode = nextMode;
+  const r = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+  if (r.status !== 400) throw new Error('expected 400 for ' + nextMode);
+  await r.text();
+  plugin['tool.execute.after']({ tool: 'grunt_read' });
+}
 mode = 'string-error';
 const r2 = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
 if (r2.status !== 200) throw new Error('expected 200');
@@ -769,6 +778,8 @@ process.stdout.write(JSON.stringify(calls));
   const pluginRun = await promisify(execFile)(process.execPath, [driverPath], { encoding: 'utf8', timeout: 10000 });
   expect(JSON.parse(pluginRun.stdout)).toEqual([
     { mode: 'truncated-echo', hasStreamOptions: true },
+    { mode: 'malformed-detail', hasStreamOptions: true },
+    { mode: 'policy-code', hasStreamOptions: true },
     { mode: 'string-error', hasStreamOptions: true },
     { mode: 'string-error', hasStreamOptions: false }
   ]);
@@ -844,16 +855,31 @@ process.stdout.write(JSON.stringify(calls));
   pool.setDiagnostics(store);
   const app = createLocalApp(pool, { cwd: configDir });
   const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-grunt-caller': 'eval-postpub' }, body: JSON.stringify(body)
   });
   const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }];
+  const { diagnosticTotals } = await import('../eval/diagnostics.mjs') as {
+    diagnosticTotals: (callers: string[], since: number) => { read(event: unknown): void; get(caller: string): Record<string, unknown> };
+  };
+  const startedAt = Date.now() - 1000;
+  const liveEval = diagnosticTotals(['eval-postpub'], startedAt);
+  let cursor = '0';
+  const readCursor = async (totals: { read(event: unknown): void }, after: string) => {
+    const page = await (await app.request(`http://127.0.0.1:8788/v1/diagnostics/events?after=${after}&limit=500`)).json() as {
+      events: unknown[]; nextCursor: string | null;
+    };
+    for (const ev of page.events) totals.read(ev);
+    return page.nextCursor ?? after;
+  };
   try {
     const first = await send({ model: 'opencode', messages: [{ role: 'user', content: 'q' }], tools });
     expect(first.status).toBe(200);
     const firstJson = await first.json();
     const [call] = firstJson.choices[0].message.tool_calls;
 
-    // Force Turn 1's unmetered attempt.finish into SQLite before Turn 2 triggers the late fallback.
+    // Simulate the running eval cursor consuming Turn 1's unmetered attempt.finish before fallback arrives.
+    cursor = await readCursor(liveEval, cursor);
+    expect(liveEval.get('eval-postpub')).toMatchObject({ attempts: 1, metered: 0, inputTokens: 0, outputTokens: 0 });
     const beforeResume = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/summary')).json();
     expect(beforeResume.providers).toEqual([expect.objectContaining({ source: 'opencode', total: 1, unknownInput: 1 })]);
 
@@ -868,6 +894,15 @@ process.stdout.write(JSON.stringify(calls));
     expect(second.status).toBe(200);
     const secondJson = await second.json();
     expect(secondJson.usage).toEqual({ prompt_tokens: 300, completion_tokens: 30, total_tokens: 330 });
+
+    // Resume the eval cursor from the previous position: it must observe Turn 1's backfill + Turn 2.
+    await readCursor(liveEval, cursor);
+    expect(liveEval.get('eval-postpub')).toMatchObject({ attempts: 2, metered: 2, inputTokens: 500, outputTokens: 50 });
+
+    // A fresh eval cursor reading from seq 0 after backfill must see the exact same totals without double-counting.
+    const freshEval = diagnosticTotals(['eval-postpub'], startedAt);
+    await readCursor(freshEval, '0');
+    expect(freshEval.get('eval-postpub')).toMatchObject({ attempts: 2, metered: 2, inputTokens: 500, outputTokens: 50 });
 
     const events = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=50')).json();
     const finishes = events.events.filter((e: { type: string }) => e.type === 'attempt.finish');

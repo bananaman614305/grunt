@@ -292,6 +292,7 @@ class Session {
 
   private beginUsage(): UsageTracker {
     const gen = this.turnGeneration;
+    const usageId = randomUUID();
     this.pendingByTurn.set(gen, (this.pendingByTurn.get(gen) ?? 0) + 1);
     let recorded = false;
     let settled = false;
@@ -318,7 +319,10 @@ class Session {
         const origin = this.turnAttempts.get(gen);
         if (origin) {
           recorded = true;
-          origin.sink.recordAttemptUsage?.(origin.requestId, origin.attemptId, valid);
+          if (this.priorToolUsageTotal && gen < this.turnGeneration) {
+            this.priorToolUsageTotal = addUsageCounts(this.priorToolUsageTotal, valid);
+          }
+          origin.sink.recordAttemptUsage?.(origin.requestId, origin.attemptId, valid, usageId);
         }
       },
       end: () => settle(),

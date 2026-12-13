@@ -6,7 +6,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 export const detailTypes = ['request.output', 'attempt.failure', 'route.eligible', 'account.available'] as const;
 export const observationTypes = ['request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch'] as const;
 export const traceDetailTypes = new Set<string>([...detailTypes, ...observationTypes]);
-export const diagnosticTypes = ['request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker', ...detailTypes, ...observationTypes] as const;
+export const diagnosticTypes = ['request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'attempt.usage', 'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker', ...detailTypes, ...observationTypes] as const;
 export const diagnosticStages = ['task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'] as const;
 export const diagnosticWorkDispositions = ['fresh', 'reused', 'deduplicated'] as const;
 export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
@@ -86,7 +86,7 @@ export interface DiagnosticSink {
   record(input: DiagnosticEvent): void;
   setQueuePosition(requestId: string, attemptId: string, position: () => number | null): void;
   setAttemptProgress(requestId: string, attemptId: string, at: number): void;
-  recordAttemptUsage?(requestId: string, attemptId: string, usage: AttemptUsageCounts): void;
+  recordAttemptUsage?(requestId: string, attemptId: string, usage: AttemptUsageCounts, contributionId?: string): void;
 }
 export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };
@@ -192,10 +192,12 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   }
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
   if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
-  if (result.type === 'attempt.finish') {
+  if (result.type === 'attempt.finish' || result.type === 'attempt.usage') {
     if (integer(v.cachedInputTokens) && (result.inputTokens === undefined || v.cachedInputTokens <= result.inputTokens)) {
       result.cachedInputTokens = v.cachedInputTokens;
     }
+  }
+  if (result.type === 'attempt.finish') {
     if (typeof v.dispatchedToolCallPassed === 'boolean') result.dispatchedToolCallPassed = v.dispatchedToolCallPassed;
     if (typeof v.codingToolTurn === 'boolean') result.codingToolTurn = v.codingToolTurn;
     if (finite(v.firstOutputMs)) result.firstOutputMs = v.firstOutputMs;

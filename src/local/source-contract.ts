@@ -748,6 +748,7 @@ export function createJsonUsageScanner() {
 
 export interface ExtractedJsonError {
   isJsonObject: boolean;
+  malformed?: boolean;
   param?: string;
   messages: string[];
   details: { loc: string[]; type?: string; msg?: string }[];
@@ -759,6 +760,8 @@ export interface ExtractedJsonError {
 export function extractJsonErrorFields(text: string): ExtractedJsonError {
   let i = 0;
   const n = text.length;
+  let malformed = false;
+  const fail = (): ExtractedJsonError => ({ isJsonObject: true, malformed: true, messages: [], details: [], types: [] });
   const skipWs = () => {
     while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n' || text[i] === '\ufeff')) i++;
   };
@@ -789,11 +792,11 @@ export function extractJsonErrorFields(text: string): ExtractedJsonError {
     }
     return out;
   };
-  const skipValue = () => {
+  const skipValue = (): boolean => {
     skipWs();
-    if (i >= n) return;
+    if (i >= n) return true;
     const ch = text[i]!;
-    if (ch === '"') { readString(0); return; }
+    if (ch === '"') { readString(0); return true; }
     if (ch === '{' || ch === '[') {
       let depth = 0;
       let inStr = false;
@@ -808,26 +811,32 @@ export function extractJsonErrorFields(text: string): ExtractedJsonError {
         }
         if (c === '"') { inStr = true; continue; }
         if (c === '{' || c === '[') depth++;
-        else if (c === '}' || c === ']') { depth--; if (depth <= 0) return; }
+        else if (c === '}' || c === ']') { depth--; if (depth <= 0) return true; }
       }
-      return;
+      return true;
     }
+    const start = i;
     while (i < n && text[i] !== ',' && text[i] !== '}' && text[i] !== ']' && text[i] !== ' ' && text[i] !== '\t' && text[i] !== '\r' && text[i] !== '\n') i++;
+    if (i === start) { malformed = true; return false; }
+    return true;
   };
   const readStringArray = (): string[] => {
     const arr: string[] = [];
-    if (text[i] !== '[') return arr;
+    if (text[i] !== '[') { malformed = true; return arr; }
     i++;
-    while (i < n) {
+    while (i < n && !malformed) {
       skipWs();
-      if (i >= n || text[i] === ']') { if (i < n) i++; break; }
+      if (i >= n) break;
+      if (text[i] === ']') { i++; break; }
       if (text[i] === ',') { i++; continue; }
+      const before = i;
       if (text[i] === '"') {
         if (arr.length < 16) arr.push(readString(128));
         else readString(0);
-      } else {
-        skipValue();
+      } else if (!skipValue()) {
+        return arr;
       }
+      if (i <= before) { malformed = true; return arr; }
     }
     return arr;
   };
@@ -842,89 +851,109 @@ export function extractJsonErrorFields(text: string): ExtractedJsonError {
   const types: string[] = [];
 
   const readDetailArray = () => {
-    if (text[i] !== '[') return;
+    if (text[i] !== '[') { malformed = true; return; }
     i++;
-    while (i < n) {
+    while (i < n && !malformed) {
       skipWs();
-      if (i >= n || text[i] === ']') { if (i < n) i++; break; }
+      if (i >= n) break;
+      if (text[i] === ']') { i++; break; }
       if (text[i] === ',') { i++; continue; }
+      const before = i;
       if (text[i] === '{') {
         i++;
         let loc: string[] = [];
         let type: string | undefined;
         let msg: string | undefined;
-        while (i < n) {
+        while (i < n && !malformed) {
           skipWs();
-          if (i >= n || text[i] === '}') { if (i < n) i++; break; }
+          if (i >= n) break;
+          if (text[i] === '}') { i++; break; }
           if (text[i] === ',') { i++; continue; }
-          if (text[i] !== '"') break;
+          if (text[i] !== '"') { malformed = true; return; }
+          const innerBefore = i;
           const k = readString(32);
           skipWs();
-          if (text[i] !== ':') break;
+          if (i >= n) break;
+          if (text[i] !== ':') { malformed = true; return; }
           i++;
           skipWs();
+          if (i >= n) break;
           if (k === 'loc' && text[i] === '[') loc = readStringArray();
           else if (k === 'type' && text[i] === '"') type = readString(128);
           else if (k === 'msg' && text[i] === '"') msg = readString(2048);
-          else skipValue();
+          else if (!skipValue()) return;
+          if (i <= innerBefore) { malformed = true; return; }
         }
+        if (malformed) return;
         if (details.length < 32) {
           details.push({ loc, ...(type === undefined ? {} : { type }), ...(msg === undefined ? {} : { msg }) });
         }
-      } else {
-        skipValue();
+      } else if (!skipValue()) {
+        return;
       }
+      if (i <= before) { malformed = true; return; }
     }
   };
 
   const readErrorObject = () => {
-    if (text[i] !== '{') return;
+    if (text[i] !== '{') { malformed = true; return; }
     i++;
-    while (i < n) {
+    while (i < n && !malformed) {
       skipWs();
-      if (i >= n || text[i] === '}') { if (i < n) i++; break; }
+      if (i >= n) break;
+      if (text[i] === '}') { i++; break; }
       if (text[i] === ',') { i++; continue; }
-      if (text[i] !== '"') break;
+      if (text[i] !== '"') { malformed = true; return; }
+      const before = i;
       const k = readString(32);
       skipWs();
-      if (text[i] !== ':') break;
+      if (i >= n) break;
+      if (text[i] !== ':') { malformed = true; return; }
       i++;
       skipWs();
+      if (i >= n) break;
       if (k === 'param' && text[i] === '"') param = readString(128);
       else if (k === 'message' && text[i] === '"') messages.push(readString(4096));
       else if (k === 'detail') {
         if (text[i] === '"') messages.push(readString(4096));
         else if (text[i] === '[') readDetailArray();
-        else skipValue();
+        else if (!skipValue()) return;
       } else if ((k === 'type' || k === 'code') && text[i] === '"') types.push(readString(128));
-      else skipValue();
+      else if (!skipValue()) return;
+      if (i <= before) { malformed = true; return; }
     }
   };
 
-  while (i < n) {
+  while (i < n && !malformed) {
     skipWs();
-    if (i >= n || text[i] === '}') break;
+    if (i >= n) break;
+    if (text[i] === '}') break;
     if (text[i] === ',') { i++; continue; }
-    if (text[i] !== '"') break;
+    if (text[i] !== '"') { malformed = true; break; }
+    const before = i;
     const key = readString(64);
     skipWs();
-    if (text[i] !== ':') break;
+    if (i >= n) break;
+    if (text[i] !== ':') { malformed = true; break; }
     i++;
     skipWs();
+    if (i >= n) break;
     if (key === 'error' || key === 'message') {
       if (text[i] === '"') messages.push(readString(4096));
       else if (text[i] === '{') readErrorObject();
-      else skipValue();
+      else if (!skipValue()) break;
     } else if (key === 'detail') {
       if (text[i] === '"') messages.push(readString(4096));
       else if (text[i] === '[') readDetailArray();
-      else skipValue();
+      else if (!skipValue()) break;
     } else if ((key === 'type' || key === 'code') && text[i] === '"') {
       types.push(readString(128));
-    } else {
-      skipValue();
+    } else if (!skipValue()) {
+      break;
     }
+    if (i <= before) { malformed = true; break; }
   }
+  if (malformed) return fail();
   return { isJsonObject: true, ...(param === undefined ? {} : { param }), messages, details, types };
 }
 

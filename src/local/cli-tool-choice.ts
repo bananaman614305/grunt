@@ -141,16 +141,26 @@ async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBy
 const streamOptionsFieldRe = /^(?:stream_options(?:\.include_usage)?|include_usage)$/i;
 const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)[^\n.{}]{0,60}\b(?:stream_options(?:\.include_usage)?|include_usage)\b/i;
 const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
+const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
 
 function matchesStreamOptionsMessage(text: string): boolean {
   return streamOptionsBeforeRe.test(text) || streamOptionsAfterRe.test(text);
 }
 
+function isStructuredPolicyCode(value: string): boolean {
+  const trimmed = value.trim();
+  return structuredPolicyCodeRe.test(trimmed) || hasPromptPolicySignal(trimmed);
+}
+
 function isStreamOptionsRejection(prefix: ResponsePrefix): boolean {
   const fields = extractJsonErrorFields(prefix.text);
   if (fields.isJsonObject) {
-    const policySample = [...fields.types, ...fields.messages, ...fields.details.flatMap(d => [d.type ?? '', d.msg ?? ''])].join(' ');
-    if (hasPromptPolicySignal(policySample)) return false;
+    if (fields.malformed) return false;
+    if (fields.types.some(isStructuredPolicyCode)) return false;
+    if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasPromptPolicySignal(d.msg)))) {
+      return false;
+    }
+    if (fields.messages.some(hasPromptPolicySignal)) return false;
     if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
     for (const detail of fields.details) {
       const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
