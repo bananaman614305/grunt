@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatchGate, gradeModel } from '../model-gate.js';
+import { dispatchGate, forgetServedContexts, gradeModel, noteServedContext } from '../model-gate.js';
 import { bundledModels, bundledRegistry, type Adapter } from '../registry.js';
 import { preferredLiveModel } from './model-catalog.js';
 
@@ -30,11 +30,15 @@ describe('historical registry repins', () => {
     expect(vanilla(() => best('opencode', [selected]))).toBe(selected);
   });
 
-  it('identifies both EXAONE revisions from 6e0aa0e while leaving them on trial', () => {
+  it('identifies both EXAONE revisions from 6e0aa0e and admits them via competency once served context meets the 128k floor', () => {
+    forgetServedContexts();
     for (const id of ['k-exaone_v2.5', 'k-exaone']) {
       expect(best('exaone', [id])).toBe(id);
       expect(vanilla(() => best('exaone', [id]))).toBeUndefined();
+      noteServedContext('exaone', id, 131072);
+      expect(vanilla(() => best('exaone', [id]))).toBe(id);
     }
+    forgetServedContexts();
   });
 
   const retiredGateway = (id: string): Adapter => ({
@@ -81,10 +85,21 @@ describe('historical registry repins', () => {
   });
 });
 
-it('ranks the scored offers that pass the existing benchmark floor', () => {
+it('ranks the scored offers that pass the existing benchmark floor ahead of competency-only models', () => {
+  forgetServedContexts();
   const allowed = 'deepseek/deepseek-v4.1-flash:free';
   const highest = 'z-ai/glm-5.4:free';
   expect(vanilla(() => best('orcarouter', ['tencent/hy4-preview-free', allowed, highest]))).toBe(highest);
   expect(vanilla(() => best('darus', ['gtw/deepseek-v4-pro-0813-FREE', allowed, highest]))).toBe(highest);
-  expect(vanilla(() => best('openference', [highest, allowed]))).toBe(allowed);
+  expect(vanilla(() => best('openference', [highest, allowed]))).toBe(highest);
+  noteServedContext('exaone', 'k-exaone', 262144);
+  expect(vanilla(() => best('exaone', ['k-exaone', allowed]))).toBe(allowed);
+  expect(vanilla(() => best('exaone', ['k-exaone']))).toBe('k-exaone');
+  forgetServedContexts();
+  // Family-pinned non-catalog adapters keep restricting to their declared family.
+  const pinned: Adapter = {
+    id: 'pinned-fixture', kind: 'model', install: 'builtin:pinned-fixture', tier: 'experimental',
+    weight: 0.01, modalities: ['text'], modelFamilies: ['DeepSeek V4.1 Flash']
+  };
+  expect(vanilla(() => best(pinned, [highest, allowed]))).toBe(allowed);
 });

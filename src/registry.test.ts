@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry, withCompetencyModelRecords } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -941,4 +941,83 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
   expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
   expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
+});
+
+it('enforces dynamic scored modelFamilies on active catalog-backed adapters and blocks hardcoded lists in canonical registry', () => {
+  expect(catalogPolicyErrors(bundledRegistry)).toEqual([]);
+  for (const id of ['openference', 'darus', 'millionseek', 'cheapllm', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
+    expect(bundledRegistry.adapters.find(adapter => adapter.id === id)?.modelFamilies, id).toBe('scored');
+  }
+  // Hardcoded model, models, or modelFamilies array on an active catalog-backed declarative:openai adapter must fail.
+  const catalogDeclarative: Adapter = {
+    ...validDeclarative,
+    id: 'catalog-hardcoded',
+    model: undefined,
+    modelFamilies: ['DeepSeek V4.1 Flash']
+  };
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [validDeclarative] })).toEqual([
+    expect.objectContaining({ adapterId: 'promo-free', field: 'modelFamilies' })
+  ]);
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [catalogDeclarative] })).toEqual([
+    expect.objectContaining({ adapterId: 'catalog-hardcoded', field: 'modelFamilies' })
+  ]);
+  expect(() => validateLegacyRegistry({
+    ...structuredClone(bundledRegistry),
+    adapters: [bundledRegistry.adapters[0]!, { ...catalogDeclarative, weight: 0.2 }]
+  })).toThrow(/Catalog policy violation \(catalog-hardcoded\)/);
+
+  // Switching to modelFamilies: "scored" passes catalog policy.
+  const scoredDeclarative: Adapter = { ...validDeclarative, model: undefined, modelFamilies: 'scored' };
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [scoredDeclarative] })).toEqual([]);
+
+  // Hardcoded modelFamilies on an active catalog-backed migrated adapter (e.g. openference) also fails.
+  const hardcodedMigrated = {
+    ...structuredClone(bundledRegistry),
+    adapters: bundledRegistry.adapters.map(adapter => adapter.id === 'openference'
+      ? { ...adapter, modelFamilies: ['DeepSeek V4.1 Flash'] } : adapter)
+  };
+  expect(catalogPolicyErrors(hardcodedMigrated)).toEqual([
+    expect.objectContaining({ adapterId: 'openference', field: 'modelFamilies' })
+  ]);
+  expect(() => validateLegacyRegistry(hardcodedMigrated)).toThrow(/Catalog policy violation \(openference\)/);
+
+  // Non-catalog fixed-endpoint declarative:openai adapters (no modelsEndpoint) and inactive adapters remain allowed.
+  const fixedDeclarative: Adapter = {
+    ...validDeclarative,
+    id: 'fixed-promo',
+    declarative: { ...validDeclarative.declarative!, modelsEndpoint: undefined, zeroPriceCheck: 'none' }
+  };
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [fixedDeclarative] })).toEqual([]);
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [{ ...catalogDeclarative, status: 'inactive' }] })).toEqual([]);
+});
+
+it('strips competency from legacy feed projections while preserving it via competencyModelFamilies in v10 publications', async () => {
+  const projected = withCompetencyModelRecords(bundledRegistry);
+  expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
+  expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
+    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
+  });
+  const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
+  expect(decoded.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
+    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
+  });
+  expect(decoded).not.toHaveProperty('competencyModelFamilies');
+
+  for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    const legacy = validateRegistry(publish(bundledRegistry));
+    expect(legacy).not.toHaveProperty('modelFamilies');
+    expect(legacy).not.toHaveProperty('competencyModelFamilies');
+  }
+
+  const path = await directory();
+  const inPath = join(path, 'in.json');
+  const outPath = join(path, 'v10.json');
+  await writeFile(inPath, JSON.stringify(bundledRegistry));
+  const { execFileSync } = await import('node:child_process');
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inPath, '--publish-v10', outPath], { stdio: 'pipe' });
+  const raw = JSON.parse(await readFile(outPath, 'utf8')) as { modelFamilies?: Record<string, unknown>[]; competencyModelFamilies?: Record<string, unknown>[] };
+  expect(raw.modelFamilies?.every(record => !Object.hasOwn(record, 'competency'))).toBe(true);
+  expect(raw.competencyModelFamilies?.some(record => record.family === 'K EXAONE' && Object.hasOwn(record, 'competency'))).toBe(true);
+  const validated = validateRegistry(raw);
+  expect(validated.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('pass');
 });

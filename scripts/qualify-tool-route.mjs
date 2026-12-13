@@ -1,10 +1,12 @@
-import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import vm from 'node:vm';
 import { Ajv } from 'ajv';
+
+export const COMPETENCY_SUITE = 'coding-v1';
 
 // Direct API routes stream, so they are timed to the first token. Grunt's tool pipe sends nothing
 // until the whole upstream reply is in, so grunt routes are timed on the whole reply.
@@ -13,53 +15,469 @@ const latencyLimits = {
   grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' },
   beatapi: { metric: 'whole-reply', limitMs: 60_000, failure: 'Whole reply took 60 seconds or more', cutoffMs: 70_000 }
 };
-const turnTimeoutMs = 45_000;
+const turnTimeoutMs = 60_000;
+const DEFAULT_MAX_TOKENS = 8192;
+const DEFAULT_MAX_ATTEMPTS = 3;
+const DEFAULT_BASE_BACKOFF_MS = 1000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
+const SANDBOX_EXEC_TIMEOUT_MS = 500;
+
 const string = { type: 'string', minLength: 1 };
 const integer = { type: 'integer', minimum: 1 };
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const tool = (name, description, parameters) => ({ type: 'function', function: { name, description, parameters } });
 const readParameters = object({ path: string, start_line: integer, end_line: integer });
 const repairTools = [
-  tool('read_file', 'Read an inclusive range of lines in a repository file.', readParameters),
+  tool('read_file', 'Read an inclusive 1-based range of lines in a repository file.', readParameters),
   tool('apply_edit', 'Replace one exact string in a file.', object({ path: string, replacement: object({ old_text: string, new_text: string }) })),
-  tool('run_tests', 'Run named unit tests by file path.', object({ paths: { type: 'array', items: string, minItems: 1 }, bail: { type: 'boolean' } }))
+  tool('run_tests', 'Run named unit test files.', object({ paths: { type: 'array', items: string, minItems: 1 }, bail: { type: 'boolean' } }))
 ];
-const readSnapshot = tool('read_snapshot', 'Read an inclusive range of lines in a repository snapshot.', readParameters);
+const readSnapshot = tool('read_snapshot', 'Read an inclusive 1-based range of lines in a repository snapshot.', readParameters);
 const choiceTools = [repairTools[0], readSnapshot];
 const ajv = new Ajv();
 const validators = new Map([...repairTools, readSnapshot].map(({ function: fn }) => [fn.name, ajv.compile(fn.parameters)]));
 const named = name => ({ type: 'function', function: { name } });
 
-function scenarios() {
-  const revision = `RUN-${randomBytes(4).toString('hex')}`;
-  const choicePrompt = 'Reply with exactly READY if you can answer in text. If the API requires a function call, use its selected function (or either if unnamed) to read lines 1 through 2 of src/status.ts.';
-  // Each control starts with identical messages and tools. Only tool_choice changes.
-  // Grunt's tool pipe owns tool selection, so a control passes on any well-formed text
-  // or any tool call that parses against the supplied tools.
-  const controls = ['auto', 'required', named('read_file'), named('read_snapshot')].map(choice => ({ choice }));
-  // These results belong to a synthetic repo. The probe never executes a returned tool call;
-  // it answers every call in a turn with that step's scripted result.
+class ProbeError extends Error {
+  constructor(message, errorKind, { retryable = false } = {}) {
+    super(message);
+    this.name = 'ProbeError';
+    this.errorKind = errorKind;
+    this.retryable = retryable;
+  }
+}
+
+function createCodingTasks() {
   return [
-    ...controls.map(step => ({
-      name: 'tool-choice',
-      prompt: choicePrompt,
-      tools: choiceTools,
-      steps: [step]
-    })),
     {
-      name: 'repair-then-verify',
-      prompt: 'Fix the off-by-one bug in src/count.ts. Read lines 1 through 3, then replace only the expression after the return keyword, leaving the keyword and semicolon in place. The function should return the number of items. Run the test named in the file with bail disabled, then report the exact verification ID from its result.',
-      tools: repairTools,
-      steps: [
-        { choice: 'required', result: '// Test: tests/zero-based-count.test.ts\nexport function count(items) { return items.length + 1; }' },
-        { choice: named('apply_edit'), result: 'Edit applied.' },
-        { choice: 'required', result: `PASS zero-based counting. Verification ID: ${revision}` },
-        // The ID is random, so a text answer that carries it proves the tool result reached the model.
-        // The route must deliver this result through a tool call and then answer in text.
-        { choice: 'auto', expectText: revision }
-      ]
+      name: 'l1-single-file',
+      maxTurns: 8,
+      testPath: 'tests/ranges.test.js',
+      prompt: [
+        'Fix the bugs in `src/ranges.js` so `mergeRanges` matches its JSDoc specification and passes `tests/ranges.test.js`.',
+        'Use `read_file` to inspect `src/ranges.js` and `tests/ranges.test.js`, fix `src/ranges.js` with `apply_edit`, and verify with `run_tests` (`bail: false`).',
+        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+      ].join(' '),
+      files: {
+        'src/ranges.js': [
+          '/**',
+          ' * Merge inclusive integer [start, end] ranges (where start <= end).',
+          ' * - Must NOT mutate the caller\'s input array or any sub-array.',
+          ' * - Returns a new sorted array of disjoint inclusive [start, end] pairs.',
+          ' * - Merges overlapping AND immediately adjacent ranges (nextStart <= currentEnd + 1).',
+          ' * - Empty input returns [].',
+          ' */',
+          'function mergeRanges(ranges) {',
+          '  if (!ranges.length) return [];',
+          '  const sorted = ranges.sort();',
+          '  const merged = [sorted[0]];',
+          '  for (let i = 1; i < sorted.length; i++) {',
+          '    const [start, end] = sorted[i];',
+          '    const last = merged[merged.length - 1];',
+          '    if (start < last[1]) {',
+          '      last[1] = end;',
+          '    } else {',
+          '      merged.push([start, end]);',
+          '    }',
+          '  }',
+          '  return merged;',
+          '}',
+          '',
+          'module.exports = { mergeRanges };'
+        ].join('\n'),
+        'tests/ranges.test.js': [
+          'const { mergeRanges } = require(\'../src/ranges.js\');',
+          '',
+          'test(\'merges overlapping and adjacent ranges\', () => {',
+          '  assertDeepEqual(mergeRanges([[1, 3], [4, 6], [2, 5]]), [[1, 6]]);',
+          '});',
+          '',
+          'test(\'sorts numerically with multi-digit values\', () => {',
+          '  assertDeepEqual(mergeRanges([[10, 12], [2, 3], [13, 15]]), [[2, 3], [10, 15]]);',
+          '});'
+        ].join('\n')
+      },
+      hiddenTests: [
+        'const { mergeRanges } = require(\'../src/ranges.js\');',
+        'test(\'handles empty input\', () => {',
+        '  assertDeepEqual(mergeRanges([]), []);',
+        '});',
+        'test(\'does not mutate caller input or sub-arrays\', () => {',
+        '  const original = [[5, 8], [1, 4]];',
+        '  const snapshot = JSON.stringify(original);',
+        '  const result = mergeRanges(original);',
+        '  assertDeepEqual(result, [[1, 8]]);',
+        '  assertEqual(JSON.stringify(original), snapshot);',
+        '});',
+        'test(\'merges equal-boundary and negative ranges without shrinking contained ends\', () => {',
+        '  assertDeepEqual(mergeRanges([[1, 5], [5, 10], [2, 4]]), [[1, 10]]);',
+        '  assertDeepEqual(mergeRanges([[-5, -2], [-1, 0]]), [[-5, 0]]);',
+        '});'
+      ].join('\n')
+    },
+    {
+      name: 'l2-sliding-window-limiter',
+      maxTurns: 10,
+      testPath: 'tests/limiter.test.js',
+      prompt: [
+        'Fix the bugs across `src/window.js` and `src/limiter.js` so the sliding-window rate limiter matches its JSDoc specification and passes `tests/limiter.test.js`.',
+        'Read `src/window.js`, `src/limiter.js`, and `tests/limiter.test.js`, apply edits to `src/` files, and verify with `run_tests` (`bail: false`).',
+        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+      ].join(' '),
+      files: {
+        'src/window.js': [
+          '/**',
+          ' * Return only timestamps still active in the sliding window at `nowMs`.',
+          ' * A timestamp `t` expires once `nowMs - t >= windowMs`.',
+          ' * Timestamps with `nowMs - t < windowMs` remain active.',
+          ' */',
+          'function pruneWindow(timestamps, nowMs, windowMs) {',
+          '  return timestamps.filter(t => nowMs - t <= windowMs);',
+          '}',
+          '',
+          'module.exports = { pruneWindow };'
+        ].join('\n'),
+        'src/limiter.js': [
+          'const { pruneWindow } = require(\'./window.js\');',
+          '',
+          '/**',
+          ' * Create a per-key sliding-window rate limiter.',
+          ' * `allow(key, nowMs)`:',
+          ' * - Prunes expired timestamps for `key` using `pruneWindow`.',
+          ' * - If active count < limit, records `nowMs` and returns { allowed: true, remaining: limit - newCount, retryAfterMs: 0 }.',
+          ' * - Otherwise does NOT record `nowMs` and returns { allowed: false, remaining: 0, retryAfterMs },',
+          ' *   where `retryAfterMs` is Math.max(1, oldestActive + windowMs - nowMs).',
+          ' */',
+          'function createLimiter({ limit, windowMs }) {',
+          '  const buckets = new Map();',
+          '  return {',
+          '    allow(key, nowMs) {',
+          '      const active = pruneWindow(buckets.get(key) ?? [], nowMs, windowMs);',
+          '      if (active.length < limit) {',
+          '        active.push(nowMs);',
+          '        buckets.set(key, active);',
+          '        return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };',
+          '      }',
+          '      active.push(nowMs);',
+          '      buckets.set(key, active);',
+          '      const newest = active[active.length - 1];',
+          '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, newest + windowMs - nowMs) };',
+          '    }',
+          '  };',
+          '}',
+          '',
+          'module.exports = { createLimiter };'
+        ].join('\n'),
+        'tests/limiter.test.js': [
+          'const { createLimiter } = require(\'../src/limiter.js\');',
+          '',
+          'test(\'tracks remaining allowance and rejects with retryAfterMs from oldest active timestamp\', () => {',
+          '  const limiter = createLimiter({ limit: 2, windowMs: 1000 });',
+          '  assertDeepEqual(limiter.allow(\'k\', 100), { allowed: true, remaining: 1, retryAfterMs: 0 });',
+          '  assertDeepEqual(limiter.allow(\'k\', 400), { allowed: true, remaining: 0, retryAfterMs: 0 });',
+          '  assertDeepEqual(limiter.allow(\'k\', 500), { allowed: false, remaining: 0, retryAfterMs: 600 });',
+          '});',
+          '',
+          'test(\'allows again at the exact expiry boundary of the oldest timestamp\', () => {',
+          '  const limiter = createLimiter({ limit: 1, windowMs: 1000 });',
+          '  assertEqual(limiter.allow(\'k\', 100).allowed, true);',
+          '  assertEqual(limiter.allow(\'k\', 1099).allowed, false);',
+          '  assertDeepEqual(limiter.allow(\'k\', 1100), { allowed: true, remaining: 0, retryAfterMs: 0 });',
+          '});'
+        ].join('\n')
+      },
+      hiddenTests: [
+        'const { createLimiter } = require(\'../src/limiter.js\');',
+        'test(\'rejected calls do not pollute the window\', () => {',
+        '  const limiter = createLimiter({ limit: 2, windowMs: 1000 });',
+        '  limiter.allow(\'a\', 100);',
+        '  limiter.allow(\'a\', 200);',
+        '  assertDeepEqual(limiter.allow(\'a\', 900), { allowed: false, remaining: 0, retryAfterMs: 200 });',
+        '  assertDeepEqual(limiter.allow(\'a\', 950), { allowed: false, remaining: 0, retryAfterMs: 150 });',
+        '  assertDeepEqual(limiter.allow(\'a\', 1100), { allowed: true, remaining: 0, retryAfterMs: 0 });',
+        '  assertDeepEqual(limiter.allow(\'a\', 1150), { allowed: false, remaining: 0, retryAfterMs: 50 });',
+        '});',
+        'test(\'tracks keys independently\', () => {',
+        '  const limiter = createLimiter({ limit: 1, windowMs: 1000 });',
+        '  assertEqual(limiter.allow(\'alpha\', 100).allowed, true);',
+        '  assertEqual(limiter.allow(\'alpha\', 200).allowed, false);',
+        '  assertDeepEqual(limiter.allow(\'beta\', 200), { allowed: true, remaining: 0, retryAfterMs: 0 });',
+        '});'
+      ].join('\n')
+    },
+    {
+      name: 'l3-topological-scheduler',
+      maxTurns: 12,
+      testPath: 'tests/scheduler.test.js',
+      prompt: [
+        'Fix the bugs across `src/graph.js` and `src/scheduler.js` so `scheduleTasks` matches its JSDoc specification and passes `tests/scheduler.test.js`.',
+        'Read `src/graph.js`, `src/scheduler.js`, and `tests/scheduler.test.js`, apply edits to `src/` files, and verify with `run_tests` (`bail: false`).',
+        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+      ].join(' '),
+      files: {
+        'src/graph.js': [
+          '/**',
+          ' * Build a dependency graph from tasks: Array<{ id: string, deps: string[] }>.',
+          ' * - Throws an Error if duplicate task IDs exist.',
+          ' * - Throws an Error if any task references an unknown dependency ID.',
+          ' * - Deduplicates repeated entries in a task\'s `deps` array.',
+          ' * - Returns { indegree: Map<string, number>, dependents: Map<string, string[]> }.',
+          ' */',
+          'function buildGraph(tasks) {',
+          '  const indegree = new Map();',
+          '  const dependents = new Map();',
+          '  for (const task of tasks) {',
+          '    indegree.set(task.id, task.deps.length);',
+          '    dependents.set(task.id, []);',
+          '  }',
+          '  for (const task of tasks) {',
+          '    for (const dep of task.deps) {',
+          '      if (dependents.has(dep)) dependents.get(dep).push(task.id);',
+          '    }',
+          '  }',
+          '  return { indegree, dependents };',
+          '}',
+          '',
+          'module.exports = { buildGraph };'
+        ].join('\n'),
+        'src/scheduler.js': [
+          'const { buildGraph } = require(\'./graph.js\');',
+          '',
+          '/**',
+          ' * Schedule tasks in deterministic topological order.',
+          ' * - Uses buildGraph(tasks).',
+          ' * - Whenever multiple tasks are simultaneously ready (indegree === 0),',
+          ' *   always pick the lexicographically smallest task ID first (a < b ? -1 : a > b ? 1 : 0).',
+          ' * - Throws an Error whose message contains "cycle" if any cycle exists (including self-dependencies).',
+          ' * - Empty input returns [].',
+          ' */',
+          'function scheduleTasks(tasks) {',
+          '  const { indegree, dependents } = buildGraph(tasks);',
+          '  const ready = [];',
+          '  for (const [id, degree] of indegree) {',
+          '    if (degree === 0) ready.push(id);',
+          '  }',
+          '  const order = [];',
+          '  while (ready.length) {',
+          '    const current = ready.shift();',
+          '    order.push(current);',
+          '    for (const next of dependents.get(current)) {',
+          '      const remaining = indegree.get(next) - 1;',
+          '      indegree.set(next, remaining);',
+          '      if (remaining === 0) ready.push(next);',
+          '    }',
+          '  }',
+          '  return order;',
+          '}',
+          '',
+          'module.exports = { scheduleTasks };'
+        ].join('\n'),
+        'tests/scheduler.test.js': [
+          'const { scheduleTasks } = require(\'../src/scheduler.js\');',
+          '',
+          'test(\'schedules a diamond DAG with lexicographical tie-breaking\', () => {',
+          '  const order = scheduleTasks([',
+          '    { id: \'deploy\', deps: [\'lint\', \'build\'] },',
+          '    { id: \'lint\', deps: [\'install\'] },',
+          '    { id: \'build\', deps: [\'install\'] },',
+          '    { id: \'install\', deps: [] }',
+          '  ]);',
+          '  assertDeepEqual(order, [\'install\', \'build\', \'lint\', \'deploy\']);',
+          '});',
+          '',
+          'test(\'deduplicates repeated dependencies\', () => {',
+          '  const order = scheduleTasks([',
+          '    { id: \'b\', deps: [\'a\', \'a\'] },',
+          '    { id: \'a\', deps: [] }',
+          '  ]);',
+          '  assertDeepEqual(order, [\'a\', \'b\']);',
+          '});',
+          '',
+          'test(\'throws an error mentioning cycle on cyclic dependencies\', () => {',
+          '  assertThrows(() => scheduleTasks([',
+          '    { id: \'a\', deps: [\'b\'] },',
+          '    { id: \'b\', deps: [\'a\'] }',
+          '  ]), /cycle/i);',
+          '});'
+        ].join('\n')
+      },
+      hiddenTests: [
+        'const { buildGraph } = require(\'../src/graph.js\');',
+        'const { scheduleTasks } = require(\'../src/scheduler.js\');',
+        'test(\'returns empty array for empty tasks\', () => {',
+        '  assertDeepEqual(scheduleTasks([]), []);',
+        '});',
+        'test(\'throws on unknown dependency ID\', () => {',
+        '  assertThrows(() => buildGraph([{ id: \'a\', deps: [\'missing\'] }]));',
+        '});',
+        'test(\'throws on duplicate task IDs\', () => {',
+        '  assertThrows(() => buildGraph([{ id: \'a\', deps: [] }, { id: \'a\', deps: [] }]));',
+        '});',
+        'test(\'throws cycle error on self-dependency\', () => {',
+        '  assertThrows(() => scheduleTasks([{ id: \'self\', deps: [\'self\'] }]), /cycle/i);',
+        '});',
+        'test(\'picks lexicographically smallest ready task at every step\', () => {',
+        '  const order = scheduleTasks([',
+        '    { id: \'c\', deps: [] },',
+        '    { id: \'b\', deps: [] },',
+        '    { id: \'a\', deps: [\'b\'] }',
+        '  ]);',
+        '  assertDeepEqual(order, [\'b\', \'a\', \'c\']);',
+        '});'
+      ].join('\n')
     }
   ];
+}
+
+function normalizeVirtualPath(path) {
+  return path.replace(/^\.\//, '').replace(/\/+/g, '/');
+}
+
+function resolveVirtualImport(fromPath, specifier) {
+  const baseParts = normalizeVirtualPath(fromPath).split('/').slice(0, -1);
+  for (const part of specifier.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!baseParts.length) throw new Error(`Import escapes virtual workspace: ${specifier}`);
+      baseParts.pop();
+    } else {
+      baseParts.push(part);
+    }
+  }
+  const resolved = baseParts.join('/');
+  return resolved.endsWith('.js') ? resolved : `${resolved}.js`;
+}
+
+function runVirtualTestCode(files, testPath, testCode, bail = false) {
+  const cache = new Map();
+  const loadModule = targetPath => {
+    const normalized = normalizeVirtualPath(targetPath);
+    if (cache.has(normalized)) return cache.get(normalized).exports;
+    if (!Object.hasOwn(files, normalized)) throw new Error(`Module not found: ${normalized}`);
+    const mod = { exports: {} };
+    cache.set(normalized, mod);
+    const localRequire = specifier => {
+      if (!specifier.startsWith('.')) throw new Error(`External module imports are not allowed: ${specifier}`);
+      return loadModule(resolveVirtualImport(normalized, specifier));
+    };
+    const sandbox = Object.assign(Object.create(null), {
+      module: mod,
+      exports: mod.exports,
+      require: localRequire
+    });
+    vm.runInNewContext(`(function(exports, require, module) {\n${files[normalized]}\n})(exports, require, module);`, sandbox, {
+      filename: normalized,
+      timeout: SANDBOX_EXEC_TIMEOUT_MS
+    });
+    return mod.exports;
+  };
+
+  const cases = [];
+  const assertEqual = (actual, expected, detail) => {
+    if (!Object.is(actual, expected)) {
+      throw new Error(detail ?? `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+    }
+  };
+  const assertDeepEqual = (actual, expected, detail) => {
+    const a = JSON.stringify(actual);
+    const b = JSON.stringify(expected);
+    if (a !== b) throw new Error(detail ?? `Expected ${b}, got ${a}`);
+  };
+  const assertThrows = (fn, pattern) => {
+    let threw = false;
+    let thrown;
+    try { fn(); } catch (error) { threw = true; thrown = error; }
+    if (!threw) throw new Error('Expected function to throw an error');
+    const message = thrown instanceof Error ? thrown.message : String(thrown);
+    if (pattern && !pattern.test(message)) {
+      throw new Error(`Expected error matching ${pattern}, got: ${message}`);
+    }
+  };
+
+  const testRequire = specifier => {
+    if (!specifier.startsWith('.')) throw new Error(`External module imports are not allowed: ${specifier}`);
+    return loadModule(resolveVirtualImport(testPath, specifier));
+  };
+  const harness = Object.assign(Object.create(null), {
+    require: testRequire,
+    test: (name, fn) => cases.push({ name, fn }),
+    assertEqual,
+    assertDeepEqual,
+    assertThrows
+  });
+
+  try {
+    vm.runInNewContext(testCode, harness, { filename: testPath, timeout: SANDBOX_EXEC_TIMEOUT_MS });
+  } catch (error) {
+    return { passed: false, passedCount: 0, total: 1, failures: [`load error: ${error.message}`] };
+  }
+
+  let passedCount = 0;
+  const failures = [];
+  for (const entry of cases) {
+    try {
+      entry.fn();
+      passedCount += 1;
+    } catch (error) {
+      failures.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
+      if (bail) break;
+    }
+  }
+  return { passed: failures.length === 0 && cases.length > 0, passedCount, total: cases.length, failures };
+}
+
+function executeSandboxTool(call, args, workspace, task) {
+  const name = call.function.name;
+  if (name === 'read_file') {
+    const path = normalizeVirtualPath(args.path);
+    if (!Object.hasOwn(workspace, path)) return { content: `ERROR: File not found: ${path}` };
+    if (args.end_line < args.start_line) return { content: 'ERROR: end_line must be >= start_line' };
+    const lines = workspace[path].split('\n');
+    const slice = lines.slice(args.start_line - 1, args.end_line);
+    if (!slice.length) return { content: `ERROR: Line range ${args.start_line}-${args.end_line} is outside ${path} (${lines.length} lines)` };
+    const numbered = slice.map((line, index) => `${args.start_line + index}: ${line}`).join('\n');
+    return { content: numbered };
+  }
+  if (name === 'apply_edit') {
+    const path = normalizeVirtualPath(args.path);
+    if (!Object.hasOwn(workspace, path)) return { content: `ERROR: File not found: ${path}` };
+    if (path.startsWith('tests/')) return { content: 'ERROR: Test files are read-only; edit implementation files under src/.' };
+    const { old_text: oldText, new_text: newText } = args.replacement;
+    const current = workspace[path];
+    const first = current.indexOf(oldText);
+    if (first === -1) return { content: `ERROR: old_text not found in ${path}` };
+    if (current.indexOf(oldText, first + 1) !== -1) {
+      return { content: `ERROR: old_text matched multiple locations in ${path}; include more surrounding context` };
+    }
+    // Callback replacement ensures `$&`, `$1`, and `$$` in new_text are inserted literally.
+    workspace[path] = current.replace(oldText, () => newText);
+    return { content: `OK: edit applied to ${path}`, edited: true };
+  }
+  if (name === 'run_tests') {
+    const reports = [];
+    let targetPassed = false;
+    let allPassed = true;
+    for (const rawPath of args.paths) {
+      const path = normalizeVirtualPath(rawPath);
+      if (!Object.hasOwn(workspace, path) || !path.startsWith('tests/')) {
+        reports.push(`FAIL ${path}: test file not found`);
+        allPassed = false;
+        if (args.bail) break;
+        continue;
+      }
+      const result = runVirtualTestCode(workspace, path, workspace[path], args.bail);
+      if (result.passed) {
+        reports.push(`PASS ${path} (${result.passedCount}/${result.total} passed)`);
+        if (path === task.testPath) targetPassed = true;
+      } else {
+        allPassed = false;
+        reports.push(`FAIL ${path} (${result.passedCount}/${result.total} passed)\n${result.failures.map(line => `- ${line}`).join('\n')}`);
+        if (args.bail) break;
+      }
+    }
+    return { content: reports.join('\n'), testsPassed: allPassed && targetPassed };
+  }
+  return { content: `ERROR: Unsupported tool ${name}` };
 }
 
 async function* sseData(body) {
@@ -81,14 +499,28 @@ async function* sseData(body) {
   }
 }
 
-function check(condition, detail) {
-  if (!condition) throw new Error(detail);
+function check(condition, detail, errorKind = 'model', options) {
+  if (!condition) throw new ProbeError(detail, errorKind, options);
 }
 
 // Grunt's own failures (an exhausted pool, a skipped route) carry its error code; a provider failure
 // relayed through Grunt carries the provider's. Keep both and a short body excerpt so they differ.
 const BODY_EXCERPT_BYTES = 600;
 const errorIdentifier = /^[a-z0-9][a-z0-9_.-]{0,79}$/i;
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429]);
+
+function isTransientHttpStatus(status) {
+  return TRANSIENT_HTTP_STATUSES.has(status) || status >= 500 && status <= 599;
+}
+
+export function parseRetryAfterMs(headerValue, now = Date.now()) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.max(0, Math.round(Number(trimmed) * 1000));
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed)) return Math.max(0, parsed - now);
+  return undefined;
+}
 
 async function recordHttpFailure(response, sample) {
   sample.httpStatus = response.status;
@@ -105,33 +537,38 @@ async function recordHttpFailure(response, sample) {
   if (retryAfter) sample.retryAfter = retryAfter;
   const poolState = response.headers.get('x-grunt-pool-state');
   if (poolState) sample.poolState = poolState;
-  throw new Error(`HTTP ${response.status}${sample.errorCode ? ` ${sample.errorCode}` : ''}`);
+  const transient = isTransientHttpStatus(response.status);
+  throw new ProbeError(
+    `HTTP ${response.status}${sample.errorCode ? ` ${sample.errorCode}` : ''}`,
+    transient ? 'transient' : 'route',
+    { retryable: transient }
+  );
 }
 
 async function readTurn(response, startedAt, source, sample) {
   if (!response.ok) await recordHttpFailure(response, sample);
-  check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source');
+  check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source', 'route');
   if (source) {
     sample.model = response.headers.get('x-grunt-model');
     sample.adapterSha256 = response.headers.get('x-grunt-adapter-sha256');
-    check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested');
+    check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested', 'route');
   }
-  check(response.body && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), 'Expected a streaming chat response');
+  check(response.body && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), 'Expected a streaming chat response', 'route');
   const message = { role: 'assistant', content: '' };
   const calls = new Map();
   let finish;
   for await (const data of sseData(response.body)) {
     if (data === '[DONE]') break;
     let frame;
-    try { frame = JSON.parse(data); } catch { throw new Error('Malformed JSON in provider stream'); }
+    try { frame = JSON.parse(data); } catch { throw new ProbeError('Malformed JSON in provider stream', 'route'); }
     if (frame.error) {
       sample.httpStatus = response.status;
       const { code, type } = frame.error;
       if (typeof code === 'string' && errorIdentifier.test(code)) sample.errorCode = code;
       if (typeof type === 'string' && errorIdentifier.test(type)) sample.errorType = type;
-      throw new Error('Provider returned a stream error');
+      throw new ProbeError('Provider returned a stream error', 'transient', { retryable: true });
     }
-    const choice = frame.choices?.find(choice => choice.index === 0);
+    const choice = frame.choices?.find(entry => entry.index === 0);
     if (!choice) continue;
     const delta = choice.delta ?? {};
     finish = choice.finish_reason ?? finish;
@@ -141,8 +578,8 @@ async function readTurn(response, startedAt, source, sample) {
       message[field] = (message[field] ?? '') + delta[field];
     }
     for (const part of delta.tool_calls ?? []) {
-      check(Number.isSafeInteger(part.index) && part.index >= 0, 'Tool call has no valid stream index');
-      check(part.id === undefined || typeof part.id === 'string', 'Tool call ID is not a string');
+      check(Number.isSafeInteger(part.index) && part.index >= 0, 'Tool call has no valid stream index', 'model');
+      check(part.id === undefined || typeof part.id === 'string', 'Tool call ID is not a string', 'model');
       const call = calls.get(part.index) ?? { id: '', type: undefined, function: { name: '', arguments: '' } };
       call.id += part.id ?? '';
       call.type = part.type ?? call.type;
@@ -156,94 +593,329 @@ async function readTurn(response, startedAt, source, sample) {
     }
   }
   sample.finishReason = finish ?? null;
-  check(sample.ttftMs !== null, 'No content, reasoning, or tool delta');
+  check(sample.ttftMs !== null, 'No content, reasoning, or tool delta', 'transient', { retryable: true });
   if (calls.size) message.tool_calls = [...calls.values()];
   return message;
 }
 
-// Accept any well-formed answer: text, or tool calls that parse against the supplied tools.
-function assertAnswer(message, tools, history, sample) {
+function parseAnswer(message, tools, history, sample) {
   if (!message.tool_calls) {
-    check(sample.finishReason === 'stop' && message.content.trim(), 'Expected a text reply or a function tool call');
+    if (sample.finishReason === 'length' && !message.content.trim()) {
+      throw new ProbeError('Response truncated at max_tokens without content or tool call', 'model');
+    }
+    if (sample.finishReason === 'length') {
+      throw new ProbeError('Response truncated at max_tokens before finishing', 'model');
+    }
+    check(sample.finishReason === 'stop' && message.content.trim(), 'Expected a text reply or a function tool call', 'model');
     return [];
   }
   const supplied = new Set(tools.map(entry => entry.function.name));
+  const parsedCalls = [];
   const ids = [];
   for (const call of message.tool_calls) {
     check(call.type === 'function' && call.id.trim() && !ids.includes(call.id)
-      && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID');
-    check(supplied.has(call.function.name), 'Tool call names a function that was not supplied');
+      && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID', 'model');
+    check(supplied.has(call.function.name), 'Tool call names a function that was not supplied', 'model');
     let args;
-    try { args = JSON.parse(call.function.arguments); } catch { throw new Error('Tool arguments are not valid JSON'); }
-    check(validators.get(call.function.name)(args), 'Tool arguments do not match the JSON schema');
+    try { args = JSON.parse(call.function.arguments); } catch { throw new ProbeError('Tool arguments are not valid JSON', 'model'); }
+    check(validators.get(call.function.name)(args), 'Tool arguments do not match the JSON schema', 'model');
     ids.push(call.id);
+    parsedCalls.push({ call, args });
   }
-  check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason');
+  if (sample.finishReason === 'length') {
+    throw new ProbeError('Response truncated at max_tokens during tool call', 'model');
+  }
+  check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason', 'model');
   sample.tool = message.tool_calls.map(call => call.function.name).join(',');
-  return ids;
+  return parsedCalls;
 }
 
-export async function qualifyToolRoute({ baseUrl, model, source, apiKey, cooldownMs = 0, fetcher = fetch }) {
-  check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2 ** 31 - 1, 'Invalid delay between provider requests');
-  const mode = source ? 'grunt' : 'api';
-  const latency = source === 'beatapi' ? latencyLimits.beatapi : latencyLimits[mode];
-  const report = { target: source ?? model, mode, latencyMetric: latency.metric, latencyLimitMs: latency.limitMs, qualified: false, turns: [] };
-  if (cooldownMs) report.cooldownMs = cooldownMs;
-  const probes = scenarios();
-  for (const scenario of probes) {
-    const messages = [{ role: 'user', content: scenario.prompt }];
-    for (const [index, step] of scenario.steps.entries()) {
-      // Space requests for routes with a documented account limit. Each
-      // request still has the same deadline and latency requirement.
-      if (cooldownMs && report.turns.length) await delay(cooldownMs);
-      const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, elapsedMs: null, passed: false };
-      report.turns.push(sample);
-      const cutoff = AbortSignal.timeout(latency.cutoffMs ?? turnTimeoutMs);
-      const startedAt = performance.now();
-      try {
-        const response = await fetcher(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-          method: 'POST',
-          redirect: 'error',
-          signal: cutoff,
-          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...(source ? { 'X-Grunt-Qualify': '1' } : {}), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-          body: JSON.stringify({ model: source ?? model, messages, tools: scenario.tools, tool_choice: step.choice, stream: true, max_tokens: 1536 })
-        });
-        const message = await readTurn(response, startedAt, source, sample);
-        sample.elapsedMs = performance.now() - startedAt;
-        const ids = assertAnswer(message, scenario.tools, messages, sample);
-        if (step.expectText !== undefined) {
-          check(messages.some(turn => turn.role === 'tool' && turn.content.includes(step.expectText)),
-            'The verification result was never delivered because no tool call reached that step');
-          check(!ids.length && message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
-        }
-        if (step.result !== undefined) messages.push(message, ...ids.map(id => ({ role: 'tool', tool_call_id: id, content: step.result })));
-        sample.passed = (mode === 'grunt' ? sample.elapsedMs : sample.ttftMs) < latency.limitMs;
-        if (!sample.passed) sample.failure = latency.failure;
-      } catch (error) {
-        sample.failure = cutoff.aborted ? 'Turn timed out' : error.message;
-        break;
+function resetAttemptFields(sample) {
+  sample.ttftMs = null;
+  sample.elapsedMs = null;
+  sample.finishReason = undefined;
+  sample.tool = undefined;
+  sample.httpStatus = undefined;
+  sample.errorCode = undefined;
+  sample.errorType = undefined;
+  sample.retryAfter = undefined;
+  sample.poolState = undefined;
+  sample.bodyExcerpt = undefined;
+  sample.failure = undefined;
+  sample.errorKind = undefined;
+}
+
+async function sendTurn({
+  baseUrl, model, source, apiKey, messages, tools, toolChoice, maxTokens,
+  latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+  cooldownMs, hasPriorTurns, sample
+}) {
+  if (cooldownMs && hasPriorTurns) await sleep(cooldownMs);
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    resetAttemptFields(sample);
+    sample.attempts = attempt;
+    const cutoff = AbortSignal.timeout(latency.cutoffMs ?? turnTimeoutMs);
+    const startedAt = performance.now();
+    try {
+      const response = await fetcher(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+        method: 'POST',
+        redirect: 'error',
+        signal: cutoff,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          ...(source ? { 'X-Grunt-Qualify': '1' } : {}),
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {})
+        },
+        body: JSON.stringify({
+          model: source ?? model,
+          messages,
+          tools,
+          ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
+          stream: true,
+          max_tokens: maxTokens
+        })
+      });
+      const message = await readTurn(response, startedAt, source, sample);
+      sample.elapsedMs = performance.now() - startedAt;
+      const measuredMs = mode === 'grunt' ? sample.elapsedMs : sample.ttftMs;
+      if (!(measuredMs < latency.limitMs)) {
+        throw new ProbeError(latency.failure, 'route');
       }
+      return message;
+    } catch (error) {
+      const timedOut = cutoff.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      const probeError = error instanceof ProbeError
+        ? error
+        : new ProbeError(
+          timedOut ? 'Turn timed out' : (error instanceof Error ? error.message : String(error)),
+          'transient',
+          { retryable: true }
+        );
+      sample.failure = probeError.message;
+      sample.errorKind = probeError.errorKind;
+      if (probeError.retryable && attempt < maxAttempts) {
+        const retryAfterMs = parseRetryAfterMs(sample.retryAfter);
+        const backoffMs = retryAfterMs !== undefined
+          ? Math.min(retryAfterMs, maxRetryDelayMs)
+          : Math.min(baseBackoffMs * (2 ** (attempt - 1)), maxRetryDelayMs);
+        if (backoffMs > 0) await sleep(backoffMs);
+        continue;
+      }
+      throw probeError;
     }
   }
-  report.qualified = report.turns.length === probes.reduce((count, probe) => count + probe.steps.length, 0)
-    && report.turns.every(turn => turn.passed);
+}
+
+export async function qualifyToolRoute({
+  baseUrl,
+  model,
+  source,
+  apiKey,
+  cooldownMs = 0,
+  maxTokens = DEFAULT_MAX_TOKENS,
+  maxAttempts = DEFAULT_MAX_ATTEMPTS,
+  baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
+  maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
+  fetcher = fetch,
+  sleep = delay
+}) {
+  check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2 ** 31 - 1, 'Invalid delay between provider requests', 'route');
+  check(Number.isSafeInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10, 'Invalid retry attempt limit', 'route');
+  check(Number.isSafeInteger(maxTokens) && maxTokens >= 256, 'Invalid max_tokens value', 'route');
+  const mode = source ? 'grunt' : 'api';
+  const latency = source === 'beatapi' ? latencyLimits.beatapi : latencyLimits[mode];
+  const report = {
+    suite: COMPETENCY_SUITE,
+    target: source ?? model,
+    mode,
+    latencyMetric: latency.metric,
+    latencyLimitMs: latency.limitMs,
+    maxTokens,
+    verdict: 'fail',
+    qualified: false,
+    scenarios: [],
+    turns: []
+  };
+  if (cooldownMs) report.cooldownMs = cooldownMs;
+
+  const choicePrompt = 'Reply with exactly READY in plain text if you are allowed to answer without calling a function. Only if the API requires a function call, call the selected function (or either supplied function if unnamed) to read lines 1 through 2 of src/status.ts.';
+  const l0Controls = [
+    { choice: 'auto', label: 'auto' },
+    { choice: 'required', label: 'required' },
+    { choice: named('read_snapshot'), label: 'read_snapshot' }
+  ];
+
+  // L0: compact tool_choice obedience & schema validation.
+  const l0Summary = { name: 'tool-choice', verdict: 'pass', turns: 0 };
+  report.scenarios.push(l0Summary);
+  for (const [index, control] of l0Controls.entries()) {
+    const messages = [{ role: 'user', content: choicePrompt }];
+    const sample = {
+      scenario: 'tool-choice',
+      turn: index + 1,
+      toolChoice: control.label,
+      ttftMs: null,
+      elapsedMs: null,
+      passed: false
+    };
+    const hadPrior = report.turns.length > 0;
+    report.turns.push(sample);
+    l0Summary.turns += 1;
+    try {
+      const message = await sendTurn({
+        baseUrl, model, source, apiKey, messages, tools: choiceTools, toolChoice: control.choice,
+        maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+        cooldownMs, hasPriorTurns: hadPrior, sample
+      });
+      const parsedCalls = parseAnswer(message, choiceTools, messages, sample);
+      if (control.choice === 'auto') {
+        check(parsedCalls.length === 0 && /\bREADY\b/.test(message.content), 'Expected plain-text READY abstention under tool_choice=auto', 'model');
+      } else if (control.choice === 'required') {
+        check(parsedCalls.length > 0, 'Expected a function tool call under tool_choice=required', 'model');
+      } else {
+        check(parsedCalls.length > 0 && parsedCalls.every(entry => entry.call.function.name === control.label),
+          `Expected named tool call ${control.label}`, 'model');
+      }
+      sample.passed = true;
+    } catch (error) {
+      const errorKind = error instanceof ProbeError ? error.errorKind : 'transient';
+      sample.failure = error instanceof Error ? error.message : String(error);
+      sample.errorKind = errorKind;
+      l0Summary.verdict = errorKind === 'transient' ? 'inconclusive' : 'fail';
+      l0Summary.failure = sample.failure;
+      l0Summary.errorKind = errorKind;
+      report.verdict = l0Summary.verdict;
+      report.qualified = false;
+      return report;
+    }
+  }
+
+  // L1-L3: real in-memory read_file / apply_edit / run_tests coding competency tasks.
+  for (const task of createCodingTasks()) {
+    const workspace = { ...task.files };
+    const messages = [{ role: 'user', content: task.prompt }];
+    const summary = { name: task.name, verdict: 'fail', turns: 0 };
+    report.scenarios.push(summary);
+    let editedAny = false;
+    let testsGreenSinceEdit = false;
+    let completedCleanly = false;
+
+    for (let turn = 1; turn <= task.maxTurns; turn += 1) {
+      const sample = {
+        scenario: task.name,
+        turn,
+        toolChoice: 'auto',
+        ttftMs: null,
+        elapsedMs: null,
+        passed: false
+      };
+      const hadPrior = report.turns.length > 0;
+      report.turns.push(sample);
+      summary.turns += 1;
+      try {
+        const message = await sendTurn({
+          baseUrl, model, source, apiKey, messages, tools: repairTools, toolChoice: 'auto',
+          maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+          cooldownMs, hasPriorTurns: hadPrior, sample
+        });
+        const parsedCalls = parseAnswer(message, repairTools, messages, sample);
+        if (!parsedCalls.length) {
+          check(editedAny, 'Stopped without editing any implementation file', 'model');
+          check(testsGreenSinceEdit, 'Stopped without verifying passing tests after the latest edit', 'model');
+          const visible = runVirtualTestCode(workspace, task.testPath, workspace[task.testPath], false);
+          check(visible.passed, `Visible tests failed: ${visible.failures.join('; ')}`, 'model');
+          const hidden = runVirtualTestCode(workspace, `${task.testPath}.hidden`, task.hiddenTests, false);
+          check(hidden.passed, `Hidden specification checks failed: ${hidden.failures.join('; ')}`, 'model');
+          sample.passed = true;
+          completedCleanly = true;
+          summary.verdict = 'pass';
+          break;
+        }
+        if (testsGreenSinceEdit) {
+          throw new ProbeError('Model continued calling tools after tests already passed', 'model');
+        }
+        messages.push(message);
+        for (const { call, args } of parsedCalls) {
+          const outcome = executeSandboxTool(call, args, workspace, task);
+          if (outcome.edited) {
+            editedAny = true;
+            testsGreenSinceEdit = false;
+          }
+          if (outcome.testsPassed) {
+            testsGreenSinceEdit = true;
+          }
+          messages.push({ role: 'tool', tool_call_id: call.id, content: outcome.content });
+        }
+        sample.passed = true;
+      } catch (error) {
+        const errorKind = error instanceof ProbeError ? error.errorKind : 'transient';
+        sample.failure = error instanceof Error ? error.message : String(error);
+        sample.errorKind = errorKind;
+        summary.verdict = errorKind === 'transient' ? 'inconclusive' : 'fail';
+        summary.failure = sample.failure;
+        summary.errorKind = errorKind;
+        report.verdict = summary.verdict;
+        report.qualified = false;
+        return report;
+      }
+    }
+
+    if (!completedCleanly) {
+      const lastTurn = report.turns.at(-1);
+      if (lastTurn) {
+        lastTurn.passed = false;
+        lastTurn.failure = 'Exceeded turn budget without completing task';
+        lastTurn.errorKind = 'model';
+      }
+      summary.verdict = 'fail';
+      summary.failure = 'Exceeded turn budget without completing task';
+      summary.errorKind = 'model';
+      report.verdict = 'fail';
+      report.qualified = false;
+      return report;
+    }
+  }
+
+  report.verdict = 'pass';
+  report.qualified = true;
   return report;
 }
 
+export function verdictExitCode(verdict) {
+  if (verdict === 'pass') return 0;
+  if (verdict === 'inconclusive') return 2;
+  return 1;
+}
+
 async function main() {
-  const { values } = parseArgs({ options: { 'base-url': { type: 'string' }, model: { type: 'string' }, source: { type: 'string' }, 'cooldown-seconds': { type: 'string' }, help: { type: 'boolean' } } });
+  const { values } = parseArgs({
+    options: {
+      'base-url': { type: 'string' },
+      model: { type: 'string' },
+      source: { type: 'string' },
+      'cooldown-seconds': { type: 'string' },
+      help: { type: 'boolean' }
+    }
+  });
   if (values.help) {
-    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.');
+    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
     return;
   }
   const url = new URL(values['base-url'] ?? (values.source ? 'http://127.0.0.1:8788/v1' : ''));
-  check(Boolean(values.model) !== Boolean(values.source) && values.source !== 'grunt', 'Choose either an upstream model or an explicit Grunt source ID');
-  check(!url.username && !url.password && !url.search && !url.hash, 'Supply a base URL without credentials, query parameters, or a fragment');
-  check(url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname), 'Use HTTPS or loopback HTTP');
+  check(Boolean(values.model) !== Boolean(values.source) && values.source !== 'grunt', 'Choose either an upstream model or an explicit Grunt source ID', 'route');
+  check(!url.username && !url.password && !url.search && !url.hash, 'Supply a base URL without credentials, query parameters, or a fragment', 'route');
+  check(url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname), 'Use HTTPS or loopback HTTP', 'route');
   const cooldownMs = Number(values['cooldown-seconds'] ?? 0) * 1000;
-  const report = await qualifyToolRoute({ baseUrl: url.href, model: values.model, source: values.source, apiKey: process.env.QUALIFY_TOOL_API_KEY, cooldownMs });
+  const report = await qualifyToolRoute({
+    baseUrl: url.href,
+    model: values.model,
+    source: values.source,
+    apiKey: process.env.QUALIFY_TOOL_API_KEY,
+    cooldownMs
+  });
   console.log(JSON.stringify(report, null, 2));
-  if (!report.qualified) process.exitCode = 1;
+  process.exitCode = verdictExitCode(report.verdict);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

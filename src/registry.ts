@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, dispatchGate, gradeModel, MIN_SERVED_CONTEXT, modelKey, modelRecordWarnings, readModelRecords, servedContextReading, servedModelIds, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, competencyRejects, dispatchGate, gradeModel, MIN_SERVED_CONTEXT, modelKey, modelRecordWarnings, readModelRecords, servedContextReading, servedModelIds, type ModelRecord, type ModelVerdict } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -422,7 +422,13 @@ export function selectableModels(adapter: Adapter | undefined): string[] {
 export function modelGrades(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; verdict: ModelVerdict }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   const records = registry.modelFamilies ?? bundledModels;
-  const models = adapter?.modelFamilies === 'scored' ? records.filter(record => record.benchmark).map(record => record.family) : selectableModels(adapter);
+  const models = adapter?.modelFamilies === 'scored' && !adapter.model
+    ? records
+      .filter(record => record.benchmark || record.competency?.verdict === 'pass')
+      .sort((a, b) => Number(Boolean(b.benchmark)) - Number(Boolean(a.benchmark))
+        || (b.benchmark ? b.benchmark.score / b.benchmark.reference : 0) - (a.benchmark ? a.benchmark.score / a.benchmark.reference : 0))
+      .map(record => record.family)
+    : selectableModels(adapter);
   return models.map(model => {
     const reading = adapter ? servedContextReading(adapter.id, model) : undefined;
     const family = Array.isArray(adapter?.modelFamilies) && adapter.modelFamilies.length === 1 ? adapter.modelFamilies[0]! : model;
@@ -1230,7 +1236,8 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
   // Any model may be listed; the model gate grades it. A model scored below the
   // margin may not. Context is checked at dispatch against the provider's own value.
-  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id) && !benchmarkRejects(id, families);
+  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id)
+    && !benchmarkRejects(id, families) && !competencyRejects(id, families);
   check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
@@ -1339,8 +1346,9 @@ export function validateRegistry(value: unknown): Registry {
     || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
     || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
+  const withCompetency = Object.hasOwn(registry, 'competencyModelFamilies');
   const versioned = Object.hasOwn(registry, 'versionedModelFamilies');
-  const families = readModelFamilies(versioned ? registry.versionedModelFamilies : registry.modelFamilies ?? bundledModels);
+  const families = readModelFamilies(withCompetency ? registry.competencyModelFamilies : versioned ? registry.versionedModelFamilies : registry.modelFamilies ?? bundledModels);
   const skipped = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
@@ -1402,8 +1410,9 @@ export function validateRegistry(value: unknown): Registry {
     }
   }
   const result = structuredClone(value as Registry);
-  if (versioned) {
+  if (withCompetency || versioned) {
     result.modelFamilies = families;
+    delete (result as Registry & { competencyModelFamilies?: unknown }).competencyModelFamilies;
     delete (result as Registry & { versionedModelFamilies?: unknown }).versionedModelFamilies;
   }
   for (const adapter of result.adapters) {
@@ -1469,11 +1478,44 @@ export const requiresV8App = (adapter: Adapter) => {
 const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
+const CATALOG_BACKED_BUILTINS = new Set(['beatapi', 'numes']);
+
+export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>): boolean {
+  if (isDeclarativeAdapter(adapter)) {
+    return Boolean(adapter.declarative.modelsEndpoint || adapter.declarative.compatibleApi?.catalogAvailabilityPath);
+  }
+  const migration = registry?.declarativeMigrations?.[adapter.id] ?? registry?.openAiMigrations?.[adapter.id];
+  if (migration && (migration.modelsEndpoint || migration.compatibleApi?.catalogAvailabilityPath)) return true;
+  return CATALOG_BACKED_BUILTINS.has(adapter.id);
+}
+
+// PR lint guard: active catalog-backed adapters must select dynamically via
+// `"modelFamilies": "scored"` rather than maintaining hardcoded per-provider model lists.
+export function catalogPolicyErrors(registry: Registry): (RegistryError & { adapterId: string })[] {
+  const errors: (RegistryError & { adapterId: string })[] = [];
+  for (const adapter of registry.adapters) {
+    if (adapter.status === 'inactive' || adapter.status === 'expiring') continue;
+    if (!isCatalogBackedAdapter(adapter, registry)) continue;
+    if (adapter.modelFamilies !== 'scored' || adapter.model !== undefined || adapter.models !== undefined) {
+      errors.push({
+        adapterId: adapter.id,
+        field: 'modelFamilies',
+        rule: 'active catalog-backed adapters must use "modelFamilies": "scored" instead of hardcoded model lists'
+      });
+    }
+  }
+  return errors;
+}
+
 // Local HTTP and terminal UI apps live in the app registry overlay.
 export function validateLegacyRegistry(value: unknown): Registry {
   const registry = validateRegistry(value);
   if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
     throw new Error('Add new app transports to registry/v5-apps.json');
+  }
+  const policyErrors = catalogPolicyErrors(registry);
+  if (policyErrors.length) {
+    throw new Error(`Catalog policy violation (${policyErrors[0]!.adapterId}): ${policyErrors[0]!.rule}`);
   }
   return registry;
 }
@@ -1506,7 +1548,7 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
 // Released readers retain their original routing preference for surviving providers.
 const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
 function legacyLabels(registry: Registry, kiloPool = false): Registry {
-  const { modelFamilies: _families, ...feed } = registry;
+  const { modelFamilies: _families, competencyModelFamilies: _competency, versionedModelFamilies: _versioned, ...feed } = registry as Registry & { competencyModelFamilies?: unknown; versionedModelFamilies?: unknown };
   const totals = { stable: 0, experimental: 0 };
   for (const adapter of feed.adapters) totals[adapter.tier] += adapter.weight;
   const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
@@ -1706,18 +1748,29 @@ export function publishedCatalogRegistry(registry: Registry): Registry {
   });
 }
 
+// Released v10 clients reject unknown ModelRecord fields such as `competency`.
+// Keep `modelFamilies` stripped for older v10 readers and publish full records
+// under `competencyModelFamilies` for current readers.
+export function withCompetencyModelRecords(feed: Registry): Registry & { competencyModelFamilies?: ModelFamily[] } {
+  const competencyModelFamilies = feed.modelFamilies;
+  if (!competencyModelFamilies?.some(record => record.competency !== undefined)) return feed;
+  const modelFamilies = competencyModelFamilies.map(({ competency: _competency, ...legacy }) => legacy);
+  return { ...feed, modelFamilies, competencyModelFamilies };
+}
+
 function writePublication(output: string, feed: Registry) {
+  const publication = withCompetencyModelRecords(feed);
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
     const floor = Date.parse(previous.published);
     if (!Number.isFinite(floor)) throw new Error('Invalid previous publication');
-    if (floor >= Date.parse(feed.published)) {
-      const sameTime = JSON.parse(JSON.stringify({ ...feed, published: previous.published }));
+    if (floor >= Date.parse(publication.published)) {
+      const sameTime = JSON.parse(JSON.stringify({ ...publication, published: previous.published }));
       const unchanged = isDeepStrictEqual(sameTime, previous);
-      feed.published = unchanged ? previous.published : new Date(floor + 1).toISOString();
+      publication.published = unchanged ? previous.published : new Date(floor + 1).toISOString();
     }
   }
-  writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);
+  writeFileSync(output, `${JSON.stringify(publication, null, 2)}\n`);
 }
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

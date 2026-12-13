@@ -58,30 +58,38 @@ enables acquisition.
 
 ## Model gate
 
-Each row in `registry/models.json` records a model family, its public coding
-score and the DeepSeek V4.1 Flash score on the same board. Records also carry
-served context when known, source URLs and verification dates. Validation warns
-when a score or context check is more than 60 days old.
+Each row in `registry/models.json` records a model family and its public coding
+score (with the DeepSeek V4.1 Flash score on the same board) and/or a one-time
+coding competency verdict (`competency: { suite, verdict: "pass" | "fail", checkedAt, route? }`).
+Records also carry served context when known, source URLs and verification dates.
+Validation warns when a benchmark score or context check is more than 60 days old;
+one-time competency verdicts are never periodically re-probed. Run
+`node scripts/sync-model-benchmarks.mjs --check` (or `--write`) on demand to
+refresh public context/benchmark JSON metadata with zero LLM tokens.
 
-A catalog-backed route declares its desired `modelFamilies` or uses `"scored"`
-to consider any benchmarked family. Model matching ignores provider namespaces,
-separators, case, build dates and offer suffixes such as `:free` and `-eco`.
-The selected ID comes from the provider's own catalog after the route's existing
-free-offer checks. The benchmark gate grades the selected ID's family.
+Active catalog-backed routes must use `"modelFamilies": "scored"` rather than
+maintaining hardcoded per-provider model lists (enforced by registry validation
+and CI tests). Model matching ignores provider namespaces, separators, case,
+build dates and offer suffixes such as `:free` and `-eco`. The selected ID comes
+from the provider's own catalog after the route's existing free-offer checks.
+Benchmarked admitted models rank ahead of competency-only admitted models.
 
-- **Rejected** when its score is below `28.5 / 38.5` (about 74.03%) of
-  DeepSeek V4.1 Flash's score on the same board (the registry may not list it),
-  or when the context it serves is under 128K.
+- **Rejected** when its public benchmark score is below `28.5 / 38.5` (about
+  74.03%) of DeepSeek V4.1 Flash's score on the same board (benchmark rejection
+  always takes precedence over competency records), when its recorded
+  `competency.verdict` is `"fail"`, or when the context it serves is under 128K.
   The context a provider publishes in its own model list (`context_length`,
   OpenCode's `limit.context`, or equivalent) wins over the record's value, so a
   provider can lift a model over the floor or drop it below. A below-floor
   reading goes stale after a minute; the model is then graded as if its context
   were unknown (trial), so the route is read again and is admitted only if the
   new limit qualifies.
-- **Admitted** when its score meets the benchmark threshold and its served
-  context is known and at least 128K.
-- **Trial** otherwise: an unnamed CLI house model, a model on neither board, an
-  unverified revision, or one whose context is unknown.
+- **Admitted** when its served context is known and at least 128K, and either
+  its public benchmark score meets the threshold or its one-time
+  `competency.verdict` is `"pass"`.
+- **Trial** otherwise: an unnamed CLI house model, a model with neither a public
+  benchmark nor a competency pass, an unverified revision, or one whose context
+  is unknown.
 
 Vanilla automatic routing admits only **Admitted** models (`grade === 'admitted'`).
 Setting `GRUNT_EXPERIMENTAL_MODELS=1` also admits **Trial** models (`grade === 'trial'`),
@@ -112,8 +120,9 @@ Current clients read `https://grunt.run/v10/registry.json` for route selectors a
 benchmark records. Site publication preserves the final pinned v1 through v9
 feeds for older clients.
 
-The registry tool-call check (`scripts/qualify-tool-route.mjs`) still runs before
-a route is listed. Grunt runs no synthetic coding tasks.
+The one-time coding competency qualification probe (`scripts/qualify-tool-route.mjs`)
+runs before a new route or unbenchmarked model family is admitted. Already-admitted
+routes are not periodically re-probed.
 
 ## 2. Switching model, score, back-off
 
@@ -213,16 +222,25 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   in place. A session pinned on an ineligible route during a text turn switches
   with a handoff when tools are attached.
 
-  The scout can run the coding probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
+  The scout runs the one-time coding competency probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. For an account limited to one request per minute, pass
   `--cooldown-seconds 61` to space out requests with the same per-turn deadline.
-  The probe sends identical messages and tools under `auto`, `required`,
-  and two named choices. Grunt's tool pipe owns tool selection, so each turn passes
-  on well-formed text or on tool calls whose names were supplied and whose arguments
-  match the schema; it does not check which tool or wording the model chose.
-  It also checks correlated tool-result continuation in a coding sequence.
+  The deterministic `coding-v1` suite checks compact `L0` `tool_choice` obedience
+  (`auto` plain-text abstention, `required`, and named `read_snapshot`) followed
+  by real in-memory `read_file` / `apply_edit` / `run_tests` execution on fixed
+  coding bugs (`L1` single-file range merger, `L2` two-file sliding-window limiter,
+  and `L3` two-file topological scheduler) with strict JSON schema validation,
+  documented-spec hidden checks, and a clean-stop check after green tests
+  (`max_tokens: 8192`). Transient upstream errors (`429`, `408`, `5xx`, timeouts,
+  empty streams) retry up to three attempts per turn with exponential backoff and
+  `Retry-After`; if retries are exhausted, the probe exits `2` with
+  `verdict: "inconclusive"` so transient flakes never reject a healthy model. Hard
+  route errors (`400`, `401`, `403`, `404`, `424`) and competency failures fail fast
+  and exit `1` with `verdict: "fail"`. Passing routes exit `0` with
+  `verdict: "pass"` and are recorded once in `registry/models.json` without
+  periodic re-probing.
   With `--model`, every turn must stream its first content, reasoning or tool
   delta in under ten seconds. With `--source`, every turn must finish in under
   thirty seconds. BeatAPI has sixty seconds because it buffers the whole reply,
