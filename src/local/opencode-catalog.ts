@@ -26,11 +26,13 @@ export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch, 
   const provider = record((await readBoundedJson(response, signal, 16 * 1024 * 1024)).opencode);
   const models = Object.fromEntries(Object.entries(record(provider.models)).filter(([id, value]) => {
     const model = record(value);
+    const valid = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(id) && model.id === id && model.status !== 'deprecated'
+      && free(record(model.cost));
+    if (!valid) return false;
     // The catalog's own context limit wins over the registry record.
     const context = record(model.limit).context;
     if (purpose === 'coding' && typeof context === 'number') noteServedContext('opencode', id, context);
-    return /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(id) && model.id === id && model.status !== 'deprecated'
-      && free(record(model.cost)) && (purpose === 'signup' || typeof context !== 'number' || context >= MIN_SERVED_CONTEXT);
+    return purpose === 'signup' || typeof context !== 'number' || context >= MIN_SERVED_CONTEXT;
   }));
   if (!Object.keys(models).length) throw new SourceError('upstream', 'OpenCode currently offers no free models');
   return { ...provider, models };

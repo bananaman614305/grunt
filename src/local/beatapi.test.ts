@@ -788,3 +788,40 @@ it('selects ranked verified -free models dynamically under bundledRegistry while
     await source.close();
   }
 });
+
+it('keeps dynamic BeatAPI dispatch on the highest-scoring live offer across repeated automatic HTTP requests', async () => {
+  let now = 1_000_000;
+  const dispatched: string[] = [];
+  const scoredRegistry: Registry = {
+    ...bundledRegistry,
+    modelScores: bundledRegistry.modelScores!.map(record =>
+      record.family === 'GLM 5.3 Flash' ? { ...record, score: 96.1 } : record
+    )
+  };
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/usage')) return Response.json(usage());
+    if (String(url).endsWith('/models')) {
+      return Response.json({ data: [{ id: BEATAPI_GLM_MODEL }, { id: BEATAPI_MODEL }] });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    dispatched.push(model);
+    return completion({ model });
+  });
+  const source = new BeatAPI({ directory, registry: () => scoredRegistry, loadGrant: async () => poolGrant(), fetcher, now: () => now });
+  const pool = new Sources([source], { registry: () => scoredRegistry, now: () => now });
+  const app = createLocalApp(pool);
+  try {
+    for (let turn = 0; turn < 2; turn++) {
+      const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: `turn ${turn}` }] })
+      });
+      expect(response.status).toBe(200);
+      now += 60_000;
+    }
+    expect(dispatched).toEqual([BEATAPI_MODEL, BEATAPI_MODEL]);
+  } finally {
+    await pool.close();
+  }
+});

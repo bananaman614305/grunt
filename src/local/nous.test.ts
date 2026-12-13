@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { dispatchGate } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { NOUS_FREE_MODEL, Nous, nousFreeAccountPolicy, nousHermesPaths } from './nous.js';
@@ -188,7 +189,7 @@ it('routes a Grunt reply through the pinned Nous model after a fresh public cata
 });
 
 it.each([
-  { ...free, id: 'qwen/qwen4-plus:free' },
+  { ...free, id: 'stepfun/step-3.7-flash:free' },
   { ...free, context_length: 199_999 },
   { ...free, pricing: { prompt: '0', completion: '0.2' } },
   { ...free, pricing: { ...free.pricing, input_cache_write: '0.2' } },
@@ -202,6 +203,19 @@ it.each([
       .rejects.toMatchObject({ code: 'refused' });
     expect(loadGrant).not.toHaveBeenCalled();
     expect(fetcher).toHaveBeenCalledExactlyOnceWith(`${origin}/v1/models`, expect.anything());
+  } finally { await source.close(); }
+});
+
+it('allows an unscored free catalog offer on named requests while rejecting it in automatic routing', async () => {
+  await recordDataSharingConsent(directory, ['nous']);
+  const unscored = { ...free, id: 'qwen/qwen4-plus:free' };
+  const { source } = fixture([unscored]);
+  try {
+    await expect(source.complete({ model: 'nous', messages: [{ role: 'user', content: 'Hello' }], tools: [], cwd: '/', stream: false }, AbortSignal.timeout(1000)))
+      .resolves.toMatchObject({ text: 'Hello' });
+    await expect(dispatchGate.run({ automatic: true }, () =>
+      source.complete({ model: 'grunt', messages: [{ role: 'user', content: 'Hello' }], tools: [], cwd: '/', stream: false }, AbortSignal.timeout(1000))
+    )).rejects.toMatchObject({ code: 'refused' });
   } finally { await source.close(); }
 });
 

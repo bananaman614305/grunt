@@ -30,8 +30,9 @@ describe('historical registry repins', () => {
     const selected = 'deepseek-v4.1-flash-free';
     expect(automatic(() => best('opencode', ['big-pickle', selected]))).toBe(selected);
     expect(automatic(() => best('opencode', [selected]))).toBe(selected);
-    // Unscored big-pickle is skipped automatically but allowed when explicitly requested.
+    // Unscored big-pickle is skipped automatically but allowed on named requests and probes.
     expect(automatic(() => best('opencode', ['big-pickle']))).toBeUndefined();
+    expect(best('opencode', ['big-pickle'])).toBe('big-pickle');
     expect(preferredLiveModel('opencode', ['big-pickle'], ['big-pickle', selected])).toBe('big-pickle');
   });
 

@@ -406,21 +406,22 @@ export function selectableModels(adapter: Adapter | undefined): string[] {
 }
 // Every model the adapter can dispatch, evaluated with the context its provider
 // serves when that is known, else the registry's value.
+// Catalog-backed routes evaluate only their verified live offers so status never
+// attributes unrelated models from models.json to a route, and never blocks
+// catalog discovery before live context is read.
 export function modelEvaluations(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; evaluation: ModelEvaluation }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return [];
   const records = registry.modelScores ?? bundledModels;
   const models = !adapter.model && !adapter.models
-    ? records
-      .map(record => ({ family: record.family, score: effectiveModelScore(adapter.id, record.family, records) }))
-      .filter(entry => entry.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map(entry => entry.family)
+    ? servedModelIds(adapter.id)
     : selectableModels(adapter);
-  return models.map(model => {
-    const reading = servedContextReading(adapter.id, model);
-    return { model, evaluation: evaluateModel(adapter.id, model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
-  });
+  return models
+    .map(model => {
+      const reading = servedContextReading(adapter.id, model);
+      return { model, evaluation: evaluateModel(adapter.id, model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
+    })
+    .sort((a, b) => b.evaluation.score - a.evaluation.score);
 }
 // True when a positively scored model on this adapter has a stale below-floor
 // provider context reading, so automatic routing should refresh metadata/catalog
@@ -1215,10 +1216,10 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || promoted || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
-  // Any model may be listed; the model gate scores it. A model with a negative
-  // score (< 0) may not. Context is checked at dispatch against the provider's own value.
+  // Any model may be listed; the model gate scores it. Unscored (0) and unknown-context
+  // entries are allowed, while negative scores (including known below-floor context) fail.
   const routable = (modelId: unknown) => nonBlank(modelId) && modelId.length <= MODEL_MAX && !CONTROL_CHARS.test(modelId)
-    && effectiveModelScore(id, modelId, families, MIN_SERVED_CONTEXT) >= 0;
+    && effectiveModelScore(id, modelId, families) >= 0;
   check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
@@ -1233,6 +1234,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || primary === pinnedModels[id as string]
       || primary === undefined && (CATALOG_BACKED_BUILTINS.has(id as string) || originalMigrations.has(id as string) || id === 'nous'), 'model');
+    check(!FIXED_MODEL_BUILTINS.has(id as string) || primary !== undefined, 'model');
     if (promoted) {
       const config = record(a.declarative);
       const trusted = promotedOpenAiConfig(id!);
@@ -1530,6 +1532,7 @@ const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapte
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
 const CATALOG_BACKED_BUILTINS = new Set(['opencode', 'freepi', 'beatapi', 'numes']);
+const FIXED_MODEL_BUILTINS = new Set(['zro', 'tokenharbor', 'mistral-vibe', 'livekit', 'perch', 'cloudflare', 'pollinations']);
 
 export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>): boolean {
   if (isDeclarativeAdapter(adapter)) {
@@ -1540,18 +1543,25 @@ export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registr
   return CATALOG_BACKED_BUILTINS.has(adapter.id);
 }
 
-// PR lint guard: active catalog-backed adapters must not hardcode model lists;
-// they dynamically select the highest-scoring live free model at runtime.
+// PR lint guard: active catalog-backed adapters must not hardcode model lists,
+// while active fixed-model adapters must declare their literal upstream model ID.
 export function catalogPolicyErrors(registry: Registry): (RegistryError & { adapterId: string })[] {
   const errors: (RegistryError & { adapterId: string })[] = [];
   for (const adapter of registry.adapters) {
     if (adapter.status === 'inactive' || adapter.status === 'expiring') continue;
-    if (!isCatalogBackedAdapter(adapter, registry)) continue;
-    if (adapter.model !== undefined || adapter.models !== undefined) {
+    if (isCatalogBackedAdapter(adapter, registry)) {
+      if (adapter.model !== undefined || adapter.models !== undefined) {
+        errors.push({
+          adapterId: adapter.id,
+          field: 'model',
+          rule: 'active catalog-backed adapters must not hardcode model or models; select dynamically by model score'
+        });
+      }
+    } else if (!isDeclarativeAppAdapter(adapter) && adapter.model === undefined) {
       errors.push({
         adapterId: adapter.id,
         field: 'model',
-        rule: 'active catalog-backed adapters must not hardcode model or models; select dynamically by model score'
+        rule: 'active fixed-model adapters must declare a literal upstream model ID'
       });
     }
   }

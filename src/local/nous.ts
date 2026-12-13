@@ -11,6 +11,7 @@ import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createActivityTimeout } from './http-transport.js';
+import { noteServedContext } from '../model-gate.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
@@ -375,8 +376,11 @@ export class Nous implements Source {
       const catalog: { data?: CatalogModel[] } | null = await response.json();
       signal.throwIfAborted();
       const rows = Array.isArray(catalog?.data) ? catalog.data : [];
-      const candidates = rows.flatMap(row => typeof row?.id === 'string' && isFreeModel(row)
-        && rows.filter(model => model?.id === row.id).length === 1 ? [row.id] : []);
+      const candidates = rows.flatMap(row => {
+        if (typeof row?.id !== 'string' || !isFreeModel(row) || rows.filter(model => model?.id === row.id).length !== 1) return [];
+        noteServedContext(this.id, row.id, Number(row.context_length));
+        return [row.id];
+      });
       const selected = preferredLiveModel(this.id, undefined, candidates, this.options.registry?.());
       if (!selected) {
         throw new SourceError('refused', 'Nous no longer lists the required model with free pricing, context and tool support');

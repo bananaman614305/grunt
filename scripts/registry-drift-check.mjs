@@ -4,7 +4,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
-import { effectiveModelScore } from '../src/model-gate.ts';
+import { dispatchGate, effectiveModelScore } from '../src/model-gate.ts';
 import { catalogModelOrder } from '../src/local/model-catalog.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
@@ -795,7 +795,6 @@ function effectiveAdapter(registry, adapter) {
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
-  const scores = registry.modelScores ?? bundledModels;
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -833,10 +832,15 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
-    const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
-    const acceptable = hasCompleteCatalog(result) ? result.models.filter(id => effectiveModelScore(adapter.id, id, scores, served(id)) >= 0) : [];
-    if (!report.retirement && hasCompleteCatalog(result) && !catalogModelOrder(adapter, acceptable, registry).length) {
+    // The route can serve only its configured pool; catalog routes require at least one
+    // positively scored live offer, carrying probe-supplied context through the score check.
+    const isCatalog = !adapter.model && !adapter.models;
+    const eligible = hasCompleteCatalog(result)
+      ? (isCatalog
+          ? dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, result.models, registry, result.contexts))
+          : catalogModelOrder(adapter, result.models, registry, result.contexts))
+      : [];
+    if (!report.retirement && hasCompleteCatalog(result) && !eligible.length) {
       report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }

@@ -1,6 +1,7 @@
 import type { DeclarativeAdapter, DeclarativeBillingCheck } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
+import { dispatchGate } from '../model-gate.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { SourceError } from './source-contract.js';
 import { validateGrantReceipt, validateProviderGrant } from './provider-grant.js';
@@ -114,7 +115,10 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
       const model = object(row)?.id;
       return typeof model === 'string' ? [model] : [];
     }) : [];
-    if (!preferredLiveModel(adapter, undefined, offered)) {
+    const verifiedModel = adapter.model || adapter.models
+      ? preferredLiveModel(adapter, undefined, offered)
+      : dispatchGate.run({ automatic: true }, () => preferredLiveModel(adapter, undefined, offered));
+    if (!verifiedModel) {
       throw new GrantVerificationError(`${id} key does not have access to ${adapter.model ?? 'an eligible catalog model'}`);
     }
     return newGrantProof(adapter, grant);

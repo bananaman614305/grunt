@@ -360,17 +360,7 @@ export class BeatAPI implements Source {
         const eligible = catalogModelOrder(this.id, live, registry);
         if (!eligible.length) return undefined;
         const adapter = registry.adapters.find(entry => entry.id === this.id);
-        if (!adapter?.model && !adapter?.models) {
-          const candidates: string[] = grant.version === 2 ? [...grant.models] : [];
-          if (candidates.length === 2 && eligible.every(id => candidates.some(c => sameOfferFamily(id, c)))) {
-            if (toolTurn || this.nextModel === 1) candidates.reverse();
-            for (const candidate of candidates) {
-              const selected = eligible.find(id => sameOfferFamily(id, candidate));
-              if (selected) return selected;
-            }
-          }
-          return eligible[0];
-        }
+        if (!adapter?.model && !adapter?.models) return eligible[0];
         const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
         if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
         for (const candidate of candidates) {

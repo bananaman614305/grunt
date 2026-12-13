@@ -1,5 +1,5 @@
 import { DelegatingSource } from './delegating-source.js';
-import { admittedModels, scoutRetired } from '../registry.js';
+import { admittedModels, hasStaleContextRecheck, scoutRetired } from '../registry.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import type { Registry } from '../registry.js';
@@ -10,7 +10,10 @@ export class RegistrySource extends DelegatingSource {
   private listed() {
     const registry = this.registry();
     const adapter = registry.adapters.find(entry => entry.id === this.id);
-    return adapter !== undefined && !scoutRetired(adapter) && admittedModels(adapter, registry).length > 0;
+    if (!adapter || scoutRetired(adapter)) return false;
+    // Catalog-backed routes fetch live offers and served context before gating inference.
+    if (!adapter.model && !adapter.models) return true;
+    return admittedModels(adapter, registry).length > 0 || hasStaleContextRecheck(adapter, registry);
   }
   async available(signal?: AbortSignal) { return this.listed() && await super.available(signal); }
   async healthCheck(signal?: AbortSignal) {

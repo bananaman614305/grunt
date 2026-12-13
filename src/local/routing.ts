@@ -271,6 +271,7 @@ export class StickyRouter {
     return !adapter || this.gateAdmittedAdapter(adapter, registry);
   }
   private gateEligible(adapter: Adapter, registry: Registry) {
+    if (!adapter.model && !adapter.models) return true;
     return this.gateAdmittedAdapter(adapter, registry) || hasStaleContextRecheck(adapter, registry);
   }
   gateEligibleForDispatch(id: string) {

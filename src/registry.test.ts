@@ -991,6 +991,34 @@ it('enforces dynamic catalog selection without hardcoded model lists on active c
     expect(() => validateLegacyRegistry(hardcoded), id).toThrow(new RegExp(`Catalog policy violation \\(${id}\\)`));
   }
 
+  // Fixed-model builtins (livekit, mistral-vibe, perch, zro, tokenharbor, cloudflare) must keep their literal model IDs.
+  for (const id of ['livekit', 'mistral-vibe', 'perch']) {
+    const missingModel = {
+      ...structuredClone(bundledRegistry),
+      adapters: bundledRegistry.adapters.map(adapter => adapter.id === id ? { ...adapter, model: undefined } : adapter)
+    };
+    expect(catalogPolicyErrors(missingModel), id).toEqual([
+      expect.objectContaining({ adapterId: id, field: 'model' })
+    ]);
+    expect(() => validateRegistry(missingModel), id).toThrow();
+    expect(() => validateLegacyRegistry(missingModel), id).toThrow();
+  }
+
+  // Fixed routes with known below-floor context fail validation, while unscored routes with valid/unknown context pass.
+  const lowContextCloudflare = {
+    ...structuredClone(bundledRegistry),
+    modelScores: [
+      ...bundledRegistry.modelScores!,
+      {
+        family: 'Gemma 4 26B A4B It',
+        score: 0,
+        context: { tokens: 65536, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-13' }
+      }
+    ]
+  };
+  expect(() => validateRegistry(lowContextCloudflare)).toThrow();
+  expect(() => validateLegacyRegistry(lowContextCloudflare)).toThrow();
+
   // Non-catalog fixed-endpoint declarative:openai adapters (no modelsEndpoint) and inactive adapters remain allowed.
   const fixedDeclarative: Adapter = {
     ...validDeclarative,

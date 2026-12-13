@@ -769,6 +769,7 @@ export class Sources {
     if (automatic && request.model !== 'grunt') console.error('grunt model mapping: unrecognized model -> grunt');
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
+    const piLimited = automatic && request.piSession === true && router !== undefined;
     const textRequest = router ? textOnlyImageHistory(request) : request;
     const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
@@ -784,7 +785,13 @@ export class Sources {
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
-      const chain = this.chainRouter?.registered(source.id) ? this.chainRouter : undefined;
+      const chain = router?.registered(source.id) ? router : undefined;
+      if (piLimited && (!chain || !chain.gateEligibleForDispatch(source.id))) {
+        this.observeRoute(source.id, 'request_refused', true);
+        skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
+        if (!attempted && !routedFailure) last = new SourceError('refused', 'no scored model admitted for this Pi request');
+        continue;
+      }
       const now = (this.routing?.now ?? Date.now)();
       const hasChainCooldown = Boolean(automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > now);
       const localLimit = automatic && !hasChainCooldown ? source.localLimit?.() : undefined;

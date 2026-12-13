@@ -23,6 +23,7 @@ import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { RefusalSource } from './provider-refusal.js';
+import { RegistrySource } from './registry-source.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -54,6 +55,91 @@ it.each(['routed', 'fixed'] as const)('pins a Pi session to a positively scored 
     expect(unscored.complete).not.toHaveBeenCalled();
     expect(scored.complete).toHaveBeenCalledTimes(3);
   } finally { await pool.close(); }
+});
+
+it.each(['fixed', 'weighted'] as const)('never falls through to an unscored unregistered source after a bound Pi route fails (%s)', async mode => {
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const scored = { ...source('zro'), supportsFunctionTools: true };
+  const codex = { ...source('codex'), supportsFunctionTools: true };
+  vi.mocked(scored.complete)
+    .mockResolvedValueOnce({ text: 'bound reply', servedModel: 'deepseek-v4.1-flash' })
+    .mockRejectedValueOnce(new SourceError('upstream', 'zro transient failure'));
+  const pool = mode === 'fixed'
+    ? new Sources([scored, codex])
+    : new Sources([scored, codex], { registry: () => registry, unrouted: new Set(['codex']) });
+  if (mode === 'fixed') pool.setChainRegistry(() => registry);
+  const signal = AbortSignal.timeout(5000);
+  const input = { ...request, piSession: true as const, sessionId: `pi-no-codex-${mode}`, tools: piTools };
+  try {
+    expect((await pool.complete(input, signal)).text).toBe('bound reply');
+    await expect(pool.complete({ ...input, messages: [...input.messages, { role: 'assistant', content: 'bound reply' }] }, signal)).rejects.toThrow();
+    expect(codex.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('fetches live catalog context before gating a scored catalog route, reports live status scores, and allows score-0 offers only on named HTTP requests', async () => {
+  forgetServedContexts();
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const noContextRegistry = {
+    ...legacyKiloRegistry,
+    retired: [],
+    adapters: [opencodeAdapter],
+    modelScores: [
+      { family: 'Kimi K3.1 Pro', score: 111.7, context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-13' } },
+      { family: 'DeepSeek V4.1 Flash', score: 100 }
+    ]
+  };
+  let liveOffers: { id: string; context: number }[] = [{ id: 'deepseek-v4.1-flash-free', context: 200_000 }];
+  let catalogFetches = 0;
+  const rawCatalogSource: Source = {
+    id: 'opencode',
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => {
+      catalogFetches++;
+      for (const offer of liveOffers) noteServedContext('opencode', offer.id, offer.context);
+      const selected = catalogModelOrder('opencode', liveOffers.map(offer => offer.id), noContextRegistry)[0];
+      if (!selected) throw requestRefusal('No eligible live model', 'request_model');
+      return { text: `served ${selected}`, servedModel: selected };
+    })
+  };
+  const guarded = new RegistrySource(rawCatalogSource, () => noContextRegistry);
+  const pool = new Sources([guarded], { registry: () => noContextRegistry });
+  const app = createLocalApp(pool);
+  try {
+    // 1. Positively scored model with no registry context succeeds after fetching its live catalog.
+    const autoScored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(autoScored.status).toBe(200);
+    expect(catalogFetches).toBe(1);
+    expect(autoScored.headers.get('X-Grunt-Model')).toBe('deepseek-v4.1-flash-free');
+
+    // 2. Status reports verified live DeepSeek score (100), not unseen Kimi (111.7).
+    const status = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    expect(status.sources[0]?.admission).toEqual({ score: 100, reason: 'score 100' });
+
+    // 3. With only a score-0 offer in the live catalog, named HTTP succeeds while automatic fails.
+    forgetServedContexts();
+    liveOffers = [{ id: 'unscored-free', context: 200_000 }];
+    const namedUnscored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'opencode', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(namedUnscored.status).toBe(200);
+    expect(namedUnscored.headers.get('X-Grunt-Model')).toBe('unscored-free');
+
+    const autoUnscored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(autoUnscored.status).toBe(429);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+  }
 });
 
 it('skips a route temporarily after a live model gate miss and recovers once a scored model is offered', async () => {

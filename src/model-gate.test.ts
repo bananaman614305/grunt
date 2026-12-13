@@ -241,17 +241,27 @@ describe('model gate', () => {
       .toEqual([expect.stringContaining('family: must be a unique')]);
   });
 
-  it('ranks benchmark scores ahead of quiz-only score 1 on catalog routes', () => {
-    const catalogAdapter: Adapter = { ...orca, model: undefined };
+  it('ranks verified live offers on catalog routes and never attributes unseen models from models.json', () => {
+    const catalogAdapter: Adapter = { ...orca, id: 'catalog-rank-fixture', model: undefined };
     const records: ModelRecord[] = [
       { family: 'Quiz Model', score: 1, source: { board: 'coding-v1', checkedAt: '2026-12-12', route: 'exaone' }, context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-12' } },
       scored('Mid Coder', 38.5),
-      scored('Top Coder', 55.0)
+      scored('Top Coder', 55.0),
+      scored('Unseen Highest', 70.0)
     ];
     const registry = { ...bundledRegistry, modelScores: records };
+    // Before any live catalog read, no unseen models are attributed to the route.
+    expect(modelEvaluations(catalogAdapter, registry)).toEqual([]);
+    noteServedContext(catalogAdapter.id, 'quiz-model', 262144);
+    noteServedContext(catalogAdapter.id, 'mid-coder', 262144);
+    noteServedContext(catalogAdapter.id, 'top-coder', 262144);
     expect(dispatchGate.run({ automatic: true }, () => admittedModels(catalogAdapter, registry))).toEqual([
-      'Top Coder', 'Mid Coder', 'Quiz Model'
+      'top-coder', 'mid-coder', 'quiz-model'
     ]);
+    expect(describeRouteAdmission(modelEvaluations(catalogAdapter, registry))).toMatchObject({
+      score: 142.9,
+      reason: expect.stringContaining('top-coder: score 142.9')
+    });
   });
 
   it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {

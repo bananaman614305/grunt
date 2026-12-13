@@ -86,6 +86,28 @@ it.each([
   expect(registry).toEqual(before);
 });
 
+it('carries probe-supplied catalog context through the final eligibility decision for models without registry context', async () => {
+  const registry = {
+    ...baseRegistry(),
+    modelScores: [
+      { family: 'Probe Context Model', score: 90 }
+    ]
+  };
+  const qualifying = await scan(registry, {}, {}, '2026-12-04', async (_url, target) =>
+    target.id === 'runcrate'
+      ? { status: 'ok', models: ['acme/probe-context-model:free'], contexts: { 'acme/probe-context-model:free': 200_000 } }
+      : { status: 'failed' }
+  );
+  expect(qualifying.retirements.some(item => item.route === 'runcrate')).toBe(false);
+
+  const belowFloor = await scan(registry, {}, {}, '2026-12-04', async (_url, target) =>
+    target.id === 'runcrate'
+      ? { status: 'ok', models: ['acme/probe-context-model:free'], contexts: { 'acme/probe-context-model:free': 64_000 } }
+      : { status: 'failed' }
+  );
+  expect(belowFloor.retirements.some(item => item.route === 'runcrate')).toBe(true);
+});
+
 it.each([true, false])('reports Hermes catalog drift without editing either registry (available %s)', async available => {
   const dir = await makeTempDir();
   const apps = await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8');

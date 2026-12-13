@@ -1,9 +1,10 @@
 # Free-Pi guarded integration
 
 The `freepi` adapter uses Free-Pi's acknowledged OpenAI-compatible API at
-`https://api.freepi.ai/v1/chat/completions`. It requests only
-`deepseek-v4.1-flash` and verifies the exact observed upstream model
-`deepseek-ai/deepseek-v41-flash-1017`. GLM is not included in this qualification.
+`https://api.freepi.ai/v1/chat/completions`. It dynamically selects the
+highest-scoring eligible free model from Free-Pi's live `/client-version`
+catalog (currently `deepseek-v4.1-flash`) and verifies the observed upstream
+model matches the selected family.
 
 Setup automatically records Free-Pi's current material trace-sale policy,
 subject to `GRUNT_SETUP_NO_DATA_SHARING=1`. Free-Pi can sell coding-session traces; redaction is not
