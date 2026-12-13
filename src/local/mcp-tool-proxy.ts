@@ -10,6 +10,8 @@ import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { currentDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticSink } from './diagnostic-types.js';
 import { safeRelFilePath } from '../registry.js';
 import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
@@ -182,6 +184,7 @@ class Session {
   private usageWaiters: (() => void)[] = [];
   private priorToolTurnsComplete = true;
   private priorToolUsageTotal: UsageCounts | undefined;
+  private turnAttempts = new Map<number, { requestId: string; attemptId: string; sink: DiagnosticSink }>();
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
@@ -224,7 +227,15 @@ class Session {
       this.names.set(name, fn.name);
       return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
     });
+    this.captureTurnAttempt();
     void this.terminal.promise.catch(() => {});
+  }
+
+  private captureTurnAttempt() {
+    const ctx = currentDiagnosticContext();
+    if (ctx?.attemptId && ctx.sink?.recordAttemptUsage) {
+      this.turnAttempts.set(this.turnGeneration, { requestId: ctx.requestId, attemptId: ctx.attemptId, sink: ctx.sink });
+    }
   }
 
   private expectedTool() {
@@ -294,12 +305,21 @@ class Session {
     };
     return {
       record: usage => {
-        if (recorded || gen !== this.turnGeneration) return;
+        if (recorded) return;
         const valid = extractUsageCounts(usage);
         if (!valid) return;
-        recorded = true;
-        this.turnUsage = addUsageCounts(this.turnUsage, valid);
-        settle();
+        if (gen === this.turnGeneration) {
+          recorded = true;
+          this.turnUsage = addUsageCounts(this.turnUsage, valid);
+          settle();
+          return;
+        }
+        // Preserve the originating attempt when fallback usage arrives after tool publication.
+        const origin = this.turnAttempts.get(gen);
+        if (origin) {
+          recorded = true;
+          origin.sink.recordAttemptUsage?.(origin.requestId, origin.attemptId, valid);
+        }
       },
       end: () => settle(),
       active: () => gen === this.turnGeneration
@@ -498,6 +518,7 @@ class Session {
     this.issued = [];
     this.turnGeneration++;
     this.turnUsage = undefined;
+    this.captureTurnAttempt();
     this.completedToolTurns++;
     this.liveness = providerLiveness();
     this.liveness?.accept();

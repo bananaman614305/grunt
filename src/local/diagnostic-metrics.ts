@@ -1,5 +1,5 @@
 import type { Client, InValue, Transaction } from '@libsql/client';
-import type { DiagnosticEvent, DiagnosticHealth } from './diagnostic-types.js';
+import type { AttemptUsageCounts, DiagnosticEvent, DiagnosticHealth } from './diagnostic-types.js';
 
 export const DIAGNOSTIC_METRIC_HOUR_MS = 3600000;
 /** Non-cumulative bucket upper bounds. The last bucket represents > 1 hour. */
@@ -92,6 +92,34 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
   }
   if (overflowEvents) await setMeta(tx, 'overflow_events', Number(await getMeta(tx, 'overflow_events') ?? 0) + overflowEvents);
   for (const bucket of grouped.values()) await tx.execute({ sql: aggregateUpsert, args: [bucket.hour, JSON.stringify(bucket.dimensions), JSON.stringify(bucket)] });
+}
+
+export async function backfillDiagnosticMetricUsage(tx: Transaction, event: DiagnosticEvent, usage: AttemptUsageCounts): Promise<void> {
+  if (event.type !== 'attempt.finish') return;
+  const dimensions: DiagnosticMetricDimensions = { type: event.type };
+  for (const key of ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const) {
+    if (event[key] !== undefined) Object.assign(dimensions, { [key]: event[key] });
+  }
+  const atHour = hour(event.at);
+  const series = JSON.stringify(dimensions);
+  const existing = (await tx.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour=? AND series=?', args: [atHour, series] })).rows[0]?.data;
+  if (existing === undefined || existing === null) return;
+  let bucket: DiagnosticMetricBucket;
+  try { bucket = JSON.parse(String(existing)) as DiagnosticMetricBucket; } catch { return; }
+  bucket.inputTokens = (bucket.inputTokens ?? 0) + usage.inputTokens;
+  bucket.unknownInput = Math.max(0, (bucket.unknownInput ?? 0) - 1);
+  bucket.outputTokens = (bucket.outputTokens ?? 0) + usage.outputTokens;
+  bucket.unknownOutput = Math.max(0, (bucket.unknownOutput ?? 0) - 1);
+  if (usage.cachedInputTokens !== undefined && usage.cachedInputTokens <= usage.inputTokens) {
+    bucket.cachedInputTokens = (bucket.cachedInputTokens ?? 0) + usage.cachedInputTokens;
+    bucket.uncachedInputTokens = (bucket.uncachedInputTokens ?? 0) + (usage.inputTokens - usage.cachedInputTokens);
+    bucket.unknownCachedInput = Math.max(0, (bucket.unknownCachedInput ?? 0) - 1);
+  }
+  if (usage.reasoningTokens !== undefined) {
+    bucket.reasoningTokens = (bucket.reasoningTokens ?? 0) + usage.reasoningTokens;
+    bucket.unknownReasoning = Math.max(0, (bucket.unknownReasoning ?? 0) - 1);
+  }
+  await tx.execute({ sql: 'UPDATE diagnostic_metric_hours SET data=? WHERE hour=? AND series=?', args: [JSON.stringify(bucket), atHour, series] });
 }
 const sums = ['count', 'durationCount', 'durationSumMs', 'inputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'outputTokens', 'reasoningTokens', 'unknownInput', 'unknownOutput'];
 const legacyUnknownAttemptExpr = "CASE WHEN json_extract(data,'$.dimensions.type')='attempt.finish' THEN coalesce(json_extract(data,'$.count'),0) ELSE 0 END";

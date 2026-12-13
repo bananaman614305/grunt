@@ -746,6 +746,188 @@ export function createJsonUsageScanner() {
   return { write, result };
 }
 
+export interface ExtractedJsonError {
+  isJsonObject: boolean;
+  param?: string;
+  messages: string[];
+  details: { loc: string[]; type?: string; msg?: string }[];
+  types: string[];
+}
+
+// Parse only provider error fields from a complete or truncated JSON object prefix,
+// ignoring echoed request/prompt fields so retry checks never match user text.
+export function extractJsonErrorFields(text: string): ExtractedJsonError {
+  let i = 0;
+  const n = text.length;
+  const skipWs = () => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n' || text[i] === '\ufeff')) i++;
+  };
+  const readString = (maxLen = 4096): string => {
+    if (text[i] !== '"') return '';
+    i++;
+    let out = '';
+    while (i < n) {
+      const ch = text[i++]!;
+      if (ch === '"') return out;
+      if (ch === '\\') {
+        if (i >= n) return out;
+        const esc = text[i++]!;
+        let decoded = esc;
+        if (esc === 'n') decoded = '\n';
+        else if (esc === 'r') decoded = '\r';
+        else if (esc === 't') decoded = '\t';
+        else if (esc === 'b') decoded = '\b';
+        else if (esc === 'f') decoded = '\f';
+        else if (esc === 'u' && i + 4 <= n) {
+          const hex = text.slice(i, i + 4);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) { decoded = String.fromCharCode(parseInt(hex, 16)); i += 4; }
+        }
+        if (out.length < maxLen) out += decoded;
+        continue;
+      }
+      if (out.length < maxLen) out += ch;
+    }
+    return out;
+  };
+  const skipValue = () => {
+    skipWs();
+    if (i >= n) return;
+    const ch = text[i]!;
+    if (ch === '"') { readString(0); return; }
+    if (ch === '{' || ch === '[') {
+      let depth = 0;
+      let inStr = false;
+      let esc = false;
+      while (i < n) {
+        const c = text[i++]!;
+        if (inStr) {
+          if (esc) { esc = false; continue; }
+          if (c === '\\') { esc = true; continue; }
+          if (c === '"') inStr = false;
+          continue;
+        }
+        if (c === '"') { inStr = true; continue; }
+        if (c === '{' || c === '[') depth++;
+        else if (c === '}' || c === ']') { depth--; if (depth <= 0) return; }
+      }
+      return;
+    }
+    while (i < n && text[i] !== ',' && text[i] !== '}' && text[i] !== ']' && text[i] !== ' ' && text[i] !== '\t' && text[i] !== '\r' && text[i] !== '\n') i++;
+  };
+  const readStringArray = (): string[] => {
+    const arr: string[] = [];
+    if (text[i] !== '[') return arr;
+    i++;
+    while (i < n) {
+      skipWs();
+      if (i >= n || text[i] === ']') { if (i < n) i++; break; }
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '"') {
+        if (arr.length < 16) arr.push(readString(128));
+        else readString(0);
+      } else {
+        skipValue();
+      }
+    }
+    return arr;
+  };
+
+  skipWs();
+  if (i >= n || text[i] !== '{') return { isJsonObject: false, messages: [], details: [], types: [] };
+  i++;
+
+  let param: string | undefined;
+  const messages: string[] = [];
+  const details: { loc: string[]; type?: string; msg?: string }[] = [];
+  const types: string[] = [];
+
+  const readDetailArray = () => {
+    if (text[i] !== '[') return;
+    i++;
+    while (i < n) {
+      skipWs();
+      if (i >= n || text[i] === ']') { if (i < n) i++; break; }
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '{') {
+        i++;
+        let loc: string[] = [];
+        let type: string | undefined;
+        let msg: string | undefined;
+        while (i < n) {
+          skipWs();
+          if (i >= n || text[i] === '}') { if (i < n) i++; break; }
+          if (text[i] === ',') { i++; continue; }
+          if (text[i] !== '"') break;
+          const k = readString(32);
+          skipWs();
+          if (text[i] !== ':') break;
+          i++;
+          skipWs();
+          if (k === 'loc' && text[i] === '[') loc = readStringArray();
+          else if (k === 'type' && text[i] === '"') type = readString(128);
+          else if (k === 'msg' && text[i] === '"') msg = readString(2048);
+          else skipValue();
+        }
+        if (details.length < 32) {
+          details.push({ loc, ...(type === undefined ? {} : { type }), ...(msg === undefined ? {} : { msg }) });
+        }
+      } else {
+        skipValue();
+      }
+    }
+  };
+
+  const readErrorObject = () => {
+    if (text[i] !== '{') return;
+    i++;
+    while (i < n) {
+      skipWs();
+      if (i >= n || text[i] === '}') { if (i < n) i++; break; }
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] !== '"') break;
+      const k = readString(32);
+      skipWs();
+      if (text[i] !== ':') break;
+      i++;
+      skipWs();
+      if (k === 'param' && text[i] === '"') param = readString(128);
+      else if (k === 'message' && text[i] === '"') messages.push(readString(4096));
+      else if (k === 'detail') {
+        if (text[i] === '"') messages.push(readString(4096));
+        else if (text[i] === '[') readDetailArray();
+        else skipValue();
+      } else if ((k === 'type' || k === 'code') && text[i] === '"') types.push(readString(128));
+      else skipValue();
+    }
+  };
+
+  while (i < n) {
+    skipWs();
+    if (i >= n || text[i] === '}') break;
+    if (text[i] === ',') { i++; continue; }
+    if (text[i] !== '"') break;
+    const key = readString(64);
+    skipWs();
+    if (text[i] !== ':') break;
+    i++;
+    skipWs();
+    if (key === 'error' || key === 'message') {
+      if (text[i] === '"') messages.push(readString(4096));
+      else if (text[i] === '{') readErrorObject();
+      else skipValue();
+    } else if (key === 'detail') {
+      if (text[i] === '"') messages.push(readString(4096));
+      else if (text[i] === '[') readDetailArray();
+      else skipValue();
+    } else if ((key === 'type' || key === 'code') && text[i] === '"') {
+      types.push(readString(128));
+    } else {
+      skipValue();
+    }
+  }
+  return { isJsonObject: true, ...(param === undefined ? {} : { param }), messages, details, types };
+}
+
 // An unfinished tool call cannot be executed. Keep visible text and measured usage.
 export function truncatedCompletion(
   content: unknown,

@@ -76,10 +76,17 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
 }
 export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
 export interface DiagnosticHealth { enabled: true; available: boolean; queued: number; droppedEvents: number; lastWriteAt?: number; error?: 'storage_unavailable' | 'write_failed' | 'queue_full' }
+export interface AttemptUsageCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+}
 export interface DiagnosticSink {
   record(input: DiagnosticEvent): void;
   setQueuePosition(requestId: string, attemptId: string, position: () => number | null): void;
   setAttemptProgress(requestId: string, attemptId: string, at: number): void;
+  recordAttemptUsage?(requestId: string, attemptId: string, usage: AttemptUsageCounts): void;
 }
 export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };

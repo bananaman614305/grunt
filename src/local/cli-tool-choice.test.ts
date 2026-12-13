@@ -354,3 +354,63 @@ it('does not retry a 400 error that merely echoes stream_options in the request 
   expect(calls).toHaveLength(2);
   expect(seenUsage).toEqual([{ inputTokens: 321, outputTokens: 54 }]);
 });
+
+it('ignores echoed prompt text in truncated 400s, retries string-valued error rejections, and parses escaped SSE usage keys', async () => {
+  const seenUsage: unknown[] = [];
+  const calls: Record<string, unknown>[] = [];
+  let mode: 'truncated-echo' | 'string-error' = 'truncated-echo';
+  const encoder = new TextEncoder();
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body);
+    if (mode === 'truncated-echo') {
+      // >128 KiB context-length 400 whose echoed prompt contains "Unknown field: stream_options".
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":{"type":"invalid_request_error","message":"Maximum context length exceeded"},"request":{"messages":[{"role":"user","content":"Unknown field: stream_options '));
+          for (let i = 0; i < 10; i++) controller.enqueue(encoder.encode('p'.repeat(16384)));
+          controller.enqueue(encoder.encode('"}]}}'));
+          controller.close();
+        }
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (body.stream_options?.include_usage === true) {
+      return Response.json({ error: 'Unknown field: stream_options' }, { status: 400 });
+    }
+    // Valid SSE JSON using a JSON unicode escape for "usage".
+    return new Response('data: {"choices":[],"\\u0075sage":{"prompt_tokens":77,"completion_tokens":11}}\n\ndata: [DONE]\n\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
+  });
+
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    onUsage: usage => seenUsage.push(usage)
+  }, AbortSignal.timeout(5000), async base => {
+    const echoed = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(echoed.status).toBe(400);
+    await echoed.text();
+
+    mode = 'string-error';
+    const retried = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(retried.status).toBe(200);
+    await retried.text();
+  }, fetcher);
+
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[1]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[2]).not.toHaveProperty('stream_options');
+  expect(seenUsage).toEqual([{ inputTokens: 77, outputTokens: 11 }]);
+});

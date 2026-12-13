@@ -11,7 +11,7 @@ import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js'
 import { providerLiveness } from './provider-liveness.js';
 import type { ProviderLiveness } from './provider-liveness.js';
 import { cliUserMessage } from './harness.js';
-import { createJsonUsageScanner, extractUsageCounts, messageText } from './source-contract.js';
+import { createJsonUsageScanner, extractJsonErrorFields, extractUsageCounts, messageText } from './source-contract.js';
 import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
 
@@ -141,39 +141,29 @@ async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBy
 const streamOptionsFieldRe = /^(?:stream_options(?:\.include_usage)?|include_usage)$/i;
 const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)[^\n.{}]{0,60}\b(?:stream_options(?:\.include_usage)?|include_usage)\b/i;
 const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
-const streamOptionsLocRe = /"loc"\s*:\s*\[\s*"body"\s*,\s*"stream_options"(?:\s*,\s*"include_usage")?\s*\]/i;
-const streamOptionsParamRe = /"param"\s*:\s*"(?:stream_options(?:\.include_usage)?|include_usage)"/i;
 
 function matchesStreamOptionsMessage(text: string): boolean {
   return streamOptionsBeforeRe.test(text) || streamOptionsAfterRe.test(text);
 }
 
 function isStreamOptionsRejection(prefix: ResponsePrefix): boolean {
-  if (hasPromptPolicySignal(prefix.json ?? prefix.text)) return false;
-  if (prefix.json) {
-    const errorObj = record(prefix.json.error);
-    if (typeof errorObj.param === 'string' && streamOptionsFieldRe.test(errorObj.param.trim())) return true;
-    const messages: string[] = [];
-    for (const candidate of [errorObj.message, errorObj.detail, prefix.json.message, prefix.json.detail]) {
-      if (typeof candidate === 'string') messages.push(candidate);
-    }
-    const detailItems = Array.isArray(prefix.json.detail) ? prefix.json.detail
-      : Array.isArray(errorObj.detail) ? errorObj.detail : [];
-    for (const item of detailItems) {
-      const entry = record(item);
-      const loc = Array.isArray(entry.loc) ? entry.loc : [];
-      const targetsField = loc.some(part => typeof part === 'string' && streamOptionsFieldRe.test(part));
-      const detailText = `${typeof entry.type === 'string' ? entry.type : ''} ${typeof entry.msg === 'string' ? entry.msg : ''}`;
+  const fields = extractJsonErrorFields(prefix.text);
+  if (fields.isJsonObject) {
+    const policySample = [...fields.types, ...fields.messages, ...fields.details.flatMap(d => [d.type ?? '', d.msg ?? ''])].join(' ');
+    if (hasPromptPolicySignal(policySample)) return false;
+    if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
+    for (const detail of fields.details) {
+      const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
+      const detailText = `${detail.type ?? ''} ${detail.msg ?? ''}`;
       if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\s+(?:permitted|allowed|supported))/i.test(detailText)) {
         return true;
       }
-      if (typeof entry.msg === 'string') messages.push(entry.msg);
+      if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
     }
-    return messages.some(matchesStreamOptionsMessage);
+    return fields.messages.some(matchesStreamOptionsMessage);
   }
-  return streamOptionsParamRe.test(prefix.text)
-    || streamOptionsLocRe.test(prefix.text)
-    || matchesStreamOptionsMessage(prefix.text);
+  if (hasPromptPolicySignal(prefix.text)) return false;
+  return matchesStreamOptionsMessage(prefix.text);
 }
 
 // Keep the CLI's native authentication and conversation. Translate tool choice
@@ -296,7 +286,6 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
             emitUsage(latestUsage);
             return;
           }
-          if (!payload.includes('"usage"')) return;
           try {
             const parsed = record(JSON.parse(payload));
             const usage = extractUsageCounts(parsed.usage ?? record(parsed.response).usage);
