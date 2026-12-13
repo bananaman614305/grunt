@@ -643,3 +643,55 @@ it('enforces boolean false JSON Schema in guardToolCalls and over HTTP failover'
     await pool.close();
   }
 });
+
+it.each(['sse', 'json'] as const)('fails over without cooldown or Thompson loss when FreeApi (%s) hits max_tokens on an empty tool_calls finish', async mode => {
+  const grant = { base_url: 'https://grant.test/empty-tool-budget', token: 'synthetic-grant' };
+  const readTool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const sseAtBudget = [
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 16 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const primary = new FreeApi('zro', {
+    loadGrant: async () => grant,
+    allowStream: mode === 'sse',
+    fetcher: vi.fn<typeof fetch>(async () => mode === 'sse'
+      ? new Response(sseAtBudget, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      : Response.json({ model: FREE_API_PROVIDERS.zro.model, choices: [{ finish_reason: 'tool_calls', message: { content: null } }], usage: { prompt_tokens: 10, completion_tokens: 16 } }))
+  });
+  const backup = new FreeApi('numes', {
+    loadGrant: async () => grant,
+    allowStream: false,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({
+      model: FREE_API_PROVIDERS.numes.model,
+      choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'c_ok', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }],
+      usage: { prompt_tokens: 10, completion_tokens: 8 }
+    }))
+  });
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const directory = await dir();
+  const journal = await DiagnosticsStore.open({ directory }); stores.push(journal);
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([primary, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', max_tokens: 16, messages: [{ role: 'user', content: 'read a.ts' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'zro')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'length', httpStatus: 200
+    });
+    const saved = await history.snapshot();
+    expect(saved.backoff.some(b => b.source === 'zro')).toBe(false);
+    expect(saved.performance.some(p => p.source === 'zro')).toBe(false);
+  } finally {
+    await pool.close();
+    await history.close();
+  }
+});

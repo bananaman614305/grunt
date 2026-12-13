@@ -387,15 +387,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     const result = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
     if (!done || !finished || (requireModel && !seenModel)) throw invalid('stream_incomplete', 'Incomplete stream');
     if (!truncated && observe?.strictToolArgs !== false && !validCalls(result)) throw invalid('response_tools', 'Incomplete stream');
-    if (!truncated && !text && !result.length) {
-      if (claimsToolCallFinish(finishReason)) {
-        throw tagged(new SourceError('upstream', 'Source ended in a tool call but returned none', undefined, undefined, {
-          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
-          httpStatus: response.status, failureReason: 'response_tools'
-        }), 'response_tools');
-      }
-      throw invalid('stream_incomplete', 'Incomplete stream');
-    }
+    if (!truncated && !text && !result.length && !claimsToolCallFinish(finishReason)) throw invalid('stream_incomplete', 'Incomplete stream');
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);

@@ -505,3 +505,38 @@ it.each(['sse', 'json'] as const)('classifies empty tool_calls finish through IF
     await journal.close();
   }
 });
+
+it('preserves IFM billing refusal (HTTP 424) when an empty tool_calls SSE reply reports a charge', async () => {
+  await approved();
+  const chargedSse = [
+    `data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 17, completion_tokens: 2, cost: 0.01 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const ifm = source(api(() => new Response(chargedSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })));
+  const ifmAdapter = { ...localOptInAdapters.find(a => a.id === 'ifm')!, fit: 'possible' as const, weight: 0.5, status: 'working' as const };
+  const journal = await DiagnosticsStore.open({ directory });
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([ifm], { registry: () => ({ ...bundledRegistry, adapters: [ifmAdapter] }), localOptIns: new Set(['ifm']), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ifm', cwd: directory, messages: [{ role: 'user', content: 'run probe' }], tools: [tool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(424);
+    const body = await res.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('refused');
+    expect(body.error.message).toContain('charge');
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'ifm')).toMatchObject({
+      outcome: 'failed', errorCode: 'refused'
+    });
+  } finally {
+    await pool.close();
+    await history.close();
+    await journal.close();
+  }
+});

@@ -282,20 +282,14 @@ export class Ifm implements Source {
         onInvalidCalls: () => { throw new Error('Invalid tools'); }
       });
       const text = reply.text.replace(/^\n+/, '');
+      const ended = endingOf(reply);
+      const claimedToolFinish = claimsToolCallFinish(ended?.finish) || claimsToolCallFinish(ended?.providerFinish);
       // Nothing but reasoning is an empty answer; the router treats it as a bad sample, not a reply.
-      if (!text && !calls.length) {
-        const ended = endingOf(reply);
-        if (claimsToolCallFinish(ended?.finish) || claimsToolCallFinish(ended?.providerFinish)) {
-          throw new SourceError('upstream', 'IFM ended in a tool call but returned none', undefined, undefined, {
-            transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
-            httpStatus: response.status, failureReason: 'response_tools'
-          });
-        }
-        throw new Error('Empty answer');
-      }
+      // Preserve claimed tool finishes with usage so the shared gate can distinguish output-limit hits from response_tools.
+      if (!text && !calls.length && !claimedToolFinish) throw new Error('Empty answer');
       const answer = { text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}) };
       if (reasoning !== undefined) this.memory.remember(answer, reasoning);
-      const ended = endingOf(reply), final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };
+      const final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };
       return ended ? withEnding(final, { ...ended, toolCalls: calls.length > 0 }) : final;
     } catch (e) {
       caller.throwIfAborted();
