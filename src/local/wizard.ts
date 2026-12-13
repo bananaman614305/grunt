@@ -177,6 +177,43 @@ const isPublicContextSource = (source: string) => {
 };
 const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
 const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
+async function readVerifiedServiceSources(directory: string): Promise<string[] | undefined> {
+  const normalizedDir = resolve(directory);
+  const run = async (binary: string, args: string[]) =>
+    (await promisify(execFile)(binary, args, { timeout: 10000 })).stdout.trimEnd();
+  try {
+    if (process.platform === 'win32') {
+      const existing = await windowsService(normalizedDir, run);
+      if (!existing || existing.environment.GRUNT_CONFIG_DIR !== normalizedDir) return;
+      const raw = existing.environment.GRUNT_SOURCES;
+      if (raw === undefined) return;
+      return [...new Set(raw.split(',').map(id => id.trim()).filter(Boolean))];
+    }
+    if (!['linux', 'darwin'].includes(process.platform)) return;
+    const linux = process.platform === 'linux';
+    const name = 'grunt';
+    const file = linux
+      ? join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', `${name}.service`)
+      : join(homedir(), 'Library', 'LaunchAgents', `ai.${name}.service.plist`);
+    const info = await lstat(file);
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) return;
+    const contents = await readFile(file, 'utf8');
+    const entry = join(normalizedDir, 'runtime', daemonFile);
+    const previousEntry = join(dirname(entry), legacyDaemonFile);
+    const replacement = replaceServiceEntry(contents, linux, previousEntry, entry);
+    if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) return;
+    const effective: NodeJS.ProcessEnv = linux
+      ? serviceEnvironment(await run('systemctl', ['--user', 'show', `${name}.service`, '-p', 'Environment', '--value']))
+      : {
+        GRUNT_CONFIG_DIR: await run('plutil', ['-extract', 'EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw', '-o', '-', file]),
+        GRUNT_SOURCES: await run('plutil', ['-extract', 'EnvironmentVariables.GRUNT_SOURCES', 'raw', '-o', '-', file]).catch(() => undefined)
+      };
+    if (effective.GRUNT_CONFIG_DIR !== normalizedDir) return;
+    const raw = effective.GRUNT_SOURCES;
+    if (raw === undefined) return;
+    return [...new Set(raw.split(',').map(id => id.trim()).filter(Boolean))];
+  } catch { return; }
+}
 async function readSavedInstalledSources(directory = configRoot(), registry = readEffectiveRegistry(directory)): Promise<string[] | undefined> {
   try {
     const sources: unknown = JSON.parse(await readFile(join(directory, 'installed-sources.json'), 'utf8'));
@@ -185,7 +222,8 @@ async function readSavedInstalledSources(directory = configRoot(), registry = re
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  return readAutomaticPoolSources(directory, registry);
+  const verified = await readVerifiedServiceSources(directory);
+  return verified === undefined ? undefined : readAutomaticPoolSources(directory, verified, registry);
 }
 export async function installedSources(directory = configRoot(), registry = readEffectiveRegistry(directory)) {
   const saved = await readSavedInstalledSources(directory, registry);
@@ -215,7 +253,6 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   const directory = resolve(configRoot()), runtime = join(directory, 'runtime');
   const effectiveRegistry = options.registry ?? readEffectiveRegistry(directory);
   const savedSources = adapters === undefined ? await stage(() => readSavedInstalledSources(directory, effectiveRegistry)) : undefined;
-  const missingFallback = adapters === undefined && savedSources === undefined;
   const selected = [...new Set(adapters ?? savedSources ?? eligibleProviderIds(effectiveRegistry))].filter(id => id && !disabledAdapters.has(id));
   if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection. Run: npx usegrunt setup');
   // npx cache entries can disappear. Keep a backend runtime outside that cache.
@@ -223,14 +260,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   const port = gruntEnv('PORT') || '8788';
   if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid grunt service port. Set GRUNT_PORT to 1-65535 (or unset it), then run: npx usegrunt setup');
   const entry = join(runtime, daemonFile);
-  // Leave GRUNT_SOURCES unset when a no-argument install has no saved selection
-  // and no active registry entries yet, so automatic discovery stays enabled.
-  const env: Record<string, string> = {
-    GRUNT_DAEMON: '1',
-    GRUNT_CONFIG_DIR: directory,
-    GRUNT_PORT: port,
-    ...(selected.length || !missingFallback ? { GRUNT_SOURCES: selected.join(',') } : {})
-  };
+  const env: Record<string, string> = { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: port, GRUNT_SOURCES: selected.join(',') };
   if (process.platform !== 'win32') env.PATH = process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
   else if (process.env.PATH) env.PATH = process.env.PATH;
   const opencodeConfig = join(directory, 'opencode-free.json');
@@ -277,19 +307,20 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     const port = effective.GRUNT_PORT;
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
     const sources = effective.GRUNT_SOURCES;
+    const anchorSources = sources === undefined ? undefined : [...new Set(sources.split(',').map(id => id.trim()).filter(Boolean))];
     if (existing?.state === 4 && !await stage(() => runtimeVersionChanged(port, signal))) {
-      if (sources) await stage(() => writeAutomaticPool(directory, [...new Set(sources.split(','))], selected, effectiveRegistry));
+      if (anchorSources !== undefined) await stage(() => writeAutomaticPool(directory, anchorSources, selected, effectiveRegistry));
       return port;
     }
     await copyRuntime();
     await stage(() => writeWindowsLauncher(next, effective));
     const pool = join(directory, AUTOMATIC_POOL_FILE), previousPool = join(temporary, 'previous-pool');
-    if (sources) await stage(() => writeAutomaticPool(temporary, [...new Set(sources.split(','))], selected, effectiveRegistry));
+    if (anchorSources !== undefined) await stage(() => writeAutomaticPool(temporary, anchorSources, selected, effectiveRegistry));
     let stopping = false, registering = false, starting = false, savedPool = false, replacedPool = false;
     try {
       if (existing) await stage(async () => { stopping = true; await stopWindowsService(directory, run); });
       await stage(swapRuntime);
-      if (sources) await stage(async () => {
+      if (anchorSources !== undefined) await stage(async () => {
         try { await rename(pool, previousPool); savedPool = true; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
         await rename(join(temporary, AUTOMATIC_POOL_FILE), pool);
@@ -333,9 +364,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     if (windows) { process.off('SIGINT', cancel); process.off('SIGTERM', cancel); }
     if (!keepBackup) await rm(temporary, { recursive: true, force: true });
   }
-  if (selected.length || !missingFallback) {
-    await stage(() => writeFile(join(directory, 'installed-sources.json'), JSON.stringify(selected), { mode: 0o600 }));
-  }
+  await stage(() => writeFile(join(directory, 'installed-sources.json'), JSON.stringify(selected), { mode: 0o600 }));
   const portStage = join(directory, `.installed-port-${randomUUID()}`);
   try {
     await stage(() => writeFile(portStage, JSON.stringify(Number(effectivePort)), { flag: 'wx', mode: 0o600 }));
@@ -383,7 +412,7 @@ export async function installBackgroundService(entry: string, env: Record<string
     const port = effective.GRUNT_PORT;
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
-    if (options.selectedSources && serviceSources?.length) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, [...new Set(serviceSources)], options.selectedSources, options.registry));
+    if (options.selectedSources && serviceSources !== undefined) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, [...new Set(serviceSources)], options.selectedSources, options.registry));
     const loaded = linux ? undefined : await read('launchctl', ['print', `${domain}/ai.${name}.service`]).catch(() => undefined);
     const wasActive = linux ? await property('ActiveState') === 'active' : /^\s*state = running\s*$/m.test(loaded ?? '');
     const versionChanged = wasActive && await stage(() => runtimeVersionChanged(port, options.signal));
@@ -436,7 +465,10 @@ export async function installBackgroundService(entry: string, env: Record<string
   }
   await options.installRuntime?.();
   const declaredSources = env.GRUNT_SOURCES;
-  if (options.selectedSources && declaredSources) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, declaredSources.split(','), options.selectedSources, options.registry));
+  if (options.selectedSources && declaredSources !== undefined) {
+    const anchor = declaredSources ? [...new Set(declaredSources.split(',').map(id => id.trim()).filter(Boolean))] : [];
+    await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, anchor, options.selectedSources, options.registry));
+  }
   if (process.platform === 'linux') {
     const units = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user');
     await stage(() => mkdir(units, { recursive: true }));

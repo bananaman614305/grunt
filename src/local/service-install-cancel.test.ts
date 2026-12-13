@@ -425,7 +425,62 @@ it('preserves a saved Kilo selection from automatic-pool.json in daemon status w
   }
 });
 
-it('keeps automatic discovery enabled when no-arg installService has no saved list and no active registry entries', async () => {
+it('does not revive providers from a stale automatic-pool receipt whose serviceSources mismatches the installed service', async () => {
+  const config = join(directory, 'grunt');
+  await installService(['opencode']);
+  // Receipt anchor is ['kilo'], which does not match the service's effective GRUNT_SOURCES=opencode.
+  await writeAutomaticPool(config, ['kilo'], ['kilo', 'antseed-vikey'], bundledRegistry);
+  await rm(join(config, 'installed-sources.json'));
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('ActiveState') ? 'active' : `GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`, stderr: ''
+  }));
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const base = 'http://127.0.0.1:18792';
+  let dispatch!: (request: Request) => Promise<Response>;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => String(input).startsWith(`${base}/`)
+    ? dispatch(new Request(input, init)) : Promise.resolve(new Response(null, { status: 304 })));
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const startDaemon = () => {
+    const running = start({ GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_DAEMON: '1', GRUNT_SOURCES: 'opencode', GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+    dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
+    return running;
+  };
+  const statusIds = async () => ((await (await dispatch(new Request(`${base}/v1/status`))).json()).sources as { id: string }[]).map(source => source.id);
+  const first = startDaemon();
+  try {
+    expect(await statusIds()).not.toContain('antseed-vikey');
+    await wizard('zro', {
+      preflight, installedSources, installService, resumeBackground, checkService,
+      checkFallbackServices: async () => {},
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => ({}),
+      approveDataSharing: async ({ providers }) => ({ approved: [...providers], skipped: [] })
+    });
+    expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual(['zro']);
+    expect(await statusIds()).not.toContain('antseed-vikey');
+    expect(await statusIds()).toContain('zro');
+  } finally {
+    await first.close();
+  }
+  const restarted = startDaemon();
+  try {
+    const afterRestart = await statusIds();
+    expect(afterRestart).toContain('zro');
+    expect(afterRestart).not.toContain('antseed-vikey');
+    expect(afterRestart).not.toContain('kilo');
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it('keeps automatic discovery and later local opt-in adds working when no-arg installService starts with an empty registry', async () => {
   const config = join(directory, 'grunt');
   await rm(join(config, 'installed-sources.json'));
   const beatapi = structuredClone(bundledRegistry.adapters.find(adapter => adapter.id === 'beatapi')!);
@@ -444,17 +499,26 @@ it('keeps automatic discovery enabled when no-arg installService has no saved li
   await writeFile(join(config, 'registry.json'), JSON.stringify({ registry: initialRegistry, etag: '"inactive-1"' }), { mode: 0o600 });
   await installService(undefined, { registry: initialRegistry });
   const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
-  expect(unit).not.toContain('GRUNT_SOURCES=');
-  await expect(stat(join(config, 'installed-sources.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(unit).toContain('Environment="GRUNT_SOURCES="');
+  expect(JSON.parse(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8'))).toEqual({
+    version: 1, mode: 'automatic', serviceSources: [], selectedSources: []
+  });
 
   const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
   const parsedEnv = serviceEnvironment(unitEnvLines);
-  expect(parsedEnv.GRUNT_SOURCES).toBeUndefined();
+  expect(parsedEnv.GRUNT_SOURCES).toBe('');
 
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('ActiveState') ? 'active' : unitEnvLines, stderr: ''
+  }));
   fixture.serve.mockReturnValue({ close: vi.fn() });
+  const base = 'http://127.0.0.1:18792';
   const registryUrl = 'https://registry.test/v10/registry.json';
   let serveRestored = false;
-  vi.stubGlobal('fetch', async (input: string | URL) => {
+  let dispatch!: (request: Request) => Promise<Response>;
+  vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+    if (String(input).startsWith(`${base}/`)) return dispatch(new Request(input, init));
     if (String(input) === registryUrl) {
       return Response.json(serveRestored ? restoredRegistry : initialRegistry, { headers: { etag: serveRestored ? '"restored-2"' : '"inactive-1"' } });
     }
@@ -462,16 +526,20 @@ it('keeps automatic discovery enabled when no-arg installService has no saved li
   });
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const listeners = signals.map(signal => process.listenerCount(signal));
-  const running = start({
-    ...parsedEnv,
-    GRUNT_REGISTRY_URL: registryUrl,
-    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
-  });
-  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  const startDaemon = () => {
+    const running = start({
+      ...parsedEnv,
+      GRUNT_REGISTRY_URL: registryUrl,
+      GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+    });
+    dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
+    return running;
+  };
   const statusIds = async (setupComplete = false) => {
-    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status', setupComplete ? { headers: { 'X-Grunt-Setup-Complete': '1' } } : undefined));
+    const response = await dispatch(new Request(`${base}/v1/status`, setupComplete ? { headers: { 'X-Grunt-Setup-Complete': '1' } } : undefined));
     return ((await response.json()).sources as { id: string }[]).map(source => source.id);
   };
+  const first = startDaemon();
   try {
     expect(await statusIds()).not.toContain('beatapi');
     serveRestored = true;
@@ -479,8 +547,26 @@ it('keeps automatic discovery enabled when no-arg installService has no saved li
     await vi.waitFor(async () => {
       expect(await statusIds(true)).toContain('beatapi');
     });
+
+    // Adding a local-only opt-in provider updates the persisted automatic-pool receipt
+    // and appears immediately in daemon status before restart.
+    await wizard('antseed-vikey', {
+      preflight, installedSources, installService, resumeBackground, checkService,
+      checkFallbackServices: async () => {},
+      loadRegistry: async () => ({ registry: restoredRegistry, origin: 'remote' as const }),
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => { await recordDataSharingConsent(config, ['antseed-vikey']); return {}; },
+      approveDataSharing: async ({ providers }) => ({ approved: [...providers], skipped: [] })
+    });
+    expect(await statusIds()).toEqual(expect.arrayContaining(['beatapi', 'antseed-vikey']));
   } finally {
-    await running.close();
+    await first.close();
+  }
+  const restarted = startDaemon();
+  try {
+    expect(await statusIds()).toEqual(expect.arrayContaining(['beatapi', 'antseed-vikey']));
+  } finally {
+    await restarted.close();
     for (const [index, signal] of signals.entries()) {
       while (process.listenerCount(signal) > listeners[index]!) {
         process.removeListener(signal, process.listeners(signal).at(-1) as () => void);

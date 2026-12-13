@@ -9,13 +9,15 @@ import { readEffectiveRegistry } from './registry.js';
 
 export const AUTOMATIC_POOL_FILE = 'automatic-pool.json';
 interface AutomaticPool { version: 1; mode: 'automatic'; serviceSources: string[]; selectedSources?: string[] }
-const ids = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.length <= 100
-  && value.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id)) && new Set(value).size === value.length;
+const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id);
+const idList = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 100
+  && value.every(validId) && new Set(value).size === value.length;
+const ids = (value: unknown): value is string[] => idList(value) && value.length > 0;
 const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
 const supported = isSupportedRuntimeAdapter;
 const owned = (stat: Stats, mode: number) => !stat.isSymbolicLink() && hasOwnerMode(stat, mode);
 const serialized = (serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry: Registry = bundledRegistry) => {
-  if (!ids(serviceSources) || (selectedSources.length > 0 && !ids(selectedSources)) || selectedSources.some(id => !supported(id, registry))) throw new Error('Invalid managed Grunt source selection');
+  if (!idList(serviceSources) || !idList(selectedSources) || selectedSources.some(id => !supported(id, registry))) throw new Error('Invalid managed Grunt source selection');
   return JSON.stringify({ version: 1, mode: 'automatic', serviceSources, selectedSources: [...selectedSources] } satisfies AutomaticPool);
 };
 
@@ -33,18 +35,20 @@ function readValidatedAutomaticPool(directory: string): AutomaticPool | undefine
       if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return;
     }
     const value = JSON.parse(readFileSync(fd, 'utf8')) as Partial<AutomaticPool>;
-    if (value.version !== 1 || value.mode !== 'automatic' || !ids(value.serviceSources)) return;
-    if (value.selectedSources !== undefined && (!Array.isArray(value.selectedSources)
-      || value.selectedSources.length > 0 && !ids(value.selectedSources))) return;
+    if (value.version !== 1 || value.mode !== 'automatic' || !idList(value.serviceSources)) return;
+    if (value.selectedSources !== undefined && !idList(value.selectedSources)) return;
     return value as AutomaticPool;
   } catch { return; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
-/** Read previously saved explicit sources from a validated automatic-pool receipt, if present. */
-export function readAutomaticPoolSources(directory: string, registry?: Registry): string[] | undefined {
+/**
+ * Read previously saved explicit sources from a validated automatic-pool receipt
+ * only when its `serviceSources` anchor matches the verified service configuration.
+ */
+export function readAutomaticPoolSources(directory: string, configured: readonly string[], registry?: Registry): string[] | undefined {
   const value = readValidatedAutomaticPool(directory);
-  if (!value) return;
+  if (!value || !same(value.serviceSources, configured)) return;
   const effective = registry ?? readEffectiveRegistry(directory);
   return [...new Set([...value.serviceSources, ...(value.selectedSources ?? [])])].filter(id => supported(id, effective));
 }

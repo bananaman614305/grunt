@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, writeAutomaticPool } from './automatic-pool.js';
+import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
 import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
@@ -156,4 +156,21 @@ it('accepts and preserves a declarative:app provider arriving only through cache
   const rollback = await migrateAutomaticPool(migrateDir, [...configured, 'omi-synced']);
   expect(rollback).toBeDefined();
   expect(automaticPoolSelection(migrateDir, [...configured, 'omi-synced'], curated, true).sources).toEqual([...configured, 'omi-synced', 'beatapi']);
+});
+
+it('recovers saved sources from automatic-pool.json only when serviceSources matches and supports empty initial anchors', async () => {
+  const path = await directory();
+  await writeAutomaticPool(path, ['opencode'], ['opencode', 'kilo', 'antseed-vikey']);
+  expect(readAutomaticPoolSources(path, ['opencode'])).toEqual(['opencode', 'kilo', 'antseed-vikey']);
+  expect(readAutomaticPoolSources(path, ['kilo'])).toBeUndefined();
+  expect(readAutomaticPoolSources(path, [])).toBeUndefined();
+
+  await writeAutomaticPool(path, [], ['antseed-vikey']);
+  expect(readAutomaticPoolSources(path, [])).toEqual(['antseed-vikey']);
+  expect(readAutomaticPoolSources(path, ['opencode'])).toBeUndefined();
+  expect(automaticPoolSelection(path, [], ['beatapi'], true)).toEqual({
+    sources: ['antseed-vikey', 'beatapi'],
+    automatic: true,
+    explicit: ['antseed-vikey']
+  });
 });
