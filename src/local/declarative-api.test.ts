@@ -2269,7 +2269,7 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
   }
 
   // 2. Post-output error_event on a streaming request: replay is blocked once visible text was emitted to the client.
-  const openference = bundledDeclarativeEntry('openference')!;
+  const { modelFamilies: _openferenceFamilies, ...openference } = bundledDeclarativeEntry('openference')!;
   const openferenceAdapter: DeclarativeAdapter = {
     ...openference,
     model: PROMO_MODEL,

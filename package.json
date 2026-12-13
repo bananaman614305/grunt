@@ -19,6 +19,7 @@
     "benchmark:workload": "tsx src/local/workload-benchmark.ts",
     "benchmark:metadata": "tsx scripts/metadata-benchmark.ts",
     "lint": "eslint src && tsc --noEmit",
+    "sync:models": "node scripts/sync-model-benchmarks.mjs",
     "local": "tsx src/local/main.ts"
   },
   "dependencies": {

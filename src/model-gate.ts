@@ -28,6 +28,14 @@ export interface ModelBenchmark {
   url: string;
   checkedAt: string;
 }
+export const COMPETENCY_VERDICTS = ['pass', 'fail'] as const;
+export type CompetencyVerdict = typeof COMPETENCY_VERDICTS[number];
+export interface ModelCompetency {
+  suite: string;
+  verdict: CompetencyVerdict;
+  checkedAt: string;
+  route?: string;
+}
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
 export interface ModelRecord {
   family: string;
@@ -36,6 +44,7 @@ export interface ModelRecord {
   publishers?: string[];
   benchmark?: ModelBenchmark;
   context?: ModelContext;
+  competency?: ModelCompetency;
 }
 export type ModelGrade = 'admitted' | 'trial' | 'rejected';
 export interface ModelVerdict { grade: ModelGrade; reason: string; record?: ModelRecord }
@@ -83,11 +92,36 @@ export function modelRecordErrors(value: unknown): string[] {
       if (!httpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
       if (!day(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
     }
+    if (r.competency !== undefined) {
+      const comp = r.competency && typeof r.competency === 'object' && !Array.isArray(r.competency)
+        ? r.competency as Record<string, unknown> : undefined;
+      if (!comp) {
+        errors.push(`${index}.competency: must be an object`);
+      } else {
+        if (typeof comp.suite !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(comp.suite)) {
+          errors.push(`${index}.competency.suite: must be a non-empty suite identifier`);
+        }
+        if (!COMPETENCY_VERDICTS.includes(comp.verdict as CompetencyVerdict)) {
+          errors.push(`${index}.competency.verdict: must be one of ${COMPETENCY_VERDICTS.join(', ')}`);
+        }
+        if (!day(comp.checkedAt)) {
+          errors.push(`${index}.competency.checkedAt: must be a YYYY-MM-DD day`);
+        }
+        if (comp.route !== undefined && (typeof comp.route !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(comp.route))) {
+          errors.push(`${index}.competency.route: must be a valid adapter ID`);
+        }
+        for (const field of Object.keys(comp)) {
+          if (!['suite', 'verdict', 'checkedAt', 'route'].includes(field)) {
+            errors.push(`${index}.competency.${field}: is not a competency field`);
+          }
+        }
+      }
+    }
     if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
       || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
       errors.push(`${index}.publishers: must be a non-empty array of lowercase owner prefixes`);
     }
-    for (const key of Object.keys(r)) if (!['family', 'aliases', 'publishers', 'benchmark', 'context'].includes(key)) errors.push(`${index}.${key}: is not a model record field`);
+    for (const key of Object.keys(r)) if (!['family', 'aliases', 'publishers', 'benchmark', 'context', 'competency'].includes(key)) errors.push(`${index}.${key}: is not a model record field`);
   });
   return errors;
 }
@@ -143,6 +177,12 @@ export function benchmarkRejects(model: string, records: readonly ModelRecord[])
   return `${benchmark.board} ${benchmark.score} is below the required share (about ${requiredPercent}%) of DeepSeek V4.1 Flash (${benchmark.reference})`;
 }
 
+export function competencyRejects(model: string, records: readonly ModelRecord[]): string | undefined {
+  const competency = findModelRecord(model, records)?.competency;
+  if (competency?.verdict !== 'fail') return undefined;
+  return `failed coding competency (${competency.suite})`;
+}
+
 // Context sizes providers publish in their own model lists, by route and model.
 // A provider value wins over the record because a free tier can serve less (or
 // more) than the model card says.
@@ -179,13 +219,19 @@ export function gradeModel(model: string, records: readonly ModelRecord[], serve
   const withRecord = (verdict: Omit<ModelVerdict, 'record'>): ModelVerdict => record ? { ...verdict, record } : verdict;
   const below = benchmarkRejects(model, records);
   if (below) return withRecord({ grade: 'rejected', reason: below });
+  const failedCompetency = competencyRejects(model, records);
+  if (failedCompetency) return withRecord({ grade: 'rejected', reason: failedCompetency });
   if (context !== undefined && context < MIN_SERVED_CONTEXT) {
     return withRecord({ grade: 'rejected', reason: `serves ${context} tokens of context; needs ${MIN_SERVED_CONTEXT}` });
   }
   const benchmark = record?.benchmark;
-  if (!benchmark) return withRecord({ grade: 'trial', reason: 'no public coding benchmark score' });
+  const competencyPass = record?.competency?.verdict === 'pass' ? record.competency : undefined;
+  if (!benchmark && !competencyPass) return withRecord({ grade: 'trial', reason: 'no public coding benchmark score' });
   if (context === undefined) return withRecord({ grade: 'trial', reason: 'served context unknown' });
-  return withRecord({ grade: 'admitted', reason: `${benchmark.board} ${benchmark.score} (DeepSeek V4.1 Flash ${benchmark.reference})` });
+  if (benchmark) {
+    return withRecord({ grade: 'admitted', reason: `${benchmark.board} ${benchmark.score} (DeepSeek V4.1 Flash ${benchmark.reference})` });
+  }
+  return withRecord({ grade: 'admitted', reason: `coding competency ${competencyPass!.suite} pass` });
 }
 
 // Gate for an automatic dispatch. Vanilla automatic routing serves only

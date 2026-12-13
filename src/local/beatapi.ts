@@ -1,5 +1,5 @@
 import { providerLiveness } from './provider-liveness.js';
-import type { Registry } from '../registry.js';
+import { bundledRegistry, type Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -27,6 +27,7 @@ import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure,
 import { stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
 import { classifyRefusalResponse } from './provider-refusal.js';
 import { readPromotionalStream } from './promotional-api.js';
+import { hasNonZeroMonetaryField, servesEnoughContext } from './declarative-api.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -202,7 +203,15 @@ export async function verifyBeatAPIAccess(grant: BeatAPIAccess, options: { fetch
     if (error instanceof SourceError) throw error; throw new SourceError('upstream', 'BeatAPI account check failed');
   }
 }
-async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
+const isBeatAPIFreeOffer = (row: Record<string, unknown>) => typeof row.id === 'string'
+  && /[-:]free$/i.test(row.id)
+  && row.is_free !== false && row.free !== false
+  && !hasNonZeroMonetaryField(row);
+
+const isBeatAPIDispatchableRow = (row: Record<string, unknown>) => isBeatAPIFreeOffer(row)
+  && servesEnoughContext(row, 'beatapi');
+
+async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<Record<string, unknown>[]> {
   const auth = access(grant), signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
   try {
     signal.throwIfAborted();
@@ -212,7 +221,7 @@ async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: type
     await status(response);
     const models = (await json(response, signal, 32768)).data;
     if (!Array.isArray(models)) throw new SourceError('upstream', 'BeatAPI model list is unavailable');
-    return models.map(model => obj(model).id).filter((id): id is string => typeof id === 'string');
+    return models.map(obj);
   } catch (error) {
     if (options.signal?.aborted) throw new SourceError('cancelled', 'BeatAPI model access check cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'BeatAPI model access check timed out');
@@ -220,13 +229,28 @@ async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: type
     throw new SourceError('upstream', 'BeatAPI model access check failed');
   }
 }
-// True means both vetted models are offered. False means only DeepSeek is offered.
-export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<boolean> {
-  const models = await readBeatAPIModels(grant, options);
-  if (models.length === 1 && sameOfferFamily(models[0]!, BEATAPI_MODEL)) return false;
-  if (models.length !== BEATAPI_MODELS.length || !BEATAPI_MODELS.every(id => models.some(offered => sameOfferFamily(offered, id)))) {
+async function readBeatAPIFreeModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
+  return (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+}
+// Enforce the same verified free-catalog policy for setup and dispatch while
+// keeping provider-side key restrictions: every reachable offer on the key must
+// be free, then the context floor and catalog admission filter dispatch candidates.
+// Returns false only when the key's eligible dispatch set is DeepSeek-only.
+export async function verifyBeatAPIModelAccess(
+  grant: BeatAPIAccess,
+  options: { fetcher?: typeof fetch; signal?: AbortSignal; registry?: Registry } = {}
+): Promise<boolean> {
+  const rows = await readBeatAPIModelRows(grant, options);
+  if (!rows.length || rows.some(row => !isBeatAPIFreeOffer(row))) {
     throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
   }
+  const dispatchable = rows.filter(row => servesEnoughContext(row, 'beatapi')).map(row => String(row.id));
+  const registry = options.registry ?? bundledRegistry;
+  const eligible = catalogModelOrder('beatapi', dispatchable, registry);
+  if (!eligible.length) {
+    throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
+  }
+  if (eligible.length === 1 && sameOfferFamily(eligible[0]!, BEATAPI_MODEL)) return false;
   return true;
 }
 export class BeatAPI implements Source {
@@ -265,7 +289,7 @@ export class BeatAPI implements Source {
     const key = credentialFingerprint({ base_url: grant.base_url, token: grant.token });
     if (this.catalog?.key === key && this.now() - this.catalog.at < 60000) return Promise.resolve(this.catalog.models);
     return this.metadata.run(`models:${key}`, async shared => {
-      const models = await readBeatAPIModels(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
+      const models = await readBeatAPIFreeModels(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
       this.catalog = { key, at: this.now(), models };
       return models;
     }, signal);
@@ -280,9 +304,15 @@ export class BeatAPI implements Source {
       const grant = await this.grant(), usage = await this.preflightUsage(grant, signal);
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
-      const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
-      const live = catalogModelOrder(this.id, await this.liveModels(grant, signal), this.options.registry?.());
-      if (!live.some(model => vetted.some(id => sameOfferFamily(model, id)))) return false;
+      const registry = this.options.registry?.() ?? bundledRegistry;
+      const live = catalogModelOrder(this.id, await this.liveModels(grant, signal), registry);
+      const adapter = registry.adapters.find(entry => entry.id === this.id);
+      if (adapter?.modelFamilies === 'scored') {
+        if (!live.length) return false;
+      } else {
+        const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
+        if (!live.some(model => vetted.some(id => sameOfferFamily(model, id)))) return false;
+      }
       try { observeAccountAvailable(this.id); } catch { /* Observation cannot change account eligibility. */ }
       return true;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
@@ -324,12 +354,26 @@ export class BeatAPI implements Source {
         const after = await verifyBeatAPIAccess(grant, guards);
         if (after.credit_balance !== before.credit_balance) throw new SourceError('refused', 'BeatAPI free request changed the account balance; routing stopped');
       };
-      const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
-      if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
       const resolveModel = async (rejected?: string) => {
+        const registry = this.options.registry?.() ?? bundledRegistry;
         const live = (await this.liveModels(grant, signal)).filter(id => id !== rejected);
-        const eligible = catalogModelOrder(this.id, live, this.options.registry?.());
-        // Keep the existing grant's family scope and tool-turn preference.
+        const eligible = catalogModelOrder(this.id, live, registry);
+        if (!eligible.length) return undefined;
+        const adapter = registry.adapters.find(entry => entry.id === this.id);
+        if (adapter?.modelFamilies === 'scored') {
+          const candidates: string[] = grant.version === 2 ? [...grant.models] : [];
+          if (candidates.length === 2 && eligible.every(id => candidates.some(c => sameOfferFamily(id, c)))) {
+            if (toolTurn || this.nextModel === 1) candidates.reverse();
+            for (const candidate of candidates) {
+              const selected = eligible.find(id => sameOfferFamily(id, candidate));
+              if (selected) return selected;
+            }
+          }
+          return eligible[0];
+        }
+        // Keep the existing grant's family scope and tool-turn preference on non-scored registries.
+        const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
+        if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
         for (const candidate of candidates) {
           const selected = eligible.find(id => sameOfferFamily(id, candidate));
           if (selected) return selected;

@@ -286,3 +286,32 @@ it('keeps failed main catalog admission closed even when optional Flash consent 
   const numes = source(fetcher, false, false); expect(await numes.available()).toBe(false);
   expect(fetcher).toHaveBeenCalledTimes(2); await numes.close();
 });
+
+it('selects and dispatches a qualifying zero-price GLM 5.4 offer under dynamic scored selection', async () => {
+  await recordDataSharingConsent(directory, ['numes']);
+  const glm54 = 'z-ai/glm-5.4:free';
+  const paidKimi = { ...offer, id: 'moonshotai/kimi-k3.1-pro:free', pricing: { prompt: '0.001', completion: '0.002' } };
+  const freeGlm54 = { ...offer, id: glm54 };
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/key')) return Response.json({ data: zeroCap });
+    if (String(url).endsWith('/models')) return Response.json({ data: [paidKimi, freeGlm54, offer] });
+    const body = JSON.parse(String(init?.body)) as { model: string };
+    return Response.json({ model: body.model, choices: [{ message: { content: 'ok' } }], usage: { cost: 0 } });
+  });
+  const numes = new Numes({
+    directory,
+    fetcher,
+    loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' })
+  });
+  try {
+    expect(await numes.available()).toBe(true);
+    await expect(numes.complete(request, new AbortController().signal)).resolves.toMatchObject({ text: 'ok' });
+    const post = fetcher.mock.calls.find(([url]) => String(url).endsWith('/chat/completions'));
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
+      model: glm54,
+      provider: { max_price: { prompt: 0, completion: 0 }, require_parameters: true }
+    });
+  } finally {
+    await numes.close();
+  }
+});

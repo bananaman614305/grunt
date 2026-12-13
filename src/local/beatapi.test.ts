@@ -760,3 +760,31 @@ it.skipIf(process.platform === 'win32')('rejects FIFO grants promptly so availab
   const cancelled = expect(pending).rejects.toMatchObject({ code: 'cancelled' }); controller.abort('synthetic cancellation');
   await cancelled; await source.close(); expect(fetcher).not.toHaveBeenCalled();
 }, 1000);
+
+it('selects ranked verified -free models dynamically under bundledRegistry while rejecting paid rows', async () => {
+  const dispatched: string[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/usage')) return Response.json(usage());
+    if (String(url).endsWith('/models')) {
+      return Response.json({
+        data: [
+          { id: 'kimi-k3.1-pro' }, // paid (no -free suffix)
+          { id: 'kimi-k3.1-pro-free', pricing: { prompt: '0.001', completion: '0.002' } }, // nonzero price
+          { id: 'glm-5.4-free' }, // higher-ranked verified free offer
+          { id: BEATAPI_MODEL }
+        ]
+      });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    dispatched.push(model);
+    return completion({ model });
+  });
+  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  try {
+    expect(await source.available()).toBe(true);
+    await expect(source.complete(request(), AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'hello' });
+    expect(dispatched).toEqual(['glm-5.4-free']);
+  } finally {
+    await source.close();
+  }
+});

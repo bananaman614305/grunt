@@ -1,5 +1,5 @@
-import type { Registry } from '../registry.js';
-import { modelKey } from '../model-gate.js';
+import { bundledRegistry, type Registry } from '../registry.js';
+import { modelKey, noteServedContext } from '../model-gate.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharing.js';
@@ -12,7 +12,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 
-const { model, prefix } = FREE_API_PROVIDERS.numes;
+const { prefix } = FREE_API_PROVIDERS.numes;
 export const NUMES_DEEPSEEK_FLASH_MODEL = 'deepseek/deepseek-v4.1-flash:free';
 const zeroPrice = { prompt: 0, completion: 0 };
 const preferredFreeEndpoint = 'amazee-ai-5149fc8341b341f3a6ebe026ae44f7c7/token-factory-df2d2988c4514d66a143237f387d4e64';
@@ -152,14 +152,29 @@ export class Numes implements Source {
     }
     const data = await this.offers(base, headers, signal);
     if (!data) return;
-    const live = data.flatMap(row => typeof row.id === 'string' && freeOffer(row) ? [row.id] : []);
-    const ordered = catalogModelOrder(this.id, live, registry);
-    const deepSeek = ordered.find(id => modelKey(id) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL));
-    if (deepSeek && deepSeekKey(key) && await this.deepSeekAvailable(base, headers, deepSeek, signal)) {
-      return { model: deepSeek, deepSeek: true };
+    const live = data.flatMap(row => {
+      if (typeof row.id !== 'string' || !freeOffer(row)) return [];
+      noteServedContext(this.id, row.id, Number(row.context_length));
+      return [row.id];
+    });
+    const resolvedRegistry = registry ?? bundledRegistry;
+    const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
+    const adapter = resolvedRegistry.adapters.find(entry => entry.id === this.id);
+    const prioritized = adapter?.modelFamilies === 'scored'
+      ? ordered
+      : [
+          ...ordered.filter(id => modelKey(id) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)),
+          ...ordered.filter(id => modelKey(id) !== modelKey(NUMES_DEEPSEEK_FLASH_MODEL))
+        ];
+    for (const candidate of prioritized) {
+      if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
+        if (deepSeekKey(key) && await this.deepSeekAvailable(base, headers, candidate, signal)) {
+          return { model: candidate, deepSeek: true };
+        }
+        continue;
+      }
+      return { model: candidate, deepSeek: false };
     }
-    const glm = ordered.find(id => modelKey(id) === modelKey(model));
-    if (glm) return { model: glm, deepSeek: false };
   }
 
   async available(signal?: AbortSignal) {

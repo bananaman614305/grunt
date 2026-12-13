@@ -150,10 +150,62 @@ describe('model gate', () => {
       .toEqual(['particle-ai/particle-1:free']);
   });
 
-  it('stores one benchmark row per family without model aliases', () => {
-    expect(bundledModels.every(record => record.benchmark && !record.aliases && !record.publishers)).toBe(true);
+  it('stores one benchmark or competency row per family without model aliases', () => {
+    expect(bundledModels.every(record => (record.benchmark || record.competency) && !record.aliases && !record.publishers)).toBe(true);
     expect(modelRecordErrors([...bundledModels, { ...bundledModels[0], family: 'deepseek-v4-1-flash' }]))
       .toEqual([expect.stringContaining('family: must be a unique')]);
+  });
+
+  it('validates competency records and grades one-time competency admission below benchmark fast-reject', () => {
+    const validComp: ModelRecord = {
+      family: 'Competent Model',
+      competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone' },
+      context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-12' }
+    };
+    expect(modelRecordErrors([validComp])).toEqual([]);
+    expect(modelRecordErrors([{ family: 'Bad', competency: null }])).toEqual(['0.competency: must be an object']);
+    expect(modelRecordErrors([{ family: 'Bad', competency: { suite: '', verdict: 'maybe', checkedAt: '2026-13-40', route: 'INVALID!', extra: true } }])).toEqual([
+      '0.competency.suite: must be a non-empty suite identifier',
+      '0.competency.verdict: must be one of pass, fail',
+      '0.competency.checkedAt: must be a YYYY-MM-DD day',
+      '0.competency.route: must be a valid adapter ID',
+      '0.competency.extra: is not a competency field'
+    ]);
+
+    // Competency pass admits when context >= 128k, trials when context unknown, rejects when context < 128k.
+    expect(gradeModel('competent-model', [validComp])).toMatchObject({ grade: 'admitted', reason: 'coding competency coding-v1 pass' });
+    expect(gradeModel('competent-model', [{ ...validComp, context: undefined }])).toMatchObject({ grade: 'trial', reason: 'served context unknown' });
+    expect(gradeModel('competent-model', [{ ...validComp, context: undefined }], MIN_SERVED_CONTEXT)).toMatchObject({ grade: 'admitted' });
+    expect(gradeModel('competent-model', [validComp], MIN_SERVED_CONTEXT - 1)).toMatchObject({ grade: 'rejected' });
+
+    // Competency fail rejects regardless of context or benchmark.
+    const failedComp: ModelRecord = { ...scored('Failed Comp', 45), competency: { suite: 'coding-v1', verdict: 'fail', checkedAt: '2026-12-12' } };
+    expect(gradeModel('failed-comp', [failedComp])).toMatchObject({ grade: 'rejected', reason: 'failed coding competency (coding-v1)' });
+
+    // Public benchmark fast-reject always runs BEFORE competency.verdict === 'pass'.
+    const weakBenchWithPass: ModelRecord = {
+      ...scored('Weak Long Horizon', 6.7),
+      competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12' }
+    };
+    expect(gradeModel('weak-long-horizon', [weakBenchWithPass])).toMatchObject({
+      grade: 'rejected',
+      reason: expect.stringContaining('below the required share')
+    });
+
+    // One-time competency records do not trigger 60-day staleness warnings.
+    expect(modelRecordWarnings([{ family: 'One Time', competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2025-01-01' } }], Date.parse('2026-12-12'))).toEqual([]);
+
+    // Scored adapters sort benchmarked models first by normalized score, then competency-only models.
+    const scoredAdapter: Adapter = { ...orca, model: undefined, modelFamilies: 'scored' };
+    const records: ModelRecord[] = [
+      validComp,
+      scored('Mid Coder', 38.5),
+      scored('Top Coder', 55.0)
+    ];
+    const registry = { ...bundledRegistry, modelFamilies: records };
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(scoredAdapter, registry))).toEqual([
+      'Top Coder', 'Mid Coder', 'Competent Model'
+    ]);
   });
 
   it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {

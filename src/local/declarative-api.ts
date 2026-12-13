@@ -722,14 +722,18 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
+    const accountCovered = config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none'
+      ? servedModelCheck(config) : undefined;
     const verify = adapter.modelFamilies && !adapter.model ? undefined : servedModelCheck(config);
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (verify && !verify(row.id)) return false;
-      // Runcrate publishes list prices. Its verified account grant determines which requests are free.
       if (!servesEnoughContext(row, this.id)) return false;
-      if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
-      return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
+      if (row.is_free === false || row.free === false) return false;
+      if (accountCovered) {
+        return accountCovered(row.id) || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
+      }
+      return adapter.declarative.zeroPriceCheck === 'none' && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
     });
     const selected = preferredLiveModel(adapter, undefined, liveRows.map(row => String(row.id)), this.options.registry?.());

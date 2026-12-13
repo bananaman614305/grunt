@@ -23,14 +23,21 @@ export function catalogModelOrder(source: string | Adapter, live: readonly strin
   const keys = families === 'scored' ? undefined : new Set(families.map(modelKey));
   const eligible = live.flatMap(model => {
     const record = findModelRecord(model, records);
-    if (keys ? !keys.has(modelKey(model)) : !record?.benchmark) return [];
+    if (keys ? !keys.has(modelKey(model)) : !record?.benchmark && record?.competency?.verdict !== 'pass') return [];
     const reading = servedContextReading(adapter.id, model);
     const verdict = gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale);
     if (verdict.grade === 'rejected' || verdict.grade === 'trial' && gate && !gate.allowExperimental) return [];
     const benchmark = verdict.record?.benchmark;
-    return [{ model, admitted: verdict.grade === 'admitted', score: benchmark ? benchmark.score / benchmark.reference : 0 }];
+    return [{
+      model,
+      admitted: verdict.grade === 'admitted',
+      hasBenchmark: Boolean(benchmark),
+      score: benchmark ? benchmark.score / benchmark.reference : 0
+    }];
   });
-  eligible.sort((a, b) => Number(b.admitted) - Number(a.admitted) || b.score - a.score);
+  eligible.sort((a, b) => Number(b.admitted) - Number(a.admitted)
+    || Number(b.hasBenchmark) - Number(a.hasBenchmark)
+    || b.score - a.score);
   const models = eligible.map(entry => entry.model);
   return gate?.pickOrder?.(models) ?? models;
 }

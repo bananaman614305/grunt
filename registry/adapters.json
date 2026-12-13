@@ -54,9 +54,7 @@
       ],
       "install": "builtin:runcrate",
       "signup": "https://www.runcrate.ai/inference/free",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "mistral-vibe",
@@ -98,10 +96,7 @@
       "install": "builtin:beatapi",
       "signup": "https://beatapi.io/",
       "hints": "On /sign-in press 'Continue with Google' and choose the Squire-connected Google account. Leave 'Username or email' and 'Password' empty; they belong to password login, not to Google sign-in. After Google returns, /oauth/google can show only 'Back to sign in' while it signs in: wait there; do not press 'Back to sign in'. After sign-in open /dashboard/apikeys and create one key named grunt; the shown key is stored automatically.",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash",
-        "GLM 5.3 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "perch",
@@ -145,10 +140,7 @@
       ],
       "install": "builtin:numes",
       "signup": "https://numes.ai/dashboard",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash",
-        "GLM 5.3 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "openference",
@@ -161,9 +153,7 @@
       "install": "builtin:openference",
       "signup": "https://openference.com/register",
       "expires": "2026-12-31",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "darus",
@@ -189,9 +179,7 @@
       "install": "builtin:millionseek",
       "signup": "https://100milionseek.top/signup",
       "hints": "On /signup, when the page lists neither an Email field nor 'Create my key', the signup form is still loading: choose WAIT (never press 'Get started', 'Sign in' or 'Refresh availability'). Type the supplied email into 'Email'. When the human check has finished and 'Create my key' is enabled, press it. While 'Create my key' is disabled after the press, wait. The new key is shown once with a 'Copy key' button: press 'Copy key' so it is stored, then finish. On /dashboard never press 'Copy' (it copies the invite link, not the key), 'Rotate key' or 'Delete account'.",
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "freepi",
@@ -231,9 +219,7 @@
         "policyUrl": "https://docs.exaone.ai/en/terms/privacy-policy",
         "name": "EXAONE API Platform"
       },
-      "modelFamilies": [
-        "K EXAONE"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "orcarouter",
@@ -284,9 +270,7 @@
         "name": "CheapLLM",
         "setupKeyName": "Grunt Free"
       },
-      "modelFamilies": [
-        "DeepSeek V4.1 Flash"
-      ]
+      "modelFamilies": "scored"
     },
     {
       "id": "cloudflare",
