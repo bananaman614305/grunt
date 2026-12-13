@@ -52,7 +52,7 @@ import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } fr
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withHermesProfileConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
-import type { McpToolEndpoint } from './mcp-tool-proxy.js';
+import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -761,6 +761,9 @@ export class DeclarativeApp implements Source {
           });
           let acpUsage: UsageCounts | undefined;
           let onUsageWake: (() => void) | undefined;
+          const trackers = new Map<number, UsageTracker>();
+          const pendingAcpIds = new Set<number>();
+          const recordedAcpIds = new Set<number>();
           const client = await openAcpClient(binInSandbox, transport.args, {
             source: this.id,
             label: adapter.declarativeApp.name ?? this.id,
@@ -774,10 +777,35 @@ export class DeclarativeApp implements Source {
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
-            onUsage: usage => {
+            onUsageStart: id => {
               if (!dispatched) return;
-              if (endpoint) endpoint.recordUsage(usage);
-              else acpUsage = addUsageCounts(acpUsage, usage);
+              if (endpoint?.beginUsage) {
+                if (!trackers.has(id)) trackers.set(id, endpoint.beginUsage());
+              } else if (!endpoint) {
+                pendingAcpIds.add(id);
+              }
+            },
+            onUsage: (usage, id) => {
+              if (!dispatched) return;
+              if (endpoint) {
+                if (id !== undefined) trackers.get(id)?.record(usage);
+                else endpoint.recordUsage(usage);
+              } else {
+                if (id !== undefined) {
+                  if (recordedAcpIds.has(id)) return;
+                  recordedAcpIds.add(id);
+                }
+                acpUsage = addUsageCounts(acpUsage, usage);
+              }
+              onUsageWake?.();
+            },
+            onUsageEnd: id => {
+              const tracker = trackers.get(id);
+              if (tracker) {
+                trackers.delete(id);
+                tracker.end();
+              }
+              pendingAcpIds.delete(id);
               onUsageWake?.();
             },
             classifyDiagnostics: sample => {
@@ -834,17 +862,44 @@ export class DeclarativeApp implements Source {
               throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
             }
             const hasUsage = () => Boolean(endpoint ? endpoint.currentUsage?.() : acpUsage);
+            const hasPendingResponse = () => endpoint ? Boolean(endpoint.hasPendingUsage?.()) : pendingAcpIds.size > 0;
             if (!hasUsage()) {
-              await new Promise<void>(resolve => {
-                const timer = setTimeout(() => { onUsageWake = undefined; resolve(); }, 25);
-                onUsageWake = () => { clearTimeout(timer); onUsageWake = undefined; resolve(); };
-              });
+              if (hasPendingResponse()) {
+                await new Promise<void>(resolve => {
+                  let done = false;
+                  const finish = () => {
+                    if (done) return;
+                    done = true;
+                    onUsageWake = undefined;
+                    runSignal.removeEventListener('abort', finish);
+                    resolve();
+                  };
+                  onUsageWake = () => { if (hasUsage() || !hasPendingResponse()) finish(); };
+                  runSignal.addEventListener('abort', finish, { once: true });
+                  if (runSignal.aborted || hasUsage() || !hasPendingResponse()) finish();
+                });
+              } else {
+                await new Promise<void>(resolve => {
+                  const finish = () => {
+                    clearTimeout(timer);
+                    onUsageWake = undefined;
+                    runSignal.removeEventListener('abort', finish);
+                    resolve();
+                  };
+                  const timer = setTimeout(finish, 25);
+                  onUsageWake = finish;
+                  runSignal.addEventListener('abort', finish, { once: true });
+                  if (runSignal.aborted) finish();
+                });
+              }
             }
             if (result.stopReason === 'max_tokens') {
               return withUsageCounts(withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false)), acpUsage);
             }
             return withUsageCounts({ text: collected, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true }, acpUsage);
           } finally {
+            for (const tracker of trackers.values()) tracker.end();
+            trackers.clear();
             unregister();
             await client.close().catch(() => {});
           }

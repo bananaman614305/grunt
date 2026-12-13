@@ -65,16 +65,18 @@ async function recordProviderReceipt(response, endpoint, continuedFrom) {
 
 export function instrument(plugin, endpoint) {
   if (!endpoint) return plugin;
-  const marker = 'return response;';
-  assert.ok(plugin.includes(marker), 'Could not attach the OpenCode receipt recorder');
-  return plugin.replace(marker, () => `await (${recordProviderReceipt.toString()})(response, ${JSON.stringify(endpoint)}, continuedFrom);\n        ${marker}`);
+  const marker = '\n        return response;';
+  const first = plugin.indexOf(marker);
+  assert.ok(first !== -1 && first === plugin.lastIndexOf(marker), 'Could not uniquely attach the OpenCode receipt recorder');
+  return plugin.replace(marker, () => `\n        await (${recordProviderReceipt.toString()})(response, ${JSON.stringify(endpoint)}, continuedFrom);${marker}`);
 }
 
 export function instrumentStagedPlugin(source, endpoint) {
   const write = 'await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin,';
   assert.ok(source.includes(write), 'OpenCode runtime plugin staging was not found');
-  const replacement = JSON.stringify(instrument('return response;', endpoint));
-  return source.replace(write, () => `await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin.replace('return response;', () => ${replacement}),`);
+  const marker = '\n        return response;';
+  const replacement = JSON.stringify(instrument(marker, endpoint));
+  return source.replace(write, () => `await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin.replace(${JSON.stringify(marker)}, () => ${replacement}),`);
 }
 
 export function receiptText(receipt) {

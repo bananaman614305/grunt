@@ -16,10 +16,37 @@ export const ACP_NATIVE_TOOL_NAMES = ['bash', 'edit', 'glob', 'grep', 'read', 's
 const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
 const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
 
+export type AcpUsageEvent =
+  | { type: 'start'; id: number }
+  | { type: 'end'; id: number }
+  | { type: 'usage'; usage: UsageCounts; id?: number };
+
 export function parseAcpUsage(line: string): UsageCounts | undefined {
-  if (!line.startsWith('GRUNT_ACP_USAGE ') || line.length > 4096) return undefined;
+  const event = parseAcpUsageEvent(line);
+  return event?.type === 'usage' ? event.usage : undefined;
+}
+
+export function parseAcpUsageEvent(line: string): AcpUsageEvent | undefined {
+  if (line.length > 4096) return undefined;
+  const start = /^GRUNT_ACP_USAGE_START ([1-9]\d{0,14})$/.exec(line);
+  if (start) {
+    const id = Number(start[1]);
+    return Number.isSafeInteger(id) ? { type: 'start', id } : undefined;
+  }
+  const end = /^GRUNT_ACP_USAGE_END ([1-9]\d{0,14})$/.exec(line);
+  if (end) {
+    const id = Number(end[1]);
+    return Number.isSafeInteger(id) ? { type: 'end', id } : undefined;
+  }
+  if (!line.startsWith('GRUNT_ACP_USAGE ')) return undefined;
   try {
-    return extractUsageCounts(JSON.parse(line.slice('GRUNT_ACP_USAGE '.length)));
+    const parsed: unknown = JSON.parse(line.slice('GRUNT_ACP_USAGE '.length));
+    const usage = extractUsageCounts(parsed);
+    if (!usage) return undefined;
+    const rawId = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>).id : undefined;
+    const id = typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0 ? rawId : undefined;
+    return { type: 'usage', usage, ...(id === undefined ? {} : { id }) };
   } catch {
     return undefined;
   }
@@ -62,7 +89,9 @@ export interface AcpClientOptions {
   allowToolUpdates?: boolean;
   classifyError?(message: string): SourceError;
   classifyDiagnostics?(message: string): SourceError | undefined;
-  onUsage?(usage: UsageCounts): void;
+  onUsage?(usage: UsageCounts, id?: number): void;
+  onUsageStart?(id: number): void;
+  onUsageEnd?(id: number): void;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
   liveness?: () => ProviderLiveness | undefined;
@@ -188,11 +217,14 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       }
     } catch (error) { fail(error); }
   });
+  const hasUsageHandler = Boolean(options.onUsage || options.onUsageStart || options.onUsageEnd);
   const handleStderrLine = (raw: string) => {
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line.startsWith('GRUNT_ACP_USAGE ')) {
-      const usage = parseAcpUsage(line);
-      if (usage) options.onUsage?.(usage);
+    if (line.startsWith('GRUNT_ACP_USAGE')) {
+      const event = parseAcpUsageEvent(line);
+      if (event?.type === 'start') options.onUsageStart?.(event.id);
+      else if (event?.type === 'end') options.onUsageEnd?.(event.id);
+      else if (event?.type === 'usage') options.onUsage?.(event.usage, event.id);
       return;
     }
     if (options.classifyDiagnostics) {
@@ -204,7 +236,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     // Count diagnostic bytes and keep a bounded partial line for classification.
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
-    if ((options.classifyDiagnostics || options.onUsage) && !failure) {
+    if ((options.classifyDiagnostics || hasUsageHandler) && !failure) {
       const lines = (stderrTail + stderrDecoder.write(chunk)).split('\n');
       stderrTail = lines.pop()!.slice(-4096);
       for (const line of lines) {
@@ -214,7 +246,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     }
   });
   child.stderr?.on('end', () => {
-    if ((options.classifyDiagnostics || options.onUsage) && !failure) {
+    if ((options.classifyDiagnostics || hasUsageHandler) && !failure) {
       const tail = (stderrTail + stderrDecoder.end()).trim();
       stderrTail = '';
       if (tail) handleStderrLine(tail);

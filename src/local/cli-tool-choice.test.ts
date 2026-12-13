@@ -167,3 +167,130 @@ it('captures non-streaming JSON usage and falls back once on HTTP 400 when injec
     { inputTokens: 80, outputTokens: 15 }
   ]);
 });
+
+it('retries oversized HTTP 400 stream_options rejections without stalling and never retries unrelated or policy 400s', async () => {
+  const seenUsage: unknown[] = [];
+  let mode: 'oversized-so' | 'unrelated' | 'policy' = 'oversized-so';
+  const calls: Record<string, unknown>[] = [];
+  const encoder = new TextEncoder();
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body);
+    if (mode === 'oversized-so' && body.stream_options?.include_usage === true) {
+      // >128 KiB streaming 400 rejecting stream_options must not stall on a cloned stream.
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":{"message":"Unknown parameter: stream_options","pad":"'));
+          for (let i = 0; i < 16; i++) controller.enqueue(encoder.encode('x'.repeat(16384)));
+          controller.enqueue(encoder.encode('"}}'));
+          controller.close();
+        }
+      }), { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (mode === 'unrelated') {
+      return Response.json({ error: { message: 'Invalid temperature value' } }, { status: 400 });
+    }
+    if (mode === 'policy') {
+      return Response.json({ error: { type: 'content_policy', message: 'Prompt refused by content policy' } }, { status: 400 });
+    }
+    return new Response('data: {"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":10}}\n\ndata: [DONE]\n\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
+  });
+
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    onUsage: usage => seenUsage.push(usage)
+  }, AbortSignal.timeout(5000), async base => {
+    const retried = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(retried.status).toBe(200);
+    await retried.text();
+
+    mode = 'unrelated';
+    const unrelated = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(unrelated.status).toBe(400);
+    expect(await unrelated.json()).toEqual({ error: { message: 'Invalid temperature value' } });
+  }, fetcher);
+
+  expect(calls).toHaveLength(3);
+  expect(calls[0]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[1]).not.toHaveProperty('stream_options');
+  expect(calls[2]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(seenUsage).toEqual([{ inputTokens: 60, outputTokens: 10 }]);
+
+  mode = 'policy';
+  calls.length = 0;
+  await expect(withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name
+  }, AbortSignal.timeout(5000), async base => {
+    const refused = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+    });
+    expect(refused.status).toBe(400);
+    await refused.text();
+  }, fetcher)).rejects.toMatchObject({ code: 'refused' });
+  expect(calls).toHaveLength(1);
+});
+
+it('captures top-level usage incrementally from JSON responses larger than 2 MiB', async () => {
+  const seenUsage: unknown[] = [];
+  const bigContent = 'prefix "usage":{"prompt_tokens":999999,"completion_tokens":999999} ' + 'a'.repeat(2_300_000);
+  const fullJson = JSON.stringify({
+    id: 'chatcmpl-big',
+    choices: [{ index: 0, message: { role: 'assistant', content: bigContent } }],
+    usage: {
+      prompt_tokens: 1500,
+      completion_tokens: 720,
+      prompt_tokens_details: { cached_tokens: 300 },
+      completion_tokens_details: { reasoning_tokens: 90 }
+    }
+  });
+  const encoder = new TextEncoder();
+  const fetcher = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < fullJson.length; i += 65537) {
+        controller.enqueue(encoder.encode(fullJson.slice(i, i + 65537)));
+      }
+      controller.close();
+    }
+  }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    onUsage: usage => seenUsage.push(usage)
+  }, AbortSignal.timeout(5000), async base => {
+    const response = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: request.messages, stream: false })
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { choices: { message: { content: string } }[] };
+    expect(body.choices[0]?.message.content.length).toBe(bigContent.length);
+  }, fetcher);
+
+  expect(seenUsage).toEqual([
+    { inputTokens: 1500, outputTokens: 720, cachedInputTokens: 300, reasoningTokens: 90 }
+  ]);
+});

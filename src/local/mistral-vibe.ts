@@ -11,7 +11,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'nod
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { addUsageCounts, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
+import { addUsageCounts, endingOf, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, subtractUsageCounts, withEnding, withUsageCounts } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
@@ -314,11 +314,9 @@ export class MistralVibe implements Source {
       let proxyUsage: UsageCounts | undefined;
       const { result, apiBase } = endpoint
         ? await withVibeToolSession(endpoint, MISTRAL_VIBE_WIRE_MODEL, signal, run, fetch, conversation)
-        : conversation
-          ? await withCliToolChoice({ upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model: MISTRAL_VIBE_WIRE_MODEL,
-            toolNames: [], expectedTool: () => undefined, wireName: name => name, conversation,
-            onUsage: usage => { proxyUsage = addUsageCounts(proxyUsage, usage); } }, signal, base => run(undefined, base))
-          : await run();
+        : await withCliToolChoice({ upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model: MISTRAL_VIBE_WIRE_MODEL,
+          toolNames: [], expectedTool: () => undefined, wireName: name => name, conversation,
+          onUsage: usage => { proxyUsage = addUsageCounts(proxyUsage, usage); } }, signal, base => run(undefined, base));
       signal.throwIfAborted();
       let exported: unknown;
       try {
@@ -327,11 +325,20 @@ export class MistralVibe implements Source {
         finally { await file.close(); }
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
-      const fallbackUsage = endpoint ? endpoint.currentUsage?.() : proxyUsage;
-      const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools, apiBase, fallbackUsage);
+      const finalTurnUsage = endpoint ? endpoint.currentUsage?.() : proxyUsage;
+      const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools, apiBase, finalTurnUsage);
       const budget = cap === undefined ? undefined : cap * (1 + (endpoint?.completedToolTurns() ?? 0));
       if (budget !== undefined && completion.outputTokens! > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
+      if (endpoint && endpoint.completedToolTurns() > 0) {
+        if (finalTurnUsage) return withUsageCounts(completion, finalTurnUsage, true);
+        const prior = endpoint.priorToolUsage?.();
+        const delta = prior?.complete && prior.total ? subtractUsageCounts(completion, prior.total) : undefined;
+        const { inputTokens: _i, outputTokens: _o, cachedInputTokens: _c, reasoningTokens: _r, ...withoutUsage } = completion;
+        const existingEnding = endingOf(completion);
+        const base = existingEnding ? withEnding(withoutUsage, existingEnding) : withoutUsage;
+        return withUsageCounts(base, delta, true);
+      }
       return completion;
     } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
   }

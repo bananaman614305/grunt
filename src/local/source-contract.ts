@@ -512,6 +512,197 @@ export function withUsageCounts(completion: Completion, usage: UsageCounts | und
   return existingEnding ? withEnding(updated, existingEnding) : updated;
 }
 
+export function subtractUsageCounts(
+  aggregate: Pick<Completion, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'reasoningTokens'>,
+  prior: UsageCounts
+): UsageCounts | undefined {
+  if (aggregate.inputTokens === undefined || aggregate.outputTokens === undefined) return undefined;
+  const inputTokens = aggregate.inputTokens - prior.inputTokens;
+  const outputTokens = aggregate.outputTokens - prior.outputTokens;
+  if (!Number.isSafeInteger(inputTokens) || inputTokens < 0 || !Number.isSafeInteger(outputTokens) || outputTokens < 0) {
+    return undefined;
+  }
+  const cachedInputTokens = aggregate.cachedInputTokens !== undefined && prior.cachedInputTokens !== undefined
+    ? validCachedInputTokens(aggregate.cachedInputTokens - prior.cachedInputTokens, inputTokens)
+    : undefined;
+  const reasoningTokens = aggregate.reasoningTokens !== undefined && prior.reasoningTokens !== undefined
+    ? validReasoningTokens(aggregate.reasoningTokens - prior.reasoningTokens)
+    : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens })
+  };
+}
+
+// Incrementally extract top-level usage/usageMetadata/type fields from a JSON
+// object stream in bounded memory so multi-megabyte responses remain metered.
+export function createJsonUsageScanner() {
+  const maxKeyChars = 32;
+  const maxFieldChars = 16384;
+  let rootState: 'init' | 'object' | 'other' = 'init';
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let expectingKey = false;
+  let readingKey = false;
+  let keyBuf = '';
+  let keyOversized = false;
+  let currentKey = '';
+  let waitingColon = false;
+  let capturingObj: 'usage' | 'usageMetadata' | undefined;
+  let captureStarted = false;
+  let captureBuf = '';
+  let captureOversized = false;
+  let capturingType = false;
+  let readingType = false;
+  let typeBuf = '';
+  let rootType: string | undefined;
+  let usageObj: unknown;
+  let usageMetadataObj: unknown;
+
+  const write = (chunk: string) => {
+    if (rootState === 'other') return;
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i]!;
+      if (rootState === 'init') {
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\ufeff') continue;
+        if (ch === '{') {
+          rootState = 'object';
+          depth = 1;
+          expectingKey = true;
+        } else {
+          rootState = 'other';
+          return;
+        }
+        continue;
+      }
+      if (capturingObj) {
+        if (captureStarted) {
+          if (!captureOversized) {
+            if (captureBuf.length < maxFieldChars) captureBuf += ch;
+            else { captureOversized = true; captureBuf = ''; }
+          }
+        } else if (depth === 1 && !inString && ch === '{') {
+          captureStarted = true;
+          captureBuf = '{';
+          captureOversized = false;
+        }
+      }
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+          if (readingKey && !keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
+          else if (readingKey) keyOversized = true;
+          else if (readingType && typeBuf.length < maxKeyChars) typeBuf += ch;
+          continue;
+        }
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          inString = false;
+          if (readingKey) {
+            readingKey = false;
+            currentKey = keyOversized ? '' : keyBuf;
+            waitingColon = true;
+          } else if (readingType) {
+            readingType = false;
+            capturingType = false;
+            rootType = typeBuf;
+          }
+          continue;
+        }
+        if (readingKey) {
+          if (!keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
+          else keyOversized = true;
+        } else if (readingType && typeBuf.length < maxKeyChars) {
+          typeBuf += ch;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        if (depth === 1 && expectingKey) {
+          expectingKey = false;
+          readingKey = true;
+          keyBuf = '';
+          keyOversized = false;
+        } else if (depth === 1 && capturingType) {
+          readingType = true;
+          typeBuf = '';
+        } else if (depth === 1 && capturingObj && !captureStarted) {
+          capturingObj = undefined;
+        }
+        continue;
+      }
+      if (ch === '{' || ch === '[') {
+        if (depth === 1 && capturingType) capturingType = false;
+        if (depth === 1 && capturingObj && !captureStarted && ch === '[') capturingObj = undefined;
+        depth++;
+        continue;
+      }
+      if (ch === '}' || ch === ']') {
+        depth--;
+        if (capturingObj && captureStarted && depth === 1 && ch === '}') {
+          const field = capturingObj;
+          capturingObj = undefined;
+          captureStarted = false;
+          if (!captureOversized) {
+            try {
+              const parsed: unknown = JSON.parse(captureBuf);
+              if (field === 'usage') usageObj = parsed;
+              else usageMetadataObj = parsed;
+            } catch { /* Ignore malformed usage object. */ }
+          }
+          captureBuf = '';
+        } else if (capturingObj && !captureStarted && depth === 0) {
+          capturingObj = undefined;
+        }
+        if (depth <= 0) {
+          rootState = 'other';
+          return;
+        }
+        continue;
+      }
+      if (depth === 1) {
+        if (ch === ':' && waitingColon) {
+          waitingColon = false;
+          if (currentKey === 'usage' || currentKey === 'usageMetadata') {
+            capturingObj = currentKey;
+            captureStarted = false;
+            captureBuf = '';
+            captureOversized = false;
+          } else if (currentKey === 'type') {
+            capturingType = true;
+            readingType = false;
+            typeBuf = '';
+          }
+        } else if (ch === ',') {
+          if (capturingObj && !captureStarted) capturingObj = undefined;
+          capturingType = false;
+          waitingColon = false;
+          expectingKey = true;
+          currentKey = '';
+        }
+      }
+    }
+  };
+
+  const result = () => {
+    if (usageObj === undefined && usageMetadataObj === undefined) return undefined;
+    return {
+      ...(rootType === undefined ? {} : { type: rootType }),
+      ...(usageObj === undefined ? {} : { usage: usageObj }),
+      ...(usageMetadataObj === undefined ? {} : { usageMetadata: usageMetadataObj })
+    };
+  };
+
+  return { write, result };
+}
+
 // An unfinished tool call cannot be executed. Keep visible text and measured usage.
 export function truncatedCompletion(
   content: unknown,

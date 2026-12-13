@@ -1,7 +1,8 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
@@ -140,6 +141,7 @@ plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
 // 4. Missing wire usage -> step-finish fallback emits once and deduplicates repeated part ID.
 await (await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: false }) })).json();
+await new Promise(resolve => setTimeout(resolve, 25));
 plugin.event({ event: { type: 'message.part.updated', properties: { part: { id: 'p4', type: 'step-finish', tokens: { input: 70, output: 15, reasoning: 5, cache: { read: 30, write: 0 } } } } } });
 plugin.event({ event: { type: 'message.part.updated', properties: { part: { id: 'p4', type: 'step-finish', tokens: { input: 70, output: 15, reasoning: 5, cache: { read: 30, write: 0 } } } } } });
 `, { mode: 0o600 });
@@ -303,6 +305,221 @@ it('Reproduction meter-gap-1: meters OpenCode ACP tool turns and text turns into
       unknownInput: 0,
       unknownOutput: 0
     })]);
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+}, 20000);
+
+it('never retries content-policy 400s, handles oversized 400 stream_options retries, meters >2 MiB JSON, and preserves acceptance receipt instrumentation', async () => {
+  const { createReceiptRecorder, instrument } = await import('../../proof/opencode-receipts.mjs');
+  const recorder = await createReceiptRecorder();
+  const dir = await makeTemp('grunt-opencode-plugin-edges-');
+  const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
+  const driverPath = join(dir, 'driver.mjs');
+  await writeFile(pluginPath, instrument(openCodeRuntimePlugin, recorder.endpoint), { mode: 0o600 });
+  await writeFile(driverPath, `
+import pluginFactory from ${JSON.stringify(pluginPath)};
+const encoder = new TextEncoder();
+const calls = [];
+const realFetch = globalThis.fetch;
+let mode = 'policy-400';
+
+globalThis.fetch = async (url, init) => {
+  const href = typeof url === 'string' ? url : url.url;
+  if (href.startsWith('http://127.0.0.1:')) return realFetch(url, init);
+  const body = JSON.parse(init.body);
+  calls.push({ mode, hasStreamOptions: Boolean(body.stream_options) });
+  if (mode === 'policy-400') {
+    return new Response(JSON.stringify({ error: { type: 'ContentFilterError', message: 'Blocked by content policy' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-policy' }
+    });
+  }
+  if (mode === 'oversized-so') {
+    if (body.stream_options?.include_usage === true) {
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"error":{"message":"Unknown field stream_options","pad":"'));
+          for (let i = 0; i < 16; i++) controller.enqueue(encoder.encode('y'.repeat(16384)));
+          controller.enqueue(encoder.encode('"}}'));
+          controller.close();
+        }
+      }), { status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-so-400' } });
+    }
+    return new Response('data: {"choices":[],"usage":{"prompt_tokens":140,"completion_tokens":18}}\\n\\ndata: [DONE]\\n\\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream', 'x-opencode-log-id': 'log-so-200' }
+    });
+  }
+  if (mode === 'large-json') {
+    const bigText = 'nested "usage":{"prompt_tokens":999999,"completion_tokens":999999} ' + 'b'.repeat(2_300_000);
+    const full = JSON.stringify({
+      id: 'chatcmpl-large',
+      choices: [{ index: 0, message: { role: 'assistant', content: bigText } }],
+      usage: { prompt_tokens: 1800, completion_tokens: 420, prompt_tokens_details: { cached_tokens: 600 } }
+    });
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < full.length; i += 65537) controller.enqueue(encoder.encode(full.slice(i, i + 65537)));
+        controller.close();
+      }
+    }), { status: 200, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-large-json' } });
+  }
+  throw new Error('unexpected mode ' + mode);
+};
+
+const plugin = await pluginFactory({ directory: ${JSON.stringify(dir)} });
+const cfg = { provider: { opencode: {} } };
+plugin.config(cfg);
+const f = cfg.provider.opencode.options.fetch;
+
+// 1. Content-policy 400 must NOT retry and must preserve the original body + receipt.
+const policyRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (policyRes.status !== 400) throw new Error('expected 400, got ' + policyRes.status);
+const policyBody = await policyRes.json();
+if (policyBody.error?.type !== 'ContentFilterError') throw new Error('missing policy error body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+// 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
+mode = 'oversized-so';
+const retryRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (retryRes.status !== 200) throw new Error('expected 200 after retry, got ' + retryRes.status);
+await retryRes.text();
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+// 3. Large (>2 MiB) JSON response reaches caller intact, records receipt, and emits top-level usage.
+mode = 'large-json';
+const bigRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: false }) });
+if (bigRes.status !== 200) throw new Error('expected 200 for large JSON');
+const bigJson = await bigRes.json();
+if (bigJson.choices[0].message.content.length < 2_300_000) throw new Error('truncated large JSON');
+
+// Wait briefly for eager tapStream background tasks to flush GRUNT_ACP_USAGE_END.
+await new Promise(resolve => setTimeout(resolve, 50));
+process.stdout.write(JSON.stringify(calls));
+`, { mode: 0o600 });
+
+  try {
+    const run = await promisify(execFile)(process.execPath, [driverPath], { encoding: 'utf8', timeout: 10000 });
+    expect(JSON.parse(run.stdout)).toEqual([
+      { mode: 'policy-400', hasStreamOptions: true },
+      { mode: 'oversized-so', hasStreamOptions: true },
+      { mode: 'oversized-so', hasStreamOptions: false },
+      { mode: 'large-json', hasStreamOptions: false }
+    ]);
+    const usages = run.stderr.split('\n').map(parseAcpUsage).filter(Boolean);
+    expect(usages).toEqual([
+      { inputTokens: 140, outputTokens: 18 },
+      { inputTokens: 1800, outputTokens: 420, cachedInputTokens: 600 }
+    ]);
+    expect(recorder.receipts).toEqual([
+      { status: 400, logId: 'log-policy', errorType: 'ContentFilterError' },
+      { status: 200, logId: 'log-so-200' },
+      { status: 200, logId: 'log-large-json' }
+    ]);
+  } finally {
+    recorder.server.close();
+  }
+});
+
+it('waits for delayed OpenCode ACP tool-turn usage (>300ms) and prevents late frames from landing on the resumed turn', async () => {
+  const backend = await sandbox.detectSandboxBackend();
+  if (!backend || backend.kind !== 'bwrap') return;
+
+  const configDir = await makeTemp('grunt-opencode-delayed-');
+  const diagDir = await makeTemp('grunt-opencode-delayed-diag-');
+  await chmod(diagDir, 0o700);
+  const store = await DiagnosticsStore.open({ directory: diagDir });
+
+  const acpScript = [
+    '#!/usr/bin/env node',
+    'const readline = require("node:readline");',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'let server;',
+    'rl.on("line", async line => {',
+    '  if (!line.trim()) return;',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
+    '  } else if (msg.method === "session/new") {',
+    '    server = msg.params.mcpServers[0];',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_delayed" } }));',
+    '  } else if (msg.method === "session/prompt") {',
+    '    console.error("GRUNT_ACP_USAGE_START 1");',
+    '    setTimeout(() => {',
+    '      console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 1, inputTokens: 200, outputTokens: 20 }));',
+    '      console.error("GRUNT_ACP_USAGE_END 1");',
+    '    }, 320);',
+    '    const response = await fetch(server.url, {',
+    '      method: "POST",',
+    '      headers: { ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])), Accept: "application/json, text/event-stream", "Content-Type": "application/json" },',
+    '      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "lookup", arguments: { query: "q" } } })',
+    '    });',
+    '    const toolText = (await response.json()).result.content[0].text;',
+    '    // Emit a stray late usage tagged with id 1 after turn 2 starts; it must be ignored.',
+    '    console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 1, inputTokens: 999, outputTokens: 99 }));',
+    '    console.error("GRUNT_ACP_USAGE_START 2");',
+    '    setTimeout(() => {',
+    '      console.error("GRUNT_ACP_USAGE " + JSON.stringify({ id: 2, inputTokens: 300, outputTokens: 30 }));',
+    '      console.error("GRUNT_ACP_USAGE_END 2");',
+    '    }, 60);',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_delayed", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + toolText } } } }));',
+    '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
+    '  }',
+    '});'
+  ].join('\n') + '\n';
+
+  const srcDir = await makeTemp('grunt-opencode-delayed-pack-');
+  await writeFile(join(srcDir, 'mock-opencode'), acpScript, { mode: 0o755 });
+  const tarPath = join(srcDir, 'mock-opencode.tar.gz');
+  execFileSync('tar', ['-czf', tarPath, '-C', srcDir, 'mock-opencode']);
+  const archiveBytes = await readFile(tarPath);
+
+  const adapter: DeclarativeAppAdapter = {
+    id: 'opencode', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'],
+    model: 'deepseek-v4.1-flash-free', install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'archive', urls: { 'linux-x64': 'https://releases.opencode.example/d.tar.gz', 'linux-arm64': 'https://releases.opencode.example/d.tar.gz' }, bin: 'mock-opencode' },
+      auth: { type: 'none' }, transport: { type: 'acp', args: ['acp'] }, mcpToolProxy: 'acp-http',
+      disclosure: 'Delayed OpenCode ACP fixture.', policyVersion: '2026-11-15', policyUrl: 'https://opencode.example/privacy', name: 'OpenCode'
+    }
+  };
+  await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  await setupDeclarativeApp(adapter, { directory: configDir, squire: {}, notify: () => {}, background: true, backend, fetcher: async () => new Response(archiveBytes, { status: 200 }) });
+
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool, { cwd: configDir });
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }];
+  try {
+    const first = await send({ model: 'opencode', messages: [{ role: 'user', content: 'q' }], tools });
+    expect(first.status).toBe(200);
+    const firstJson = await first.json();
+    expect(firstJson.usage).toEqual({ prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 });
+    const [call] = firstJson.choices[0].message.tool_calls;
+
+    const second = await send({
+      model: 'opencode', tools,
+      messages: [
+        { role: 'user', content: 'q' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'res' }
+      ]
+    });
+    expect(second.status).toBe(200);
+    const secondJson = await second.json();
+    expect(secondJson.usage).toEqual({ prompt_tokens: 300, completion_tokens: 30, total_tokens: 330 });
+
+    const events = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=50')).json();
+    const finishes = events.events.filter((e: { type: string }) => e.type === 'attempt.finish');
+    expect(finishes).toEqual([
+      expect.objectContaining({ source: 'opencode', inputTokens: 200, outputTokens: 20 }),
+      expect.objectContaining({ source: 'opencode', inputTokens: 300, outputTokens: 30 })
+    ]);
   } finally {
     await pool.close();
     await store.close();

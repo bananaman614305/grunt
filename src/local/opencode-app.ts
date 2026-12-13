@@ -26,10 +26,10 @@ import { join } from 'node:path';
 const report = line => writeSync(2, line + '\\n');
 const nativeToolNames = new Set(${JSON.stringify(ACP_NATIVE_TOOL_NAMES)});
 const maxUsageLineChars = 256 * 1024;
-const maxUsageJsonBytes = 2 * 1024 * 1024;
+const maxErrorInspectBytes = 65536;
 const nonNegInt = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
-const reportUsage = usage => {
+const reportUsage = (usage, reqId) => {
   if (!usage) return false;
   const inputTokens = nonNegInt(usage.inputTokens);
   const outputTokens = nonNegInt(usage.outputTokens);
@@ -37,6 +37,7 @@ const reportUsage = usage => {
   const cached = nonNegInt(usage.cachedInputTokens);
   const reasoning = nonNegInt(usage.reasoningTokens);
   const payload = {
+    ...(typeof reqId === 'number' && Number.isSafeInteger(reqId) && reqId > 0 ? { id: reqId } : {}),
     inputTokens,
     outputTokens,
     ...(cached !== undefined && cached <= inputTokens ? { cachedInputTokens: cached } : {}),
@@ -150,12 +151,170 @@ const extractEventTokens = tokens => {
   };
 };
 
+const createJsonScanner = () => {
+  const maxKeyChars = 32;
+  const maxFieldChars = 16384;
+  let rootState = 'init', depth = 0, inString = false, escaped = false;
+  let expectingKey = false, readingKey = false, keyBuf = '', keyOversized = false, currentKey = '', waitingColon = false;
+  let capturingObj, captureStarted = false, captureBuf = '', captureOversized = false;
+  let capturingType = false, readingType = false, typeBuf = '', rootType, usageObj, usageMetadataObj;
+  return {
+    write(chunk) {
+      if (rootState === 'other') return;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (rootState === 'init') {
+          if (ch === ' ' || ch === '\\t' || ch === '\\r' || ch === '\\n' || ch === '\\ufeff') continue;
+          if (ch === '{') { rootState = 'object'; depth = 1; expectingKey = true; }
+          else { rootState = 'other'; return; }
+          continue;
+        }
+        if (capturingObj) {
+          if (captureStarted) {
+            if (!captureOversized) {
+              if (captureBuf.length < maxFieldChars) captureBuf += ch;
+              else { captureOversized = true; captureBuf = ''; }
+            }
+          } else if (depth === 1 && !inString && ch === '{') {
+            captureStarted = true; captureBuf = '{'; captureOversized = false;
+          }
+        }
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+            if (readingKey && !keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
+            else if (readingKey) keyOversized = true;
+            else if (readingType && typeBuf.length < maxKeyChars) typeBuf += ch;
+            continue;
+          }
+          if (ch === '\\\\') { escaped = true; continue; }
+          if (ch === '"') {
+            inString = false;
+            if (readingKey) { readingKey = false; currentKey = keyOversized ? '' : keyBuf; waitingColon = true; }
+            else if (readingType) { readingType = false; capturingType = false; rootType = typeBuf; }
+            continue;
+          }
+          if (readingKey) {
+            if (!keyOversized && keyBuf.length < maxKeyChars) keyBuf += ch;
+            else keyOversized = true;
+          } else if (readingType && typeBuf.length < maxKeyChars) typeBuf += ch;
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+          if (depth === 1 && expectingKey) { expectingKey = false; readingKey = true; keyBuf = ''; keyOversized = false; }
+          else if (depth === 1 && capturingType) { readingType = true; typeBuf = ''; }
+          else if (depth === 1 && capturingObj && !captureStarted) capturingObj = undefined;
+          continue;
+        }
+        if (ch === '{' || ch === '[') {
+          if (depth === 1 && capturingType) capturingType = false;
+          if (depth === 1 && capturingObj && !captureStarted && ch === '[') capturingObj = undefined;
+          depth++;
+          continue;
+        }
+        if (ch === '}' || ch === ']') {
+          depth--;
+          if (capturingObj && captureStarted && depth === 1 && ch === '}') {
+            const field = capturingObj; capturingObj = undefined; captureStarted = false;
+            if (!captureOversized) {
+              try {
+                const parsed = JSON.parse(captureBuf);
+                if (field === 'usage') usageObj = parsed;
+                else usageMetadataObj = parsed;
+              } catch {}
+            }
+            captureBuf = '';
+          } else if (capturingObj && !captureStarted && depth === 0) capturingObj = undefined;
+          if (depth <= 0) { rootState = 'other'; return; }
+          continue;
+        }
+        if (depth === 1) {
+          if (ch === ':' && waitingColon) {
+            waitingColon = false;
+            if (currentKey === 'usage' || currentKey === 'usageMetadata') {
+              capturingObj = currentKey; captureStarted = false; captureBuf = ''; captureOversized = false;
+            } else if (currentKey === 'type') {
+              capturingType = true; readingType = false; typeBuf = '';
+            }
+          } else if (ch === ',') {
+            if (capturingObj && !captureStarted) capturingObj = undefined;
+            capturingType = false; waitingColon = false; expectingKey = true; currentKey = '';
+          }
+        }
+      }
+    },
+    result() {
+      if (usageObj === undefined && usageMetadataObj === undefined) return undefined;
+      return {
+        ...(rootType === undefined ? {} : { type: rootType }),
+        ...(usageObj === undefined ? {} : { usage: usageObj }),
+        ...(usageMetadataObj === undefined ? {} : { usageMetadata: usageMetadataObj })
+      };
+    }
+  };
+};
+
+const peekPrefix = async (response, maxBytes) => {
+  if (!response.body) return { text: '', toStream: () => null, cancel: async () => {} };
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0, done = false;
+  try {
+    while (total <= maxBytes) {
+      const part = await reader.read();
+      if (part.done) { done = true; break; }
+      if (part.value?.byteLength) { chunks.push(part.value); total += part.value.byteLength; }
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  }
+  const combined = new Uint8Array(Math.min(total, maxBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.byteLength, combined.byteLength - offset);
+    if (take > 0) { combined.set(chunk.subarray(0, take), offset); offset += take; }
+    if (offset >= combined.byteLength) break;
+  }
+  const text = new TextDecoder('utf-8').decode(combined);
+  return {
+    text,
+    cancel: async () => {
+      try { await reader.cancel(); } catch {}
+      try { reader.releaseLock(); } catch {}
+    },
+    toStream: () => new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        if (done) { try { reader.releaseLock(); } catch {} controller.close(); }
+      },
+      async pull(controller) {
+        if (done) return;
+        try {
+          const part = await reader.read();
+          if (part.done) { done = true; try { reader.releaseLock(); } catch {} controller.close(); }
+          else controller.enqueue(part.value);
+        } catch (error) { controller.error(error); }
+      },
+      cancel(reason) { return reader.cancel(reason).catch(() => {}); }
+    })
+  };
+};
+
+const isStreamOptionsRejection = text => {
+  const isPolicy = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy|prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt/i.test(text);
+  return !isPolicy && /\\b(?:stream_options|include_usage)\\b/i.test(text);
+};
+
 export default async ({ directory }) => {
   let nextRequestAllowed = true;
   let received;
   let deniedNativeTool;
   let continuedAfterDenial = false;
   let fetchEmittedUsage = false;
+  let requestSeq = 0;
+  let activeReqId = 0;
   const reportedEvents = new Set();
   return {
     config(config) {
@@ -193,97 +352,104 @@ export default async ({ directory }) => {
         }
         let response = await fetch(input, requestInit);
         if (response.status === 400 && injectedStreamOptions) {
-          await response.body?.cancel?.().catch(() => {});
-          response = await fetch(input, init);
+          const prefix = await peekPrefix(response, maxErrorInspectBytes).catch(() => undefined);
+          if (prefix) {
+            if (isStreamOptionsRejection(prefix.text)) {
+              void prefix.cancel();
+              response = await fetch(input, init);
+            } else {
+              response = new Response(prefix.toStream(), { status: response.status, statusText: response.statusText, headers: response.headers });
+            }
+          }
         }
         received = { statusCode: response.status, responseHeaders: { 'retry-after': response.headers.get('retry-after') } };
-        if (response.status < 200 || response.status >= 300 || !response.body) return response;
-        const contentType = (response.headers.get('content-type') || '').toLowerCase();
-        const isSse = contentType.includes('text/event-stream') || (isStreamRequest && !contentType.includes('application/json'));
-        const decoder = new TextDecoder('utf-8');
-        const state = {};
-        let lineBuffer = '';
-        let lineOversized = false;
-        let emitted = false;
-        const jsonParts = [];
-        let jsonBytes = 0;
-        let jsonOversized = false;
-        const emit = () => {
-          if (emitted || !state.usage) return;
-          if (reportUsage(state.usage)) {
-            emitted = true;
-            fetchEmittedUsage = true;
-          }
-        };
-        const parseSseLine = rawLine => {
-          const line = rawLine.endsWith('\\r') ? rawLine.slice(0, -1) : rawLine;
-          if (!line.startsWith('data:')) return;
-          const payload = line.slice(5).trim();
-          if (!payload) return;
-          if (payload === '[DONE]') { emit(); return; }
-          if (!payload.includes('"usage"') && !payload.includes('"usageMetadata"') && !payload.includes('"message_stop"') && !payload.includes('"response.completed"') && !payload.includes('"response.incomplete"')) return;
-          try {
-            const parsed = JSON.parse(payload);
-            extractWireUsage(parsed, state);
-            if (parsed?.type === 'message_stop' || parsed?.type === 'response.completed' || parsed?.type === 'response.incomplete') emit();
-          } catch {}
-        };
-        const tap = new TransformStream({
-          transform(chunk, controller) {
-            if (chunk && chunk.byteLength) {
-              if (isSse) {
-                const text = decoder.decode(chunk, { stream: true });
-                if (text) {
-                  const parts = text.split('\\n');
-                  if (parts.length === 1) {
-                    if (!lineOversized) {
-                      lineBuffer += parts[0];
-                      if (lineBuffer.length > maxUsageLineChars) { lineBuffer = ''; lineOversized = true; }
+        if (response.status >= 200 && response.status < 300 && response.body) {
+          const reqId = ++requestSeq;
+          activeReqId = reqId;
+          report('GRUNT_ACP_USAGE_START ' + reqId);
+          const contentType = (response.headers.get('content-type') || '').toLowerCase();
+          const isSse = contentType.includes('text/event-stream') || (isStreamRequest && !contentType.includes('application/json'));
+          const [clientStream, tapStream] = response.body.tee();
+          void (async () => {
+            const reader = tapStream.getReader();
+            const decoder = new TextDecoder('utf-8');
+            const jsonScanner = isSse ? undefined : createJsonScanner();
+            const state = {};
+            let lineBuffer = '', lineOversized = false, emitted = false;
+            const emit = () => {
+              if (emitted || !state.usage) return;
+              if (reportUsage(state.usage, reqId)) {
+                emitted = true;
+                if (activeReqId === reqId) fetchEmittedUsage = true;
+              }
+            };
+            const parseSseLine = rawLine => {
+              const line = rawLine.endsWith('\\r') ? rawLine.slice(0, -1) : rawLine;
+              if (!line.startsWith('data:')) return;
+              const payload = line.slice(5).trim();
+              if (!payload) return;
+              if (payload === '[DONE]') { emit(); return; }
+              if (!payload.includes('"usage"') && !payload.includes('"usageMetadata"') && !payload.includes('"message_stop"') && !payload.includes('"response.completed"') && !payload.includes('"response.incomplete"')) return;
+              try {
+                const parsed = JSON.parse(payload);
+                extractWireUsage(parsed, state);
+                if (parsed?.type === 'message_stop' || parsed?.type === 'response.completed' || parsed?.type === 'response.incomplete') emit();
+              } catch {}
+            };
+            try {
+              for (;;) {
+                const part = await reader.read();
+                if (part.done) break;
+                if (part.value?.byteLength) {
+                  const text = decoder.decode(part.value, { stream: true });
+                  if (text) {
+                    if (isSse) {
+                      const parts = text.split('\\n');
+                      if (parts.length === 1) {
+                        if (!lineOversized) {
+                          lineBuffer += parts[0];
+                          if (lineBuffer.length > maxUsageLineChars) { lineBuffer = ''; lineOversized = true; }
+                        }
+                      } else {
+                        if (!lineOversized) parseSseLine(lineBuffer + parts[0]);
+                        lineBuffer = ''; lineOversized = false;
+                        for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]);
+                        const tail = parts[parts.length - 1];
+                        if (tail.length > maxUsageLineChars) lineOversized = true;
+                        else lineBuffer = tail;
+                      }
+                    } else {
+                      jsonScanner.write(text);
                     }
-                  } else {
-                    if (!lineOversized) parseSseLine(lineBuffer + parts[0]);
-                    lineBuffer = '';
-                    lineOversized = false;
-                    for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]);
-                    const tail = parts[parts.length - 1];
-                    if (tail.length > maxUsageLineChars) lineOversized = true;
-                    else lineBuffer = tail;
                   }
                 }
-              } else if (!jsonOversized) {
-                jsonBytes += chunk.byteLength;
-                if (jsonBytes > maxUsageJsonBytes) {
-                  jsonOversized = true;
-                  jsonParts.length = 0;
-                } else {
-                  jsonParts.push(decoder.decode(chunk, { stream: true }));
-                }
               }
-            }
-            controller.enqueue(chunk);
-          },
-          flush() {
-            const remaining = decoder.decode();
-            if (isSse) {
-              if (!lineOversized) {
-                const full = lineBuffer + remaining;
-                if (full) {
-                  for (const part of full.split('\\n')) parseSseLine(part);
+              const remaining = decoder.decode();
+              if (isSse) {
+                if (!lineOversized) {
+                  const full = lineBuffer + remaining;
+                  if (full) {
+                    for (const part of full.split('\\n')) parseSseLine(part);
+                  }
                 }
-              }
-              emit();
-            } else if (!jsonOversized && (jsonParts.length || remaining)) {
-              try {
-                extractWireUsage(JSON.parse(jsonParts.join('') + remaining), state);
                 emit();
-              } catch {}
+              } else {
+                if (remaining) jsonScanner.write(remaining);
+                const scanned = jsonScanner.result();
+                if (scanned) { extractWireUsage(scanned, state); emit(); }
+              }
+            } catch {}
+            finally {
+              try { reader.releaseLock(); } catch {}
+              report('GRUNT_ACP_USAGE_END ' + reqId);
             }
-          }
-        });
-        const headers = new Headers(response.headers);
-        headers.delete('content-encoding');
-        headers.delete('content-length');
-        return new Response(response.body.pipeThrough(tap), { status: response.status, statusText: response.statusText, headers });
+          })();
+          const headers = new Headers(response.headers);
+          headers.delete('content-encoding');
+          headers.delete('content-length');
+          response = new Response(clientStream, { status: response.status, statusText: response.statusText, headers });
+        }
+        return response;
       };
       writeFileSync(join(directory, ${JSON.stringify(runtimeReadyFile)}), '', { mode: 0o600 });
     },
@@ -306,7 +472,7 @@ export default async ({ directory }) => {
           const key = part.id ? 'part:' + part.id : '';
           if (!key || !reportedEvents.has(key)) {
             const usage = extractEventTokens(part.tokens);
-            if (usage && reportUsage(usage)) {
+            if (usage && reportUsage(usage, activeReqId || undefined)) {
               if (key) reportedEvents.add(key);
               fetchEmittedUsage = true;
             }
@@ -316,7 +482,7 @@ export default async ({ directory }) => {
           const key = info.id ? 'msg:' + info.id : '';
           if (!key || !reportedEvents.has(key)) {
             const usage = extractEventTokens(info.tokens);
-            if (usage && reportUsage(usage)) {
+            if (usage && reportUsage(usage, activeReqId || undefined)) {
               if (key) reportedEvents.add(key);
               fetchEmittedUsage = true;
             }

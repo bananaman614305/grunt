@@ -412,18 +412,34 @@ describe('blocking MCP calls', () => {
     });
   });
 
-  it('waits briefly for a trailing in-flight usage chunk before flushing a tool-call turn', async () => {
+  it('waits within the turn deadline for delayed usage (>300ms) and drops stale frames from earlier turns', async () => {
     const tools = ['read_file'].map(name => ({ type: 'function' as const, function: { name, parameters: { type: 'object' } } }));
     const base = { ...request, tools };
-    const first = await proxy.startNative(base, signal, 2000, async endpoint => {
-      const done = endpoint.beginUsage?.();
+    let turn1Tracker: ReturnType<NonNullable<Parameters<Parameters<McpToolProxy['startNative']>[3]>[0]['beginUsage']>> | undefined;
+    const first = await proxy.startNative(base, signal, 5000, async endpoint => {
+      turn1Tracker = endpoint.beginUsage?.();
       setTimeout(() => {
-        endpoint.recordUsage?.({ inputTokens: 500, outputTokens: 60 });
-        done?.();
-      }, 35);
+        turn1Tracker?.record({ inputTokens: 200, outputTokens: 20 });
+        turn1Tracker?.end();
+      }, 320);
       await endpoint.callTool('read_file', {});
+      // Simulate a stale late frame from turn 1 after turn 2 has begun.
+      turn1Tracker?.record({ inputTokens: 999, outputTokens: 99 });
+      const turn2Tracker = endpoint.beginUsage?.();
+      turn2Tracker?.record({ inputTokens: 300, outputTokens: 30 });
+      turn2Tracker?.end();
       return { text: 'done' };
     });
-    expect(first).toMatchObject({ finishReason: 'tool_calls', inputTokens: 500, outputTokens: 60 });
+    expect(first).toMatchObject({ finishReason: 'tool_calls', inputTokens: 200, outputTokens: 20 });
+
+    const second = await proxy.resume({
+      ...base,
+      messages: [
+        ...base.messages,
+        { role: 'assistant', content: '', tool_calls: first.calls },
+        { role: 'tool', content: 'ok', tool_call_id: first.calls![0]!.id }
+      ]
+    }, signal);
+    expect(second).toEqual({ text: 'done', inputTokens: 300, outputTokens: 30 });
   });
 });
