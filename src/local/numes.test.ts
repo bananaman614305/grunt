@@ -369,4 +369,23 @@ it('clamps outgoing max_tokens and attempt diagnostics against live Numes catalo
   } finally {
     await dsNumes.close();
   }
+
+  // Pinned DeepSeek endpoint limits take precedence over a lower cap on the representative /models row.
+  const pinnedOffer = { ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL, context_length: 200_000, maximum_output_length: 16384, top_provider: { max_completion_tokens: null } };
+  const pinnedFetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(exactEndpoint({ ...endpoint, context_length: 200_000, maximum_output_length: 65536 } as typeof endpoint))
+    .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'full' } }], usage: { cost: 0 } }))
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(exactEndpoint({ ...endpoint, context_length: 200_000, maximum_output_length: 32768 } as typeof endpoint))
+    .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'capped' } }], usage: { cost: 0 } }));
+  const pinnedNumes = source(pinnedFetcher, false, true, [NUMES_DEEPSEEK_FLASH_MODEL], [pinnedOffer]);
+  try {
+    await pinnedNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(pinnedFetcher.mock.calls[2]?.[1]?.body)).max_tokens).toBe(65536);
+    await pinnedNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(pinnedFetcher.mock.calls[5]?.[1]?.body)).max_tokens).toBe(32768);
+  } finally {
+    await pinnedNumes.close();
+  }
 });

@@ -190,16 +190,15 @@ export class Numes implements Source {
     const resolvedRegistry = registry ?? bundledRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
     for (const candidate of ordered) {
-      const rowLimits = numesCatalogLimits(rowById.get(candidate));
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
         const endpoint = deepSeekKey(key) ? await this.deepSeekAvailable(base, headers, candidate, signal) : undefined;
         if (endpoint) {
-          const endpointLimits = numesCatalogLimits(endpoint);
-          const limits = mergeTokenLimits(rowLimits, endpointLimits);
+          const limits = numesCatalogLimits(endpoint);
           return { model: candidate, deepSeek: true, ...(limits ? { limits } : {}) };
         }
         continue;
       }
+      const rowLimits = numesCatalogLimits(rowById.get(candidate));
       return { model: candidate, deepSeek: false, ...(rowLimits ? { limits: rowLimits } : {}) };
     }
   }
