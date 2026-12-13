@@ -1,6 +1,8 @@
 // Local evidence is stored separately from priors so a refreshed fleet prior
 // never counts as another observation.
-export const HALF_LIFE = 25 * 60_000;
+export const HALF_LIFE = 4 * 60 * 60_000;
+export const DEFAULT_TTFT_MS = 4000;
+export const DEFAULT_TPS = 15;
 export interface Evidence { wins: number; losses: number; speedCount: number; logTtft: number; logTps: number }
 export interface Prior { alpha: number; beta: number; toolAlpha: number; toolBeta: number; ttftP50Ms: number; tpsP50: number; distinctInstalls: number }
 export interface Speed { ttft: number; tps: number }
@@ -40,8 +42,8 @@ export function posterior(local: Evidence, prior?: Prior, tools = false) {
   const strength = a && b ? Math.min(3, a + b) : 0;
   return { alpha: local.wins + (strength ? .5 + strength * a! / (a! + b!) : 1),
     beta: local.losses + (strength ? .5 + strength * b! / (a! + b!) : 1),
-    ttft: (Math.log(prior?.ttftP50Ms ?? 1000) + local.logTtft) / (1 + local.speedCount),
-    tps: (Math.log(prior?.tpsP50 ?? 20) + local.logTps) / (1 + local.speedCount) };
+    ttft: (Math.log(prior?.ttftP50Ms ?? DEFAULT_TTFT_MS) + local.logTtft) / (1 + local.speedCount),
+    tps: (Math.log(prior?.tpsP50 ?? DEFAULT_TPS) + local.logTps) / (1 + local.speedCount) };
 }
 // Integrate the remaining Gaussian speed uncertainty against the sampled best
 // peer. This conditional Monte Carlo estimate also represents rare winners
@@ -53,7 +55,7 @@ function normalTail(z: number) {
   return z >= 0 ? tail : 1 - tail;
 }
 
-export function drawPosterior<T>(routes: T[], describe: (route: T) => { local: Evidence; prior: Prior | undefined; weight: number }, tools: boolean, random: () => number): T {
+export function drawPosterior<T>(routes: T[], describe: (route: T) => { local: Evidence; prior: Prior | undefined; metadataPenalty?: number }, tools: boolean, random: () => number): T {
   const draw = random();
   if (routes.length === 1) return routes[0]!;
   const arms = routes.map(describe);
@@ -84,10 +86,10 @@ export function drawPosterior<T>(routes: T[], describe: (route: T) => { local: E
       }
     }
   }
-  const weights = arms.map((arm, i) => arm.weight * votes[i]!);
-  let left = draw * weights.reduce((a, b) => a + b, 0);
-  for (const [i, weight] of weights.entries()) {
-    left -= weight;
+  const scores = arms.map((arm, i) => (arm.metadataPenalty ?? 1) * votes[i]!);
+  let left = draw * scores.reduce((a, b) => a + b, 0);
+  for (const [i, score] of scores.entries()) {
+    left -= score;
     if (left < 0) return routes[i]!;
   }
   return routes.at(-1)!;

@@ -119,7 +119,7 @@ export function start(env = process.env) {
     candidates: async () => {
       await firstSignals;
       const ids: string[] = [];
-      for (const adapter of recommendedAdapters(registry)) {
+      for (const adapter of recommendedAdapters(registry, Date.now(), id => signals.prior(id))) {
         const source = sources.sources.find(source => source.id === adapter.id);
         if (!source || !routable(source.id)) continue;
         if (isDeclarativeAppAdapter(adapter) && await isDeclarativeAppBackedOff(adapter.id, directory)) continue;
@@ -176,11 +176,10 @@ export function start(env = process.env) {
   const sync = new RegistrySync({ directory, ...(env.GRUNT_REGISTRY_URL ? { url: env.GRUNT_REGISTRY_URL } : {}),
     changed: current => {
       // A newer publication that changes a retired route's entry gives it a fresh try.
-      // A weight-only change does not; every write rescales its tier's weights.
       const previousAdapters = resolveRegistryMigrations(registry).adapters;
       const same = (adapter: Adapter) => {
         const previous = previousAdapters.find(item => item.id === adapter.id);
-        return !!previous && isDeepStrictEqual({ ...previous, weight: 0 }, { ...adapter, weight: 0 });
+        return !!previous && isDeepStrictEqual(previous, adapter);
       };
       if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(resolveRegistryMigrations(current).adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
       published = current.published;

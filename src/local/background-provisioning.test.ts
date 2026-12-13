@@ -98,8 +98,8 @@ it('starts a route pass after each registry sync and un-retires only routes a ne
     const later = (seconds: number, change: (adapter: (typeof bundledRegistry.adapters)[number]) => object) => ({ ...bundledRegistry,
       published: new Date(Date.parse(bundledRegistry.published) + seconds * 1000).toISOString(),
       adapters: bundledRegistry.adapters.map(adapter => ({ ...adapter, ...change(adapter) })) });
-    // Rescaled weights alone are not a change to the route.
-    options.changed!(later(1, adapter => ({ weight: adapter.weight * 0.9 })));
+    // A newer publication with unchanged adapter entries does not unretire any route.
+    options.changed!(later(1, () => ({})));
     expect(unretire).toHaveBeenLastCalledWith([]);
     options.changed!(later(2, adapter => adapter.id === 'zro' ? { hints: 'New hints.' } : {}));
     expect(unretire).toHaveBeenLastCalledWith(['zro']);

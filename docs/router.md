@@ -3,7 +3,7 @@
 The scout tests providers before adding them to `registry/adapters.json`.
 A listed route can serve any live model in its pool that the
 [model gate](#model-gate) does not reject.
-The daemon opens admitted routes in weight order until its warm reserve is full
+The daemon opens admitted routes (ordered by observed fleet reliability prior when available, else registry order) until its warm reserve is full
 (default four routes, configurable with `GRUNT_MAX_OPEN_ROUTES`). The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
 per route. The router turns that record into a score and a short back-off
@@ -21,8 +21,9 @@ enables acquisition.
 
 ## 1. Greedy first pass, driver, cap
 
-- **Order.** Each pass takes the registry's adapters that Grunt ships, sorted
-  by `weight`. It skips disabled, retired and already open adapters.
+- **Order.** Each pass takes the registry's active adapters ordered by observed
+  fleet reliability prior when available (falling back to registry order). It skips
+  disabled, retired and already open adapters.
 - **Consent.** Before acquiring providers, the daemon applies the default
   approval and opt-out rules in the [setup reference](reference.md#free-api-and-account-setup).
   The registry is the vetted list.
@@ -115,9 +116,9 @@ Catalog context windows use provider tokens. The effective input ceiling uses
 Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
 Current clients read `https://grunt.run/v10/registry.json` for unified model
-scores and adapter weights, while `--publish-v10` synthesizes legacy `tier` and
-`modelFamilies` alongside `modelScores` / `adapterWeights` so released v10
-clients keep working. Site publication preserves the final pinned v1 through v9
+scores (`modelScores`), while `--publish-v10` synthesizes uniform legacy `tier`,
+`weight`, and `modelFamilies` fields at the export boundary so released v10
+clients keep working (current clients strip them on decode). Site publication preserves the final pinned v1 through v9
 feeds for older clients.
 
 The one-time coding competency qualification probe (`scripts/qualify-tool-route.mjs`)
@@ -180,13 +181,14 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 ### Details
 
 - **Score.** Each success or failure updates the route's decayed Thompson evidence
-  (`wins`, `losses`, time to first output, and generation throughput; 25-minute
+  (`wins`, `losses`, time to first output, and generation throughput; 4-hour
   half-life) in `SourceStatus`, persisted in routing history (`routing-history.db`).
-  Every eligible route enters `drawPosterior()` on equal footing (base weight `1`),
-  combined with local decayed evidence and any PostHog `FleetSignals.prior` cold-start
-  prior. Only a route whose admission read said no (with no real success since its
-  last real failure) draws at a reduced `0.1` base weight. The distribution and fleet
-  prior are described in §4.
+  Every eligible (`score > 0`) route competes via pure Thompson sampling (`drawPosterior()`),
+  combining local decayed evidence, a conservative unproven speed baseline (`4000 ms`
+  TTFT, `15` tok/s), and any PostHog `FleetSignals.prior` cold-start prior. Only a
+  route whose admission read said no (with no real success since its last real failure)
+  receives a `0.1` soft metadata penalty. The distribution and fleet prior are
+  described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
   benched) prefer routes with no active request and use a busy route only when
   no idle route is eligible. Both wait for pending admission checks of sources
@@ -284,7 +286,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     output deadlines: a one-minute base doubling per consecutive outage, capped
     at 15 minutes whatever the policy asks for. A parallel failure inside the
     delay does not extend it. These failures also lower the route's health and
-    weight.
+    Thompson posterior.
   - A rate limit with no provider retry time (an HTTP 429, or a 429 error inside
     an HTTP 200 reply) benches for one minute, doubling on each repeat after the
     pause up to 15 minutes, and a success resets it. HTTP 402 without a hint
@@ -510,13 +512,14 @@ Personal quota starts a local cooldown and contributes no reliability evidence.
 Invalid function-call replies set a short tool-scoped cooldown (30s base) and
 record a Thompson loss for the tool workload.
 
-Eligible routes compete on equal footing (uniform base weight `1`) within the
-existing idle, cooldown, and session rules. Discounted Thompson sampling
-(`drawPosterior`) estimates each route's chance of winning on reliability, time
-to first output, and generation throughput for the current workload. Local
-evidence halves every (25) minutes. The daemon revalidates signals by ETag every
-minute. Three distinct daily install hashes are required for a fleet prior,
-capped at three observations.
+Eligible (`score > 0`) routes compete directly via discounted Thompson sampling
+(`drawPosterior`) within the existing idle, cooldown, and session rules—no static
+adapter weights are used. `drawPosterior` estimates each route's chance of winning
+on reliability, time to first output, and generation throughput for the current
+workload (starting from a conservative `4000 ms` TTFT / `15` tok/s baseline until
+observed). Local evidence halves every (4) hours. The daemon revalidates signals
+by ETag every minute. Three distinct daily install hashes are required for a fleet
+prior, capped at three observations.
 
 When telemetry is enabled, the daemon batches listed route IDs, outcome and tool
 flags, and numeric speed measurements every (15) seconds. The install hash rotates

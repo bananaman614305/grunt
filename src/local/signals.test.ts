@@ -56,12 +56,33 @@ it('uses a bounded fleet prior at cold start and gives fresh local evidence imme
   const local = evidence(undefined, 0), neutral = evidence(undefined, 0);
   const prior = { alpha: 1, beta: 100, toolAlpha: 1, toolBeta: 100, ttftP50Ms: 1000, tpsP50: 20, distinctInstalls: 5 };
   const share = () => Array.from({ length: 100 }, (_, i) => drawPosterior([true, false], route =>
-    ({ weight: 1, local: route ? local : neutral, prior: route ? prior : undefined }), false, () => (i + .5) / 100)).filter(Boolean).length;
+    ({ local: route ? local : neutral, prior: route ? prior : undefined }), false, () => (i + .5) / 100)).filter(Boolean).length;
   expect(share()).toBeLessThan(40);
   for (let i = 0; i < 3; i++) update(local, true, { ttft: 100, tps: 80 });
   expect(share()).toBeGreaterThan(60);
   expect(share()).toBe(share());
   expect(evidence(local, HALF_LIFE).wins).toBe(1.5);
+});
+it('keeps a proven working route strongly preferred over a failing or unproven route after a 2-hour idle gap', () => {
+  expect(HALF_LIFE).toBe(4 * 60 * 60_000);
+  const proven = evidence(undefined, 0);
+  const failing = evidence(undefined, 0);
+  const unproven = evidence(undefined, 0);
+  for (let i = 0; i < 6; i++) update(proven, true, { ttft: 2500, tps: 30 });
+  for (let i = 0; i < 4; i++) update(failing, false);
+  const twoHours = 2 * 60 * 60_000;
+  const decayedProven = evidence(proven, twoHours);
+  const decayedFailing = evidence(failing, twoHours);
+  const decayedUnproven = evidence(unproven, twoHours);
+  const vsFailing = Array.from({ length: 100 }, (_, i) => drawPosterior(['proven', 'failing'] as const, route => ({
+    local: route === 'proven' ? decayedProven : decayedFailing, prior: undefined
+  }), false, () => (i + .5) / 100)).filter(r => r === 'proven').length;
+  const vsUnproven = Array.from({ length: 100 }, (_, i) => drawPosterior(['proven', 'unproven'] as const, route => ({
+    local: route === 'proven' ? decayedProven : decayedUnproven, prior: undefined
+  }), false, () => (i + .5) / 100)).filter(r => r === 'proven').length;
+  expect(vsFailing).toBeGreaterThanOrEqual(85);
+  expect(vsUnproven).toBeGreaterThanOrEqual(65);
+  expect(vsUnproven).toBeLessThan(100);
 });
 it('distinguishes a catalog outage from confirmed disappearance, sustained failure and expiry', () => {
   const adapter = { model: 'known', id: 'route' };

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { posterior } from '../src/local/bandit.js';
+import { DEFAULT_TPS, DEFAULT_TTFT_MS, posterior } from '../src/local/bandit.js';
 import { SourceStatus } from '../src/local/source-status.js';
 import { SourceError } from '../src/local/source.js';
 import { withRoutingWorkload } from '../src/local/routing-history.js';
@@ -11,9 +11,10 @@ import type { RoutingWorkload } from '../src/local/routing-history.js';
 import type { ModelRequest, Source } from '../src/local/source.js';
 
 type Observer = Pick<SourceStatus, 'complete' | 'localEvidence'>;
+const COLD_NORMALIZER = 2 * (DEFAULT_TTFT_MS / 1000 + 20 / DEFAULT_TPS);
 function posteriorScore(status: Observer, id: string, workload: RoutingWorkload) {
   const p = posterior(status.localEvidence(id, workload));
-  return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
+  return COLD_NORMALIZER * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
 }
 export interface ReplayRuntime {
   SourceStatus: new (ids: readonly string[], now: () => number) => Observer;

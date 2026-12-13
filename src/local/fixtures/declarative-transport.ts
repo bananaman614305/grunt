@@ -17,21 +17,21 @@ export function historicalAdapter(id: string) {
 
 // Keep exercising older wire-format compatibility feeds for retired routes.
 const legacyGoedel: Adapter = {
-  id: 'goedel', kind: 'model', weight: 1 / 120, modalities: ['text'],
+  id: 'goedel', kind: 'model', modalities: ['text'],
   install: 'builtin:goedel', signup: 'https://inference.goedelmachines.com/keys',
   model: 'deepseek/deepseek-v4.1-flash', expires: '2026-11-30'
 };
 const legacyFikra: Adapter = {
-  id: 'fikra', kind: 'model', weight: 1 / 120, modalities: ['text'],
+  id: 'fikra', kind: 'model', modalities: ['text'],
   install: 'builtin:fikra', signup: 'https://fikraapi.co.ke/account/signup',
   model: 'deepseek-v4-1-flash-economy-free', status: 'inactive', expires: '2026-11-24'
 };
 const legacyReflectionBeam: Adapter = {
-  id: 'reflection-beam', kind: 'model', weight: 1 / 120, modalities: ['text'],
+  id: 'reflection-beam', kind: 'model', modalities: ['text'],
   install: 'builtin:reflection-beam', model: 'reflection/beam-free'
 };
 export const legacyPollinations: Adapter = {
-  id: 'pollinations', kind: 'model', weight: 1 / 120, modalities: ['text'],
+  id: 'pollinations', kind: 'model', modalities: ['text'],
   install: 'builtin:pollinations', signup: 'https://enter.pollinations.ai/',
   model: 'community/morriszdweck/glm-5.3-flash-free',
   hints: "On /keys keep 'Secret' selected and press 'Create'. In the 'Create secret key' dialog type the supplied key_name in 'Name', type 0 in 'Budget', check the 'Quest balance only' checkbox (not its information button), leave 'Expiry' empty, check 'See balance, usage, earnings and quests', leave the other permissions as they are ('Generate' stays on), and only when both checkboxes show checked press the dialog's 'Create'. The new key is shown once as the 'Copy secret key' button: press 'Copy secret key', then finish with the dialog still open. Never press 'Copy and close', 'Edit secret key' or 'Delete secret key', and never change a listed key."
@@ -47,9 +47,6 @@ export function withLegacyAdapters(ids: ('goedel' | 'fikra' | 'pollinations' | '
   const added = ids.map(id => byId[id]!).filter(a => !bundledRegistry.adapters.some(entry => entry.id === a.id));
   const idSet = new Set(ids);
   const adapters = [...bundledRegistry.adapters.map(a => ({ ...a })), ...added.map(a => ({ ...a }))];
-  const active = adapters.filter(a => a.status !== 'inactive');
-  const total = active.reduce((sum, a) => sum + a.weight, 0);
-  if (total > 1) for (const a of active) a.weight /= total;
   const baseScores = bundledRegistry.modelScores!;
   return {
     ...bundledRegistry,
@@ -110,9 +107,6 @@ export function historicalRegistry(): Registry {
     !historical.some(adapter => adapter.model && effectiveModelScore(adapter.id, adapter.model, [record], MIN_SERVED_CONTEXT) < 0));
   const extraAliases = historical.flatMap(adapter => adapter.model && !findModelRecord(adapter.model, registry.modelScores!) ? [adapter.model] : []);
   if (extraAliases.length) registry.modelScores = [...registry.modelScores!, { family: 'Historical fixtures', score: 0, aliases: extraAliases }];
-  const active = registry.adapters.filter(adapter => adapter.status !== 'inactive');
-  const total = active.reduce((sum, adapter) => sum + adapter.weight, 0);
-  if (total > 1) for (const adapter of active) adapter.weight /= total;
   return registry;
 }
 

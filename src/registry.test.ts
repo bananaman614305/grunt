@@ -11,6 +11,7 @@ import { catalogModelOrder } from './local/model-catalog.js';
 import { dispatchGate, effectiveModelScore } from './model-gate.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
+import { validateRegistry as validate097Registry } from './local/fixtures/registry-0.9.7.mjs';
 
 const legacyPublication = JSON.parse(readFileSync(new URL('../site/v4/registry.json', import.meta.url), 'utf8')) as Registry;
 
@@ -35,21 +36,23 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(validateLegacyRegistry(rawAdapters).adapters.length).toBe(bundledRegistry.adapters.length);
   for (const adapter of bundledRegistry.adapters) {
     expect(adapter).not.toHaveProperty('tier');
+    expect(adapter).not.toHaveProperty('weight');
     expect(adapter).not.toHaveProperty('modelFamilies');
   }
-  const activeAdapters = bundledRegistry.adapters.filter(adapter => adapter.status !== 'inactive');
-  expect(activeAdapters.reduce((sum, adapter) => sum + adapter.weight, 0)).toBeCloseTo(1, 9);
   const publishedActive = publishedRegistry(bundledRegistry).adapters;
-  expect(publishedActive.reduce((sum, adapter) => sum + adapter.weight, 0)).toBeCloseTo(1, 9);
+  for (const adapter of publishedActive) {
+    expect(adapter).not.toHaveProperty('weight');
+  }
   // No-catalog cloudflare carries an unscored (score 0) model: valid in registry, skipped in automatic routing.
   const cloudflare = bundledRegistry.adapters.find(adapter => adapter.id === 'cloudflare')!;
   expect(cloudflare.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   expect(effectiveModelScore(cloudflare.id, cloudflare.model!, bundledRegistry.modelScores!)).toBe(0);
-  expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.5 } : a) })).toThrow();
+  // Canonical registry rejects legacy weight and adapterWeights fields.
+  expect(() => validateLegacyRegistry({ ...rawAdapters, adapters: rawAdapters.adapters.map((a: Record<string, unknown>) => a.id === 'tokenharbor' ? { ...a, weight: 0.5 } : a) })).toThrow(/must not declare legacy tier, weight, or modelFamilies/);
+  expect(() => validateLegacyRegistry({ ...rawAdapters, adapterWeights: { tokenharbor: 0.5 } })).toThrow(/must not declare legacy adapterWeights/);
 });
 it.each([
   { version: 2 }, { published: 'invalid' }, { adapters: [], retired: [] },
-  { adapters: [{ ...bundledRegistry.adapters[0], weight: -1 }] },
   { adapters: [{ ...bundledRegistry.adapters[0], modalities: ['video'] }] },
   { adapters: [bundledRegistry.adapters[0], bundledRegistry.adapters[0]] }
 ])('rejects invalid registries: %j', invalid => { expect(() => validateRegistry({ ...bundledRegistry, ...invalid })).toThrow(); });
@@ -179,7 +182,7 @@ it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified v
   }
 });
 
-it('runs migrated providers with the same model and weight from canonical and legacy feeds', () => {
+it('runs migrated providers with the same model from canonical and legacy feeds without legacy weights', () => {
   const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
   const previousFeed = legacyPublication;
   expect(previousFeed.declarativeMigrations).toBeUndefined();
@@ -192,10 +195,10 @@ it('runs migrated providers with the same model and weight from canonical and le
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
       const actual = runtime.adapters.find(adapter => adapter.id === id)!;
+      expect(actual).not.toHaveProperty('weight');
       expect(actual).toMatchObject({
         install: DECLARATIVE_OPENAI_INSTALL,
         ...(expected.model ? { model: expected.model } : {}),
-        weight: descriptor.weight,
         modalities: descriptor.modalities,
         declarative: expected.declarative
       });
@@ -214,10 +217,11 @@ it('publishes model APIs directly while preserving catalog selections and access
     const legacy = previous.adapters.find(adapter => adapter.id === id)!;
     const modelApi = current.adapters.find(adapter => adapter.id === id)!;
     expect(legacy.install).toBe(`builtin:${id}`);
+    expect(modelApi).not.toHaveProperty('weight');
     expect(modelApi).toMatchObject({
       install: DECLARATIVE_OPENAI_INSTALL,
       ...(legacy.model ? { model: legacy.model } : {}),
-      weight: legacy.weight, modalities: legacy.modalities,
+      modalities: legacy.modalities,
       declarative: { compatibleApi: { servedModelAliases: expect.any(Array) }, quotaPolicy: expect.any(Object) }
     });
     if (!legacy.model) expect(modelApi.model).toBeUndefined();
@@ -264,13 +268,10 @@ it('retires disabled routes in the canonical registry before publication applies
   // while honoring explicit retirement when retired lists those IDs.
   const olderAdapters = [
     ...bundledRegistry.adapters.map(a => ({ ...a })),
-    { id: 'reflection-beam', kind: 'model' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' },
+    { id: 'reflection-beam', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' },
     // Attempt to override Fikra's trusted signup URL and extend its expired offer via an older feed.
-    { id: 'fikra', kind: 'model' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
+    { id: 'fikra', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
   ];
-  const active = olderAdapters.filter(a => a.status !== 'inactive');
-  const totalWeight = active.reduce((sum, a) => sum + a.weight, 0);
-  for (const a of active) a.weight /= totalWeight;
   const olderFeed = validateRegistry({
     ...bundledRegistry,
     adapters: olderAdapters,
@@ -356,12 +357,21 @@ it('never sends an explicit registry override to another host', async () => {
   expect(fetcher.mock.calls[0]![0]).toBe('https://custom.test/v1/registry');
 });
 
-it('ranks active routes by weight and excludes retired routes', () => {
+it('orders active routes by fleet reliability prior (falling back to registry order) and excludes retired routes', () => {
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const ranked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z'));
-  expect(ranked.slice(0, 4).map(adapter => adapter.id)).toEqual(['tokenharbor', 'runcrate', 'zro', 'opencode']);
-  expect(ranked.map(adapter => adapter.id)).not.toContain('kilo');
-  expect(ranked.map(adapter => adapter.id)).not.toContain('reflection-beam');
+  const now = Date.parse('2026-12-01T19:00:00Z');
+  const registryOrder = recommendedAdapters(bundledRegistry, now);
+  expect(registryOrder.slice(0, 4).map(adapter => adapter.id)).toEqual(['opencode', 'zro', 'tokenharbor', 'runcrate']);
+  expect(registryOrder.map(adapter => adapter.id)).not.toContain('kilo');
+  expect(registryOrder.map(adapter => adapter.id)).not.toContain('reflection-beam');
+  const fleetPrior = (id: string) => id === 'runcrate'
+    ? { alpha: 9, beta: 1, toolAlpha: 9, toolBeta: 1, ttftP50Ms: 1200, tpsP50: 40, distinctInstalls: 5 }
+    : id === 'opencode'
+      ? { alpha: 1, beta: 9, toolAlpha: 1, toolBeta: 9, ttftP50Ms: 4000, tpsP50: 15, distinctInstalls: 5 }
+      : undefined;
+  const fleetRanked = recommendedAdapters(bundledRegistry, now, fleetPrior);
+  expect(fleetRanked[0]?.id).toBe('runcrate');
+  expect(fleetRanked.at(-1)?.id).toBe('opencode');
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
   for (const bad of [{ status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
@@ -451,7 +461,6 @@ it('keeps retired model offers out of the published pool', () => {
 const validDeclarative: Adapter = {
   id: 'promo-free',
   kind: 'model',
-  weight: 0.01,
   modalities: ['text'],
   install: DECLARATIVE_OPENAI_INSTALL,
   model: 'deepseek-v4.1-flash:free',
@@ -491,7 +500,7 @@ it('accepts valid declarative OpenAI-compatible adapters and exposes them via Re
   const updated = validateRegistry({
     ...bundledRegistry,
     published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString(),
-    adapters: [{ ...bundledRegistry.adapters[0]!, weight: 0.8 }, { ...validDeclarative, weight: 0.2 }]
+    adapters: [{ ...bundledRegistry.adapters[0]! }, { ...validDeclarative }]
   });
   const sync = new RegistrySync({ directory: await directory(), fetcher: async () => Response.json(updated) });
   await sync.load();
@@ -546,7 +555,6 @@ it.each([
 const validDeclarativeApp: Adapter = {
   id: 'sample-cli',
   kind: 'model',
-  weight: 0.01,
   modalities: ['text'],
   install: DECLARATIVE_APP_INSTALL,
   signup: 'https://samplecli.example/login',
@@ -597,8 +605,6 @@ it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-com
   const futureEntry: Adapter = {
     id: 'future-kind',
     kind: 'model',
-    tier: 'experimental',
-    weight: 0.01,
     modalities: ['text'],
     install: 'declarative:future'
   };
@@ -608,9 +614,9 @@ it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-com
     ...bundledRegistry,
     published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString(),
     adapters: [
-      { ...bundledRegistry.adapters[0]!, weight: 0.8 },
-      { ...validDeclarativeApp, weight: 0.1 },
-      { ...futureEntry, weight: 0.1 }
+      { ...bundledRegistry.adapters[0]! },
+      { ...validDeclarativeApp },
+      { ...futureEntry }
     ]
   });
   const sync = new RegistrySync({ directory: await directory(), fetcher: async () => Response.json(updated) });
@@ -627,8 +633,8 @@ const tuiTransport = {
   type: 'pty-tui', args: [], readyPattern: 'Ready', promptPattern: '^> ',
   output: { type: 'persisted-json', path: '.config/sample/reply.json', textPath: 'reply.text' }
 } as const;
-const sampleTransport = (transport: unknown, id = 'sample-cli', weight = 0.05) => ({
-  ...validDeclarativeApp, id, weight, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
+const sampleTransport = (transport: unknown, id = 'sample-cli') => ({
+  ...validDeclarativeApp, id, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
 });
 
 it('validates terminal setup steps and keeps browser capture ahead of vault input', () => {
@@ -670,24 +676,26 @@ it('requires an identifiable screen reply and a prompt or explicit exit signal',
 });
 
 it('publishes the new app transports only in v5 and skips future transports during validation', () => {
-  const stable = { ...bundledRegistry.adapters[0]!, weight: 0.8 };
+  const stable = { ...bundledRegistry.adapters[0]! };
   // Older clients would send an inference app without native tools the JSON tool prompt, so this one has MCP tools.
-  const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05, declarativeApp: { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const } };
+  const regular = { ...validDeclarativeApp, id: 'sample-oneshot', declarativeApp: { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const } };
   const http = sampleTransport(httpTransport, 'sample-http');
   const tui = sampleTransport(tuiTransport, 'sample-tui');
   const future = sampleTransport({ type: 'future-tui', addedOption: true }, 'future-tui');
   const registry = validateRegistry({ ...bundledRegistry, adapters: [stable, regular, http, tui, future] });
   expect(registry.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
-  const base = validateLegacyRegistry({ ...bundledRegistry, adapters: [stable, { ...regular, weight: 0.2 }] });
+  const base = validateLegacyRegistry({ ...bundledRegistry, adapters: [stable, regular] });
   const v5 = publishedV5Registry(base, { published: base.published, adapters: [http, tui] });
   expect(validateRegistry(v5).adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
   expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(base.published));
   expect(() => validateLegacyRegistry(v5)).toThrow('registry/v5-apps.json');
   expect(() => validateLegacyRegistry({ ...base, adapters: [future] })).toThrow('registry/v5-apps.json');
   for (const feed of [publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
-    const legacy = validateRegistry(feed(registry));
+    const projectedLegacy = feed(registry);
+    expect((projectedLegacy.adapters.at(-1) as unknown as { weight: number }).weight).toBeCloseTo(0.2);
+    const legacy = validateRegistry(projectedLegacy);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id]);
-    expect(legacy.adapters.at(-1)?.weight).toBeCloseTo(0.2);
+    expect(legacy.adapters.at(-1)).not.toHaveProperty('weight');
     expect(legacy.adapters.at(-1)?.declarativeApp).toEqual(validDeclarativeApp.declarativeApp);
   }
   expect(validateRegistry(publishedV1Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id]);
@@ -705,9 +713,7 @@ it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in 
   expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
   expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
   expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
-  const activeTotal = v5.adapters.reduce((sum, a) => sum + a.weight, 0);
-  expect(activeTotal).toBeCloseTo(1, 9);
-  expect(hermes?.weight).toBeGreaterThan(0);
+  expect(hermes).not.toHaveProperty('weight');
   for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
   }
@@ -965,18 +971,22 @@ it('enforces dynamic catalog selection without hardcoded model lists on active c
   ]);
   expect(() => validateLegacyRegistry({
     ...structuredClone(bundledRegistry),
-    adapters: [{ ...bundledRegistry.adapters[0]!, weight: 0.8 }, { ...validDeclarative, weight: 0.2 }]
+    adapters: [{ ...bundledRegistry.adapters[0]! }, { ...validDeclarative }]
   })).toThrow(/Catalog policy violation \(promo-free\)/);
 
   // Omitting model on a catalog-backed declarative:openai adapter passes catalog policy.
   const dynamicDeclarative: Adapter = { ...validDeclarative, model: undefined };
   expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [dynamicDeclarative] })).toEqual([]);
 
-  // Legacy tier or modelFamilies fields are rejected in canonical adapters.json validation.
+  // Legacy tier, weight, or modelFamilies fields are rejected in canonical adapters.json validation.
   expect(() => validateLegacyRegistry({
     ...structuredClone(bundledRegistry),
-    adapters: [{ ...bundledRegistry.adapters[0]!, tier: 'stable', weight: 1 }]
-  })).toThrow(/must not declare legacy tier or modelFamilies/);
+    adapters: [{ ...bundledRegistry.adapters[0]!, tier: 'stable' }]
+  })).toThrow(/must not declare legacy tier, weight, or modelFamilies/);
+  expect(() => validateLegacyRegistry({
+    ...structuredClone(bundledRegistry),
+    adapters: [{ ...bundledRegistry.adapters[0]!, weight: 1 }]
+  })).toThrow(/must not declare legacy tier, weight, or modelFamilies/);
 
   // Hardcoded model on an active catalog-backed migrated adapter (e.g. openference) or builtin (opencode, freepi) fails.
   for (const id of ['openference', 'opencode', 'freepi']) {
@@ -1033,11 +1043,16 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   const projected = projectV10Compat(publishedCatalogRegistry(bundledRegistry));
 
   // Legacy v10 schema assertions (what released v10 clients validate):
-  // 1. Every adapter has tier ('stable' or 'experimental') with weights summing to 0.8 and 0.2.
-  const stableWeight = projected.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0);
-  const expWeight = projected.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
+  // 1. Every adapter has tier ('stable' or 'experimental') with uniform compatibility weights summing to 0.8 and 0.2.
+  const stableAdapters = projected.adapters.filter(a => a.tier === 'stable');
+  const expAdapters = projected.adapters.filter(a => a.tier === 'experimental');
+  const stableWeight = stableAdapters.reduce((sum, a) => sum + a.weight, 0);
+  const expWeight = expAdapters.reduce((sum, a) => sum + a.weight, 0);
   expect(stableWeight).toBeCloseTo(0.8, 9);
   expect(expWeight).toBeCloseTo(0.2, 9);
+  for (const a of stableAdapters) expect(a.weight).toBeCloseTo(0.8 / stableAdapters.length, 9);
+  for (const a of expAdapters) expect(a.weight).toBeCloseTo(0.2 / expAdapters.length, 9);
+  expect(projected).not.toHaveProperty('adapterWeights');
   // 2. Legacy modelFamilies records contain only { family, benchmark?, context? } (no score/routeScores/source/aliases/competency).
   for (const row of projected.modelFamilies) {
     expect(Object.keys(row).every(key => ['family', 'benchmark', 'context'].includes(key))).toBe(true);
@@ -1058,15 +1073,19 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   expect(projected.adapters.find(a => a.id === 'zro')?.modelFamilies).toBeUndefined();
   expect(projected.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
 
-  // Current clients decode modelScores and adapterWeights cleanly and strip legacy tier/modelFamilies.
+  // Current clients decode modelScores cleanly and strip legacy tier, weight, modelFamilies, and historical adapterWeights.
   const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
   expect(decoded).not.toHaveProperty('modelFamilies');
   expect(decoded).not.toHaveProperty('adapterWeights');
   for (const adapter of decoded.adapters) {
     expect(adapter).not.toHaveProperty('tier');
+    expect(adapter).not.toHaveProperty('weight');
     expect(adapter).not.toHaveProperty('modelFamilies');
   }
-  expect(decoded.adapters.reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(1, 9);
+  // Historical feeds that still include adapterWeights decode cleanly and strip both adapterWeights and adapter.weight.
+  const decodedWithOverlay = validateRegistry({ ...JSON.parse(JSON.stringify(projected)), adapterWeights: { opencode: 0.5 } });
+  expect(decodedWithOverlay).not.toHaveProperty('adapterWeights');
+  for (const adapter of decodedWithOverlay.adapters) expect(adapter).not.toHaveProperty('weight');
   expect(decoded.modelScores?.find(record => record.family === 'K EXAONE')?.score).toBe(1);
   expect(decoded.modelScores?.find(record => record.family === 'Ergo 1.0')?.score).toBe(88.1);
   expect(decoded.modelScores?.find(record => record.family === 'DeepSeek V4 Flash')?.score).toBe(-1);
@@ -1093,6 +1112,17 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   expect(validated.adapters.find(a => a.id === 'runcrate')?.model).toBeUndefined();
   expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder('exaone', ['k-exaone'], validated))).toEqual(['k-exaone']);
   expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder('numes', ['amazon/ergo-1.0:free'], validated))).toEqual(['amazon/ergo-1.0:free']);
+
+  // Synthesized uniform legacy tier weights pass the frozen 0.9.7 validator on 0.9.7-compatible feeds.
+  const v097Subset: Registry = {
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters
+      .filter(a => ['opencode', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch', 'numes'].includes(a.id))
+      .map(a => ({ ...a, modalities: ['text'] as ('text' | 'image')[] }))
+  };
+  const v097Projected = projectV10Compat(publishedRegistry(v097Subset));
+  expect(() => validate097Registry(JSON.parse(JSON.stringify(v097Projected)))).not.toThrow();
+  expect(() => validate097Registry(JSON.parse(JSON.stringify(publishedV1Registry(v097Subset))))).not.toThrow();
 
   // A negative score on K EXAONE drops its legacy EXAONE family selector so released v10 clients don't route it.
   const withFailedExaone: Registry = {

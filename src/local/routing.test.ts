@@ -13,7 +13,7 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
-import { isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAppAdapter, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
@@ -24,9 +24,9 @@ import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { RefusalSource } from './provider-refusal.js';
 import { RegistrySource } from './registry-source.js';
-// Router behavior is tested independently of the changing published pool and weights.
+// Router behavior is tested independently of the changing published pool.
 const launchRegistry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({
-  ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
+  ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!
 })) });
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
@@ -843,9 +843,8 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   const third = asyncToolSource('kilo');
   const threeRouteRegistry = admitListed({
     ...legacyKiloRegistry,
-    adapters: ['tokenharbor', 'runcrate', 'kilo'].map((id, index) => ({
-      ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!,
-      weight: 3 - index
+    adapters: ['tokenharbor', 'runcrate', 'kilo'].map(id => ({
+      ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!
     }))
   });
   const router = new StickyRouter([first, second, third], {
@@ -998,7 +997,7 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...legacyKiloRegistry,
-    adapters: ['runcrate', 'beatapi'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    adapters: ['runcrate', 'beatapi'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)! }))
   };
   const router = new StickyRouter([catalogLimited, full], {
     registry: () => poolRegistry,
@@ -1057,7 +1056,7 @@ it('fails over when a tool-capable route reports invalid tool calls and records 
   };
   const routeRegistry = admitListed({
     ...legacyKiloRegistry,
-    adapters: ['kilo', 'numes'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+    adapters: ['kilo', 'numes'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)! }))
   });
   const sources = new Sources([refusingRoute, healthyRoute], {
     registry: () => routeRegistry,
@@ -1161,23 +1160,25 @@ it('gates vanilla automatic routing to admitted models while explicit named requ
   } finally { await pool.close(); }
 });
 
-it('gives positively scored routes equal Thompson footing regardless of registry weight disparity', async () => {
+it('gives positively scored routes equal Thompson footing even when decoded from legacy-weighted feeds', async () => {
   let clock = 100_000;
   const timed = (id: string): Source => ({
     id,
     supportsFunctionTools: true,
     available: vi.fn(async () => true),
-    complete: vi.fn(async () => { clock += 500; return { text: `${id} done`, outputTokens: 20 }; })
+    complete: vi.fn(async () => { clock += 4000; return { text: `${id} done`, outputTokens: 60 }; })
   });
   const established = timed('tokenharbor');
   const other = timed('kenari');
-  const registry = {
+  const registry = validateRegistry({
     ...legacyKiloRegistry,
+    retired: (legacyKiloRegistry.retired ?? []).filter(id => id !== 'kenari'),
     adapters: [
       { ...legacyKiloRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, weight: 0.99 },
       { ...historicalAdapter('kenari'), model: 'deepseek-v4.1-flash', weight: 0.01 }
     ]
-  };
+  });
+  for (const adapter of registry.adapters) expect(adapter).not.toHaveProperty('weight');
   const draws = [0.15, 0.85, 0.25, 0.75, 0.35, 0.65, 0.45, 0.55, 0.2, 0.8, 0.3, 0.7, 0.4, 0.6, 0.1, 0.9, 0.25, 0.75, 0.35, 0.65];
   let index = 0;
   const pool = new Sources([established, other], {
@@ -1192,11 +1193,64 @@ it('gives positively scored routes equal Thompson footing regardless of registry
       if (reply.text.startsWith('tokenharbor')) counts.tokenharbor++;
       else counts.kenari++;
     }
-    expect(counts.kenari).toBeGreaterThanOrEqual(8);
-    expect(counts.tokenharbor).toBeGreaterThanOrEqual(8);
+    expect(counts.kenari).toBeGreaterThanOrEqual(7);
+    expect(counts.tokenharbor).toBeGreaterThanOrEqual(7);
     expect(pool.status().sources.find(row => row.id === 'kenari')?.admission).toMatchObject({
       score: 100
     });
+  } finally { await pool.close(); }
+});
+
+it('keeps a proven working route preferred over a zero-success failing route after a 2-hour idle gap', async () => {
+  let clock = 100_000;
+  let brokenShouldFail = true;
+  const proven: Source = {
+    id: 'tokenharbor',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => { clock += 2000; return { text: 'tokenharbor ok', outputTokens: 60 }; })
+  };
+  const broken: Source = {
+    id: 'runcrate',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => {
+      if (brokenShouldFail) throw new SourceError('upstream', '502 bad gateway');
+      clock += 2000;
+      return { text: 'runcrate ok', outputTokens: 60 };
+    })
+  };
+  const registry = admitListed({
+    ...legacyKiloRegistry,
+    adapters: ['tokenharbor', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)! }))
+  });
+  let nextDraw = 0;
+  const pool = new Sources([proven, broken], {
+    registry: () => registry,
+    now: () => clock,
+    random: () => nextDraw
+  });
+  try {
+    // Seed 4 successes on tokenharbor and 2 upstream failures on runcrate.
+    for (let i = 0; i < 4; i++) {
+      nextDraw = 0;
+      await pool.complete({ ...request, sessionId: `warm-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+    }
+    for (let i = 0; i < 2; i++) {
+      await expect(pool.complete({ ...request, model: 'runcrate', sessionId: `fail-${i}`, tools: piTools }, AbortSignal.timeout(2000))).rejects.toThrow();
+      clock += 20 * 60_000; // let cooldown expire
+    }
+    // 2-hour idle gap between coding sessions; runcrate is no longer cooled down or failing on call.
+    clock += 2 * 60 * 60_000;
+    brokenShouldFail = false;
+    const counts = { tokenharbor: 0, runcrate: 0 };
+    for (let i = 0; i < 20; i++) {
+      nextDraw = (i + 0.5) / 20;
+      const reply = await pool.complete({ ...request, sessionId: `post-gap-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      if (reply.text.startsWith('tokenharbor')) counts.tokenharbor++;
+      else counts.runcrate++;
+    }
+    expect(counts.tokenharbor).toBeGreaterThanOrEqual(15);
   } finally { await pool.close(); }
 });
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ErrorCode } from './source-contract.js';
-import type { Prior } from './bandit.js';
+import { DEFAULT_TPS, DEFAULT_TTFT_MS, type Prior } from './bandit.js';
 import { readBoundedJson } from './http-transport.js';
 
 const PUBLIC_URL = 'https://grunt.run/v4/signals.json';
@@ -46,7 +46,7 @@ export class FleetSignals {
     if (p) return;
     return { alpha: 1 + route.fleetMultiplier, beta: 2 - route.fleetMultiplier,
       toolAlpha: 1 + route.toolMultiplier * route.fleetMultiplier, toolBeta: 2 - route.toolMultiplier * route.fleetMultiplier,
-      distinctInstalls: route.fast.distinctInstalls, ttftP50Ms: 1000, tpsP50: 20 };
+      distinctInstalls: route.fast.distinctInstalls, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS };
   }
   private route(id: string) {
     if (this.now() - this.generated <= MAX_AGE) return this.routes.get(id);

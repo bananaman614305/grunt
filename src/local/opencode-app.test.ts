@@ -11,8 +11,9 @@ afterEach(() => {
 it('migrates the OpenCode installer to an ACP app while preserving its pool and policy', () => {
   const legacy = bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
   const migrated = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === legacy.id);
+  expect(migrated).not.toHaveProperty('weight');
   expect(migrated).toMatchObject({
-    id: legacy.id, weight: legacy.weight, install: 'declarative:app',
+    id: legacy.id, install: 'declarative:app',
     declarativeApp: { transport: { type: 'acp' }, mcpToolProxy: 'acp-http', policyVersion: '2026-11-15' },
   });
   expect(migrated?.model).toBeUndefined();

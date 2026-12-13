@@ -27,8 +27,8 @@ const scored = (family: string, raw: number, reference = 38.5, extra: Partial<Mo
   context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' },
   ...extra
 });
-const orca: Adapter = { id: 'orca-fixture', kind: 'model', weight: 0.005, modalities: ['text'], install: 'npm:orcarouter', model: 'deepseek/deepseek-v4.1-flash-free' };
-const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', weight: 0.005, modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
+const orca: Adapter = { id: 'orca-fixture', kind: 'model', modalities: ['text'], install: 'npm:orcarouter', model: 'deepseek/deepseek-v4.1-flash-free' };
+const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
 
 describe('model gate', () => {
   it('admits a benchmark-qualified model under a new provider spelling without a list edit', () => {
@@ -268,7 +268,6 @@ describe('model gate', () => {
     const pinnedUnscored: Adapter = {
       id: 'pinned-app',
       kind: 'model',
-      weight: 0.005,
       modalities: ['text'],
       install: 'declarative:app',
       model: 'qoder-auto',
