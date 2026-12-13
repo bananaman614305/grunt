@@ -56,8 +56,8 @@ import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, isHostedSearchToolType, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
-import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { SourceError, addUsageCounts, completionEnding, isHostedSearchToolType, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding, withUsageCounts } from './source-contract.js';
+import type { Completion, ModelRequest, Source, UsageCounts } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
@@ -85,12 +85,16 @@ function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter) {
 }
 
 function withHermesInference<T>(requestCwd: string, visibleWork: string, signal: AbortSignal, run: (apiBase: string) => Promise<T>,
-  options?: { endpoint?: McpToolEndpoint; conversation?: CliConversation | undefined }) {
-  const { endpoint, conversation } = options ?? {};
+  options?: { endpoint?: McpToolEndpoint; conversation?: CliConversation | undefined; onUsage?: (usage: UsageCounts) => void }) {
+  const { endpoint, conversation, onUsage } = options ?? {};
   return withCliToolChoice({
     upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
     toolNames: endpoint?.tools ?? [], expectedTool: () => endpoint?.expectedTool(),
-    ...(endpoint ? { liveness: endpoint.liveness } : {}),
+    ...(endpoint ? {
+      liveness: endpoint.liveness,
+      onUsage: usage => endpoint.recordUsage(usage),
+      ...(endpoint.beginUsage ? { beginUsage: () => endpoint.beginUsage!() } : {})
+    } : onUsage ? { onUsage } : {}),
     wireName: name => HERMES_TOOL_PREFIX + name,
     conversation,
     ...(requestCwd === visibleWork ? {} : { workingDirectory: { sandbox: visibleWork, request: requestCwd } })
@@ -639,6 +643,7 @@ export class DeclarativeApp implements Source {
 
       let rawText: string;
       let newSessionId: string | undefined;
+      let observedUsage: UsageCounts | undefined;
       observeAttemptDispatch({ account: 'local_session', ...(adapter.model ? { model: adapter.model } : {}) });
 
       if (adapter.declarativeApp.transport.type === 'oneshot-exec') {
@@ -736,10 +741,15 @@ export class DeclarativeApp implements Source {
           // Use the pinned request-local profile so installed preferences do
           // not change the model that receives the restored prompt.
           rawText = await withHermesProfile(adapter, paths, backend, signal, (env, runSignal) =>
-            withHermesInference(request.cwd, visible.work, runSignal, apiBase => tui(runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), { conversation }));
+            withHermesInference(request.cwd, visible.work, runSignal, apiBase => tui(runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), {
+              conversation,
+              onUsage: usage => { observedUsage = addUsageCounts(observedUsage, usage); }
+            }));
         } else {
-          rawText = hermes && request.cwd !== visible.work
-            ? await withHermesInference(request.cwd, visible.work, signal, apiBase => tui(signal, { NOUS_INFERENCE_BASE_URL: apiBase }))
+          rawText = hermes
+            ? await withHermesInference(request.cwd, visible.work, signal, apiBase => tui(signal, { NOUS_INFERENCE_BASE_URL: apiBase }), {
+              onUsage: usage => { observedUsage = addUsageCounts(observedUsage, usage); }
+            })
             : await tui(signal);
         }
       } else {
@@ -749,6 +759,8 @@ export class DeclarativeApp implements Source {
             stdio: ['pipe', 'pipe', 'pipe'],
             backend
           });
+          let acpUsage: UsageCounts | undefined;
+          let onUsageWake: (() => void) | undefined;
           const client = await openAcpClient(binInSandbox, transport.args, {
             source: this.id,
             label: adapter.declarativeApp.name ?? this.id,
@@ -762,6 +774,12 @@ export class DeclarativeApp implements Source {
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
+            onUsage: usage => {
+              if (!dispatched) return;
+              if (endpoint) endpoint.recordUsage(usage);
+              else acpUsage = addUsageCounts(acpUsage, usage);
+              onUsageWake?.();
+            },
             classifyDiagnostics: sample => {
               if (!dispatched) return;
               const diagnostic = acpDiagnosticError(this.id, sample);
@@ -815,10 +833,17 @@ export class DeclarativeApp implements Source {
             if (!collected.trim() && result.stopReason !== 'max_tokens') {
               throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
             }
-            if (result.stopReason === 'max_tokens') {
-              return withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false));
+            const hasUsage = () => Boolean(endpoint ? endpoint.currentUsage?.() : acpUsage);
+            if (!hasUsage()) {
+              await new Promise<void>(resolve => {
+                const timer = setTimeout(() => { onUsageWake = undefined; resolve(); }, 25);
+                onUsageWake = () => { clearTimeout(timer); onUsageWake = undefined; resolve(); };
+              });
             }
-            return { text: collected, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
+            if (result.stopReason === 'max_tokens') {
+              return withUsageCounts(withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false)), acpUsage);
+            }
+            return withUsageCounts({ text: collected, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true }, acpUsage);
           } finally {
             unregister();
             await client.close().catch(() => {});
@@ -836,7 +861,7 @@ export class DeclarativeApp implements Source {
       }
 
       saveSession(newSessionId);
-      return { text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
+      return withUsageCounts({ text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true }, observedUsage);
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);

@@ -6,6 +6,8 @@ import { mistralVibeEnvironment, MistralVibe, MISTRAL_VIBE_MODEL, MISTRAL_VIBE_W
 import type { ModelRequest } from './source.js';
 import { Sources } from './source.js';
 import { createLocalApp } from './api.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { bundledRegistry } from '../registry.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
 const directories: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -515,4 +517,150 @@ it.each([
       expect(await resumed.json()).toMatchObject({ error: { code: 'upstream', message: expect.stringContaining('CLI did not satisfy tool choice') } });
     }
   } finally { await pool.close(); }
+});
+
+it.skipIf(process.platform === 'win32')('Reproduction meter-gap-1: meters per-turn upstream token usage on Mistral Vibe tool turns and text turns without double-counting', async () => {
+  const f = await fixture('answer', '', { mcpToolProxy: true });
+  const diagDir = await mkdtemp(join(tmpdir(), 'mistral-vibe-diag-')); directories.push(diagDir);
+  await chmod(diagDir, 0o700);
+  const store = await DiagnosticsStore.open({ directory: diagDir });
+  // Fake Vibe binary that calls the proxy api_base over HTTP before each tool/final turn.
+  await writeFile(f.paths.binary, `#!${process.execPath}\n${String.raw`
+const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
+const args = process.argv.slice(2), arg = n => args[args.indexOf(n) + 1];
+const apiBase = JSON.parse(process.env.VIBE_PROVIDERS)[0].api_base;
+const alias = 'zai-glm-5-3-flash', wire = 'zai-glm-5-3-flash-vibe-free';
+const rpc = (method, params) => new Promise((resolve, reject) => {
+  const socket = net.createConnection(arg('--agent-socket'));
+  let body = '';
+  socket.once('error', reject);
+  socket.once('connect', () => socket.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n'));
+  socket.on('data', chunk => body += chunk);
+  socket.once('end', () => { const { result, error } = JSON.parse(body); if (error) reject(new Error(error.message)); else resolve(result); });
+});
+async function callModel(messages, tools) {
+  const res = await fetch(apiBase + '/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: wire, stream: true, messages, tools })
+  });
+  if (res.status !== 200) throw new Error('upstream ' + res.status);
+  await res.text();
+}
+async function run() {
+  const { tools } = await rpc('agent/initialize', { protocolVersion: 2 });
+  const wireTools = tools.map(t => ({ type: 'function', function: { name: t.name, parameters: t.inputSchema } }));
+  await callModel([{ role: 'user', content: 'Read file' }], wireTools);
+  const toolOut = await rpc('tools/call', { name: tools[0].namespace + '.' + tools[0].name, input: { path: 'a.ts' } });
+  await callModel([{ role: 'user', content: 'Read file' }, { role: 'tool', content: toolOut.output }], wireTools);
+  const history = [
+    { type: 'message', role: 'user', generationStatus: 'completed', content: [{ type: 'text', text: 'Read file' }] },
+    { type: 'effect', id: 'effect-1', detail: { kind: 'tool', toolName: 'grunt.grunt_read_file' }, state: { status: 'completed', decision: 'execute' } },
+    { type: 'message', role: 'assistant', generationStatus: 'completed', content: [{ type: 'text', text: 'Final: ' + toolOut.output }] }
+  ];
+  const config = {
+    active_model: alias,
+    models: { [alias]: { name: wire, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144 } },
+    compaction_model: { name: wire, provider: 'mistral' },
+    providers: [{ name: 'mistral', api_base: apiBase }]
+  };
+  // Export holds aggregate usage across both turns; per-turn metering must not double-count.
+  const exported = { exit_code: 0, outcome: 'finished', config, usage: { input_tokens: 1000, output_tokens: 100 }, error: null };
+  fs.mkdirSync(arg('--output-dir'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(arg('--output-dir'), 'export.json'), JSON.stringify(exported), { mode: 0o600 });
+  process.stdout.write(JSON.stringify(history), () => process.exit(0));
+}
+run().catch(() => process.exit(1));
+`}`, { mode: 0o700 });
+
+  const realFetch = globalThis.fetch;
+  let upstreamCall = 0;
+  const seenBodies: Record<string, unknown>[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url !== `${MISTRAL_VIBE_API}/chat/completions`) return realFetch(input, init);
+    seenBodies.push(JSON.parse(String(init?.body)));
+    upstreamCall++;
+    const usage = upstreamCall === 1
+      ? { prompt_tokens: 400, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 10 } }
+      : { prompt_tokens: 600, completion_tokens: 60, prompt_tokens_details: { cached_tokens: 250 }, completion_tokens_details: { reasoning_tokens: 15 } };
+    return new Response(`data: {"choices":[],"usage":${JSON.stringify(usage)}}\n\ndata: [DONE]\n\n`, {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
+  }));
+
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
+  } } }];
+  const pool = new Sources([f.source], { registry: () => bundledRegistry });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool);
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    const first = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Read a.ts' }], tools });
+    expect(first.status).toBe(200);
+    const firstJson = await first.json();
+    expect(firstJson.usage).toEqual({
+      prompt_tokens: 400, completion_tokens: 40, total_tokens: 440,
+      prompt_tokens_details: { cached_tokens: 100 }, completion_tokens_details: { reasoning_tokens: 10 }
+    });
+    const [call] = firstJson.choices[0].message.tool_calls;
+
+    const second = await send({
+      model: 'mistral-vibe',
+      tools,
+      messages: [
+        { role: 'user', content: 'Read a.ts' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'contents' }
+      ]
+    });
+    expect(second.status).toBe(200);
+    const secondJson = await second.json();
+    expect(secondJson.choices[0].message.content).toBe('Final: contents');
+    expect(secondJson.usage).toEqual({
+      prompt_tokens: 600, completion_tokens: 60, total_tokens: 660,
+      prompt_tokens_details: { cached_tokens: 250 }, completion_tokens_details: { reasoning_tokens: 15 }
+    });
+
+    expect(seenBodies).toHaveLength(2);
+    expect(seenBodies[0]).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+    expect(seenBodies[1]).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+
+    const summary = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/summary')).json();
+    expect(summary.providers).toEqual([expect.objectContaining({
+      source: 'mistral-vibe',
+      total: 2,
+      succeeded: 2,
+      inputTokens: 1000,
+      cachedInputTokens: 350,
+      outputTokens: 100,
+      reasoningTokens: 25,
+      unknownInput: 0,
+      unknownOutput: 0
+    })]);
+  } finally {
+    vi.unstubAllGlobals();
+    await pool.close();
+    await store.close();
+  }
+});
+
+it('falls back to proxy-captured usage when Mistral Vibe export omits native usage', () => {
+  const exported = {
+    exit_code: 0, outcome: 'finished', usage: null,
+    config: {
+      active_model: MISTRAL_VIBE_MODEL,
+      models: { [MISTRAL_VIBE_MODEL]: { name: MISTRAL_VIBE_WIRE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144 } },
+      compaction_model: { name: MISTRAL_VIBE_WIRE_MODEL, provider: 'mistral' },
+      providers: [{ name: 'mistral', api_base: MISTRAL_VIBE_API }]
+    }
+  };
+  const history = [
+    { type: 'message', role: 'user', generationStatus: 'completed', content: [{ type: 'text', text: 'hi' }] },
+    { type: 'message', role: 'assistant', generationStatus: 'completed', content: [{ type: 'text', text: 'ok' }] }
+  ];
+  expect(parseMistralVibeCompletion(JSON.stringify(history), exported, [], MISTRAL_VIBE_API, { inputTokens: 85, outputTokens: 14, cachedInputTokens: 20, reasoningTokens: 3 }))
+    .toEqual({ text: 'ok', inputTokens: 85, outputTokens: 14, cachedInputTokens: 20, reasoningTokens: 3 });
 });

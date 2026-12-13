@@ -422,6 +422,96 @@ export function extractCachedInputTokens(usage: unknown, inputTokens?: number): 
   return resolved;
 }
 
+export interface UsageCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
+}
+
+function nonNegativeSafeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function extractUsageCounts(usage: unknown): UsageCounts | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const u = usage as Record<string, unknown>;
+  const inputTokens = nonNegativeSafeInt(u.prompt_tokens) ?? nonNegativeSafeInt(u.input_tokens) ?? nonNegativeSafeInt(u.inputTokens);
+  const outputTokens = nonNegativeSafeInt(u.completion_tokens) ?? nonNegativeSafeInt(u.output_tokens) ?? nonNegativeSafeInt(u.outputTokens);
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const hasNestedCached = record(u.prompt_tokens_details).cached_tokens !== undefined
+    || record(u.input_tokens_details).cached_tokens !== undefined
+    || u.prompt_cache_hit_tokens !== undefined;
+  const cachedInputTokens = hasNestedCached
+    ? extractCachedInputTokens(u, inputTokens)
+    : validCachedInputTokens(u.cached_tokens ?? u.cachedInputTokens, inputTokens);
+  const reasoningTokens = extractReasoningTokens(u)
+    ?? validReasoningTokens(u.reasoning_tokens)
+    ?? validReasoningTokens(u.reasoningTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens })
+  };
+}
+
+export function addUsageCounts(total: UsageCounts | undefined, next: UsageCounts): UsageCounts {
+  if (!total) return { ...next };
+  const inputTokens = total.inputTokens + next.inputTokens;
+  const outputTokens = total.outputTokens + next.outputTokens;
+  const cachedInputTokens = total.cachedInputTokens !== undefined && next.cachedInputTokens !== undefined
+    ? validCachedInputTokens(total.cachedInputTokens + next.cachedInputTokens, inputTokens)
+    : undefined;
+  const reasoningTokens = total.reasoningTokens !== undefined && next.reasoningTokens !== undefined
+    ? validReasoningTokens(total.reasoningTokens + next.reasoningTokens)
+    : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens })
+  };
+}
+
+export function withUsageCounts(completion: Completion, usage: UsageCounts | undefined, overwrite = false): Completion {
+  if (!usage) return completion;
+  const existingEnding = endingOf(completion);
+  let updated: Completion;
+  if (overwrite || completion.inputTokens === undefined || completion.outputTokens === undefined) {
+    const { cachedInputTokens: prevCached, reasoningTokens: prevReasoning, ...rest } = completion;
+    const cached = overwrite
+      ? validCachedInputTokens(usage.cachedInputTokens, usage.inputTokens)
+      : validCachedInputTokens(prevCached ?? usage.cachedInputTokens, usage.inputTokens);
+    const reasoning = overwrite
+      ? validReasoningTokens(usage.reasoningTokens)
+      : validReasoningTokens(prevReasoning ?? usage.reasoningTokens);
+    updated = {
+      ...rest,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(cached === undefined ? {} : { cachedInputTokens: cached }),
+      ...(reasoning === undefined ? {} : { reasoningTokens: reasoning })
+    };
+  } else {
+    const cached = completion.cachedInputTokens === undefined
+      ? validCachedInputTokens(usage.cachedInputTokens, completion.inputTokens)
+      : undefined;
+    const reasoning = completion.reasoningTokens === undefined
+      ? validReasoningTokens(usage.reasoningTokens)
+      : undefined;
+    if (cached === undefined && reasoning === undefined) return completion;
+    updated = {
+      ...completion,
+      ...(cached === undefined ? {} : { cachedInputTokens: cached }),
+      ...(reasoning === undefined ? {} : { reasoningTokens: reasoning })
+    };
+  }
+  return existingEnding ? withEnding(updated, existingEnding) : updated;
+}
+
 // An unfinished tool call cannot be executed. Keep visible text and measured usage.
 export function truncatedCompletion(
   content: unknown,

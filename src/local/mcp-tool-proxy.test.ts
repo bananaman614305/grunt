@@ -355,4 +355,75 @@ describe('blocking MCP calls', () => {
         .toEqual({ text: 'read-file,read_file' });
     } finally { await idProxy.close(); }
   });
+
+  it.each(['http', 'native'] as const)('records distinct per-turn token usage without leakage or double-counting (%s)', async transport => {
+    const tools = ['read_file'].map(name => ({ type: 'function' as const, function: { name, parameters: { type: 'object' } } }));
+    const base = { ...request, tools };
+    const first = await (transport === 'native'
+      ? proxy.startNative(base, signal, 2000, async endpoint => {
+        endpoint.recordUsage?.({ inputTokens: 110, outputTokens: 25, cachedInputTokens: 40, reasoningTokens: 7 });
+        await endpoint.callTool('read_file', {});
+        endpoint.recordUsage?.({ inputTokens: 220, outputTokens: 35, cachedInputTokens: 100, reasoningTokens: 9 });
+        await endpoint.callTool('read_file', {});
+        endpoint.recordUsage?.({ inputTokens: 330, outputTokens: 45, cachedInputTokens: 200, reasoningTokens: 5 });
+        // Simulate an aggregate final export (sum of all 3 turns); Session must keep Turn 3's exact per-turn usage.
+        return { text: 'all done', inputTokens: 660, outputTokens: 105 };
+      })
+      : proxy.start(base, signal, 2000, async endpoint => {
+        const rpc = client(endpoint);
+        endpoint.recordUsage({ inputTokens: 110, outputTokens: 25, cachedInputTokens: 40, reasoningTokens: 7 });
+        await rpc('tools/call', { name: 'read_file', arguments: {} });
+        endpoint.recordUsage({ inputTokens: 220, outputTokens: 35, cachedInputTokens: 100, reasoningTokens: 9 });
+        await rpc('tools/call', { name: 'read_file', arguments: {} });
+        endpoint.recordUsage({ inputTokens: 330, outputTokens: 45, cachedInputTokens: 200, reasoningTokens: 5 });
+        return { text: 'all done' };
+      }));
+
+    expect(first).toMatchObject({
+      finishReason: 'tool_calls',
+      inputTokens: 110,
+      outputTokens: 25,
+      cachedInputTokens: 40,
+      reasoningTokens: 7
+    });
+
+    const afterTurn1 = [...base.messages,
+      { role: 'assistant', content: '', tool_calls: first.calls },
+      { role: 'tool', content: 'r1', tool_call_id: first.calls![0]!.id }];
+    const second = await proxy.resume({ ...base, messages: afterTurn1 }, signal);
+    expect(second).toMatchObject({
+      finishReason: 'tool_calls',
+      inputTokens: 220,
+      outputTokens: 35,
+      cachedInputTokens: 100,
+      reasoningTokens: 9
+    });
+
+    const afterTurn2 = [...afterTurn1,
+      { role: 'assistant', content: '', tool_calls: second!.calls },
+      { role: 'tool', content: 'r2', tool_call_id: second!.calls![0]!.id }];
+    const third = await proxy.resume({ ...base, messages: afterTurn2 }, signal);
+    expect(third).toEqual({
+      text: 'all done',
+      inputTokens: 330,
+      outputTokens: 45,
+      cachedInputTokens: 200,
+      reasoningTokens: 5
+    });
+  });
+
+  it('waits briefly for a trailing in-flight usage chunk before flushing a tool-call turn', async () => {
+    const tools = ['read_file'].map(name => ({ type: 'function' as const, function: { name, parameters: { type: 'object' } } }));
+    const base = { ...request, tools };
+    const first = await proxy.startNative(base, signal, 2000, async endpoint => {
+      const done = endpoint.beginUsage?.();
+      setTimeout(() => {
+        endpoint.recordUsage?.({ inputTokens: 500, outputTokens: 60 });
+        done?.();
+      }, 35);
+      await endpoint.callTool('read_file', {});
+      return { text: 'done' };
+    });
+    expect(first).toMatchObject({ finishReason: 'tool_calls', inputTokens: 500, outputTokens: 60 });
+  });
 });

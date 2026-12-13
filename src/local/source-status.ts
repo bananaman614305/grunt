@@ -2,7 +2,7 @@ import { evidence, posterior, type Speed } from './bandit.js';
 import { admittedModels, bundledRegistry, selectableModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -684,6 +684,7 @@ export class SourceStatus {
         const result = await withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard, output)), ending = endingOf(result);
         const model = answeredModel.get(result);
         const cachedInputTokens = validCachedInputTokens(result.cachedInputTokens, result.inputTokens);
+        const reasoningTokens = validReasoningTokens(result.reasoningTokens ?? ending?.reasoningTokens);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
           ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
@@ -702,7 +703,7 @@ export class SourceStatus {
           ...(ending?.finish ? { finishReason: ending.finish } : {}),
           ...(ending?.providerFinish ? { providerFinishReason: ending.providerFinish } : {}),
           ...(ending?.toolCalls === undefined && !result.calls?.length ? {} : { hadToolCalls: Boolean(result.calls?.length || ending?.toolCalls) }),
-          ...(ending?.reasoningTokens === undefined ? {} : { reasoningTokens: ending.reasoningTokens }) });
+          ...(reasoningTokens === undefined ? {} : { reasoningTokens }) });
         return result;
       } catch (error) {
         const value = error && typeof error === 'object' ? error as { diagnostics?: object; retryAfter?: unknown } : {};

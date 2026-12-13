@@ -7,13 +7,23 @@ import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { SourceError } from './source-contract.js';
+import { SourceError, extractUsageCounts } from './source-contract.js';
+import type { UsageCounts } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 
 export const ACP_NATIVE_TOOL_NAMES = ['bash', 'edit', 'glob', 'grep', 'read', 'skill', 'task', 'todowrite', 'webfetch', 'websearch', 'write'];
 const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
 const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
+
+export function parseAcpUsage(line: string): UsageCounts | undefined {
+  if (!line.startsWith('GRUNT_ACP_USAGE ') || line.length > 4096) return undefined;
+  try {
+    return extractUsageCounts(JSON.parse(line.slice('GRUNT_ACP_USAGE '.length)));
+  } catch {
+    return undefined;
+  }
+}
 
 export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
   if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
@@ -52,6 +62,7 @@ export interface AcpClientOptions {
   allowToolUpdates?: boolean;
   classifyError?(message: string): SourceError;
   classifyDiagnostics?(message: string): SourceError | undefined;
+  onUsage?(usage: UsageCounts): void;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
   liveness?: () => ProviderLiveness | undefined;
@@ -177,17 +188,36 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       }
     } catch (error) { fail(error); }
   });
+  const handleStderrLine = (raw: string) => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (line.startsWith('GRUNT_ACP_USAGE ')) {
+      const usage = parseAcpUsage(line);
+      if (usage) options.onUsage?.(usage);
+      return;
+    }
+    if (options.classifyDiagnostics) {
+      const classified = options.classifyDiagnostics(line);
+      if (classified) fail(classified);
+    }
+  };
   child.stderr?.on('data', (chunk: Buffer) => {
     // Count diagnostic bytes and keep a bounded partial line for classification.
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
-    if (options.classifyDiagnostics && !failure) {
+    if ((options.classifyDiagnostics || options.onUsage) && !failure) {
       const lines = (stderrTail + stderrDecoder.write(chunk)).split('\n');
       stderrTail = lines.pop()!.slice(-4096);
       for (const line of lines) {
-        const classified = options.classifyDiagnostics(line);
-        if (classified) { fail(classified); break; }
+        handleStderrLine(line);
+        if (failure) break;
       }
+    }
+  });
+  child.stderr?.on('end', () => {
+    if ((options.classifyDiagnostics || options.onUsage) && !failure) {
+      const tail = (stderrTail + stderrDecoder.end()).trim();
+      stderrTail = '';
+      if (tail) handleStderrLine(tail);
     }
   });
   child.once('error', () => fail(new SourceError('not_installed', `${label} CLI could not start; rerun usegrunt setup`)));

@@ -4,13 +4,14 @@ import { createServer as createHttpServer } from 'node:http';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { StringDecoder } from 'node:string_decoder';
 import { readBoundedJson } from './http-transport.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { providerLiveness } from './provider-liveness.js';
 import type { ProviderLiveness } from './provider-liveness.js';
 import { cliUserMessage } from './harness.js';
-import { messageText } from './source-contract.js';
-import type { Message, ModelRequest } from './source-contract.js';
+import { extractUsageCounts, messageText } from './source-contract.js';
+import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
 
 export interface CliConversation {
@@ -58,9 +59,13 @@ interface CliToolChoiceOptions {
   liveness?: () => ProviderLiveness | undefined;
   workingDirectory?: { sandbox: string; request: string };
   conversation?: CliConversation | undefined;
+  onUsage?: (usage: UsageCounts) => void;
+  beginUsage?: () => () => void;
 }
 
 const maxRequestBytes = 16 * 1024 * 1024;
+const maxUsageLineChars = 256 * 1024;
+const maxUsageJsonBytes = 2 * 1024 * 1024;
 const hopHeaders = new Set(['accept-encoding', 'connection', 'content-length', 'host', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
@@ -112,14 +117,37 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       if (expected && !tools.length) { response.writeHead(400).end(); return; }
       body.tools = tools.length ? tools : undefined;
       body.tool_choice = expected ? 'required' : undefined;
+      let injectedStreamOptions = false;
+      let hadStreamOptions = false;
+      let originalStreamOptions: unknown;
+      if (body.stream === true) {
+        const currentStreamOptions = record(body.stream_options);
+        if (currentStreamOptions.include_usage !== false && currentStreamOptions.include_usage !== true) {
+          hadStreamOptions = Object.hasOwn(body, 'stream_options');
+          originalStreamOptions = body.stream_options;
+          body.stream_options = { ...currentStreamOptions, include_usage: true };
+          injectedStreamOptions = true;
+        }
+      }
       const headers = new Headers();
       for (const [key, value] of Object.entries(request.headers)) {
         if (!hopHeaders.has(key) && typeof value === 'string') headers.set(key, value);
       }
       if (body.stream === true) liveness()?.awaitAcceptance();
-      const upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
+      let upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: active
       });
+      if (upstream.status === 400 && injectedStreamOptions) {
+        const errorBody = await readBoundedJson(upstream.clone(), active, 65536).catch(() => undefined);
+        if (!hasPromptPolicySignal(errorBody)) {
+          await upstream.body?.cancel().catch(() => {});
+          if (hadStreamOptions) body.stream_options = originalStreamOptions;
+          else delete body.stream_options;
+          upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
+            method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: active
+          });
+        }
+      }
       if (upstream.status === 200) liveness()?.accept();
       if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 429) {
         const errorBody = await readBoundedJson(upstream.clone(), active, 65536).catch(() => undefined);
@@ -131,11 +159,103 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       }));
       response.writeHead(upstream.status, outgoing);
       if (upstream.body) {
-        const activity = new Transform({ transform(chunk: Buffer, _encoding, callback) {
-          if (chunk.length && upstream.status === 200) liveness()?.activity();
-          callback(null, chunk);
-        } });
-        await pipeline(Readable.fromWeb(upstream.body as NodeReadableStream), activity, response, { signal: active });
+        const captureUsage = upstream.status === 200 && Boolean(options.onUsage);
+        const contentType = upstream.headers.get('content-type')?.toLowerCase() ?? '';
+        const isSse = contentType.includes('text/event-stream') || (body.stream === true && !contentType.includes('application/json'));
+        const decoder = captureUsage && isSse ? new StringDecoder('utf8') : undefined;
+        let lineBuffer = '';
+        let lineOversized = false;
+        let latestUsage: UsageCounts | undefined;
+        let emittedUsage = false;
+        const jsonChunks: Buffer[] = [];
+        let jsonBytes = 0;
+        let jsonOversized = false;
+        const emitUsage = (usage: UsageCounts | undefined) => {
+          if (emittedUsage || !usage) return;
+          emittedUsage = true;
+          options.onUsage?.(usage);
+        };
+        const parseSseLine = (rawLine: string) => {
+          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+          if (!line.startsWith('data:')) return;
+          const payload = line.slice(5).trim();
+          if (!payload) return;
+          if (payload === '[DONE]') {
+            emitUsage(latestUsage);
+            return;
+          }
+          if (!payload.includes('"usage"')) return;
+          try {
+            const parsed = record(JSON.parse(payload));
+            const usage = extractUsageCounts(parsed.usage ?? record(parsed.response).usage);
+            if (usage) latestUsage = usage;
+          } catch { /* Never fail the stream on malformed SSE chunks. */ }
+        };
+        const finishUsage = captureUsage ? options.beginUsage?.() : undefined;
+        const activity = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            if (chunk.length && upstream.status === 200) liveness()?.activity();
+            if (captureUsage && chunk.length) {
+              if (decoder) {
+                const text = decoder.write(chunk);
+                if (text) {
+                  const parts = text.split('\n');
+                  if (parts.length === 1) {
+                    if (!lineOversized) {
+                      lineBuffer += parts[0]!;
+                      if (lineBuffer.length > maxUsageLineChars) {
+                        lineBuffer = '';
+                        lineOversized = true;
+                      }
+                    }
+                  } else {
+                    if (!lineOversized) parseSseLine(lineBuffer + parts[0]!);
+                    lineBuffer = '';
+                    lineOversized = false;
+                    for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]!);
+                    const tail = parts.at(-1)!;
+                    if (tail.length > maxUsageLineChars) lineOversized = true;
+                    else lineBuffer = tail;
+                  }
+                }
+              } else if (!jsonOversized) {
+                jsonBytes += chunk.length;
+                if (jsonBytes > maxUsageJsonBytes) {
+                  jsonOversized = true;
+                  jsonChunks.length = 0;
+                } else {
+                  jsonChunks.push(chunk);
+                }
+              }
+            }
+            callback(null, chunk);
+          },
+          flush(callback) {
+            if (captureUsage) {
+              if (decoder) {
+                const remaining = decoder.end();
+                if (!lineOversized) {
+                  const full = lineBuffer + remaining;
+                  if (full) {
+                    for (const part of full.split('\n')) parseSseLine(part);
+                  }
+                }
+                emitUsage(latestUsage);
+              } else if (!jsonOversized && jsonChunks.length) {
+                try {
+                  const parsed = record(JSON.parse(Buffer.concat(jsonChunks).toString('utf8')));
+                  emitUsage(extractUsageCounts(parsed.usage ?? record(parsed.response).usage));
+                } catch { /* Ignore non-JSON or malformed bodies. */ }
+              }
+            }
+            callback();
+          }
+        });
+        try {
+          await pipeline(Readable.fromWeb(upstream.body as NodeReadableStream), activity, response, { signal: active });
+        } finally {
+          finishUsage?.();
+        }
       } else response.end();
     } catch {
       if (!response.headersSent) response.writeHead(502).end();

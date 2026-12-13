@@ -11,8 +11,8 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { safeRelFilePath } from '../registry.js';
-import { SourceError, messageText, requestRefusal } from './source-contract.js';
-import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
+import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
@@ -31,6 +31,9 @@ export interface McpToolEndpoint {
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
   liveness(): ProviderLiveness | undefined;
+  recordUsage(usage: UsageCounts): void;
+  beginUsage?(): () => void;
+  currentUsage?(): UsageCounts | undefined;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -46,6 +49,9 @@ export interface NativeToolEndpoint {
   expectedTool(): { name?: string } | undefined;
   liveness?(): ProviderLiveness | undefined;
   callTool(name: string, args: unknown): Promise<string>;
+  recordUsage?(usage: UsageCounts): void;
+  beginUsage?(): () => void;
+  currentUsage?(): UsageCounts | undefined;
 }
 type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 
@@ -156,6 +162,10 @@ class Session {
   private turnHadCalls = false;
   private readonly strictToolChoice: boolean;
   private readonly providerSelectsTools: boolean;
+  private turnUsage: UsageCounts | undefined;
+  private pendingUsage = 0;
+  private usageWaitTimer: NodeJS.Timeout | undefined;
+  private usageWaiters: (() => void)[] = [];
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
@@ -242,6 +252,34 @@ class Session {
     return result.promise;
   }
 
+  private recordUsage(usage: UsageCounts) {
+    const valid = extractUsageCounts(usage);
+    if (!valid) return;
+    this.turnUsage = addUsageCounts(this.turnUsage, valid);
+    this.notifyUsageWaiters();
+  }
+
+  private beginUsage(): () => void {
+    this.pendingUsage++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.pendingUsage = Math.max(0, this.pendingUsage - 1);
+      if (this.pendingUsage === 0) this.notifyUsageWaiters();
+    };
+  }
+
+  private notifyUsageWaiters() {
+    for (const wake of this.usageWaiters.splice(0)) wake();
+  }
+
+  private consumeTurnUsage(): UsageCounts | undefined {
+    const usage = this.turnUsage;
+    this.turnUsage = undefined;
+    return usage;
+  }
+
   async startNative(launch: NativeLaunch) {
     const result = await launch({
       tools: this.tools,
@@ -249,7 +287,10 @@ class Session {
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
       liveness: () => this.liveness,
-      callTool: (name, args) => this.callTool(name, args)
+      callTool: (name, args) => this.callTool(name, args),
+      recordUsage: usage => this.recordUsage(usage),
+      beginUsage: () => this.beginUsage(),
+      currentUsage: () => this.turnUsage
     }, this.lifetime.signal);
     this.finish(result);
   }
@@ -290,7 +331,10 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
-      liveness: () => this.liveness
+      liveness: () => this.liveness,
+      recordUsage: usage => this.recordUsage(usage),
+      beginUsage: () => this.beginUsage(),
+      currentUsage: () => this.turnUsage
     }, this.lifetime.signal);
     this.finish(result);
   }
@@ -301,23 +345,47 @@ class Session {
       : (this.expected && !this.completedToolTurns && result.finishReason !== 'length')) {
       throw new SourceError('upstream', 'CLI did not satisfy tool choice');
     }
-    this.terminal.resolve(result);
+    const usage = this.consumeTurnUsage();
+    this.terminal.resolve(withUsageCounts(result, usage, this.completedToolTurns > 0 && usage !== undefined));
+  }
+
+  private flushToolTurn() {
+    const calls = this.queued.splice(0);
+    const selected = this.strictToolChoice ? this.expected?.name : undefined;
+    if (selected && !calls.every(call => call.function.name === selected)) {
+      this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
+      return;
+    }
+    this.issued = calls;
+    this.turnHadCalls = true;
+    const usage = this.consumeTurnUsage();
+    this.turn.resolve(withUsageCounts({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true }, usage));
+    this.resetIdle();
   }
 
   private schedule() {
-    if (!this.queued.length || this.issued.length || this.batch) return;
+    if (!this.queued.length || this.issued.length || this.batch || this.usageWaitTimer) return;
     this.batch = setTimeout(() => {
       this.batch = undefined;
-      const calls = this.queued.splice(0);
-      const selected = this.strictToolChoice ? this.expected?.name : undefined;
-      if (selected && !calls.every(call => call.function.name === selected)) {
-        this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
+      if (this.turnUsage || this.pendingUsage === 0) {
+        this.flushToolTurn();
         return;
       }
-      this.issued = calls;
-      this.turnHadCalls = true;
-      this.turn.resolve({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true });
-      this.resetIdle();
+      // Wait briefly for an in-flight upstream response's trailing usage chunk.
+      let settled = false;
+      const complete = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(this.usageWaitTimer);
+        this.usageWaitTimer = undefined;
+        this.lifetime.signal.removeEventListener('abort', complete);
+        if (!this.lifetime.signal.aborted && this.queued.length && !this.issued.length) {
+          this.flushToolTurn();
+        }
+      };
+      this.usageWaitTimer = setTimeout(complete, 250);
+      this.usageWaiters.push(complete);
+      this.lifetime.signal.addEventListener('abort', complete, { once: true });
     }, 10);
   }
 
@@ -356,6 +424,7 @@ class Session {
     this.history = this.historyFor(messages, true);
     this.turn = deferred<Completion>();
     this.issued = [];
+    this.turnUsage = undefined;
     this.completedToolTurns++;
     this.liveness = providerLiveness();
     this.liveness?.accept();
@@ -372,6 +441,9 @@ class Session {
     this.lifetime.abort(error);
     clearTimeout(this.batch);
     clearTimeout(this.idle);
+    clearTimeout(this.usageWaitTimer);
+    this.usageWaitTimer = undefined;
+    this.usageWaiters.length = 0;
     this.listener?.close();
     this.listener?.closeAllConnections();
     for (const call of this.pending.values()) call.reject(error);

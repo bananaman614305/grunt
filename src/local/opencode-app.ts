@@ -25,12 +25,138 @@ import { join } from 'node:path';
 
 const report = line => writeSync(2, line + '\\n');
 const nativeToolNames = new Set(${JSON.stringify(ACP_NATIVE_TOOL_NAMES)});
+const maxUsageLineChars = 256 * 1024;
+const maxUsageJsonBytes = 2 * 1024 * 1024;
+const nonNegInt = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+const reportUsage = usage => {
+  if (!usage) return false;
+  const inputTokens = nonNegInt(usage.inputTokens);
+  const outputTokens = nonNegInt(usage.outputTokens);
+  if (inputTokens === undefined || outputTokens === undefined) return false;
+  const cached = nonNegInt(usage.cachedInputTokens);
+  const reasoning = nonNegInt(usage.reasoningTokens);
+  const payload = {
+    inputTokens,
+    outputTokens,
+    ...(cached !== undefined && cached <= inputTokens ? { cachedInputTokens: cached } : {}),
+    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {})
+  };
+  const line = 'GRUNT_ACP_USAGE ' + JSON.stringify(payload);
+  if (line.length <= 4096) {
+    report(line);
+    return true;
+  }
+  return false;
+};
+
+const extractWireUsage = (obj, state) => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+  if (obj.type === 'message_start' && obj.message?.usage) {
+    const u = obj.message.usage;
+    const base = nonNegInt(u.input_tokens);
+    const cacheRead = nonNegInt(u.cache_read_input_tokens);
+    const cacheWrite = nonNegInt(u.cache_creation_input_tokens);
+    if (base !== undefined) {
+      state.anthropicInput = base + (cacheRead ?? 0) + (cacheWrite ?? 0);
+      if (cacheRead !== undefined) state.anthropicCached = cacheRead;
+    }
+    const out = nonNegInt(u.output_tokens);
+    if (out !== undefined) state.anthropicOutput = out;
+    if (state.anthropicInput !== undefined && state.anthropicOutput !== undefined) {
+      state.usage = {
+        inputTokens: state.anthropicInput,
+        outputTokens: state.anthropicOutput,
+        ...(state.anthropicCached !== undefined ? { cachedInputTokens: state.anthropicCached } : {})
+      };
+    }
+    return;
+  }
+  if (obj.type === 'message_delta' && obj.usage) {
+    const u = obj.usage;
+    const base = nonNegInt(u.input_tokens);
+    const cacheRead = nonNegInt(u.cache_read_input_tokens);
+    const cacheWrite = nonNegInt(u.cache_creation_input_tokens);
+    if (base !== undefined) {
+      state.anthropicInput = base + (cacheRead ?? 0) + (cacheWrite ?? 0);
+      if (cacheRead !== undefined) state.anthropicCached = cacheRead;
+    }
+    const out = nonNegInt(u.output_tokens);
+    if (out !== undefined) state.anthropicOutput = out;
+    if (state.anthropicInput !== undefined && state.anthropicOutput !== undefined) {
+      state.usage = {
+        inputTokens: state.anthropicInput,
+        outputTokens: state.anthropicOutput,
+        ...(state.anthropicCached !== undefined ? { cachedInputTokens: state.anthropicCached } : {})
+      };
+    }
+    return;
+  }
+  const u = obj.usage ?? obj.response?.usage;
+  if (u && typeof u === 'object' && !Array.isArray(u)) {
+    const isAnthropic = obj.type === 'message' && (u.cache_read_input_tokens !== undefined || u.cache_creation_input_tokens !== undefined);
+    const rawIn = nonNegInt(u.prompt_tokens) ?? nonNegInt(u.input_tokens);
+    const rawOut = nonNegInt(u.completion_tokens) ?? nonNegInt(u.output_tokens);
+    if (rawIn !== undefined && rawOut !== undefined) {
+      const cacheRead = nonNegInt(u.cache_read_input_tokens);
+      const cacheWrite = nonNegInt(u.cache_creation_input_tokens);
+      const inputTokens = isAnthropic ? rawIn + (cacheRead ?? 0) + (cacheWrite ?? 0) : rawIn;
+      const cached = isAnthropic
+        ? cacheRead
+        : (nonNegInt(u.prompt_tokens_details?.cached_tokens) ?? nonNegInt(u.input_tokens_details?.cached_tokens) ?? nonNegInt(u.prompt_cache_hit_tokens) ?? nonNegInt(u.cached_tokens));
+      const reasoning = nonNegInt(u.completion_tokens_details?.reasoning_tokens) ?? nonNegInt(u.output_tokens_details?.reasoning_tokens) ?? nonNegInt(u.reasoning_tokens);
+      state.usage = {
+        inputTokens,
+        outputTokens: rawOut,
+        ...(cached !== undefined && cached <= inputTokens ? { cachedInputTokens: cached } : {}),
+        ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {})
+      };
+      return;
+    }
+  }
+  const gm = obj.usageMetadata ?? obj.response?.usageMetadata;
+  if (gm && typeof gm === 'object' && !Array.isArray(gm)) {
+    const inputTokens = nonNegInt(gm.promptTokenCount);
+    const cand = nonNegInt(gm.candidatesTokenCount);
+    const thoughts = nonNegInt(gm.thoughtsTokenCount);
+    if (inputTokens !== undefined && cand !== undefined) {
+      const cached = nonNegInt(gm.cachedContentTokenCount);
+      state.usage = {
+        inputTokens,
+        outputTokens: cand + (thoughts ?? 0),
+        ...(cached !== undefined && cached <= inputTokens ? { cachedInputTokens: cached } : {}),
+        ...(thoughts !== undefined ? { reasoningTokens: thoughts } : {})
+      };
+    }
+  }
+};
+
+const extractEventTokens = tokens => {
+  if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return undefined;
+  const rawIn = nonNegInt(tokens.input);
+  const rawOut = nonNegInt(tokens.output);
+  if (rawIn === undefined || rawOut === undefined) return undefined;
+  const cacheRead = nonNegInt(tokens.cache?.read);
+  const cacheWrite = nonNegInt(tokens.cache?.write);
+  const reasoning = nonNegInt(tokens.reasoning);
+  const inputTokens = rawIn + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  const outputTokens = rawOut + (reasoning ?? 0);
+  if (inputTokens === 0 && outputTokens === 0) return undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cacheRead !== undefined && cacheRead <= inputTokens ? { cachedInputTokens: cacheRead } : {}),
+    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {})
+  };
+};
 
 export default async ({ directory }) => {
   let nextRequestAllowed = true;
   let received;
   let deniedNativeTool;
   let continuedAfterDenial = false;
+  let fetchEmittedUsage = false;
+  const reportedEvents = new Set();
   return {
     config(config) {
       const provider = config.provider.opencode;
@@ -42,9 +168,122 @@ export default async ({ directory }) => {
         nextRequestAllowed = false;
         deniedNativeTool = undefined;
         received = undefined;
-        const response = await fetch(input, init);
+        fetchEmittedUsage = false;
+        let requestInit = init;
+        let injectedStreamOptions = false;
+        let isStreamRequest = false;
+        const url = String(typeof input === 'string' ? input : input?.url ?? '');
+        if (typeof init?.body === 'string') {
+          try {
+            const parsed = JSON.parse(init.body);
+            if (parsed && typeof parsed === 'object' && parsed.stream === true) {
+              isStreamRequest = true;
+              if (url.includes('/chat/completions')) {
+                const so = parsed.stream_options && typeof parsed.stream_options === 'object' ? parsed.stream_options : {};
+                if (so.include_usage !== true && so.include_usage !== false) {
+                  parsed.stream_options = { ...so, include_usage: true };
+                  const headers = new Headers(init.headers);
+                  headers.delete('content-length');
+                  requestInit = { ...init, headers, body: JSON.stringify(parsed) };
+                  injectedStreamOptions = true;
+                }
+              }
+            }
+          } catch {}
+        }
+        let response = await fetch(input, requestInit);
+        if (response.status === 400 && injectedStreamOptions) {
+          await response.body?.cancel?.().catch(() => {});
+          response = await fetch(input, init);
+        }
         received = { statusCode: response.status, responseHeaders: { 'retry-after': response.headers.get('retry-after') } };
-        return response;
+        if (response.status < 200 || response.status >= 300 || !response.body) return response;
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        const isSse = contentType.includes('text/event-stream') || (isStreamRequest && !contentType.includes('application/json'));
+        const decoder = new TextDecoder('utf-8');
+        const state = {};
+        let lineBuffer = '';
+        let lineOversized = false;
+        let emitted = false;
+        const jsonParts = [];
+        let jsonBytes = 0;
+        let jsonOversized = false;
+        const emit = () => {
+          if (emitted || !state.usage) return;
+          if (reportUsage(state.usage)) {
+            emitted = true;
+            fetchEmittedUsage = true;
+          }
+        };
+        const parseSseLine = rawLine => {
+          const line = rawLine.endsWith('\\r') ? rawLine.slice(0, -1) : rawLine;
+          if (!line.startsWith('data:')) return;
+          const payload = line.slice(5).trim();
+          if (!payload) return;
+          if (payload === '[DONE]') { emit(); return; }
+          if (!payload.includes('"usage"') && !payload.includes('"usageMetadata"') && !payload.includes('"message_stop"') && !payload.includes('"response.completed"') && !payload.includes('"response.incomplete"')) return;
+          try {
+            const parsed = JSON.parse(payload);
+            extractWireUsage(parsed, state);
+            if (parsed?.type === 'message_stop' || parsed?.type === 'response.completed' || parsed?.type === 'response.incomplete') emit();
+          } catch {}
+        };
+        const tap = new TransformStream({
+          transform(chunk, controller) {
+            if (chunk && chunk.byteLength) {
+              if (isSse) {
+                const text = decoder.decode(chunk, { stream: true });
+                if (text) {
+                  const parts = text.split('\\n');
+                  if (parts.length === 1) {
+                    if (!lineOversized) {
+                      lineBuffer += parts[0];
+                      if (lineBuffer.length > maxUsageLineChars) { lineBuffer = ''; lineOversized = true; }
+                    }
+                  } else {
+                    if (!lineOversized) parseSseLine(lineBuffer + parts[0]);
+                    lineBuffer = '';
+                    lineOversized = false;
+                    for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]);
+                    const tail = parts[parts.length - 1];
+                    if (tail.length > maxUsageLineChars) lineOversized = true;
+                    else lineBuffer = tail;
+                  }
+                }
+              } else if (!jsonOversized) {
+                jsonBytes += chunk.byteLength;
+                if (jsonBytes > maxUsageJsonBytes) {
+                  jsonOversized = true;
+                  jsonParts.length = 0;
+                } else {
+                  jsonParts.push(decoder.decode(chunk, { stream: true }));
+                }
+              }
+            }
+            controller.enqueue(chunk);
+          },
+          flush() {
+            const remaining = decoder.decode();
+            if (isSse) {
+              if (!lineOversized) {
+                const full = lineBuffer + remaining;
+                if (full) {
+                  for (const part of full.split('\\n')) parseSseLine(part);
+                }
+              }
+              emit();
+            } else if (!jsonOversized && (jsonParts.length || remaining)) {
+              try {
+                extractWireUsage(JSON.parse(jsonParts.join('') + remaining), state);
+                emit();
+              } catch {}
+            }
+          }
+        });
+        const headers = new Headers(response.headers);
+        headers.delete('content-encoding');
+        headers.delete('content-length');
+        return new Response(response.body.pipeThrough(tap), { status: response.status, statusText: response.statusText, headers });
       };
       writeFileSync(join(directory, ${JSON.stringify(runtimeReadyFile)}), '', { mode: 0o600 });
     },
@@ -60,14 +299,38 @@ export default async ({ directory }) => {
       if (tool.startsWith('grunt_')) nextRequestAllowed = true;
     },
     event({ event }) {
-      const status = event.properties.status;
-      if (event.type === 'session.status' && status?.type === 'idle' && received?.statusCode < 400) {
+      const properties = event?.properties;
+      if (!fetchEmittedUsage) {
+        if (event?.type === 'message.part.updated' && properties?.part?.type === 'step-finish') {
+          const part = properties.part;
+          const key = part.id ? 'part:' + part.id : '';
+          if (!key || !reportedEvents.has(key)) {
+            const usage = extractEventTokens(part.tokens);
+            if (usage && reportUsage(usage)) {
+              if (key) reportedEvents.add(key);
+              fetchEmittedUsage = true;
+            }
+          }
+        } else if (event?.type === 'message.updated' && properties?.info?.role === 'assistant' && properties.info.time?.completed) {
+          const info = properties.info;
+          const key = info.id ? 'msg:' + info.id : '';
+          if (!key || !reportedEvents.has(key)) {
+            const usage = extractEventTokens(info.tokens);
+            if (usage && reportUsage(usage)) {
+              if (key) reportedEvents.add(key);
+              fetchEmittedUsage = true;
+            }
+          }
+        }
+      }
+      const status = properties?.status;
+      if (event?.type === 'session.status' && status?.type === 'idle' && received?.statusCode < 400) {
         report('GRUNT_ACP_HTTP_' + received.statusCode);
         return;
       }
-      const retry = event.type === 'session.status' && status?.type === 'retry';
-      if (event.type !== 'session.error' && !retry) return;
-      const error = event.properties.error;
+      const retry = event?.type === 'session.status' && status?.type === 'retry';
+      if (event?.type !== 'session.error' && !retry) return;
+      const error = properties?.error;
       if (error?.name === 'ContentFilterError') {
         report('GRUNT_ACP_POLICY_REFUSAL');
         return;

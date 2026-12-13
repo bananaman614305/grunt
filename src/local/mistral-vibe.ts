@@ -11,12 +11,12 @@ import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'nod
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { extractCachedInputTokens, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal } from './source-contract.js';
+import { addUsageCounts, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
 import { providerLiveness } from './provider-liveness.js';
-import type { Completion, ModelRequest, Source } from './source-contract.js';
+import type { Completion, ModelRequest, Source, UsageCounts } from './source-contract.js';
 
 export const MISTRAL_VIBE_VERSION = '3.1.2';
 export const MISTRAL_VIBE_MODEL = 'zai-glm-5-3-flash';
@@ -157,7 +157,7 @@ function isAllowedEffect(entry: ObjectValue, allowedTools: ReadonlySet<string>):
       && typeof entry.id === 'string' && /^effect-tool-discovery-.+/.test(entry.id)) return true;
   return VIBE_DENIED_BUILTINS.has(toolName) && isPolicyDeniedEffect(entry);
 }
-export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = [], apiBase = MISTRAL_VIBE_API): Completion {
+export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = [], apiBase = MISTRAL_VIBE_API, fallbackUsage?: UsageCounts): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);
   const providers = Array.isArray(config.providers) ? config.providers.map(object) : [];
   const provider = providers.find(row => row.name === 'mistral');
@@ -188,11 +188,13 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
   const text = Array.isArray(answer?.content) ? answer.content.map(object).filter(part => part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n\n') : '';
   const usage = object(run.usage);
   if (!text.trim() && !truncated) throw invalidCompletion('Mistral Vibe returned no complete answer or valid native usage', 'response_content');
-  if (!Number.isSafeInteger(usage.input_tokens) || Number(usage.input_tokens) < 0 || !Number.isSafeInteger(usage.output_tokens) || Number(usage.output_tokens) < 0)
+  const hasExportUsage = Number.isSafeInteger(usage.input_tokens) && Number(usage.input_tokens) >= 0
+    && Number.isSafeInteger(usage.output_tokens) && Number(usage.output_tokens) >= 0;
+  const exportUsage = hasExportUsage ? extractUsageCounts(usage) : undefined;
+  if (!exportUsage && !fallbackUsage)
     throw invalidCompletion('Mistral Vibe returned no complete answer or valid native usage', 'completion_usage');
-  const inputTokens = usage.input_tokens as number, outputTokens = usage.output_tokens as number;
-  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-  return { text, ...(truncated ? { finishReason: 'length' as const } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens };
+  const completion: Completion = { text, ...(truncated ? { finishReason: 'length' as const } : {}) };
+  return withUsageCounts(withUsageCounts(completion, exportUsage), fallbackUsage);
 }
 export class MistralVibe implements Source {
   readonly inferenceOnly = true;
@@ -309,11 +311,13 @@ export class MistralVibe implements Source {
           onStdout: () => (endpoint?.liveness ?? providerLiveness)()?.activity() });
         return { result, apiBase };
       };
+      let proxyUsage: UsageCounts | undefined;
       const { result, apiBase } = endpoint
         ? await withVibeToolSession(endpoint, MISTRAL_VIBE_WIRE_MODEL, signal, run, fetch, conversation)
         : conversation
           ? await withCliToolChoice({ upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model: MISTRAL_VIBE_WIRE_MODEL,
-            toolNames: [], expectedTool: () => undefined, wireName: name => name, conversation }, signal, base => run(undefined, base))
+            toolNames: [], expectedTool: () => undefined, wireName: name => name, conversation,
+            onUsage: usage => { proxyUsage = addUsageCounts(proxyUsage, usage); } }, signal, base => run(undefined, base))
           : await run();
       signal.throwIfAborted();
       let exported: unknown;
@@ -323,7 +327,8 @@ export class MistralVibe implements Source {
         finally { await file.close(); }
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
-      const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools, apiBase);
+      const fallbackUsage = endpoint ? endpoint.currentUsage?.() : proxyUsage;
+      const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools, apiBase, fallbackUsage);
       const budget = cap === undefined ? undefined : cap * (1 + (endpoint?.completedToolTurns() ?? 0));
       if (budget !== undefined && completion.outputTokens! > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
