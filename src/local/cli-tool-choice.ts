@@ -11,7 +11,7 @@ import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js'
 import { providerLiveness } from './provider-liveness.js';
 import type { ProviderLiveness } from './provider-liveness.js';
 import { cliUserMessage } from './harness.js';
-import { createJsonUsageScanner, extractJsonErrorFields, extractUsageCounts, messageText } from './source-contract.js';
+import { createJsonUsageScanner, extractJsonErrorFields, extractJsonErrorFieldsFromObject, extractUsageCounts, messageText } from './source-contract.js';
 import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
 
@@ -73,13 +73,16 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 interface ResponsePrefix {
   text: string;
   json: Record<string, unknown> | undefined;
+  complete: boolean;
+  isJsonContentType: boolean;
   toStream(): ReadableStream<Uint8Array> | null;
   cancel(): Promise<void>;
 }
 
 async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBytes: number): Promise<ResponsePrefix> {
+  const isJsonContentType = (response.headers.get('content-type') ?? '').toLowerCase().includes('json');
   if (!response.body) {
-    return { text: '', json: undefined, toStream: () => null, cancel: async () => {} };
+    return { text: '', json: undefined, complete: true, isJsonContentType, toStream: () => null, cancel: async () => {} };
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -100,9 +103,15 @@ async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBy
   }
   const combined = Buffer.concat(chunks);
   const text = combined.subarray(0, maxBytes).toString('utf8');
+  const complete = done && total <= maxBytes;
   let json: Record<string, unknown> | undefined;
-  if (done && total <= maxBytes && text.trim()) {
-    try { json = record(JSON.parse(text)); } catch { /* Non-JSON error body. */ }
+  if (complete && text.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>;
+      }
+    } catch { /* Malformed or non-JSON error body. */ }
   }
   const cancel = async () => {
     try { await reader.cancel(); } catch { /* Reader already closed. */ }
@@ -135,7 +144,7 @@ async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBy
       return reader.cancel(reason).catch(() => {});
     }
   });
-  return { text, json, toStream, cancel };
+  return { text, json, complete, isJsonContentType, toStream, cancel };
 }
 
 const streamOptionsFieldRe = /^(?:stream_options(?:\.include_usage)?|include_usage)$/i;
@@ -153,27 +162,42 @@ function isStructuredPolicyCode(value: string): boolean {
 }
 
 function isStreamOptionsRejection(prefix: ResponsePrefix): boolean {
-  const fields = extractJsonErrorFields(prefix.text);
-  if (fields.isJsonObject) {
-    if (fields.malformed) return false;
-    if (fields.types.some(isStructuredPolicyCode)) return false;
-    if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasPromptPolicySignal(d.msg)))) {
+  const trimmed = prefix.text.trimStart();
+  const looksLikeJson = prefix.isJsonContentType || trimmed.startsWith('{') || trimmed.startsWith('[');
+  let fields;
+  if (prefix.complete) {
+    if (prefix.json) {
+      fields = extractJsonErrorFieldsFromObject(prefix.json);
+    } else if (looksLikeJson) {
       return false;
+    } else {
+      if (hasPromptPolicySignal(prefix.text)) return false;
+      return matchesStreamOptionsMessage(prefix.text);
     }
-    if (fields.messages.some(hasPromptPolicySignal)) return false;
-    if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
-    for (const detail of fields.details) {
-      const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
-      const detailText = `${detail.type ?? ''} ${detail.msg ?? ''}`;
-      if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\s+(?:permitted|allowed|supported))/i.test(detailText)) {
-        return true;
-      }
-      if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
+  } else {
+    fields = extractJsonErrorFields(prefix.text);
+    if (!fields.isJsonObject) {
+      if (looksLikeJson) return false;
+      if (hasPromptPolicySignal(prefix.text)) return false;
+      return matchesStreamOptionsMessage(prefix.text);
     }
-    return fields.messages.some(matchesStreamOptionsMessage);
   }
-  if (hasPromptPolicySignal(prefix.text)) return false;
-  return matchesStreamOptionsMessage(prefix.text);
+  if (fields.malformed) return false;
+  if (fields.types.some(isStructuredPolicyCode)) return false;
+  if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasPromptPolicySignal(d.msg)))) {
+    return false;
+  }
+  if (fields.messages.some(hasPromptPolicySignal)) return false;
+  if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
+  for (const detail of fields.details) {
+    const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
+    const detailText = `${detail.type ?? ''} ${detail.msg ?? ''}`;
+    if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\s+(?:permitted|allowed|supported))/i.test(detailText)) {
+      return true;
+    }
+    if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
+  }
+  return fields.messages.some(matchesStreamOptionsMessage);
 }
 
 // Keep the CLI's native authentication and conversation. Translate tool choice

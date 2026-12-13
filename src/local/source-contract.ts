@@ -755,6 +755,49 @@ export interface ExtractedJsonError {
   types: string[];
 }
 
+export function extractJsonErrorFieldsFromObject(obj: Record<string, unknown>): ExtractedJsonError {
+  let param: string | undefined;
+  const messages: string[] = [];
+  const details: { loc: string[]; type?: string; msg?: string }[] = [];
+  const types: string[] = [];
+
+  const readDetails = (raw: unknown) => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (details.length >= 32) break;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const loc = Array.isArray(entry.loc)
+        ? entry.loc.filter((part): part is string => typeof part === 'string').slice(0, 16)
+        : [];
+      const type = typeof entry.type === 'string' ? entry.type.slice(0, 128) : undefined;
+      const msg = typeof entry.msg === 'string' ? entry.msg.slice(0, 2048) : undefined;
+      details.push({ loc, ...(type === undefined ? {} : { type }), ...(msg === undefined ? {} : { msg }) });
+    }
+  };
+
+  const readErrorObj = (raw: Record<string, unknown>) => {
+    if (typeof raw.param === 'string') param = raw.param.slice(0, 128);
+    if (typeof raw.message === 'string') messages.push(raw.message.slice(0, 4096));
+    if (typeof raw.detail === 'string') messages.push(raw.detail.slice(0, 4096));
+    else if (Array.isArray(raw.detail)) readDetails(raw.detail);
+    if (typeof raw.type === 'string') types.push(raw.type.slice(0, 128));
+    if (typeof raw.code === 'string') types.push(raw.code.slice(0, 128));
+  };
+
+  for (const key of ['error', 'message'] as const) {
+    const val = obj[key];
+    if (typeof val === 'string') messages.push(val.slice(0, 4096));
+    else if (val && typeof val === 'object' && !Array.isArray(val)) readErrorObj(val as Record<string, unknown>);
+  }
+  if (typeof obj.detail === 'string') messages.push(obj.detail.slice(0, 4096));
+  else if (Array.isArray(obj.detail)) readDetails(obj.detail);
+  if (typeof obj.type === 'string') types.push(obj.type.slice(0, 128));
+  if (typeof obj.code === 'string') types.push(obj.code.slice(0, 128));
+
+  return { isJsonObject: true, ...(param === undefined ? {} : { param }), messages, details, types };
+}
+
 // Parse only provider error fields from a complete or truncated JSON object prefix,
 // ignoring echoed request/prompt fields so retry checks never match user text.
 export function extractJsonErrorFields(text: string): ExtractedJsonError {

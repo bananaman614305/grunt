@@ -747,6 +747,14 @@ globalThis.fetch = async (_url, init) => {
     if (mode === 'malformed-detail') {
       return new Response('{"detail":[}]}', { status: 400, headers: { 'content-type': 'application/json' } });
     }
+    if (mode === 'malformed-complete-context') {
+      if (!body.stream_options) return Response.json({ choices: [{ message: { content: 'unexpected retry' } }] }, { status: 200 });
+      return new Response('{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"', { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (mode === 'malformed-complete-json-ct') {
+      if (!body.stream_options) return Response.json({ choices: [{ message: { content: 'unexpected retry' } }] }, { status: 200 });
+      return new Response('malformed: context length exceeded (Unknown field: stream_options)', { status: 400, headers: { 'content-type': 'application/json' } });
+    }
     if (mode === 'policy-code') {
       return Response.json({ error: { code: 'content_policy', message: 'Unknown field: stream_options' } }, { status: 400 });
     }
@@ -761,11 +769,18 @@ const plugin = await pluginFactory({ directory: ${JSON.stringify(dir)} });
 const cfg = { provider: { opencode: {} } };
 plugin.config(cfg);
 const f = cfg.provider.opencode.options.fetch;
-for (const nextMode of ['truncated-echo', 'malformed-detail', 'policy-code']) {
+const expectedBodies = {
+  'malformed-complete-context': '{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"',
+  'malformed-complete-json-ct': 'malformed: context length exceeded (Unknown field: stream_options)'
+};
+for (const nextMode of ['truncated-echo', 'malformed-detail', 'malformed-complete-context', 'malformed-complete-json-ct', 'policy-code']) {
   mode = nextMode;
   const r = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
   if (r.status !== 400) throw new Error('expected 400 for ' + nextMode);
-  await r.text();
+  const bodyText = await r.text();
+  if (expectedBodies[nextMode] && bodyText !== expectedBodies[nextMode]) {
+    throw new Error('body mismatch for ' + nextMode + ': ' + bodyText);
+  }
   plugin['tool.execute.after']({ tool: 'grunt_read' });
 }
 mode = 'string-error';
@@ -779,6 +794,8 @@ process.stdout.write(JSON.stringify(calls));
   expect(JSON.parse(pluginRun.stdout)).toEqual([
     { mode: 'truncated-echo', hasStreamOptions: true },
     { mode: 'malformed-detail', hasStreamOptions: true },
+    { mode: 'malformed-complete-context', hasStreamOptions: true },
+    { mode: 'malformed-complete-json-ct', hasStreamOptions: true },
     { mode: 'policy-code', hasStreamOptions: true },
     { mode: 'string-error', hasStreamOptions: true },
     { mode: 'string-error', hasStreamOptions: false }

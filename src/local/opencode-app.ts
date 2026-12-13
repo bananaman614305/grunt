@@ -284,7 +284,8 @@ const createJsonScanner = () => {
 };
 
 const peekPrefix = async (response, maxBytes) => {
-  if (!response.body) return { text: '', json: undefined, toStream: () => null, cancel: async () => {} };
+  const isJsonContentType = (response.headers.get('content-type') || '').toLowerCase().includes('json');
+  if (!response.body) return { text: '', json: undefined, complete: true, isJsonContentType, toStream: () => null, cancel: async () => {} };
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0, done = false;
@@ -306,8 +307,9 @@ const peekPrefix = async (response, maxBytes) => {
     if (offset >= combined.byteLength) break;
   }
   const text = new TextDecoder('utf-8').decode(combined);
+  const complete = done && total <= maxBytes;
   let json;
-  if (done && total <= maxBytes && text.trim()) {
+  if (complete && text.trim()) {
     try {
       const parsed = JSON.parse(text);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed;
@@ -316,6 +318,8 @@ const peekPrefix = async (response, maxBytes) => {
   return {
     text,
     json,
+    complete,
+    isJsonContentType,
     cancel: async () => {
       try { await reader.cancel(); } catch {}
       try { reader.releaseLock(); } catch {}
@@ -336,6 +340,40 @@ const peekPrefix = async (response, maxBytes) => {
       cancel(reason) { return reader.cancel(reason).catch(() => {}); }
     })
   };
+};
+
+const extractJsonErrorFieldsFromObject = obj => {
+  let param;
+  const messages = [], details = [], types = [];
+  const readDetails = raw => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw) {
+      if (details.length >= 32) break;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const loc = Array.isArray(item.loc) ? item.loc.filter(p => typeof p === 'string').slice(0, 16) : [];
+      const type = typeof item.type === 'string' ? item.type.slice(0, 128) : undefined;
+      const msg = typeof item.msg === 'string' ? item.msg.slice(0, 2048) : undefined;
+      details.push({ loc, type, msg });
+    }
+  };
+  const readErrorObj = raw => {
+    if (typeof raw.param === 'string') param = raw.param.slice(0, 128);
+    if (typeof raw.message === 'string') messages.push(raw.message.slice(0, 4096));
+    if (typeof raw.detail === 'string') messages.push(raw.detail.slice(0, 4096));
+    else if (Array.isArray(raw.detail)) readDetails(raw.detail);
+    if (typeof raw.type === 'string') types.push(raw.type.slice(0, 128));
+    if (typeof raw.code === 'string') types.push(raw.code.slice(0, 128));
+  };
+  for (const key of ['error', 'message']) {
+    const val = obj[key];
+    if (typeof val === 'string') messages.push(val.slice(0, 4096));
+    else if (val && typeof val === 'object' && !Array.isArray(val)) readErrorObj(val);
+  }
+  if (typeof obj.detail === 'string') messages.push(obj.detail.slice(0, 4096));
+  else if (Array.isArray(obj.detail)) readDetails(obj.detail);
+  if (typeof obj.type === 'string') types.push(obj.type.slice(0, 128));
+  if (typeof obj.code === 'string') types.push(obj.code.slice(0, 128));
+  return { isJsonObject: true, param, messages, details, types };
 };
 
 const extractJsonErrorFields = text => {
@@ -523,23 +561,38 @@ const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|viol
 const policySignalRe = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy|prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt/i;
 const isPolicyCode = value => structuredPolicyCodeRe.test(value.trim()) || policySignalRe.test(value);
 const isStreamOptionsRejection = prefix => {
-  const fields = extractJsonErrorFields(prefix.text);
-  if (fields.isJsonObject) {
-    if (fields.malformed) return false;
-    if (fields.types.some(isPolicyCode)) return false;
-    if (fields.details.some(d => (d.type && isPolicyCode(d.type)) || (d.msg && policySignalRe.test(d.msg)))) return false;
-    if (fields.messages.some(m => policySignalRe.test(m))) return false;
-    if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
-    for (const detail of fields.details) {
-      const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
-      const detailText = (detail.type || '') + ' ' + (detail.msg || '');
-      if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\\s+(?:permitted|allowed|supported))/i.test(detailText)) return true;
-      if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
+  const trimmed = prefix.text.trimStart();
+  const looksLikeJson = prefix.isJsonContentType || trimmed.startsWith('{') || trimmed.startsWith('[');
+  let fields;
+  if (prefix.complete) {
+    if (prefix.json) {
+      fields = extractJsonErrorFieldsFromObject(prefix.json);
+    } else if (looksLikeJson) {
+      return false;
+    } else {
+      if (policySignalRe.test(prefix.text)) return false;
+      return matchesStreamOptionsMessage(prefix.text);
     }
-    return fields.messages.some(matchesStreamOptionsMessage);
+  } else {
+    fields = extractJsonErrorFields(prefix.text);
+    if (!fields.isJsonObject) {
+      if (looksLikeJson) return false;
+      if (policySignalRe.test(prefix.text)) return false;
+      return matchesStreamOptionsMessage(prefix.text);
+    }
   }
-  if (policySignalRe.test(prefix.text)) return false;
-  return matchesStreamOptionsMessage(prefix.text);
+  if (fields.malformed) return false;
+  if (fields.types.some(isPolicyCode)) return false;
+  if (fields.details.some(d => (d.type && isPolicyCode(d.type)) || (d.msg && policySignalRe.test(d.msg)))) return false;
+  if (fields.messages.some(m => policySignalRe.test(m))) return false;
+  if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
+  for (const detail of fields.details) {
+    const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
+    const detailText = (detail.type || '') + ' ' + (detail.msg || '');
+    if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\\s+(?:permitted|allowed|supported))/i.test(detailText)) return true;
+    if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
+  }
+  return fields.messages.some(matchesStreamOptionsMessage);
 };
 
 export default async ({ directory }) => {
