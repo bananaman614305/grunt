@@ -569,7 +569,7 @@ export class DeclarativeApi implements Source {
     const config = this.entry()?.declarative;
     return config?.stream === true || config?.compatibleApi?.reportStream === true;
   }
-  get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
+  get reportsOutput(): boolean { return this.reportsProgress; }
   get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
@@ -1569,7 +1569,9 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     return 'reused';
   }
 
+  signal?.throwIfAborted();
   await options.connect?.();
+  signal?.throwIfAborted();
   const select = async (includeDeadReferences = false) => {
     const stagedGrant = squire.stagedGrant?.(adapter.id) ?? squire.stagedGrant?.(store.service);
     const filterDead = async <T extends { reference?: string }>(items: T[]) => {
