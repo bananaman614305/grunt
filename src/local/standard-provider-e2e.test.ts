@@ -12,11 +12,13 @@ import {
   adapterErrors,
   bundledModels,
   bundledRegistry,
+  catalogPolicyErrors,
   isDeclarativeAdapter,
   isSupportedAdapter,
   isSupportedRuntimeAdapter,
   knownAdapters,
   migratedAdapters,
+  validateLegacyRegistry,
   validateRegistry
 } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
@@ -64,7 +66,6 @@ function acmeAdapter(overrides: Partial<DeclarativeAdapter> = {}): DeclarativeAd
     kind: 'model',
     modalities: ['text'],
     install: DECLARATIVE_OPENAI_INSTALL,
-    model: ACME_MODEL,
     signup: ACME_SIGNUP,
     hints: "On /signup click 'Continue with Google'. On /keys click 'Copy API key'.",
     expires: dayOffset(30),
@@ -79,7 +80,7 @@ function acmeAdapter(overrides: Partial<DeclarativeAdapter> = {}): DeclarativeAd
       policyVersion: '2026-12-01',
       policyUrl: 'https://acme.example/privacy',
       name: 'Acme Free',
-      minContextLength: 65536,
+      minContextLength: 128000,
       verifyToolSchema: true,
       ...declarativeOverrides
     }
@@ -339,6 +340,120 @@ function parseSseData(raw: string): Record<string, unknown>[] {
     .map(line => JSON.parse(line) as Record<string, unknown>);
 }
 
+function handleWeatherAndSmokeCompletion(
+  req: IncomingMessage,
+  res: ServerResponse,
+  body: string
+) {
+  res.setHeader('Content-Type', 'application/json');
+  if (req.url === '/v1/models') {
+    res.end(JSON.stringify(standardCatalogPayload()));
+    return;
+  }
+  if (req.url === '/v1/chat/completions') {
+    const parsed = JSON.parse(body) as {
+      model: string;
+      messages: { role: string; content: string; tool_call_id?: string }[];
+      tools?: Tool[];
+    };
+    expect(parsed.model).toBe(ACME_MODEL);
+    if (parsed.tools?.some(tool => tool.type === 'function' && (tool.function as { name?: string }).name === 'setup_ready')) {
+      res.end(JSON.stringify({
+        model: ACME_MODEL,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            content: null,
+            tool_calls: [{ id: 'call_smoke_1', type: 'function', function: { name: 'setup_ready', arguments: '{}' } }]
+          }
+        }],
+        usage: { prompt_tokens: 18, completion_tokens: 6, total_cost: 0 }
+      }));
+      return;
+    }
+    const toolResult = parsed.messages.find(message => message.role === 'tool');
+    if (toolResult) {
+      expect(toolResult.tool_call_id).toBe('call_weather_wizard');
+      expect(toolResult.content).toBe('{"temp":18,"condition":"sunny"}');
+      res.end(JSON.stringify({
+        model: ACME_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: 'It is 18C and sunny in Boston.' } }],
+        usage: { prompt_tokens: 42, completion_tokens: 10, total_cost: 0 }
+      }));
+      return;
+    }
+    if (parsed.tools?.some(tool => tool.type === 'function' && (tool.function as { name?: string }).name === 'lookup_weather')) {
+      res.end(JSON.stringify({
+        model: ACME_MODEL,
+        choices: [{
+          finish_reason: 'tool_calls',
+          message: {
+            content: null,
+            tool_calls: [{ id: 'call_weather_wizard', type: 'function', function: { name: 'lookup_weather', arguments: '{"city":"Boston","unit":"c"}' } }]
+          }
+        }],
+        usage: { prompt_tokens: 24, completion_tokens: 11, total_cost: 0 }
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      model: ACME_MODEL,
+      choices: [{ finish_reason: 'stop', message: { content: `grunt is ready (${ACME_ID}).` } }],
+      usage: { prompt_tokens: 14, completion_tokens: 8, total_cost: 0 }
+    }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end();
+}
+
+async function runLiveDaemonToolRoundTrip(port: number, cwd: string, model = 'grunt') {
+  const turn1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      cwd,
+      stream: false,
+      messages: [{ role: 'user', content: 'What is the weather in Boston?' }],
+      tools: [weatherTool]
+    }),
+    signal: AbortSignal.timeout(5000)
+  });
+  expect(turn1.status).toBe(200);
+  expect(turn1.headers.get('x-grunt-source')).toBe(ACME_ID);
+  expect(turn1.headers.get('x-grunt-model')).toBe(ACME_MODEL);
+  const body1 = await turn1.json() as { choices: { finish_reason: string; message: { tool_calls: ToolCall[] } }[] };
+  expect(body1.choices[0]!.finish_reason).toBe('tool_calls');
+  expect(body1.choices[0]!.message.tool_calls).toEqual([{
+    id: 'call_weather_wizard',
+    type: 'function',
+    function: { name: 'lookup_weather', arguments: '{"city":"Boston","unit":"c"}' }
+  }]);
+
+  const turn2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      cwd,
+      stream: false,
+      messages: [
+        { role: 'user', content: 'What is the weather in Boston?' },
+        { role: 'assistant', content: null, tool_calls: body1.choices[0]!.message.tool_calls },
+        { role: 'tool', tool_call_id: 'call_weather_wizard', content: '{"temp":18,"condition":"sunny"}' }
+      ],
+      tools: [weatherTool]
+    }),
+    signal: AbortSignal.timeout(5000)
+  });
+  expect(turn2.status).toBe(200);
+  expect(turn2.headers.get('x-grunt-source')).toBe(ACME_ID);
+  const body2 = await turn2.json() as { choices: { finish_reason: string; message: { content: string } }[] };
+  expect(body2.choices[0]!.finish_reason).toBe('stop');
+  expect(body2.choices[0]!.message.content).toBe('It is 18C and sunny in Boston.');
+}
+
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-std-provider-e2e-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
@@ -360,9 +475,13 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
     const adapter = acmeAdapter();
     const registry = acmeRegistry(adapter);
 
+    expect(adapter.model).toBeUndefined();
+    expect(adapter.models).toBeUndefined();
     expect(adapterErrors(adapter)).toEqual([]);
+    expect(catalogPolicyErrors(registry)).toEqual([]);
     expect(validateRegistry(registry).adapters.map(item => item.id)).toEqual([ACME_ID]);
-    expect(effectiveModelScore(adapter.id, adapter.model!, bundledModels)).toBeGreaterThanOrEqual(0);
+    expect(validateLegacyRegistry(registry).adapters.map(item => item.id)).toEqual([ACME_ID]);
+    expect(effectiveModelScore(adapter.id, ACME_MODEL, bundledModels)).toBeGreaterThanOrEqual(0);
     expect(isDeclarativeAdapter(adapter)).toBe(true);
     expect(isSupportedAdapter(adapter)).toBe(true);
     expect(isSupportedRuntimeAdapter(ACME_ID, registry)).toBe(true);
@@ -410,47 +529,16 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
     }
   });
 
-  it('proves clean-profile automatic discovery via wizard(), BrowserSquire capture, 0o600 grant, and live tool smoke', async () => {
+  it('proves clean-profile automatic discovery via wizard(), BrowserSquire capture, 0o600 grant, and live tool round trip', async () => {
     const adapter = acmeAdapter();
     const registry = acmeRegistry(adapter);
 
-    const upstream = await startLocalUpstream((req, res, body) => {
-      res.setHeader('Content-Type', 'application/json');
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify(standardCatalogPayload()));
-        return;
-      }
-      if (req.url === '/v1/chat/completions') {
-        const parsed = JSON.parse(body) as { model: string; tools?: Tool[] };
-        expect(parsed.model).toBe(ACME_MODEL);
-        if (parsed.tools?.some(tool => tool.type === 'function' && (tool.function as { name?: string }).name === 'setup_ready')) {
-          res.end(JSON.stringify({
-            model: ACME_MODEL,
-            choices: [{
-              finish_reason: 'tool_calls',
-              message: {
-                content: null,
-                tool_calls: [{ id: 'call_smoke_1', type: 'function', function: { name: 'setup_ready', arguments: '{}' } }]
-              }
-            }],
-            usage: { prompt_tokens: 18, completion_tokens: 6, total_cost: 0 }
-          }));
-          return;
-        }
-        res.end(JSON.stringify({
-          model: ACME_MODEL,
-          choices: [{ finish_reason: 'stop', message: { content: `grunt is ready (${ACME_ID}).` } }],
-          usage: { prompt_tokens: 14, completion_tokens: 8, total_cost: 0 }
-        }));
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
-    });
+    const upstream = await startLocalUpstream(handleWeatherAndSmokeCompletion);
 
     const browser = createSimulatedBrowserSquire({ directory, registry: () => registry });
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     let daemonPort: number | undefined;
+    const verifiedUnavailable: string[][] = [];
 
     await wizard(undefined, {
       preflight: async () => {},
@@ -471,7 +559,10 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
       },
       checkService,
       checkServiceSources: async () => {},
-      checkFallbackServices,
+      checkFallbackServices: async (unavailable, port, notify, adapters, wait) => {
+        await checkFallbackServices(unavailable, port, notify, adapters, wait);
+        verifiedUnavailable.push([...unavailable]);
+      },
       smokeTest,
       resumeBackground: async () => {},
       connectHarnesses: async () => []
@@ -479,6 +570,7 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
 
     logSpy.mockRestore();
     expect(daemonPort).toBeGreaterThan(0);
+    expect(verifiedUnavailable).toEqual([[]]);
 
     // Browser capture ran once for the unknown provider and wrote a normal mode-0600 grant file (no vault file).
     expect(browser.providerSessions).toHaveLength(1);
@@ -493,36 +585,25 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
     // Consent receipt recorded via registryDataSharingPolicies.
     expect(await readDataSharingConsent(directory, [ACME_ID], [declarativeDataSharingPolicy(adapter)])).toEqual([ACME_ID]);
 
+    // Complete a multi-turn tool call directly against the live daemon started by wizard().
+    await runLiveDaemonToolRoundTrip(daemonPort!, directory, 'grunt');
+
     // All upstream calls used Bearer token, pinned public IP, and exact TLS servername.
-    expect(upstream.seenRequests.length).toBeGreaterThanOrEqual(3);
+    expect(upstream.seenRequests.length).toBeGreaterThanOrEqual(5);
     expect(upstream.seenRequests.every(req => req.auth === `Bearer ${ACME_SYNTHETIC_KEY}`)).toBe(true);
     expect(upstream.transportChecks.every(check => check.lookupHost === ACME_HOST && check.servername === ACME_HOST && check.hostname === ACME_PUBLIC_IP)).toBe(true);
   });
 
-  it('proves clean-profile explicit wizard(unknownId) add without hardcoded tables', async () => {
+  it('proves clean-profile explicit wizard(unknownId) add, verification pass, and live tool round trip without hardcoded tables', async () => {
     const adapter = acmeAdapter();
     const registry = acmeRegistry(adapter);
 
-    const upstream = await startLocalUpstream((req, res) => {
-      res.setHeader('Content-Type', 'application/json');
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify(standardCatalogPayload()));
-        return;
-      }
-      if (req.url === '/v1/chat/completions') {
-        res.end(JSON.stringify({
-          model: ACME_MODEL,
-          choices: [{ finish_reason: 'stop', message: { content: `grunt is ready (${ACME_ID}).` } }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_cost: 0 }
-        }));
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
-    });
+    const upstream = await startLocalUpstream(handleWeatherAndSmokeCompletion);
 
     const browser = createSimulatedBrowserSquire({ directory, registry: () => registry });
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let daemonPort: number | undefined;
+    const verifiedUnavailable: string[][] = [];
 
     await wizard(ACME_ID, {
       preflight: async () => {},
@@ -536,22 +617,32 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
         expect(adapters).toContain(ACME_ID);
         expect(opts?.registry).toEqual(registry);
         const daemon = await startLocalDaemon(() => registry, directory);
+        daemonPort = daemon.port;
         await writeFile(join(directory, 'installed-port.json'), JSON.stringify(daemon.port), { mode: 0o600 });
       },
       checkService,
-      checkFallbackServices,
+      checkFallbackServices: async (unavailable, port, notify, adapters, wait) => {
+        await checkFallbackServices(unavailable, port, notify, adapters, wait);
+        verifiedUnavailable.push([...unavailable]);
+      },
       smokeTest,
       resumeBackground: async () => {}
     });
 
     logSpy.mockRestore();
+    expect(daemonPort).toBeGreaterThan(0);
+    // Explicit add must pass checkFallbackServices rather than silently reporting skipped.
+    expect(verifiedUnavailable).toEqual([[]]);
     expect(browser.providerSessions).toHaveLength(1);
     expect((await stat(join(directory, `${ACME_ID}.json`))).mode & 0o777).toBe(0o600);
     expect(await readDeclarativeProviderGrant(ACME_ID, directory)).toEqual({
       base_url: ACME_ORIGIN,
       token: ACME_SYNTHETIC_KEY
     });
-    expect(upstream.seenRequests.some(req => req.url === '/v1/chat/completions')).toBe(true);
+
+    // Complete a multi-turn tool call directly against the live daemon started by wizard(unknownId).
+    await runLiveDaemonToolRoundTrip(daemonPort!, directory, ACME_ID);
+    expect(upstream.seenRequests.filter(req => req.url === '/v1/chat/completions').length).toBeGreaterThanOrEqual(3);
   });
 
   it.each([false, true])('completes a multi-turn tool call and final answer through createLocalApp (stream=%s)', async stream => {
@@ -811,14 +902,16 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
     expect(body.error?.code).toBe('upstream');
   });
 
-  it.each(['error_event', 'truncated_drop'] as const)(
+  it.each(['error_event', 'socket_drop'] as const)(
     'prevents unsafe replay after partial streamed output (%s)',
     async failureMode => {
       const adapter = acmeAdapter({ declarative: { stream: true } });
       const registry = acmeRegistry(adapter);
 
+      let resolveFirstDelta!: () => void;
+      const firstDeltaReceived = new Promise<void>(resolve => { resolveFirstDelta = resolve; });
       let completionAttempts = 0;
-      await startLocalUpstream((req, res) => {
+      await startLocalUpstream(async (req, res) => {
         if (req.url === '/v1/models') {
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(standardCatalogPayload()));
@@ -826,6 +919,7 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
         }
         completionAttempts++;
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.flushHeaders?.();
         res.write(`data: ${JSON.stringify({
           model: ACME_MODEL,
           choices: [{ index: 0, delta: { role: 'assistant', content: 'Partial answer before failure ' }, finish_reason: null }]
@@ -836,8 +930,9 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
           })}\n\n`);
           res.end();
         } else {
-          // Drop connection abruptly without finish_reason or [DONE].
-          res.end();
+          // Wait until the client observer actually receives the first delta, then destroy the upstream socket.
+          await firstDeltaReceived;
+          res.destroy();
         }
       });
 
@@ -868,6 +963,7 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
         AbortSignal.timeout(3000),
         (_source, text) => {
           emitted.push(text);
+          resolveFirstDelta();
           return true;
         }
       ).catch(error => error);
