@@ -117,8 +117,8 @@ function historicalArguments(value: unknown): string {
   } else if (value && typeof value === 'object' && !Array.isArray(value)) return JSON.stringify(value);
   return '{}';
 }
-function historicalCalls(calls: unknown): ToolCall[] | undefined {
-  if (!Array.isArray(calls)) return calls as ToolCall[] | undefined;
+function historicalCalls(calls: unknown): ToolCall[] {
+  if (!Array.isArray(calls)) throw new Error('Message tool_calls must be an array');
   return calls.map(call => {
     const fn = object(call).function;
     return fn && typeof fn === 'object' && !Array.isArray(fn) ? { ...call, function: { ...fn, arguments: historicalArguments((fn as Obj).arguments) } } : call;
@@ -311,7 +311,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
       const m = object(v);
       const role = String(m.role);
       const reasoning = assistantReasoning(m);
-      if (api !== 'messages' || typeof m.content === 'string') return [{ role, ...decodeMessageContent(role, m.content), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(m.tool_calls ? { tool_calls: historicalCalls(m.tool_calls)! } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
+      if (api !== 'messages' || typeof m.content === 'string') return [{ role, ...decodeMessageContent(role, m.content), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(m.tool_calls !== undefined && m.tool_calls !== null ? { tool_calls: historicalCalls(m.tool_calls) } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
       const blocks = array(m.content).map(object);
       const thinking = role === 'assistant'
         ? blocks.filter(b => b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.length > 0).map(b => String(b.thinking)).join('\n') || undefined
@@ -342,8 +342,16 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
         return [{ type: 'function', function: { name, parameters: child.parameters ?? {}, ...(typeof child.description === 'string' ? { description: child.description } : {}) } }];
       });
     }
-    if (t.type && t.type !== 'function' && !t.input_schema) return [t as Tool];
-    return [{ type: 'function', function: { name: String(f.name), parameters: f.parameters ?? f.input_schema ?? {}, ...(typeof f.description === 'string' ? { description: f.description } : {}) } }];
+    if (t.type && t.type !== 'function' && !t.input_schema) {
+      if (t.type === 'custom' && (typeof t.name !== 'string' || !t.name.trim())) {
+        throw new Error('Custom tool requires a non-empty name');
+      }
+      return [t as Tool];
+    }
+    if (typeof f.name !== 'string' || !f.name.trim()) {
+      throw new Error('Function tool requires a non-empty name');
+    }
+    return [{ type: 'function', function: { name: f.name, parameters: f.parameters ?? f.input_schema ?? {}, ...(typeof f.description === 'string' ? { description: f.description } : {}) } }];
   });
   const context = messages.filter(m => ['system', 'developer'].includes(m.role) || /<environment_context>|# Environment/.test(messageText(m.content))).map(m => messageText(m.content)).join('\n');
   const namedCwd = typeof body.cwd === 'string' ? body.cwd : workingDirectory(context);

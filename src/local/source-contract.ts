@@ -1031,6 +1031,10 @@ export function truncatedCompletion(
     ...(outputTokens === undefined ? {} : { outputTokens }) }, completionEnding(finish, usage, false));
 }
 
+export function claimsToolCallFinish(finish: unknown): boolean {
+  return finish === 'tool_calls' || finish === 'function_call' || finish === 'tool_use' || finish === 'tool-calls';
+}
+
 // Arguments of a call the client will execute must be one JSON object. Blank arguments are the
 // conventional empty call and become "{}", as the Messages encoding has always done.
 function parseUsableArguments(value: unknown): { text: string; parsed: Record<string, unknown> } | undefined {
@@ -1064,9 +1068,7 @@ export function guardToolCalls(
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
     // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
     const ending = endingOf(result), finish = ending?.finish;
-    const claimed = finish === 'tool_calls' || finish === 'function_call'
-      || ending?.providerFinish === 'tool_calls' || ending?.providerFinish === 'function_call'
-      || ending?.providerFinish === 'tool_use' || ending?.providerFinish === 'tool-calls';
+    const claimed = claimsToolCallFinish(finish) || claimsToolCallFinish(ending?.providerFinish);
     if (!claimed || result.finishReason === 'length') return result;
     const budget = request.maxTokens;
     if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
@@ -1081,8 +1083,11 @@ export function guardToolCalls(
     const seenIds = new Set<string>();
     const historicalIds = new Set<string>();
     for (const message of request.messages ?? []) {
-      if (typeof message.tool_call_id === 'string' && message.tool_call_id) historicalIds.add(message.tool_call_id);
-      for (const old of message.tool_calls ?? []) {
+      if (typeof message?.tool_call_id === 'string' && message.tool_call_id) historicalIds.add(message.tool_call_id);
+      if (message?.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
+        throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
+      }
+      for (const old of message?.tool_calls ?? []) {
         if (typeof old?.id === 'string' && old.id) historicalIds.add(old.id);
       }
     }
@@ -1100,36 +1105,34 @@ export function guardToolCalls(
       for (const tool of request.tools) {
         if (tool.type === 'function') {
           const fn = (tool as { function?: { name?: unknown; parameters?: unknown } }).function;
-          if (typeof fn?.name === 'string' && fn.name.length > 0) {
+          if (typeof fn?.name === 'string' && fn.name.trim().length > 0) {
             declared.set(fn.name, { kind: 'function', parameters: fn.parameters });
           }
-        } else if (tool.type === 'custom' && 'name' in tool && typeof tool.name === 'string' && tool.name.length > 0) {
+        } else if (tool.type === 'custom' && 'name' in tool && typeof tool.name === 'string' && tool.name.trim().length > 0) {
           declared.set(tool.name, { kind: 'custom' });
         }
       }
-      if (declared.size > 0) {
-        if (!result.calls.every(call => declared.has(call.function.name))) {
-          throw new SourceError('upstream', 'Source returned an undeclared tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      if (!result.calls.every(call => declared.has(call.function.name))) {
+        throw new SourceError('upstream', 'Source returned an undeclared tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      }
+      let compiler: ToolSchemaCompiler | undefined;
+      const validators = new Map<string, ValidateFunction | null>();
+      for (let index = 0; index < result.calls.length; index++) {
+        const call = result.calls[index]!;
+        const tool = declared.get(call.function.name);
+        if (tool?.kind !== 'function') continue;
+        let validate = validators.get(call.function.name);
+        if (validate === undefined) {
+          compiler ??= new ToolSchemaCompiler();
+          try {
+            validate = compiler.compile(tool.parameters === undefined ? {} : tool.parameters);
+          } catch {
+            validate = null;
+          }
+          validators.set(call.function.name, validate);
         }
-        let compiler: ToolSchemaCompiler | undefined;
-        const validators = new Map<string, ValidateFunction | null>();
-        for (let index = 0; index < result.calls.length; index++) {
-          const call = result.calls[index]!;
-          const tool = declared.get(call.function.name);
-          if (tool?.kind !== 'function') continue;
-          let validate = validators.get(call.function.name);
-          if (validate === undefined) {
-            compiler ??= new ToolSchemaCompiler();
-            try {
-              validate = compiler.compile(tool.parameters === undefined ? {} : tool.parameters);
-            } catch {
-              validate = null;
-            }
-            validators.set(call.function.name, validate);
-          }
-          if (validate && !validate(parsedCalls[index]!.parsed)) {
-            throw new SourceError('upstream', 'Source returned tool call arguments violating the tool schema', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
-          }
+        if (validate && !validate(parsedCalls[index]!.parsed)) {
+          throw new SourceError('upstream', 'Source returned tool call arguments violating the tool schema', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
         }
       }
     }
