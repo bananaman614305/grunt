@@ -1491,10 +1491,9 @@ and `registry/v5-apps.json` carry no `weight`, `tier`, or `modelFamilies` fields
 (rejected by canonical validation). `--publish-v10` synthesizes uniform legacy
 `tier` weights (`0.8` stable / `0.2` experimental) and `modelFamilies` alongside
 canonical `modelScores` strictly at the export boundary so released v10 clients
-remain compatible; current clients strip legacy `tier`, `weight`, `modelFamilies`,
-and historical `adapterWeights` on decode. Clients with transport-aware validation
-skip entries with future `declarative:app` transport types. Unknown adapter
-identifiers are ignored locally and cannot install new code.
+remain compatible; current clients strip legacy `tier`, `weight`, and `modelFamilies`
+on decode. Clients with transport-aware validation skip entries with future
+`declarative:app` transport types. Unknown adapter identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.
 

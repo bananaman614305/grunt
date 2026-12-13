@@ -29,13 +29,11 @@ It does not serve industrial or bulk workloads.
 
 ## The owner curates the source list
 
-The registry lists the adapters that offer free tokens, with a tier and a base weight for each.
-The 0.8.2 curated registry has 22 sources, subject to individual signup, consent and request eligibility. The same registry is offered to every installation. Freebuff and APInex are retired from grunt routing; the person's native Freebuff application is preserved.
-A weight sets the adapter's base chance in the [routing draw](docs/router.md#2-score-back-off-retirement).
-Stable adapters share 0.8 of the weight and experimental adapters share 0.2.
-The bundled starting pool has three stable adapters in relative proportions 6:8:5: OpenCode at about 0.252632, Kilo at about 0.336842 and Zro at about 0.210526.
+The registry lists the adapters that offer free tokens without static tiers or routing weights, paired with unified numeric model scores (`registry/models.json`).
+The same curated registry is offered to every installation, subject to individual signup, consent and request eligibility. Freebuff and APInex are retired from grunt routing; the person's native Freebuff application is preserved.
+Automatic routing admits only positively scored (`score > 0`) routes and selects among eligible routes purely through Thompson sampling ([router](docs/router.md#2-switching-model-score-back-off)), combining decayed local outcomes and fleet reliability signals rather than hand-tuned weights.
 Kilo's model selection and data-sharing terms are documented in the [Kilo reference](docs/reference.md#kilo-free-models).
-Eighteen experimental sources share the remaining 0.2 equally. Each joins after its required data-sharing approval and free-account checks; see the [current provider reference](docs/reference.md#curated-sources-and-explicit-selections). LiveKit uses the free Build plan's included inference allowance with a hard stop, no card and no paid fallback. Pollinations requires a hard zero-budget Quest-only key, a positive unused Quest balance and the fixed vetted community model; BeatAPI uses only its free model without spending welcome credit. Perch requires active Starter access with optional data sharing and both memory switches off. Native local output checks do not hard-cap upstream generation or allowance use.
+Each curated source joins after its required data-sharing approval and free-account checks; see the [current provider reference](docs/reference.md#curated-sources-and-explicit-selections). LiveKit uses the free Build plan's included inference allowance with a hard stop, no card and no paid fallback. Pollinations requires a hard zero-budget Quest-only key, a positive unused Quest balance and the fixed vetted community model; BeatAPI uses only its free model without spending welcome credit. Perch requires active Starter access with optional data sharing and both memory switches off. Native local output checks do not hard-cap upstream generation or allowance use.
 Cloudflare Qwen is excluded from this pool by the owner's choice; NVIDIA remains optional while its account verification is unvetted.
 Adapters ship through tested releases. Live source-list updates follow the
 [registry publication contract](docs/reference.md#sources-and-app-sessions).
@@ -44,8 +42,8 @@ The daemon refreshes the registry on the [router loop schedule](docs/router.md#3
 
 ## One adapter per task, hand off at the wall
 
-Each new user turn starts a task, and the daemon binds it to one adapter, drawn at random by weight.
-Managed pools always draw by weight and stay sticky; a source with no registry entry, such as explicitly enabled Codex, is a last resort.
+Each new user turn starts a task, and the daemon binds it to one eligible (`score > 0`) adapter drawn via Thompson sampling.
+Managed pools always select eligible routes via Thompson sampling and stay sticky; a source with no registry entry, such as explicitly enabled Codex, is a last resort.
 Adapters that cannot handle the task's modality are filtered out before the draw.
 The task stays on that adapter until it returns a 429, fails past a set tolerance, or loses its login.
 grunt does not count usage ahead of time; it lets the adapter hit its limit, then switches.
