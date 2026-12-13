@@ -21,8 +21,8 @@ importers:
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
       '@trusty-squire/mcp':
-        specifier: 1.4.1-rc.3
-        version: 1.4.1-rc.3
+        specifier: 1.4.1-rc.4
+        version: 1.4.1-rc.4
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -705,13 +705,13 @@ packages:
     resolution: {integrity: sha512-tlqY9xq5ukxTUZBmoOp+m61cqwQD5pHJtFY3Mn8CA8ps6yghLH/Hw8UPdqg4OLmFW3IFlcXnQNmo/dh8HzXYIQ==}
     engines: {node: '>=18'}
 
-  '@trusty-squire/mcp@1.4.1-rc.3':
-    resolution: {integrity: sha512-OM9LTSYX2dhMu00v4IlSMmIW/C4hVGhRKVBmTEVhCU8JYx8WyLMgpyzMOpuZ4RK+uG77WI49lTb1fw+dTjxJcA==}
+  '@trusty-squire/mcp@1.4.1-rc.4':
+    resolution: {integrity: sha512-xyRtKAmcxB1krI9Gg8vMwC33N1lQkfC1YfjQAJqviaV4kqPluk0ptxeKwJ6z9xodhat/mgDQ85X5Uo2ZLEZEKw==}
     engines: {node: '>=20'}
     hasBin: true
 
-  '@trusty-squire/sdk@0.1.0':
-    resolution: {integrity: sha512-e5YJC3EtoSZ2AhwS+HPV6Od8rh+NxbCcTxMRuVaakSX06TT+3cST3vSjM50GlHKtRyV49/tHBFHqGaoKq9sl8g==}
+  '@trusty-squire/sdk@0.1.1':
+    resolution: {integrity: sha512-hNgbEB5G68HWN6TTt3GLbulEHQf6kDZhxFxxUf+GIbvN7SPTqunwyh0J2TQKwxMVyefHOkz0tjwWiHPrDAmbWg==}
     engines: {node: '>=20'}
 
   '@trusty-squire/skill-schema@0.1.7':
@@ -2620,12 +2620,12 @@ snapshots:
 
   '@sindresorhus/merge-streams@4.0.0': {}
 
-  '@trusty-squire/mcp@1.4.1-rc.3':
+  '@trusty-squire/mcp@1.4.1-rc.4':
     dependencies:
       '@clack/prompts': 0.11.0
       '@hpke/core': 1.10.1
       '@modelcontextprotocol/sdk': 1.32.2(zod@3.25.76)
-      '@trusty-squire/sdk': 0.1.0
+      '@trusty-squire/sdk': 0.1.1
       '@trusty-squire/skill-schema': 0.1.7
       better-sqlite3: 12.11.1
       boxen: 8.0.1
@@ -2648,7 +2648,7 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@trusty-squire/sdk@0.1.0':
+  '@trusty-squire/sdk@0.1.1':
     dependencies:
       '@hpke/core': 1.10.1
 

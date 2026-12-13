@@ -1,8 +1,9 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { connectSignupBrowser } from './squire-connect.js';
+import { BrowserSquire } from './setup.js';
 
 let directory: string;
 let packageDir: string;
@@ -35,6 +36,77 @@ it('uses a connected machine broker without opening a Grunt browser profile', as
   expect(connection.state).toBe('existing');
   expect(onSignInOpen).not.toHaveBeenCalled();
   expect(await connection.openSession({ url: 'https://example.com' })).toEqual({ url: 'https://example.com' });
+});
+
+it.each(['active', 'revoked', 'expired', 'missing-token'])('uses standing Squire grants across setup runs with a prior %s grant', async status => {
+  const reference = 'vault://squire/test-key';
+  const metadata = join(directory, 'grants.json');
+  const calls = join(directory, 'tool-calls.jsonl');
+  await writeFile(metadata, '[]');
+  await writeFile(join(packageDir, 'dist', 'bin.js'), `
+    import { appendFile, readFile, writeFile } from 'node:fs/promises';
+    import { createRequire } from 'node:module';
+    const require = createRequire(${JSON.stringify(import.meta.url)});
+    if (process.argv[2] === 'connect') {
+      console.log(JSON.stringify({ state: 'connected', terminal: true, account: { providers: ['google'] } }));
+    } else {
+      const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
+      const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+      const { CallToolRequestSchema } = require('@modelcontextprotocol/sdk/types.js');
+      const server = new Server({ name: 'test-squire', version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+        await appendFile(${JSON.stringify(calls)}, JSON.stringify(params) + '\\n');
+        const grants = JSON.parse(await readFile(${JSON.stringify(metadata)}, 'utf8'));
+        let result;
+        if (params.name === 'list_credentials') {
+          result = { credentials: [{ service: 'test', reference: ${JSON.stringify(reference)}, field_names: ['api_key'] }] };
+        } else if (params.name === 'list_app_access') {
+          result = { grants: grants.filter(grant => grant.status === 'active') };
+        } else if (params.name === 'grant_app_access') {
+          const grant_id = 'g_' + String(grants.length + 1).padStart(20, '0');
+          const summary = { grant_id, label: params.arguments.label, credential_ref: params.arguments.reference, status: 'active' };
+          await writeFile(${JSON.stringify(metadata)}, JSON.stringify([...grants, summary]));
+          result = { ...summary, base_url: 'https://trusty-squire-api.fly.dev/v1/egress/' + grant_id, token: 'synthetic-' + grant_id };
+        } else throw new Error('Unexpected tool');
+        return { content: [], structuredContent: result };
+      });
+      await server.connect(new StdioServerTransport());
+    }
+  `);
+  async function runSetup() {
+    const squire = new BrowserSquire({ directory, squireOptions: options().options });
+    try {
+      await squire.connect();
+      const [credential] = await squire.credentials.list();
+      expect(credential?.reference).toBe(reference);
+      return await squire.credentials.grant(credential!.reference);
+    } finally {
+      await squire.close();
+    }
+  }
+
+  const first = await runSetup();
+  const [grant] = JSON.parse(await readFile(metadata, 'utf8'));
+  const location = join(directory, 'squire-grants');
+  const entry = (await readdir(location)).find(file => file.endsWith('.json'));
+  expect(entry).toBeDefined();
+  if (process.platform !== 'win32') expect((await stat(join(location, entry!))).mode & 0o777).toBe(0o600);
+  if (status === 'revoked' || status === 'expired') await writeFile(metadata, JSON.stringify([{ ...grant, status }]));
+  if (status === 'missing-token') await rm(join(location, entry!));
+
+  const second = await runSetup();
+  if (status === 'active') expect(second).toEqual(first);
+  else expect(second).not.toEqual(first);
+  if (status === 'missing-token') expect(await runSetup()).toEqual(second);
+
+  const requests = (await readFile(calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  expect(requests.filter(request => request.name === 'list_app_access')).toEqual(Array.from({ length: status === 'missing-token' ? 3 : 2 }, () => ({
+    name: 'list_app_access', arguments: { active_only: true },
+  })));
+  expect(requests.filter(request => request.name === 'grant_app_access')).toEqual(Array.from({ length: status === 'active' ? 1 : 2 }, () => ({
+    name: 'grant_app_access', arguments: { reference, label: 'Grunt' },
+  })));
+  expect(requests.some(request => request.name === 'revoke_app_access')).toBe(false);
 });
 
 it('passes an explicitly configured socket directly to the native client', async () => {
