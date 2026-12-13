@@ -409,29 +409,60 @@ export class StickyRouter {
       let budgetExpired = false;
       let hedgeTimer: NodeJS.Timeout | undefined;
       let budgetTimer: NodeJS.Timeout | undefined;
+      // Set once a provider replies or wins: the recovery deadline no longer applies.
+      let budgetSettled = false;
+      // A final failure is being recorded while the recovery deadline stays live.
+      let recording = false;
+      // A late timer callback cannot extend the deadline: dispatch and commit check it too.
+      const budgetEndsAt = activeBudget ? Date.now() + activeBudget.remainingMs : Infinity;
+      const overdue = () => !!activeBudget && !budgetSettled && !winner && !budgetExpired && Date.now() >= budgetEndsAt;
       const stop = (source: Source, reason?: unknown) => {
         const attempt = active.get(source);
         active.delete(source);
         attempt?.controller.abort(reason ?? (signal.aborted ? signal.reason : new SourceError('cancelled', 'Another route answered')));
         attempt?.release();
       };
-      const finish = () => {
+      const finish = (keepBudget = false) => {
         done = true;
         clearTimeout(hedgeTimer);
-        clearTimeout(budgetTimer);
+        if (!keepBudget) clearTimeout(budgetTimer);
         signal.removeEventListener('abort', abort);
         for (const source of active.keys()) stop(source);
       };
       const abort = () => { finish(); reject(signal.reason); };
+      const expireBudget = () => {
+        if (!activeBudget || winner || budgetSettled || budgetExpired || done && !recording) return;
+        budgetExpired = true;
+        done = true;
+        clearTimeout(hedgeTimer);
+        clearTimeout(budgetTimer);
+        signal.removeEventListener('abort', abort);
+        const count = Math.max(1, activeBudget.attemptedCount());
+        const budgetError = new SourceError(
+          'timeout',
+          `Failed-attempt recovery budget (${Math.max(1, Math.round(activeBudget.totalMs / 1000))}s) exhausted after ${count} route${count === 1 ? '' : 's'}`,
+          undefined,
+          undefined,
+          { failureReason: 'deadline' }
+        );
+        budgetError.replay = 'safe';
+        recoveryBudgetFailures.add(budgetError);
+        // This is the request's deadline. An interrupted route never got
+        // its own full attempt and supplies no provider failure evidence.
+        for (const source of active.keys()) stop(source, budgetError);
+        reject(replayBarrier ?? budgetError);
+      };
       const launch = async (source: Source, release: () => void) => {
         const controller = new AbortController();
         const entry = { controller, release, admittedAt: this.now() };
         active.set(source, entry);
-        const canCommit = () => !done && !budgetExpired && !controller.signal.aborted && active.has(source) && (!winner || winner === source);
+        const canCommit = () => !done && !budgetExpired && !overdue() && !controller.signal.aborted && active.has(source) && (!winner || winner === source);
         const commit = () => {
+          if (overdue()) { expireBudget(); return false; }
           if (!canCommit()) return false;
           if (!winner) {
             winner = source;
+            budgetSettled = true;
             clearTimeout(hedgeTimer);
             clearTimeout(budgetTimer);
             bind(source);
@@ -443,10 +474,12 @@ export class StickyRouter {
           clearTimeout(hedgeTimer);
         };
         const accepted = () => {
+          if (overdue()) { expireBudget(); return; }
           if (!canCommit()) return;
           progress();
           // Recovery time pays for finding a responsive route. Once a provider
           // replies, its own silence watchdog bounds the active attempt.
+          budgetSettled = true;
           clearTimeout(budgetTimer);
         };
         try {
@@ -462,15 +495,26 @@ export class StickyRouter {
           // prevent a new dispatch if both attempts ultimately fail.
           if (error !== backupUnavailable && !canReplay(failure)) replayBarrier ??= failure;
           const terminal = !!winner || !active.size || failure.code === 'refused' && !canReplay(failure);
-          if (terminal) finish();
+          // The deadline stays live while the failure is recorded, so a slow
+          // health write cannot hold the request past it.
+          if (terminal) { recording = true; finish(true); }
           try { await fail(source, failure, entry.admittedAt); }
-          catch (storageError) { finish(); reject(storageError); return; }
-          if (terminal) reject(replayBarrier ?? failure);
+          catch (storageError) {
+            recording = false;
+            if (budgetExpired) return;
+            finish(); reject(storageError); return;
+          }
+          if (terminal) {
+            recording = false;
+            if (budgetExpired) return;
+            finish(); reject(replayBarrier ?? failure);
+          }
         } finally { release(); }
       };
       signal.addEventListener('abort', abort, { once: true });
       if (hedge) {
         hedgeTimer = setTimeout(() => {
+          if (overdue()) { expireBudget(); return; }
           try {
             const source = backup();
             if (source) void launch(source, this.reserve(source.id));
@@ -478,28 +522,7 @@ export class StickyRouter {
         }, this.options.hedgeAfterMs ?? HEDGE_AFTER_MS);
       }
       if (activeBudget) {
-        budgetTimer = setTimeout(() => {
-          if (done || winner) return;
-          budgetExpired = true;
-          done = true;
-          clearTimeout(hedgeTimer);
-          clearTimeout(budgetTimer);
-          signal.removeEventListener('abort', abort);
-          const count = Math.max(1, activeBudget.attemptedCount());
-          const budgetError = new SourceError(
-            'timeout',
-            `Failed-attempt recovery budget (${Math.max(1, Math.round(activeBudget.totalMs / 1000))}s) exhausted after ${count} route${count === 1 ? '' : 's'}`,
-            undefined,
-            undefined,
-            { failureReason: 'deadline' }
-          );
-          budgetError.replay = 'safe';
-          recoveryBudgetFailures.add(budgetError);
-          // This is the request's deadline. An interrupted route never got
-          // its own full attempt and supplies no provider failure evidence.
-          for (const source of active.keys()) stop(source, budgetError);
-          reject(replayBarrier ?? budgetError);
-        }, activeBudget.remainingMs);
+        budgetTimer = setTimeout(expireBudget, activeBudget.remainingMs);
       }
       void launch(primary, releasePrimary);
     });
@@ -624,7 +647,36 @@ export class StickyRouter {
         { failureReason: 'deadline' }
       );
       budgetError.replay = replay;
+      recoveryBudgetFailures.add(budgetError);
       return budgetError;
+    };
+    const recoveryExpired = () => recoveryBudgeted && recoveryLeft() <= 0;
+    // The automatic unrouted fallback spends the same recovery deadline. A
+    // reply accepted before the deadline finishes, as in raceAttempts.
+    const fallbackWithinRecovery = async (fallback: (reason: SourceError, signal: AbortSignal) => Promise<Completion>, failure: SourceError) => {
+      const left = recoveryBudgeted ? recoveryLeft() : Infinity;
+      if (!Number.isFinite(left)) return await fallback(failure, signal);
+      if (left <= 0) throw recoveryError();
+      const deadline = new AbortController();
+      let settled = false;
+      const expire = () => { if (!settled && !deadline.signal.aborted) deadline.abort(recoveryError()); };
+      const settle = () => {
+        if (recoveryLeft() <= 0) expire();
+        if (deadline.signal.aborted) return false;
+        settled = true;
+        clearTimeout(timer);
+        return true;
+      };
+      const timer = setTimeout(expire, left);
+      try {
+        return await withRoutingAttemptProgress({ commit: settle, progress: () => {}, accepted: () => { settle(); } },
+          () => withStreamTextGate({ allow: () => !deadline.signal.aborted, commit: settle },
+            () => fallback(failure, AbortSignal.any([signal, deadline.signal]))));
+      } catch (error) {
+        signal.throwIfAborted();
+        if (deadline.signal.aborted) throw deadline.signal.reason;
+        throw error;
+      } finally { clearTimeout(timer); }
     };
     // A wait never runs past the recovery deadline.
     const capWait = (left: number) => Math.min(left, recoveryLeft());
@@ -666,7 +718,7 @@ export class StickyRouter {
     try {
       for (;;) {
         signal.throwIfAborted();
-        if (recoveryBudgeted && recoveryLeft() <= 0) throw recoveryError();
+        if (recoveryExpired()) throw recoveryError();
         const currentRegistry = this.options.registry();
         const registered = currentRegistry.adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
@@ -855,7 +907,7 @@ export class StickyRouter {
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
             : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes);
           // Keep the task reserved until its fallback has settled.
-          if (!explicit && fallback) return await fallback(failure, signal);
+          if (!explicit && fallback) return await fallbackWithinRecovery(fallback, failure);
           throw failure;
         }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
@@ -937,6 +989,8 @@ export class StickyRouter {
           };
           const primaryPayload = payloadFor(selected.source, handoffPrompt);
           if (!primaryPayload) continue;
+          // Route selection can use up the last of the deadline; never dispatch past it.
+          if (recoveryExpired()) throw recoveryError();
           if (!explicit) release = this.claimTrial(selected.source.id);
           task.source = selected.source.id;
           task.switched = switched;
@@ -1049,7 +1103,7 @@ export class StickyRouter {
             const spent = elapsed();
             recoveryStart = { wall: Date.now() - spent, clock: this.now() - spent };
           }
-          if (recoveryBudgeted && recoveryLeft() <= 0) throw recoveryError(failure.output, failure.replay ?? 'safe');
+          if (recoveryExpired()) throw recoveryError(failure.output, failure.replay ?? 'safe');
           task.switched = true;
           yieldedMetadata = false;
           idleWaitEnds = undefined;

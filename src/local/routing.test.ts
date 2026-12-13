@@ -968,6 +968,104 @@ it('caps the busy-pool idle wait at the recovery deadline instead of waiting for
   }
 });
 
+const expectDeadline = (error: unknown) => expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+
+it('does not dispatch a backup when route selection used up the recovery deadline', async () => {
+  const ids = ['kilo', 'zro'];
+  let clock = Date.now(), failed = false, advanced = false;
+  const first = failing('kilo', 0, async () => { failed = true; throw new SourceError('upstream', 'route failed'); });
+  // Selecting the backup after the failure takes past the 250ms deadline.
+  const backup: Source = { ...source('zro'), acceptsRequest: () => {
+    if (!failed) return false;
+    if (!advanced) { advanced = true; clock += 1000; }
+    return true;
+  } };
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(ids),
+    now: () => clock,
+    random: () => 0,
+    hedgeAfterMs: 60_000,
+    failedAttemptBudgetMs: 250
+  });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally { await router.close(); }
+});
+
+it('rejects a reply that finishes after the recovery deadline when the timer runs late', async () => {
+  const ids = ['kilo', 'zro'];
+  const first = failing('kilo', 0, failAfter(0)), backup = source('zro');
+  vi.mocked(backup.complete).mockImplementation(async () => {
+    await delay(20);
+    // Block the event loop past the deadline so the budget timer cannot run first.
+    const until = Date.now() + 400;
+    while (Date.now() < until) { /* busy */ }
+    return { text: 'late' };
+  });
+  const router = new StickyRouter([first, backup], { registry: () => recoveryRegistry(ids), random: () => 0, hedgeAfterMs: 60_000, failedAttemptBudgetMs: 250 });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+  } finally { await router.close(); }
+});
+
+it('returns at the recovery deadline while a failed retry is still being recorded', async () => {
+  const ids = ['kilo', 'zro'];
+  const first = failing('kilo', 0, failAfter(0)), backup = failing('zro', 0, failAfter(20));
+  const router = new StickyRouter([first, backup], { registry: () => recoveryRegistry(ids), random: () => 0, hedgeAfterMs: 60_000, failedAttemptBudgetMs: 250 });
+  const record = router.recordFailure.bind(router);
+  let written = false;
+  vi.spyOn(router, 'recordFailure').mockImplementation(async (id, ...rest) => {
+    // A slow routing-history write (another process holds the lock).
+    if (id === 'zro') { await delay(800); written = true; }
+    return record(id, ...rest);
+  });
+  try {
+    const started = Date.now();
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(written).toBe(false);
+    await vi.waitFor(() => expect(written).toBe(true), { timeout: 2000 });
+  } finally { await router.close(); }
+});
+
+it('applies the remaining recovery deadline to the automatic unrouted fallback', async () => {
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const routed = failing('zro', 0, failAfter(0));
+  const unrouted = { ...source('codex'), complete: vi.fn(async (_input: ModelRequest, signal: AbortSignal) => {
+    await Promise.race([delay(750), hang(signal)]);
+    return { text: 'codex late' };
+  }) };
+  const pool = new Sources([routed, unrouted], { registry: () => registry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(unrouted.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); }
+});
+
+it('tries a pending backup when the original cold-probe window ends, not a fresh window per retry', async () => {
+  const ids = ['kilo', 'zro', 'tokenharbor'];
+  const sources = [failing('kilo', 0, failAfter(200)), failing('zro', 0, failAfter(200))];
+  const pending: Source = { ...source('tokenharbor'), available: vi.fn((signal?: AbortSignal) => hang(signal ?? new AbortController().signal)) };
+  const router = new StickyRouter([...sources, pending], {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    hedgeAfterMs: 60_000,
+    failedAttemptBudgetMs: 5000,
+    coldProbeBudgetMs: 400
+  });
+  try {
+    const started = Date.now();
+    let triedAt = 0;
+    vi.mocked(pending.complete).mockImplementation(async () => { triedAt = Date.now(); return { text: 'backup done' }; });
+    await expect(router.complete(request, AbortSignal.timeout(4000))).resolves.toEqual({ text: 'backup done' });
+    // The window opened at the first draw ends near 400ms; a per-retry reset would wait until about 800ms.
+    expect(triedAt - started).toBeLessThan(650);
+  } finally { await router.close(); }
+});
+
 it('keeps a route whose admission check stalls eligible once the probe budget ends', async () => {
   const denied: Source = {
     id: 'opencode',
