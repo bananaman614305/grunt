@@ -269,7 +269,6 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   const savedSources = adapters === undefined ? await stage(() => readSavedInstalledSources(directory, effectiveRegistry)) : undefined;
   const allowEmptyAutomaticPool = adapters === undefined && savedSources === undefined;
   const selected = [...new Set(adapters ?? savedSources ?? eligibleProviderIds(effectiveRegistry))].filter(id => id && !disabledAdapters.has(id));
-  const explicitEmpty = adapters !== undefined && selected.length === 0;
   if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection. Run: npx usegrunt setup');
   // npx cache entries can disappear. Keep a backend runtime outside that cache.
   const dist = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../dist/' : '../', import.meta.url));
@@ -324,10 +323,11 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
     const sources = effective.GRUNT_SOURCES;
     const anchorSources = sources === undefined ? undefined : [...new Set(sources.split(',').map(id => id.trim()).filter(Boolean))];
-    const writePool = anchorSources !== undefined && !explicitEmpty && (
+    const writePool = anchorSources !== undefined && (
       anchorSources.length > 0
-      || allowEmptyAutomaticPool
-      || (existing !== undefined && readAutomaticPoolSources(directory, anchorSources, effectiveRegistry) !== undefined)
+      || (existing === undefined
+        ? allowEmptyAutomaticPool
+        : readAutomaticPoolSources(directory, anchorSources, effectiveRegistry) !== undefined)
     );
     if (existing?.state === 4 && !await stage(() => runtimeVersionChanged(port, signal))) {
       if (writePool) await stage(() => writeAutomaticPool(directory, anchorSources!, selected, effectiveRegistry));
@@ -377,7 +377,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
       const installRuntime = async () => { await copyRuntime(); await stage(swapRuntime); };
       effectivePort = await installBackgroundService(entry, env, {
         ...options, selectedSources: selected, registry: effectiveRegistry,
-        allowEmptyAutomaticPool, explicitEmpty, installRuntime, restoreRuntime
+        allowEmptyAutomaticPool, installRuntime, restoreRuntime
       });
     }
   } catch (error) {
@@ -397,7 +397,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
 }
 export async function installBackgroundService(entry: string, env: Record<string, string>, options: {
   signal?: AbortSignal; selectedSources?: readonly string[]; registry?: Registry;
-  allowEmptyAutomaticPool?: boolean; explicitEmpty?: boolean;
+  allowEmptyAutomaticPool?: boolean;
   installRuntime?: () => Promise<void>; restoreRuntime?: () => Promise<void>;
 } = {}) {
   const name = 'grunt';
@@ -438,9 +438,8 @@ export async function installBackgroundService(entry: string, env: Record<string
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
     const uniqueServiceSources = serviceSources === undefined ? undefined : [...new Set(serviceSources)];
-    const canWritePool = uniqueServiceSources !== undefined && !options.explicitEmpty && (
+    const canWritePool = uniqueServiceSources !== undefined && (
       uniqueServiceSources.length > 0
-      || options.allowEmptyAutomaticPool === true
       || readAutomaticPoolSources(env.GRUNT_CONFIG_DIR!, uniqueServiceSources, options.registry) !== undefined
     );
     if (options.selectedSources && canWritePool) {
@@ -498,7 +497,7 @@ export async function installBackgroundService(entry: string, env: Record<string
   }
   await options.installRuntime?.();
   const declaredSources = env.GRUNT_SOURCES;
-  if (options.selectedSources && declaredSources !== undefined && !options.explicitEmpty) {
+  if (options.selectedSources && declaredSources !== undefined) {
     const anchor = declaredSources ? [...new Set(declaredSources.split(',').map(id => id.trim()).filter(Boolean))] : [];
     if (anchor.length > 0 || options.allowEmptyAutomaticPool === true) {
       await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, anchor, options.selectedSources, options.registry));

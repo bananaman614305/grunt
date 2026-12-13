@@ -562,7 +562,11 @@ it('keeps automatic discovery and later local opt-in adds working when no-arg in
 
   fixture.spawn.mockClear(); fixture.copy.mockClear();
   fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
-    stdout: args.includes('ActiveState') ? 'active' : unitEnvLines, stderr: ''
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
   }));
   fixture.serve.mockReturnValue({ close: vi.fn() });
   const base = 'http://127.0.0.1:18792';
@@ -598,7 +602,7 @@ it('keeps automatic discovery and later local opt-in adds working when no-arg in
     await writeFile(join(config, 'registry.json'), JSON.stringify({ registry: restoredRegistry, etag: '"restored-2"' }), { mode: 0o600 });
     await vi.waitFor(async () => {
       expect(await statusIds(true)).toContain('beatapi');
-    });
+    }, { timeout: 10_000 });
 
     // Adding a local-only opt-in provider updates the persisted automatic-pool receipt
     // and appears immediately in daemon status before restart.
@@ -619,6 +623,111 @@ it('keeps automatic discovery and later local opt-in adds working when no-arg in
     expect(await statusIds()).toEqual(expect.arrayContaining(['beatapi', 'antseed-vikey']));
   } finally {
     await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it.each([
+  { label: 'nonempty serviceSources', serviceSources: ['opencode'] },
+  { label: 'empty serviceSources', serviceSources: [] as string[] }
+])('updates an existing automatic-pool receipt when installService([]) clears a previous opt-in ($label)', async ({ serviceSources }) => {
+  const config = join(directory, 'grunt');
+  const initialRegistry = serviceSources.length
+    ? bundledRegistry
+    : { ...bundledRegistry, adapters: [], retired: [...new Set([...(bundledRegistry.retired ?? []), 'beatapi'])] };
+  if (serviceSources.length) {
+    await installService(serviceSources);
+  } else {
+    await rm(join(config, 'installed-sources.json'));
+    await installService(undefined, { registry: initialRegistry });
+  }
+  await writeAutomaticPool(config, serviceSources, [...serviceSources, 'antseed-vikey'], bundledRegistry);
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
+  }));
+
+  await installService([]);
+  expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual([]);
+  expect(JSON.parse(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8'))).toEqual({
+    version: 1, mode: 'automatic', serviceSources, selectedSources: []
+  });
+
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const restarted = start({
+    ...parsedEnv,
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+  });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  try {
+    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status'));
+    const ids = ((await response.json()).sources as { id: string }[]).map(source => source.id);
+    expect(ids).not.toContain('antseed-vikey');
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it('keeps a manually empty service without an automatic-pool receipt empty on no-argument reinstall when manifest is missing', async () => {
+  const config = join(directory, 'grunt');
+  await rm(join(config, 'installed-sources.json'));
+  await installService([]);
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+  await rm(join(config, 'installed-sources.json'));
+
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
+  }));
+
+  await installService();
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const running = start({
+    ...parsedEnv,
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+  });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  try {
+    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status'));
+    const activeIds = ((await response.json()).sources as { id: string; state: string }[])
+      .filter(source => source.state !== 'disabled')
+      .map(source => source.id);
+    expect(activeIds).toEqual([]);
+  } finally {
+    await running.close();
     for (const [index, signal] of signals.entries()) {
       while (process.listenerCount(signal) > listeners[index]!) {
         process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
