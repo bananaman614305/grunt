@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readModelRecords, type ModelRecord } from '../model-gate.js';
 import {
+  DEFAULT_BENCHMARKS_URL,
   DEFAULT_MODELS_DEV_URL,
   DEFAULT_OPENROUTER_URL,
   runSyncCli,
@@ -62,6 +63,15 @@ const baseRecords: ModelRecord[] = [
   }
 ];
 
+const tbenchHtmlFixture = `
+<!DOCTYPE html><html><body><script>
+self.__next_f.push([1,
+  "{\\"model_display\\":{\\"url\\":\\"https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017\\",\\"label\\":\\"DeepSeek V4.1 Flash 1017\\"},\\"metrics\\":{\\"accuracy\\":38.48}}," +
+  "{\\"model_display\\":{\\"url\\":\\"https://openrouter.ai/z-ai/glm-5.4\\",\\"label\\":\\"GLM 5.4\\"},\\"metrics\\":{\\"accuracy\\":45.04}}"
+]);
+</script></body></html>
+`;
+
 function fixtureFetcher({
   openRouter = {
     data: [
@@ -76,15 +86,19 @@ function fixtureFetcher({
       }
     }
   },
-  benchmarks,
+  benchmarksHtml = tbenchHtmlFixture,
+  benchmarksJson,
   failOpenRouter = false,
-  failModelsDev = false
+  failModelsDev = false,
+  failBenchmarks = false
 }: {
   openRouter?: unknown;
   modelsDev?: unknown;
-  benchmarks?: unknown;
+  benchmarksHtml?: string;
+  benchmarksJson?: unknown;
   failOpenRouter?: boolean;
   failModelsDev?: boolean;
+  failBenchmarks?: boolean;
 } = {}) {
   return async (url: string) => {
     if (url === DEFAULT_OPENROUTER_URL) {
@@ -95,30 +109,24 @@ function fixtureFetcher({
       if (failModelsDev) return new Response('unavailable', { status: 503 });
       return Response.json(modelsDev);
     }
-    if (url === 'https://benchmarks.example/scores.json' && benchmarks !== undefined) {
-      return Response.json(benchmarks);
+    if (url === DEFAULT_BENCHMARKS_URL) {
+      if (failBenchmarks) return new Response('unavailable', { status: 503 });
+      if (benchmarksJson !== undefined) return Response.json(benchmarksJson);
+      return new Response(benchmarksHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+    if (url === 'https://benchmarks.example/scores.json' && benchmarksJson !== undefined) {
+      return Response.json(benchmarksJson);
     }
     return new Response('not found', { status: 404 });
   };
 }
 
 describe('sync-model-benchmarks', () => {
-  it('refreshes changed, missing, and stale context/benchmark fields while preserving competency and fresh records', async () => {
+  it('refreshes default Terminal-Bench scores and OpenRouter/models.dev contexts while preserving competency and fresh records', async () => {
     const result = await syncModelRecords({
       records: baseRecords,
-      benchmarksUrl: 'https://benchmarks.example/scores.json',
       today: '2026-12-12',
-      fetcher: fixtureFetcher({
-        benchmarks: [
-          {
-            family: 'GLM 5.4',
-            board: 'terminal-bench',
-            score: 45.0,
-            reference: 38.5,
-            url: 'https://www.tbench.ai/leaderboard'
-          }
-        ]
-      })
+      fetcher: fixtureFetcher()
     });
 
     expect(result.changed).toBe(true);
@@ -127,7 +135,7 @@ describe('sync-model-benchmarks', () => {
 
     // Fresh unchanged record is untouched (idempotent).
     expect(result.records[0]).toEqual(baseRecords[0]);
-    // Changed context & benchmark updated.
+    // Changed context & tbench.ai benchmark updated.
     expect(result.records[1]!.context).toEqual({
       tokens: 1048576,
       url: DEFAULT_OPENROUTER_URL,
@@ -137,7 +145,7 @@ describe('sync-model-benchmarks', () => {
       board: 'terminal-bench',
       score: 45.0,
       reference: 38.5,
-      url: 'https://www.tbench.ai/leaderboard',
+      url: DEFAULT_BENCHMARKS_URL,
       checkedAt: '2026-12-12'
     });
     // Missing context filled from models.dev while preserving competency untouched.
@@ -151,40 +159,56 @@ describe('sync-model-benchmarks', () => {
     // Running a second time with the same data is a clean no-op.
     const second = await syncModelRecords({
       records: result.records,
-      benchmarksUrl: 'https://benchmarks.example/scores.json',
       today: '2026-12-12',
-      fetcher: fixtureFetcher({
-        benchmarks: [
-          {
-            family: 'GLM 5.4',
-            board: 'terminal-bench',
-            score: 45.0,
-            reference: 38.5,
-            url: 'https://www.tbench.ai/leaderboard'
-          }
-        ]
-      })
+      fetcher: fixtureFetcher()
     });
     expect(second.changed).toBe(false);
     expect(second.changes).toEqual([]);
+  });
+
+  it('rejects a partial benchmark update that introduces an inconsistent same-board reference and refuses to write', async () => {
+    const dir = await tempDir();
+    const modelsPath = join(dir, 'models.json');
+    const originalText = `${JSON.stringify(baseRecords, null, 2)}\n`;
+    await writeFile(modelsPath, originalText, 'utf8');
+
+    // Only GLM 5.4 is updated with a different reference (40.0 vs DeepSeek's 38.5 on terminal-bench).
+    const conflictingFetcher = fixtureFetcher({
+      benchmarksJson: [
+        {
+          family: 'GLM 5.4',
+          board: 'terminal-bench',
+          score: 45.0,
+          reference: 40.0,
+          url: DEFAULT_BENCHMARKS_URL
+        }
+      ]
+    });
+
+    await expect(runSyncCli(['--write', '--models', modelsPath, '--today', '2026-12-12'], { fetcher: conflictingFetcher }))
+      .rejects.toThrow(/differs from another record on terminal-bench/);
+
+    // Original models.json on disk must remain untouched.
+    expect(await readFile(modelsPath, 'utf8')).toBe(originalText);
   });
 
   it('continues when one public source fails and throws only if all sources fail', async () => {
     const partial = await syncModelRecords({
       records: baseRecords,
       today: '2026-12-12',
-      fetcher: fixtureFetcher({ failOpenRouter: true })
+      fetcher: fixtureFetcher({ failOpenRouter: true, failBenchmarks: true })
     });
     expect(partial.fetchedSources).toEqual(['models.dev']);
     expect(partial.sourceErrors).toEqual([
-      expect.objectContaining({ source: 'openrouter', error: expect.stringContaining('HTTP 503') })
+      expect.objectContaining({ source: 'openrouter', error: expect.stringContaining('HTTP 503') }),
+      expect.objectContaining({ source: 'benchmarks', error: expect.stringContaining('HTTP 503') })
     ]);
     expect(partial.records[2]!.context?.tokens).toBe(262144);
 
     await expect(syncModelRecords({
       records: baseRecords,
       today: '2026-12-12',
-      fetcher: fixtureFetcher({ failOpenRouter: true, failModelsDev: true })
+      fetcher: fixtureFetcher({ failOpenRouter: true, failModelsDev: true, failBenchmarks: true })
     })).rejects.toThrow(/All metadata sources failed/);
   });
 
@@ -196,14 +220,15 @@ describe('sync-model-benchmarks', () => {
 
     const checkDrift = await runSyncCli(['--check', '--models', modelsPath, '--today', '2026-12-12'], { fetcher });
     expect(checkDrift.exitCode).toBe(1);
-    expect(JSON.parse(checkDrift.stdout)).toMatchObject({ mode: 'check', changed: true, changeCount: 2 });
+    expect(JSON.parse(checkDrift.stdout)).toMatchObject({ mode: 'check', changed: true, changeCount: 3 });
 
     const writeRes = await runSyncCli(['--write', '--models', modelsPath, '--today', '2026-12-12'], { fetcher });
     expect(writeRes.exitCode).toBe(0);
-    expect(JSON.parse(writeRes.stdout)).toMatchObject({ mode: 'write', changed: true, wrote: true, changeCount: 2 });
+    expect(JSON.parse(writeRes.stdout)).toMatchObject({ mode: 'write', changed: true, wrote: true, changeCount: 3 });
 
     const written = readModelRecords(JSON.parse(await readFile(modelsPath, 'utf8')));
     expect(written.find(r => r.family === 'K EXAONE')?.context?.tokens).toBe(262144);
+    expect(written.find(r => r.family === 'GLM 5.4')?.benchmark?.score).toBe(45.0);
 
     const checkClean = await runSyncCli(['--check', '--models', modelsPath, '--today', '2026-12-12'], { fetcher });
     expect(checkClean.exitCode).toBe(0);

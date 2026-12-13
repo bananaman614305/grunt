@@ -726,9 +726,7 @@ export class DeclarativeApi implements Source {
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (verify && !verify(row.id)) return false;
-      // Runcrate publishes list prices. Its verified account grant determines which requests are free.
       if (!servesEnoughContext(row, this.id)) return false;
-      if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
       return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
     });

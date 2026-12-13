@@ -991,22 +991,35 @@ it('enforces dynamic scored modelFamilies on active catalog-backed adapters and 
   expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [{ ...catalogDeclarative, status: 'inactive' }] })).toEqual([]);
 });
 
-it('strips competency from legacy feed projections while preserving it via competencyModelFamilies in v10 publications', async () => {
+it('strips competency and preserves legacy EXAONE selector for released v10 clients while restoring scored selection for current clients', async () => {
   const projected = withCompetencyModelRecords(bundledRegistry);
   expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
+  expect(projected.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(projected.scoredCatalogAdapters).toEqual(['exaone']);
   expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
   });
+
+  // Simulate a released v10 client that ignores competencyModelFamilies and scoredCatalogAdapters.
+  const { competencyModelFamilies: _ignoredComp, scoredCatalogAdapters: _ignoredScored, ...releasedView } = JSON.parse(JSON.stringify(projected));
+  const releasedValidated = validateRegistry(releasedView);
+  expect(releasedValidated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(releasedValidated.modelFamilies?.find(record => record.family === 'K EXAONE')?.context?.tokens).toBe(1048576);
+
+  // Current clients decode competencyModelFamilies and restore modelFamilies: "scored".
   const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
+  expect(decoded.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
   expect(decoded.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
   });
   expect(decoded).not.toHaveProperty('competencyModelFamilies');
+  expect(decoded).not.toHaveProperty('scoredCatalogAdapters');
 
   for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     const legacy = validateRegistry(publish(bundledRegistry));
     expect(legacy).not.toHaveProperty('modelFamilies');
     expect(legacy).not.toHaveProperty('competencyModelFamilies');
+    expect(legacy).not.toHaveProperty('scoredCatalogAdapters');
   }
 
   const path = await directory();
@@ -1015,9 +1028,17 @@ it('strips competency from legacy feed projections while preserving it via compe
   await writeFile(inPath, JSON.stringify(bundledRegistry));
   const { execFileSync } = await import('node:child_process');
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inPath, '--publish-v10', outPath], { stdio: 'pipe' });
-  const raw = JSON.parse(await readFile(outPath, 'utf8')) as { modelFamilies?: Record<string, unknown>[]; competencyModelFamilies?: Record<string, unknown>[] };
+  const raw = JSON.parse(await readFile(outPath, 'utf8')) as {
+    adapters?: Adapter[];
+    modelFamilies?: Record<string, unknown>[];
+    competencyModelFamilies?: Record<string, unknown>[];
+    scoredCatalogAdapters?: string[];
+  };
   expect(raw.modelFamilies?.every(record => !Object.hasOwn(record, 'competency'))).toBe(true);
+  expect(raw.adapters?.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(raw.scoredCatalogAdapters).toEqual(['exaone']);
   expect(raw.competencyModelFamilies?.some(record => record.family === 'K EXAONE' && Object.hasOwn(record, 'competency'))).toBe(true);
   const validated = validateRegistry(raw);
+  expect(validated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
   expect(validated.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('pass');
 });

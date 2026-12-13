@@ -30,12 +30,17 @@ describe('historical registry repins', () => {
     expect(vanilla(() => best('opencode', [selected]))).toBe(selected);
   });
 
-  it('identifies both EXAONE revisions from 6e0aa0e and admits them via competency once served context meets the 128k floor', () => {
+  it('identifies both EXAONE revisions from 6e0aa0e and admits them via competency and documented context fallback', () => {
     forgetServedContexts();
     for (const id of ['k-exaone_v2.5', 'k-exaone']) {
       expect(best('exaone', [id])).toBe(id);
+      // ID-only catalog rows admit via provider-documented 1M context fallback + one-time competency pass.
+      expect(vanilla(() => best('exaone', [id]))).toBe(id);
+      // A provider reporting below-floor served context still rejects the model.
+      noteServedContext('exaone', id, 65536);
       expect(vanilla(() => best('exaone', [id]))).toBeUndefined();
-      noteServedContext('exaone', id, 131072);
+      // Restoring served context at the 128k floor re-admits it.
+      noteServedContext('exaone', id, 128000);
       expect(vanilla(() => best('exaone', [id]))).toBe(id);
     }
     forgetServedContexts();

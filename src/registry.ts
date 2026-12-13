@@ -1409,11 +1409,27 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(candidate.id);
     }
   }
+  const hasScoredCatalogAdapters = Object.hasOwn(registry, 'scoredCatalogAdapters');
+  const scoredAdapterIds = new Set<string>();
+  if (hasScoredCatalogAdapters) {
+    const list = (registry as Record<string, unknown>).scoredCatalogAdapters;
+    if (!Array.isArray(list) || !list.length || list.length > ADAPTERS_MAX
+      || list.some(entry => typeof entry !== 'string' || !ID_PATTERN.test(entry))) return fail();
+    for (const entry of list as string[]) scoredAdapterIds.add(entry);
+  }
   const result = structuredClone(value as Registry);
   if (withCompetency || versioned) {
     result.modelFamilies = families;
     delete (result as Registry & { competencyModelFamilies?: unknown }).competencyModelFamilies;
     delete (result as Registry & { versionedModelFamilies?: unknown }).versionedModelFamilies;
+  }
+  if (hasScoredCatalogAdapters) {
+    for (const adapter of result.adapters) {
+      if (scoredAdapterIds.has(adapter.id) && adapter.model === undefined && adapter.models === undefined) {
+        adapter.modelFamilies = 'scored';
+      }
+    }
+    delete (result as Registry & { scoredCatalogAdapters?: unknown }).scoredCatalogAdapters;
   }
   for (const adapter of result.adapters) {
     // Accept previous feeds without carrying the legacy verdict into the daemon or new feeds.
@@ -1548,7 +1564,7 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
 // Released readers retain their original routing preference for surviving providers.
 const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
 function legacyLabels(registry: Registry, kiloPool = false): Registry {
-  const { modelFamilies: _families, competencyModelFamilies: _competency, versionedModelFamilies: _versioned, ...feed } = registry as Registry & { competencyModelFamilies?: unknown; versionedModelFamilies?: unknown };
+  const { modelFamilies: _families, competencyModelFamilies: _competency, versionedModelFamilies: _versioned, scoredCatalogAdapters: _scored, ...feed } = registry as Registry & { competencyModelFamilies?: unknown; versionedModelFamilies?: unknown; scoredCatalogAdapters?: unknown };
   const totals = { stable: 0, experimental: 0 };
   for (const adapter of feed.adapters) totals[adapter.tier] += adapter.weight;
   const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
@@ -1748,14 +1764,40 @@ export function publishedCatalogRegistry(registry: Registry): Registry {
   });
 }
 
-// Released v10 clients reject unknown ModelRecord fields such as `competency`.
-// Keep `modelFamilies` stripped for older v10 readers and publish full records
-// under `competencyModelFamilies` for current readers.
-export function withCompetencyModelRecords(feed: Registry): Registry & { competencyModelFamilies?: ModelFamily[] } {
+// Released v10 clients reject unknown ModelRecord fields such as `competency`
+// and require `record.benchmark` under `modelFamilies: "scored"`.
+// Keep `modelFamilies` stripped and preserve legacy family selectors on
+// competency-only scored routes for older v10 readers, while publishing full
+// records under `competencyModelFamilies` and restoring `"scored"` via
+// `scoredCatalogAdapters` for current readers.
+export function withCompetencyModelRecords(
+  feed: Registry
+): Registry & { competencyModelFamilies?: ModelFamily[]; scoredCatalogAdapters?: string[] } {
   const competencyModelFamilies = feed.modelFamilies;
   if (!competencyModelFamilies?.some(record => record.competency !== undefined)) return feed;
   const modelFamilies = competencyModelFamilies.map(({ competency: _competency, ...legacy }) => legacy);
-  return { ...feed, modelFamilies, competencyModelFamilies };
+  const legacyFamiliesByRoute = new Map<string, string[]>();
+  for (const record of competencyModelFamilies) {
+    if (!record.benchmark && record.competency?.verdict === 'pass' && record.competency.route) {
+      const list = legacyFamiliesByRoute.get(record.competency.route) ?? [];
+      list.push(record.family);
+      legacyFamiliesByRoute.set(record.competency.route, list);
+    }
+  }
+  const scoredCatalogAdapters: string[] = [];
+  const adapters = feed.adapters.map(adapter => {
+    const legacyFamilies = legacyFamiliesByRoute.get(adapter.id);
+    if (adapter.modelFamilies !== 'scored' || !legacyFamilies?.length) return adapter;
+    scoredCatalogAdapters.push(adapter.id);
+    return { ...adapter, modelFamilies: legacyFamilies };
+  });
+  return {
+    ...feed,
+    adapters,
+    modelFamilies,
+    competencyModelFamilies,
+    ...(scoredCatalogAdapters.length ? { scoredCatalogAdapters } : {})
+  };
 }
 
 function writePublication(output: string, feed: Registry) {

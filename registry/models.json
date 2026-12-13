@@ -231,6 +231,11 @@
       "verdict": "pass",
       "checkedAt": "2026-12-12",
       "route": "exaone"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://docs.exaone.ai/en/docs/k-exaone",
+      "checkedAt": "2026-12-12"
     }
   }
 ]

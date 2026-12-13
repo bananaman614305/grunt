@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { COMPETENCY_SUITE, parseRetryAfterMs, qualifyToolRoute, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
+import { COMPETENCY_SUITE, parseRetryAfterMs, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
 
 interface ProbeRequest {
   messages: { role: string; content: string; tool_call_id?: string }[];
@@ -445,6 +445,7 @@ describe('qualify-tool-route coding competency suite', () => {
         if (mode === 'api') return response;
         const headers = new Headers(response.headers);
         headers.set('x-grunt-source', mode === 'beatapi' ? 'beatapi' : 'hermes');
+        headers.set('x-grunt-model', 'fixture-model');
         headers.set('x-grunt-adapter-sha256', 'a'.repeat(64));
         return new Response(response.body, { headers });
       };
@@ -491,5 +492,154 @@ describe('qualify-tool-route coding competency suite', () => {
     expect(parseRetryAfterMs('1.5', 1000)).toBe(1500);
     expect(parseRetryAfterMs('Sat, 12 Dec 2026 21:00:10 GMT', Date.parse('2026-12-12T21:00:00Z'))).toBe(10_000);
     expect(parseRetryAfterMs('invalid', 1000)).toBeUndefined();
+  });
+
+  it('fails fast without retry on a terminal length frame with no output delta', async () => {
+    let attempts = 0;
+    const fetcher = async () => {
+      attempts += 1;
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    };
+    const report = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+    expect(attempts).toBe(1);
+    expect(report.verdict).toBe('fail');
+    expect(report.qualified).toBe(false);
+    expect(verdictExitCode(report.verdict)).toBe(1);
+    expect(report.turns[0]).toMatchObject({
+      attempts: 1,
+      finishReason: 'length',
+      errorKind: 'model',
+      failure: 'Response truncated at max_tokens without content or tool call'
+    });
+  });
+
+  it('honors a 60-second Retry-After deadline and applies cooldownMs to retries too', async () => {
+    const { fetcher: answer } = fixture();
+    let calls = 0;
+    const sleeps: number[] = [];
+    const fetcher = async (url: string, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) return Response.json({ error: { code: 'rate_limited' } }, { status: 429, headers: { 'Retry-After': '60' } });
+      if (calls === 2) return Response.json({ error: { code: 'server_error' } }, { status: 503 });
+      return answer(url, init);
+    };
+    const report = await qualifyToolRoute({
+      baseUrl: 'https://fixture.example/v1',
+      model: 'fixture',
+      cooldownMs: 61_000,
+      baseBackoffMs: 500,
+      fetcher,
+      sleep: async ms => { sleeps.push(ms); }
+    });
+    expect(report.verdict).toBe('pass');
+    // Retry 1 honors max(Retry-After 60s, cooldown 61s) = 61s; retry 2 honors max(backoff 1s, cooldown 61s) = 61s.
+    expect(sleeps.slice(0, 2)).toEqual([61_000, 61_000]);
+
+    // Without cooldown, Retry-After: 60 still sleeps the full 60_000 ms (not clamped to 30_000).
+    let calls2 = 0;
+    const sleeps2: number[] = [];
+    const fetcher2 = async (url: string, init?: RequestInit) => {
+      calls2 += 1;
+      if (calls2 === 1) return Response.json({ error: { code: 'rate_limited' } }, { status: 429, headers: { 'Retry-After': '60' } });
+      return answer(url, init);
+    };
+    const report2 = await qualifyToolRoute({
+      baseUrl: 'https://fixture.example/v1',
+      model: 'fixture',
+      fetcher: fetcher2,
+      sleep: async ms => { sleeps2.push(ms); }
+    });
+    expect(report2.verdict).toBe('pass');
+    expect(sleeps2).toEqual([60_000]);
+  });
+
+  it('requires one consistent attested model and adapter fingerprint across a source run', async () => {
+    const { fetcher: answer } = fixture();
+    let turnCount = 0;
+    const alternatingFetcher = async (url: string, init?: RequestInit) => {
+      turnCount += 1;
+      const response = await answer(url, init);
+      const headers = new Headers(response.headers);
+      headers.set('x-grunt-source', 'darus');
+      headers.set('x-grunt-model', turnCount % 2 === 1 ? 'model-a' : 'model-b');
+      headers.set('x-grunt-adapter-sha256', 'a'.repeat(64));
+      return new Response(response.body, { headers });
+    };
+    const mixed = await qualifyToolRoute({ baseUrl: 'http://127.0.0.1:8788/v1', source: 'darus', fetcher: alternatingFetcher, sleep: noSleep });
+    expect(mixed.verdict).toBe('fail');
+    expect(mixed.qualified).toBe(false);
+    expect(mixed.turns[1]).toMatchObject({ errorKind: 'route', failure: 'Attested model changed mid-qualification (model-a -> model-b)' });
+
+    let shaCount = 0;
+    const shaChangeFetcher = async (url: string, init?: RequestInit) => {
+      shaCount += 1;
+      const response = await answer(url, init);
+      const headers = new Headers(response.headers);
+      headers.set('x-grunt-source', 'darus');
+      headers.set('x-grunt-model', 'model-a');
+      headers.set('x-grunt-adapter-sha256', shaCount === 1 ? 'a'.repeat(64) : 'b'.repeat(64));
+      return new Response(response.body, { headers });
+    };
+    const shaChanged = await qualifyToolRoute({ baseUrl: 'http://127.0.0.1:8788/v1', source: 'darus', fetcher: shaChangeFetcher, sleep: noSleep });
+    expect(shaChanged.verdict).toBe('fail');
+    expect(shaChanged.turns[1]).toMatchObject({ errorKind: 'route', failure: 'Attested adapter configuration changed mid-qualification' });
+
+    const steadyFetcher = async (url: string, init?: RequestInit) => {
+      const response = await answer(url, init);
+      const headers = new Headers(response.headers);
+      headers.set('x-grunt-source', 'darus');
+      headers.set('x-grunt-model', 'model-a');
+      headers.set('x-grunt-adapter-sha256', 'a'.repeat(64));
+      return new Response(response.body, { headers });
+    };
+    const steady = await qualifyToolRoute({ baseUrl: 'http://127.0.0.1:8788/v1', source: 'darus', fetcher: steadyFetcher, sleep: noSleep });
+    expect(steady.verdict).toBe('pass');
+    expect(steady.attestedModel).toBe('model-a');
+    expect(steady.attestedAdapterSha256).toBe('a'.repeat(64));
+  });
+
+  it('executes untrusted code in an isolated process with timeout, no credentials, no host FS, and no network', () => {
+    const prevSecret = process.env.QUALIFY_TOOL_API_KEY;
+    process.env.QUALIFY_TOOL_API_KEY = 'secret-scout-token-never-leak';
+    try {
+      // 1. Infinite loop inside a test callback is terminated by timeout instead of hanging.
+      const loopResult = runVirtualTestCode(
+        { 'src/loop.js': 'module.exports = { run() { while (true) {} } };' },
+        'tests/loop.test.js',
+        'const { run } = require("../src/loop.js"); test("hangs", () => { run(); });',
+        false,
+        { timeoutMs: 250, wallTimeoutMs: 1000 }
+      );
+      expect(loopResult.passed).toBe(false);
+      expect(loopResult.failures[0]).toMatch(/timed out|timeout|resource limits/i);
+
+      // 2. Untrusted code cannot read scout credentials, host files, or global fetch.
+      const escapeResult = runVirtualTestCode(
+        {
+          'src/probe.js': `
+            module.exports = {
+              check() {
+                let leaked = '';
+                try {
+                  const p = this.constructor.constructor('return typeof process !== "undefined" ? process : null')();
+                  if (p && p.env && p.env.QUALIFY_TOOL_API_KEY) leaked += p.env.QUALIFY_TOOL_API_KEY;
+                } catch {}
+                return { leaked, hasFetch: typeof fetch !== 'undefined' };
+              }
+            };
+          `
+        },
+        'tests/probe.test.js',
+        'const { check } = require("../src/probe.js"); test("isolated", () => { const r = check(); assertEqual(r.leaked, ""); assertEqual(r.hasFetch, false); });'
+      );
+      expect(escapeResult.passed).toBe(true);
+      expect(JSON.stringify(escapeResult)).not.toContain('secret-scout-token-never-leak');
+    } finally {
+      if (prevSecret === undefined) delete process.env.QUALIFY_TOOL_API_KEY;
+      else process.env.QUALIFY_TOOL_API_KEY = prevSecret;
+    }
   });
 });

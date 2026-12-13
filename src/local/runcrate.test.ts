@@ -237,3 +237,34 @@ it('requires exact-credential billing verification for both direct vault keys an
     key_topups_disabled: true
   });
 });
+
+it('filters explicitly paid models from a mixed Runcrate catalog before ranking scored offers', async () => {
+  const path = await directory();
+  await writeRuncrateGrant(grant, path, { verification: verified(grant) });
+  const dispatched: string[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/models')) {
+      return Response.json({
+        data: [
+          { id: 'z-ai/glm-5.4', pricing: { prompt: '0.001', completion: '0.002' } },
+          { id: 'moonshotai/kimi-k3.1-pro', is_free: false },
+          { id: RUNCRATE_DEEPSEEK }
+        ]
+      });
+    }
+    const body = JSON.parse(String(init?.body)) as { model: string };
+    dispatched.push(body.model);
+    if (body.model !== RUNCRATE_DEEPSEEK) {
+      return Response.json({ error: { message: 'payment required' } }, { status: 402 });
+    }
+    return reply(body.model);
+  });
+  const source = new DeclarativeApi('runcrate', { directory: path, fetcher });
+  try {
+    expect(await source.available()).toBe(true);
+    await expect(source.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello from Runcrate' });
+    expect(dispatched).toEqual([RUNCRATE_DEEPSEEK]);
+  } finally {
+    await source.close();
+  }
+});

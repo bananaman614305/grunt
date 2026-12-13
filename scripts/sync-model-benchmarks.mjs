@@ -4,11 +4,16 @@ import { parseArgs } from 'node:util';
 
 export const DEFAULT_OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
+export const DEFAULT_BENCHMARKS_URL = 'https://www.tbench.ai/';
 export const DEFAULT_MODELS_PATH = 'registry/models.json';
 export const DEFAULT_STALE_DAYS = 45;
 const FETCH_TIMEOUT_MS = 15_000;
+const MODEL_RECORDS_MAX = 100;
+const ALIAS_MAX = 200;
 const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
 const BENCHMARK_BOARDS = new Set(['terminal-bench', 'swe-bench-verified', 'terminal-bench-2.1', 'terminal-bench-4.0']);
+const COMPETENCY_VERDICTS = new Set(['pass', 'fail']);
+const REFERENCE_FAMILY_KEY = 'deepseek-v4-1-flash';
 
 // Keep normalized family keys identical to src/model-gate.ts.
 const offerLabels = /(?:-(?:free|eco|economy|tee|batch|starter|gatewayai|(?:20\d{2}-?)?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])))+$/;
@@ -53,6 +58,90 @@ function isStale(checkedAt, today, staleDays) {
   if (!isValidDay(checkedAt)) return true;
   const ageMs = Date.parse(today) - Date.parse(checkedAt);
   return ageMs > staleDays * 24 * 60 * 60 * 1000;
+}
+
+// Mirror src/model-gate.ts modelRecordErrors so sync can never emit a registry Grunt rejects.
+export function validateCandidateRecords(value) {
+  if (!Array.isArray(value) || value.length > MODEL_RECORDS_MAX) {
+    return [`records: must be an array of at most ${MODEL_RECORDS_MAX}`];
+  }
+  const errors = [];
+  const seen = new Set();
+  const families = new Set();
+  const references = new Map();
+  value.forEach((row, index) => {
+    const r = row && typeof row === 'object' && !Array.isArray(row) ? row : undefined;
+    if (!r) { errors.push(`${index}: must be an object`); return; }
+    const key = typeof r.family === 'string' && r.family.length <= ALIAS_MAX ? modelKey(r.family) : '';
+    if (!key || families.has(key)) errors.push(`${index}.family: must be a unique non-empty family`);
+    else families.add(key);
+    if (r.aliases !== undefined && (!Array.isArray(r.aliases) || !r.aliases.length)) {
+      errors.push(`${index}.aliases: must be a non-empty array`);
+    } else if (Array.isArray(r.aliases)) {
+      for (const alias of r.aliases) {
+        if (typeof alias !== 'string' || !alias.trim() || alias.length > ALIAS_MAX || seen.has(alias)) {
+          errors.push(`${index}.aliases: ${JSON.stringify(alias)} must be a unique non-empty string`);
+        } else {
+          seen.add(alias);
+        }
+      }
+    }
+    if (r.benchmark !== undefined) {
+      const b = r.benchmark && typeof r.benchmark === 'object' ? r.benchmark : {};
+      if (!BENCHMARK_BOARDS.has(b.board)) errors.push(`${index}.benchmark.board: must be one of ${[...BENCHMARK_BOARDS].join(', ')}`);
+      if (!isPercent(b.score)) errors.push(`${index}.benchmark.score: must be a percentage`);
+      if (!isPercent(b.reference)) errors.push(`${index}.benchmark.reference: must be the DeepSeek V4.1 Flash score on the same board`);
+      if (!isHttpsUrl(b.url)) errors.push(`${index}.benchmark.url: must be the HTTPS source`);
+      if (!isValidDay(b.checkedAt)) errors.push(`${index}.benchmark.checkedAt: must be a YYYY-MM-DD day`);
+      if (isPercent(b.reference) && typeof b.board === 'string') {
+        const known = references.get(b.board);
+        if (known !== undefined && known !== b.reference) {
+          errors.push(`${index}.benchmark.reference: differs from another record on ${b.board}`);
+        }
+        references.set(b.board, b.reference);
+      }
+    }
+    if (r.context !== undefined) {
+      const c = r.context && typeof r.context === 'object' ? r.context : {};
+      if (!isPositiveInt(c.tokens)) errors.push(`${index}.context.tokens: must be a positive integer`);
+      if (!isHttpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
+      if (!isValidDay(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
+    }
+    if (r.competency !== undefined) {
+      const comp = r.competency && typeof r.competency === 'object' && !Array.isArray(r.competency) ? r.competency : undefined;
+      if (!comp) {
+        errors.push(`${index}.competency: must be an object`);
+      } else {
+        if (typeof comp.suite !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(comp.suite)) {
+          errors.push(`${index}.competency.suite: must be a non-empty suite identifier`);
+        }
+        if (!COMPETENCY_VERDICTS.has(comp.verdict)) {
+          errors.push(`${index}.competency.verdict: must be one of ${[...COMPETENCY_VERDICTS].join(', ')}`);
+        }
+        if (!isValidDay(comp.checkedAt)) {
+          errors.push(`${index}.competency.checkedAt: must be a YYYY-MM-DD day`);
+        }
+        if (comp.route !== undefined && (typeof comp.route !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(comp.route))) {
+          errors.push(`${index}.competency.route: must be a valid adapter ID`);
+        }
+        for (const field of Object.keys(comp)) {
+          if (!['suite', 'verdict', 'checkedAt', 'route'].includes(field)) {
+            errors.push(`${index}.competency.${field}: is not a competency field`);
+          }
+        }
+      }
+    }
+    if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
+      || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
+      errors.push(`${index}.publishers: must be a non-empty array of lowercase owner prefixes`);
+    }
+    for (const field of Object.keys(r)) {
+      if (!['family', 'aliases', 'publishers', 'benchmark', 'context', 'competency'].includes(field)) {
+        errors.push(`${index}.${field}: is not a model record field`);
+      }
+    }
+  });
+  return errors;
 }
 
 export function extractOpenRouterContexts(payload, sourceUrl = DEFAULT_OPENROUTER_URL) {
@@ -100,7 +189,44 @@ export function extractModelsDevContexts(payload, sourceUrl = DEFAULT_MODELS_DEV
   return map;
 }
 
-export function extractBenchmarkUpdates(payload) {
+export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_URL) {
+  const map = new Map();
+  if (typeof html !== 'string' || !html) return map;
+  const unescaped = html.replace(/\\"/g, '"');
+  const bestByKey = new Map();
+  for (const chunk of unescaped.split('"model_display":{').slice(1)) {
+    const label = chunk.match(/"label":"([^"]+)"/)?.[1];
+    const acc = chunk.match(/"metrics":\{"accuracy":([0-9.]+)/)?.[1];
+    if (!label || !acc) continue;
+    const rawScore = Number(acc);
+    if (!isPercent(rawScore)) continue;
+    const key = modelKey(label);
+    if (!key) continue;
+    const rounded = Math.round(rawScore * 10) / 10;
+    const existing = bestByKey.get(key);
+    if (existing === undefined || rounded > existing) bestByKey.set(key, rounded);
+  }
+  const reference = bestByKey.get(REFERENCE_FAMILY_KEY);
+  if (!isPercent(reference)) return map;
+  for (const [key, score] of bestByKey.entries()) {
+    map.set(key, {
+      board: 'terminal-bench',
+      score,
+      reference,
+      url: sourceUrl
+    });
+  }
+  return map;
+}
+
+export function extractBenchmarkUpdates(payload, sourceUrl = DEFAULT_BENCHMARKS_URL) {
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try { return extractBenchmarkUpdates(JSON.parse(trimmed), sourceUrl); } catch { /* Fall through to HTML parser. */ }
+    }
+    return extractTbenchLeaderboard(payload, sourceUrl);
+  }
   const map = new Map();
   const rows = Array.isArray(payload)
     ? payload
@@ -143,11 +269,28 @@ async function fetchJson(url, fetcher) {
   return response.json();
 }
 
+async function fetchBenchmarkPayload(url, fetcher) {
+  const safeUrl = assertSafeSourceUrl(url);
+  const response = await fetcher(safeUrl, {
+    method: 'GET',
+    redirect: 'error',
+    headers: { Accept: 'application/json, text/html' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`HTTP ${response.status} from ${safeUrl}`);
+  }
+  const contentType = response.headers.get('content-type') ?? '';
+  if (/\bjson\b/i.test(contentType)) return response.json();
+  return response.text();
+}
+
 export async function syncModelRecords({
   records,
   openRouterUrl = DEFAULT_OPENROUTER_URL,
   modelsDevUrl = DEFAULT_MODELS_DEV_URL,
-  benchmarksUrl,
+  benchmarksUrl = DEFAULT_BENCHMARKS_URL,
   today = new Date().toISOString().slice(0, 10),
   staleDays = DEFAULT_STALE_DAYS,
   fetcher = fetch
@@ -187,8 +330,8 @@ export async function syncModelRecords({
       name: 'benchmarks',
       url: benchmarksUrl,
       load: async () => {
-        const json = await fetchJson(benchmarksUrl, fetcher);
-        benchmarkUpdates = extractBenchmarkUpdates(json);
+        const payload = await fetchBenchmarkPayload(benchmarksUrl, fetcher);
+        benchmarkUpdates = extractBenchmarkUpdates(payload, isHttpsUrl(benchmarksUrl) ? benchmarksUrl : DEFAULT_BENCHMARKS_URL);
       }
     });
   }
@@ -233,7 +376,7 @@ export async function syncModelRecords({
       }
     }
 
-    // Refresh public benchmark metadata when a benchmark feed is supplied.
+    // Refresh public benchmark metadata when a matching benchmark entry is available.
     const benchMatch = benchmarkUpdates.get(key);
     if (benchMatch) {
       const current = record.benchmark;
@@ -244,11 +387,14 @@ export async function syncModelRecords({
         url: benchMatch.url,
         checkedAt: benchMatch.checkedAt ?? today
       };
+      const sameHost = current?.url && next.url && (() => {
+        try { return new URL(current.url).host === new URL(next.url).host; } catch { return false; }
+      })();
       const needsUpdate = !current
         || current.board !== next.board
         || current.score !== next.score
         || current.reference !== next.reference
-        || current.url !== next.url
+        || !sameHost && current.url !== next.url
         || isStale(current.checkedAt, today, staleDays);
       if (needsUpdate) {
         changes.push({
@@ -260,6 +406,13 @@ export async function syncModelRecords({
         record.benchmark = next;
       }
     }
+  }
+
+  // Validate the complete candidate list before returning or writing so partial or
+  // conflicting updates (such as a mismatched same-board reference) can never be emitted.
+  const validationErrors = validateCandidateRecords(updated);
+  if (validationErrors.length) {
+    throw new Error(`Invalid candidate model records: ${validationErrors[0]}`);
   }
 
   return {
@@ -280,7 +433,7 @@ export async function runSyncCli(argv, { fetcher = fetch } = {}) {
       models: { type: 'string', default: DEFAULT_MODELS_PATH },
       'openrouter-url': { type: 'string', default: DEFAULT_OPENROUTER_URL },
       'models-dev-url': { type: 'string', default: DEFAULT_MODELS_DEV_URL },
-      'benchmarks-url': { type: 'string' },
+      'benchmarks-url': { type: 'string', default: DEFAULT_BENCHMARKS_URL },
       today: { type: 'string' },
       'stale-days': { type: 'string' },
       help: { type: 'boolean', default: false }
@@ -291,8 +444,9 @@ export async function runSyncCli(argv, { fetcher = fetch } = {}) {
       exitCode: 0,
       stdout: [
         'Usage: node scripts/sync-model-benchmarks.mjs [--check | --write] [--models registry/models.json]',
-        '  [--openrouter-url <url>] [--models-dev-url <url>] [--benchmarks-url <url>] [--today YYYY-MM-DD]',
-        'Fetches free public JSON metadata (0 LLM tokens) to refresh context/benchmark fields in registry/models.json.',
+        `  [--openrouter-url <url>] [--models-dev-url <url>] [--benchmarks-url <url>] [--today YYYY-MM-DD]`,
+        'Fetches free public metadata (0 LLM tokens) from OpenRouter, models.dev, and Terminal-Bench (tbench.ai)',
+        'to refresh context and benchmark fields in registry/models.json, validating the complete record list before writing.',
         'Exit codes: --check returns 0 if up to date, 1 if updates are available; --write returns 0 after updating.'
       ].join('\n')
     };

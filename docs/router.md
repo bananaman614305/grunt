@@ -64,8 +64,11 @@ coding competency verdict (`competency: { suite, verdict: "pass" | "fail", check
 Records also carry served context when known, source URLs and verification dates.
 Validation warns when a benchmark score or context check is more than 60 days old;
 one-time competency verdicts are never periodically re-probed. Run
-`node scripts/sync-model-benchmarks.mjs --check` (or `--write`) on demand to
-refresh public context/benchmark JSON metadata with zero LLM tokens.
+`node scripts/sync-model-benchmarks.mjs --check` (or `--write`, or `pnpm sync:models`)
+on demand to refresh public context windows (`openrouter.ai`, `models.dev`) and
+Terminal-Bench scores (`https://www.tbench.ai/`) with zero LLM tokens;
+the script validates the full candidate record list (including same-board
+reference consistency) before writing.
 
 Active catalog-backed routes must use `"modelFamilies": "scored"` rather than
 maintaining hardcoded per-provider model lists (enforced by registry validation
@@ -229,18 +232,22 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   `--cooldown-seconds 61` to space out requests with the same per-turn deadline.
   The deterministic `coding-v1` suite checks compact `L0` `tool_choice` obedience
   (`auto` plain-text abstention, `required`, and named `read_snapshot`) followed
-  by real in-memory `read_file` / `apply_edit` / `run_tests` execution on fixed
-  coding bugs (`L1` single-file range merger, `L2` two-file sliding-window limiter,
-  and `L3` two-file topological scheduler) with strict JSON schema validation,
-  documented-spec hidden checks, and a clean-stop check after green tests
-  (`max_tokens: 8192`). Transient upstream errors (`429`, `408`, `5xx`, timeouts,
-  empty streams) retry up to three attempts per turn with exponential backoff and
-  `Retry-After`; if retries are exhausted, the probe exits `2` with
-  `verdict: "inconclusive"` so transient flakes never reject a healthy model. Hard
-  route errors (`400`, `401`, `403`, `404`, `424`) and competency failures fail fast
-  and exit `1` with `verdict: "fail"`. Passing routes exit `0` with
-  `verdict: "pass"` and are recorded once in `registry/models.json` without
-  periodic re-probing.
+  by real `read_file` / `apply_edit` / `run_tests` execution on fixed coding bugs
+  (`L1` single-file range merger, `L2` two-file sliding-window limiter, and `L3`
+  two-file topological scheduler) inside an isolated child process (no scout
+  credentials, host files, or network, with wall-clock and memory limits across
+  the full test run), with strict JSON schema validation, documented-spec hidden
+  checks, and a clean-stop check after green tests (`max_tokens: 8192`). On
+  `--source` runs, every turn must attest one consistent `x-grunt-model` and
+  `x-grunt-adapter-sha256` before a pass is issued. Explicit truncation
+  (`finish_reason: "length"`) fails fast without retrying. Transient upstream
+  errors (`429`, `408`, `5xx`, timeouts, empty streams) retry up to three
+  attempts per turn honoring `Retry-After` deadlines and `--cooldown-seconds`;
+  if retries are exhausted, the probe exits `2` with `verdict: "inconclusive"` so
+  transient flakes never reject a healthy model. Hard route errors (`400`, `401`,
+  `403`, `404`, `424`) and competency failures fail fast and exit `1` with
+  `verdict: "fail"`. Passing routes exit `0` with `verdict: "pass"` and are
+  recorded once in `registry/models.json` without periodic re-probing.
   With `--model`, every turn must stream its first content, reasoning or tool
   delta in under ten seconds. With `--source`, every turn must finish in under
   thirty seconds. BeatAPI has sixty seconds because it buffers the whole reply,

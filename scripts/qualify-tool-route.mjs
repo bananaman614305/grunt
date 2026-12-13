@@ -1,9 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import vm from 'node:vm';
 import { Ajv } from 'ajv';
 
 export const COMPETENCY_SUITE = 'coding-v1';
@@ -20,7 +20,10 @@ const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
-const SANDBOX_EXEC_TIMEOUT_MS = 500;
+const SANDBOX_EXEC_TIMEOUT_MS = 1500;
+const SANDBOX_WALL_TIMEOUT_MS = 3000;
+const SANDBOX_MEMORY_MB = 64;
+const SANDBOX_MAX_OUTPUT_BYTES = 256 * 1024;
 
 const string = { type: 'string', minLength: 1 };
 const integer = { type: 'integer', minimum: 1 };
@@ -333,97 +336,153 @@ function normalizeVirtualPath(path) {
   return path.replace(/^\.\//, '').replace(/\/+/g, '/');
 }
 
-function resolveVirtualImport(fromPath, specifier) {
-  const baseParts = normalizeVirtualPath(fromPath).split('/').slice(0, -1);
-  for (const part of specifier.split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (!baseParts.length) throw new Error(`Import escapes virtual workspace: ${specifier}`);
-      baseParts.pop();
-    } else {
-      baseParts.push(part);
-    }
+const SANDBOX_RUNNER_SCRIPT = `
+'use strict';
+const vm = require('node:vm');
+for (const key of ['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource']) {
+  try { delete globalThis[key]; } catch {}
+}
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => { raw += chunk; });
+process.stdin.on('end', () => {
+  const payload = JSON.parse(raw);
+  const script = '(function() {\\n' +
+    '  "use strict";\\n' +
+    '  const payload = JSON.parse(' + JSON.stringify(raw) + ');\\n' +
+    '  const files = Object.assign(Object.create(null), payload.files);\\n' +
+    '  const testPath = payload.testPath;\\n' +
+    '  const testCode = payload.testCode;\\n' +
+    '  const bail = Boolean(payload.bail);\\n' +
+    '  const normalizePath = p => String(p).replace(/^\\\\.\\\\//, "").replace(/\\\\/+/g, "/");\\n' +
+    '  const resolveImport = (fromPath, specifier) => {\\n' +
+    '    const baseParts = normalizePath(fromPath).split("/").slice(0, -1);\\n' +
+    '    for (const part of String(specifier).split("/")) {\\n' +
+    '      if (!part || part === ".") continue;\\n' +
+    '      if (part === "..") {\\n' +
+    '        if (!baseParts.length) throw new Error("Import escapes virtual workspace: " + specifier);\\n' +
+    '        baseParts.pop();\\n' +
+    '      } else {\\n' +
+    '        baseParts.push(part);\\n' +
+    '      }\\n' +
+    '    }\\n' +
+    '    const resolved = baseParts.join("/");\\n' +
+    '    return resolved.endsWith(".js") ? resolved : resolved + ".js";\\n' +
+    '  };\\n' +
+    '  const cache = new Map();\\n' +
+    '  const loadModule = targetPath => {\\n' +
+    '    const normalized = normalizePath(targetPath);\\n' +
+    '    if (cache.has(normalized)) return cache.get(normalized).exports;\\n' +
+    '    if (!Object.prototype.hasOwnProperty.call(files, normalized)) throw new Error("Module not found: " + normalized);\\n' +
+    '    const mod = { exports: {} };\\n' +
+    '    cache.set(normalized, mod);\\n' +
+    '    const localRequire = specifier => {\\n' +
+    '      if (!String(specifier).startsWith(".")) throw new Error("External module imports are not allowed: " + specifier);\\n' +
+    '      return loadModule(resolveImport(normalized, specifier));\\n' +
+    '    };\\n' +
+    '    const fn = new Function("exports", "require", "module", files[normalized]);\\n' +
+    '    fn(mod.exports, localRequire, mod);\\n' +
+    '    return mod.exports;\\n' +
+    '  };\\n' +
+    '  const cases = [];\\n' +
+    '  const assertEqual = (actual, expected, detail) => {\\n' +
+    '    if (!Object.is(actual, expected)) throw new Error(detail ?? ("Expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual)));\\n' +
+    '  };\\n' +
+    '  const assertDeepEqual = (actual, expected, detail) => {\\n' +
+    '    const a = JSON.stringify(actual), b = JSON.stringify(expected);\\n' +
+    '    if (a !== b) throw new Error(detail ?? ("Expected " + b + ", got " + a));\\n' +
+    '  };\\n' +
+    '  const assertThrows = (fn, pattern) => {\\n' +
+    '    let threw = false, thrown;\\n' +
+    '    try { fn(); } catch (error) { threw = true; thrown = error; }\\n' +
+    '    if (!threw) throw new Error("Expected function to throw an error");\\n' +
+    '    const msg = thrown && typeof thrown.message === "string" ? thrown.message : String(thrown);\\n' +
+    '    if (pattern && !pattern.test(msg)) throw new Error("Expected error matching " + pattern + ", got: " + msg);\\n' +
+    '  };\\n' +
+    '  const testRequire = specifier => {\\n' +
+    '    if (!String(specifier).startsWith(".")) throw new Error("External module imports are not allowed: " + specifier);\\n' +
+    '    return loadModule(resolveImport(testPath, specifier));\\n' +
+    '  };\\n' +
+    '  const test = (name, fn) => { cases.push({ name: String(name), fn }); };\\n' +
+    '  try {\\n' +
+    '    const runner = new Function("require", "test", "assertEqual", "assertDeepEqual", "assertThrows", testCode);\\n' +
+    '    runner(testRequire, test, assertEqual, assertDeepEqual, assertThrows);\\n' +
+    '  } catch (error) {\\n' +
+    '    return JSON.stringify({ passed: false, passedCount: 0, total: 1, failures: ["load error: " + (error && error.message ? error.message : String(error))] });\\n' +
+    '  }\\n' +
+    '  let passedCount = 0;\\n' +
+    '  const failures = [];\\n' +
+    '  for (const entry of cases) {\\n' +
+    '    try {\\n' +
+    '      entry.fn();\\n' +
+    '      passedCount += 1;\\n' +
+    '    } catch (error) {\\n' +
+    '      failures.push(entry.name + ": " + (error && error.message ? error.message : String(error)));\\n' +
+    '      if (bail) break;\\n' +
+    '    }\\n' +
+    '  }\\n' +
+    '  return JSON.stringify({ passed: failures.length === 0 && cases.length > 0, passedCount, total: cases.length, failures });\\n' +
+    '})()';
+  const resultJson = vm.runInNewContext(script, Object.create(null), { filename: 'sandbox.js', timeout: payload.timeoutMs });
+  process.stdout.write(resultJson);
+});
+`;
+
+let bwrapAvailable;
+function hasBwrapNetIsolation() {
+  if (bwrapAvailable !== undefined) return bwrapAvailable;
+  if (process.platform !== 'linux') {
+    bwrapAvailable = false;
+    return false;
   }
-  const resolved = baseParts.join('/');
-  return resolved.endsWith('.js') ? resolved : `${resolved}.js`;
+  const probe = spawnSync('bwrap', ['--ro-bind', '/', '/', '--unshare-net', '--die-with-parent', '--', process.execPath, '-e', ''], {
+    env: {},
+    stdio: 'ignore',
+    timeout: 2000
+  });
+  bwrapAvailable = probe.status === 0;
+  return bwrapAvailable;
 }
 
-function runVirtualTestCode(files, testPath, testCode, bail = false) {
-  const cache = new Map();
-  const loadModule = targetPath => {
-    const normalized = normalizeVirtualPath(targetPath);
-    if (cache.has(normalized)) return cache.get(normalized).exports;
-    if (!Object.hasOwn(files, normalized)) throw new Error(`Module not found: ${normalized}`);
-    const mod = { exports: {} };
-    cache.set(normalized, mod);
-    const localRequire = specifier => {
-      if (!specifier.startsWith('.')) throw new Error(`External module imports are not allowed: ${specifier}`);
-      return loadModule(resolveVirtualImport(normalized, specifier));
-    };
-    const sandbox = Object.assign(Object.create(null), {
-      module: mod,
-      exports: mod.exports,
-      require: localRequire
-    });
-    vm.runInNewContext(`(function(exports, require, module) {\n${files[normalized]}\n})(exports, require, module);`, sandbox, {
-      filename: normalized,
-      timeout: SANDBOX_EXEC_TIMEOUT_MS
-    });
-    return mod.exports;
-  };
-
-  const cases = [];
-  const assertEqual = (actual, expected, detail) => {
-    if (!Object.is(actual, expected)) {
-      throw new Error(detail ?? `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
-    }
-  };
-  const assertDeepEqual = (actual, expected, detail) => {
-    const a = JSON.stringify(actual);
-    const b = JSON.stringify(expected);
-    if (a !== b) throw new Error(detail ?? `Expected ${b}, got ${a}`);
-  };
-  const assertThrows = (fn, pattern) => {
-    let threw = false;
-    let thrown;
-    try { fn(); } catch (error) { threw = true; thrown = error; }
-    if (!threw) throw new Error('Expected function to throw an error');
-    const message = thrown instanceof Error ? thrown.message : String(thrown);
-    if (pattern && !pattern.test(message)) {
-      throw new Error(`Expected error matching ${pattern}, got: ${message}`);
-    }
-  };
-
-  const testRequire = specifier => {
-    if (!specifier.startsWith('.')) throw new Error(`External module imports are not allowed: ${specifier}`);
-    return loadModule(resolveVirtualImport(testPath, specifier));
-  };
-  const harness = Object.assign(Object.create(null), {
-    require: testRequire,
-    test: (name, fn) => cases.push({ name, fn }),
-    assertEqual,
-    assertDeepEqual,
-    assertThrows
+export function runVirtualTestCode(files, testPath, testCode, bail = false, {
+  timeoutMs = SANDBOX_EXEC_TIMEOUT_MS,
+  wallTimeoutMs = SANDBOX_WALL_TIMEOUT_MS,
+  memoryMb = SANDBOX_MEMORY_MB
+} = {}) {
+  const input = JSON.stringify({ files, testPath, testCode, bail, timeoutMs });
+  const nodeArgs = [
+    '--permission',
+    `--max-old-space-size=${memoryMb}`,
+    '--disable-proto=throw',
+    '-e',
+    SANDBOX_RUNNER_SCRIPT
+  ];
+  const useBwrap = hasBwrapNetIsolation();
+  const cmd = useBwrap ? 'bwrap' : process.execPath;
+  const args = useBwrap
+    ? ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--unshare-net', '--die-with-parent', '--', process.execPath, ...nodeArgs]
+    : nodeArgs;
+  const result = spawnSync(cmd, args, {
+    input,
+    encoding: 'utf8',
+    env: {},
+    cwd: '/tmp',
+    timeout: wallTimeoutMs,
+    killSignal: 'SIGKILL',
+    maxBuffer: SANDBOX_MAX_OUTPUT_BYTES
   });
-
+  if (result.error?.code === 'ETIMEDOUT' || result.signal === 'SIGKILL' || result.signal === 'SIGTERM') {
+    return { passed: false, passedCount: 0, total: 1, failures: ['sandbox execution timed out or exceeded resource limits'] };
+  }
+  if (result.status !== 0 || !result.stdout) {
+    const detail = (result.stderr || result.error?.message || `exit ${result.status}`).trim().slice(0, 300);
+    return { passed: false, passedCount: 0, total: 1, failures: [`sandbox error: ${detail}`] };
+  }
   try {
-    vm.runInNewContext(testCode, harness, { filename: testPath, timeout: SANDBOX_EXEC_TIMEOUT_MS });
-  } catch (error) {
-    return { passed: false, passedCount: 0, total: 1, failures: [`load error: ${error.message}`] };
+    return JSON.parse(result.stdout);
+  } catch {
+    return { passed: false, passedCount: 0, total: 1, failures: ['sandbox returned malformed test output'] };
   }
-
-  let passedCount = 0;
-  const failures = [];
-  for (const entry of cases) {
-    try {
-      entry.fn();
-      passedCount += 1;
-    } catch (error) {
-      failures.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
-      if (bail) break;
-    }
-  }
-  return { passed: failures.length === 0 && cases.length > 0, passedCount, total: cases.length, failures };
 }
 
 function executeSandboxTool(call, args, workspace, task) {
@@ -549,7 +608,8 @@ async function readTurn(response, startedAt, source, sample) {
   if (!response.ok) await recordHttpFailure(response, sample);
   check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source', 'route');
   if (source) {
-    sample.model = response.headers.get('x-grunt-model');
+    sample.model = response.headers.get('x-grunt-model')?.trim() || null;
+    check(typeof sample.model === 'string' && sample.model.length > 0, 'Grunt did not attest the served model', 'route');
     sample.adapterSha256 = response.headers.get('x-grunt-adapter-sha256');
     check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested', 'route');
   }
@@ -593,6 +653,9 @@ async function readTurn(response, startedAt, source, sample) {
     }
   }
   sample.finishReason = finish ?? null;
+  if (sample.finishReason === 'length' && !calls.size && !message.content.trim()) {
+    throw new ProbeError('Response truncated at max_tokens without content or tool call', 'model');
+  }
   check(sample.ttftMs !== null, 'No content, reasoning, or tool delta', 'transient', { retryable: true });
   if (calls.size) message.tool_calls = [...calls.values()];
   return message;
@@ -696,10 +759,11 @@ async function sendTurn({
       sample.errorKind = probeError.errorKind;
       if (probeError.retryable && attempt < maxAttempts) {
         const retryAfterMs = parseRetryAfterMs(sample.retryAfter);
-        const backoffMs = retryAfterMs !== undefined
-          ? Math.min(retryAfterMs, maxRetryDelayMs)
+        const retryWaitMs = retryAfterMs !== undefined
+          ? retryAfterMs
           : Math.min(baseBackoffMs * (2 ** (attempt - 1)), maxRetryDelayMs);
-        if (backoffMs > 0) await sleep(backoffMs);
+        const waitMs = Math.max(retryWaitMs, cooldownMs);
+        if (waitMs > 0) await sleep(waitMs);
         continue;
       }
       throw probeError;
@@ -739,6 +803,17 @@ export async function qualifyToolRoute({
   };
   if (cooldownMs) report.cooldownMs = cooldownMs;
 
+  const assertConsistentAttestation = sample => {
+    if (!source) return;
+    if (report.attestedModel === undefined) {
+      report.attestedModel = sample.model;
+      report.attestedAdapterSha256 = sample.adapterSha256;
+      return;
+    }
+    check(sample.model === report.attestedModel, `Attested model changed mid-qualification (${report.attestedModel} -> ${sample.model})`, 'route');
+    check(sample.adapterSha256 === report.attestedAdapterSha256, 'Attested adapter configuration changed mid-qualification', 'route');
+  };
+
   const choicePrompt = 'Reply with exactly READY in plain text if you are allowed to answer without calling a function. Only if the API requires a function call, call the selected function (or either supplied function if unnamed) to read lines 1 through 2 of src/status.ts.';
   const l0Controls = [
     { choice: 'auto', label: 'auto' },
@@ -768,6 +843,7 @@ export async function qualifyToolRoute({
         maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
         cooldownMs, hasPriorTurns: hadPrior, sample
       });
+      assertConsistentAttestation(sample);
       const parsedCalls = parseAnswer(message, choiceTools, messages, sample);
       if (control.choice === 'auto') {
         check(parsedCalls.length === 0 && /\bREADY\b/.test(message.content), 'Expected plain-text READY abstention under tool_choice=auto', 'model');
@@ -819,6 +895,7 @@ export async function qualifyToolRoute({
           maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
           cooldownMs, hasPriorTurns: hadPrior, sample
         });
+        assertConsistentAttestation(sample);
         const parsedCalls = parseAnswer(message, repairTools, messages, sample);
         if (!parsedCalls.length) {
           check(editedAny, 'Stopped without editing any implementation file', 'model');
