@@ -11,8 +11,10 @@ const FETCH_TIMEOUT_MS = 15_000;
 const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
 const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
+const ROUTE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const BOARD_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const BENCHMARK_BOARDS = new Set(['terminal-bench', 'swe-bench-verified', 'terminal-bench-2.1', 'terminal-bench-4.0']);
-const COMPETENCY_VERDICTS = new Set(['pass', 'fail']);
+const BENCHMARK_SCORE_RATIO = 28.5 / 38.5;
 const REFERENCE_FAMILY_KEY = 'deepseek-v4-1-flash';
 
 // Keep normalized family keys identical to src/model-gate.ts.
@@ -34,12 +36,22 @@ function isPercent(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 }
 
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function isHttpsUrl(value) {
   try { return typeof value === 'string' && new URL(value).protocol === 'https:'; } catch { return false; }
 }
 
 function isValidDay(value) {
   return typeof value === 'string' && DAY_PATTERN.test(value) && Number.isFinite(Date.parse(value));
+}
+
+export function normalizeBenchmarkScore(raw, reference) {
+  if (!isPercent(raw) || !isPercent(reference) || reference <= 0) return 0;
+  if (raw < reference * BENCHMARK_SCORE_RATIO) return -1;
+  return Math.round((raw / reference) * 1000) / 10;
 }
 
 function assertSafeSourceUrl(raw) {
@@ -75,6 +87,18 @@ export function validateCandidateRecords(value) {
     const key = typeof r.family === 'string' && r.family.length <= ALIAS_MAX ? modelKey(r.family) : '';
     if (!key || families.has(key)) errors.push(`${index}.family: must be a unique non-empty family`);
     else families.add(key);
+    if (!isFiniteNumber(r.score)) errors.push(`${index}.score: must be a finite number`);
+    if (r.routeScores !== undefined) {
+      const routes = r.routeScores && typeof r.routeScores === 'object' && !Array.isArray(r.routeScores) ? r.routeScores : undefined;
+      if (!routes || !Object.keys(routes).length) {
+        errors.push(`${index}.routeScores: must be a non-empty map of adapter IDs to numbers`);
+      } else {
+        for (const [routeId, routeScore] of Object.entries(routes)) {
+          if (!ROUTE_ID_PATTERN.test(routeId)) errors.push(`${index}.routeScores.${routeId}: must be a valid adapter ID`);
+          if (!isFiniteNumber(routeScore)) errors.push(`${index}.routeScores.${routeId}: must be a finite number`);
+        }
+      }
+    }
     if (r.aliases !== undefined && (!Array.isArray(r.aliases) || !r.aliases.length)) {
       errors.push(`${index}.aliases: must be a non-empty array`);
     } else if (Array.isArray(r.aliases)) {
@@ -86,19 +110,36 @@ export function validateCandidateRecords(value) {
         }
       }
     }
-    if (r.benchmark !== undefined) {
-      const b = r.benchmark && typeof r.benchmark === 'object' ? r.benchmark : {};
-      if (!BENCHMARK_BOARDS.has(b.board)) errors.push(`${index}.benchmark.board: must be one of ${[...BENCHMARK_BOARDS].join(', ')}`);
-      if (!isPercent(b.score)) errors.push(`${index}.benchmark.score: must be a percentage`);
-      if (!isPercent(b.reference)) errors.push(`${index}.benchmark.reference: must be the DeepSeek V4.1 Flash score on the same board`);
-      if (!isHttpsUrl(b.url)) errors.push(`${index}.benchmark.url: must be the HTTPS source`);
-      if (!isValidDay(b.checkedAt)) errors.push(`${index}.benchmark.checkedAt: must be a YYYY-MM-DD day`);
-      if (isPercent(b.reference) && typeof b.board === 'string') {
-        const known = references.get(b.board);
-        if (known !== undefined && known !== b.reference) {
-          errors.push(`${index}.benchmark.reference: differs from another record on ${b.board}`);
+    if (r.source !== undefined) {
+      const s = r.source && typeof r.source === 'object' && !Array.isArray(r.source) ? r.source : undefined;
+      if (!s) {
+        errors.push(`${index}.source: must be an object`);
+      } else {
+        if (!isValidDay(s.checkedAt)) errors.push(`${index}.source.checkedAt: must be a YYYY-MM-DD day`);
+        if (s.board !== undefined && (typeof s.board !== 'string' || !BOARD_ID_PATTERN.test(s.board))) {
+          errors.push(`${index}.source.board: must be a non-empty board or suite identifier`);
         }
-        references.set(b.board, b.reference);
+        if (s.raw !== undefined && !isPercent(s.raw)) errors.push(`${index}.source.raw: must be a percentage`);
+        if (s.reference !== undefined && !isPercent(s.reference)) errors.push(`${index}.source.reference: must be a percentage`);
+        if ((s.raw !== undefined) !== (s.reference !== undefined)) {
+          errors.push(`${index}.source.reference: raw and reference must be provided together`);
+        }
+        if (s.url !== undefined && !isHttpsUrl(s.url)) errors.push(`${index}.source.url: must be the HTTPS source`);
+        if (s.route !== undefined && (typeof s.route !== 'string' || !ROUTE_ID_PATTERN.test(s.route))) {
+          errors.push(`${index}.source.route: must be a valid adapter ID`);
+        }
+        if (isPercent(s.reference) && typeof s.board === 'string' && BENCHMARK_BOARDS.has(s.board)) {
+          const known = references.get(s.board);
+          if (known !== undefined && known !== s.reference) {
+            errors.push(`${index}.source.reference: differs from another record on ${s.board}`);
+          }
+          references.set(s.board, s.reference);
+        }
+        for (const field of Object.keys(s)) {
+          if (!['board', 'raw', 'reference', 'url', 'checkedAt', 'route'].includes(field)) {
+            errors.push(`${index}.source.${field}: is not a source field`);
+          }
+        }
       }
     }
     if (r.context !== undefined) {
@@ -107,36 +148,12 @@ export function validateCandidateRecords(value) {
       if (!isHttpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
       if (!isValidDay(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
     }
-    if (r.competency !== undefined) {
-      const comp = r.competency && typeof r.competency === 'object' && !Array.isArray(r.competency) ? r.competency : undefined;
-      if (!comp) {
-        errors.push(`${index}.competency: must be an object`);
-      } else {
-        if (typeof comp.suite !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(comp.suite)) {
-          errors.push(`${index}.competency.suite: must be a non-empty suite identifier`);
-        }
-        if (!COMPETENCY_VERDICTS.has(comp.verdict)) {
-          errors.push(`${index}.competency.verdict: must be one of ${[...COMPETENCY_VERDICTS].join(', ')}`);
-        }
-        if (!isValidDay(comp.checkedAt)) {
-          errors.push(`${index}.competency.checkedAt: must be a YYYY-MM-DD day`);
-        }
-        if (comp.route !== undefined && (typeof comp.route !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(comp.route))) {
-          errors.push(`${index}.competency.route: must be a valid adapter ID`);
-        }
-        for (const field of Object.keys(comp)) {
-          if (!['suite', 'verdict', 'checkedAt', 'route'].includes(field)) {
-            errors.push(`${index}.competency.${field}: is not a competency field`);
-          }
-        }
-      }
-    }
     if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
       || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
       errors.push(`${index}.publishers: must be a non-empty array of lowercase owner prefixes`);
     }
     for (const field of Object.keys(r)) {
-      if (!['family', 'aliases', 'publishers', 'benchmark', 'context', 'competency'].includes(field)) {
+      if (!['family', 'score', 'routeScores', 'source', 'context', 'aliases', 'publishers'].includes(field)) {
         errors.push(`${index}.${field}: is not a model record field`);
       }
     }
@@ -246,21 +263,27 @@ export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_UR
   }
   const reference = bestByKey.get(REFERENCE_FAMILY_KEY);
   if (!isPercent(reference)) return map;
-  for (const [key, score] of bestByKey.entries()) {
+  for (const [key, raw] of bestByKey.entries()) {
     map.set(key, {
-      board: 'terminal-bench',
-      score,
-      reference,
-      url: sourceUrl
+      score: normalizeBenchmarkScore(raw, reference),
+      source: {
+        board: 'terminal-bench',
+        raw,
+        reference,
+        url: sourceUrl
+      }
     });
   }
-  for (const [aliasKey, score] of bestByAlias.entries()) {
+  for (const [aliasKey, raw] of bestByAlias.entries()) {
     if (map.has(aliasKey)) continue;
     map.set(aliasKey, {
-      board: 'terminal-bench',
-      score,
-      reference,
-      url: sourceUrl
+      score: normalizeBenchmarkScore(raw, reference),
+      source: {
+        board: 'terminal-bench',
+        raw,
+        reference,
+        url: sourceUrl
+      }
     });
   }
   return map;
@@ -287,15 +310,23 @@ export function extractBenchmarkUpdates(payload, sourceUrl = DEFAULT_BENCHMARKS_
     const family = typeof row.family === 'string' ? row.family : '';
     const key = modelKey(family);
     if (!key) continue;
-    const b = row.benchmark && typeof row.benchmark === 'object' ? row.benchmark : row;
-    if (!BENCHMARK_BOARDS.has(b.board) || !isPercent(b.score) || !isPercent(b.reference) || !isHttpsUrl(b.url)) continue;
+    const b = row.source && typeof row.source === 'object'
+      ? row.source
+      : row.benchmark && typeof row.benchmark === 'object'
+        ? row.benchmark
+        : row;
+    const raw = b.raw ?? b.score;
+    if (!BENCHMARK_BOARDS.has(b.board) || !isPercent(raw) || !isPercent(b.reference) || !isHttpsUrl(b.url)) continue;
     const checkedAt = isValidDay(b.checkedAt) ? b.checkedAt : undefined;
     map.set(key, {
-      board: b.board,
-      score: b.score,
-      reference: b.reference,
-      url: b.url,
-      ...(checkedAt ? { checkedAt } : {})
+      score: normalizeBenchmarkScore(raw, b.reference),
+      source: {
+        board: b.board,
+        raw,
+        reference: b.reference,
+        url: b.url,
+        ...(checkedAt ? { checkedAt } : {})
+      }
     });
   }
   return map;
@@ -423,34 +454,37 @@ export async function syncModelRecords({
       }
     }
 
-    // Refresh public benchmark metadata when a matching benchmark entry is available.
+    // Refresh public benchmark score and provenance when a matching leaderboard entry is available.
     const benchMatch = benchmarkUpdates.get(key);
     if (benchMatch) {
-      const current = record.benchmark;
-      const next = {
-        board: benchMatch.board,
-        score: benchMatch.score,
-        reference: benchMatch.reference,
-        url: benchMatch.url,
-        checkedAt: benchMatch.checkedAt ?? today
+      const currentSource = record.source;
+      const nextScore = benchMatch.score;
+      const nextSource = {
+        board: benchMatch.source.board,
+        raw: benchMatch.source.raw,
+        reference: benchMatch.source.reference,
+        url: benchMatch.source.url,
+        checkedAt: benchMatch.source.checkedAt ?? today
       };
-      const sameHost = current?.url && next.url && (() => {
-        try { return new URL(current.url).host === new URL(next.url).host; } catch { return false; }
+      const sameHost = currentSource?.url && nextSource.url && (() => {
+        try { return new URL(currentSource.url).host === new URL(nextSource.url).host; } catch { return false; }
       })();
-      const needsUpdate = !current
-        || current.board !== next.board
-        || current.score !== next.score
-        || current.reference !== next.reference
-        || !sameHost && current.url !== next.url
-        || isStale(current.checkedAt, today, staleDays);
+      const needsUpdate = record.score !== nextScore
+        || !currentSource
+        || currentSource.board !== nextSource.board
+        || currentSource.raw !== nextSource.raw
+        || currentSource.reference !== nextSource.reference
+        || !sameHost && currentSource.url !== nextSource.url
+        || isStale(currentSource.checkedAt, today, staleDays);
       if (needsUpdate) {
         changes.push({
           family: record.family,
-          field: 'benchmark',
-          before: current ?? null,
-          after: next
+          field: 'score',
+          before: { score: record.score, source: currentSource ?? null },
+          after: { score: nextScore, source: nextSource }
         });
-        record.benchmark = next;
+        record.score = nextScore;
+        record.source = nextSource;
       }
     }
   }
@@ -493,7 +527,7 @@ export async function runSyncCli(argv, { fetcher = fetch } = {}) {
         'Usage: node scripts/sync-model-benchmarks.mjs [--check | --write] [--models registry/models.json]',
         `  [--openrouter-url <url>] [--models-dev-url <url>] [--benchmarks-url <url>] [--today YYYY-MM-DD]`,
         'Fetches free public metadata (0 LLM tokens) from OpenRouter, models.dev, and Terminal-Bench (tbench.ai)',
-        'to refresh context and benchmark fields in registry/models.json, validating the complete record list before writing.',
+        'to refresh context and unified score fields in registry/models.json, validating the complete record list before writing.',
         'Exit codes: --check returns 0 if up to date, 1 if updates are available; --write returns 0 after updating.'
       ].join('\n')
     };

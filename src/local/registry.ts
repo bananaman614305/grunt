@@ -24,7 +24,7 @@ export function readEffectiveRegistry(directory: string): Registry {
     if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return bundledRegistry;
     const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown };
     const cached = validateRegistry(saved.registry);
-    return cached.modelFamilies && Date.parse(cached.published) > Date.parse(bundledRegistry.published) ? cached : bundledRegistry;
+    return cached.modelScores && Date.parse(cached.published) > Date.parse(bundledRegistry.published) ? cached : bundledRegistry;
   } catch { return bundledRegistry; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -71,7 +71,7 @@ export class RegistrySync {
     try {
       const saved = JSON.parse(await readFile(join(this.options.directory, 'registry.json'), 'utf8'));
       const registry = validateRegistry(saved.registry);
-      if (registry.modelFamilies && this.accepts(registry)) {
+      if (registry.modelScores && this.accepts(registry)) {
         this.current = registry;
         if (this.options.url || saved.feed === 10 || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
         else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
@@ -101,7 +101,7 @@ export class RegistrySync {
       }
       if (response.status === 200) {
         const source = validateRegistry(await response.json());
-        if (!source.modelFamilies) throw new Error('Missing global model allowlist');
+        if (!source.modelScores) throw new Error('Missing global model allowlist');
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;

@@ -167,7 +167,7 @@ it('syncs the canonical registry with ETags', async () => {
 it('upgrades the previous pool cache to the admission feed without sending its ETag to the new endpoint', async () => {
   const path = await directory(), raw = published(1000);
   const models = ['example/promoted:free'];
-  raw.modelFamilies = [...raw.modelFamilies!, { family: 'Test', aliases: models }];
+  raw.modelScores = [...raw.modelScores!, { family: 'Test', score: 100, aliases: models, context: { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } }];
   const withPool = structuredClone(raw);
   delete withPool.adapters[0]!.model;
   withPool.adapters[0]!.models = models;

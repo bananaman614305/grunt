@@ -2,9 +2,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
+import { servedModelCheck } from '../src/local/deepseek-response.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
-import { gradeModel } from '../src/model-gate.ts';
+import { dispatchGate, effectiveModelScore } from '../src/model-gate.ts';
 import { catalogModelOrder } from '../src/local/model-catalog.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
@@ -143,9 +144,13 @@ function confirmsBillingEnded(probeResult) {
   );
 }
 
+function isCatalogOfferNonFree(row) {
+  return Boolean(row && typeof row === 'object' && (row.is_free === false || row.free === false));
+}
+
 function isCatalogOfferPaid(row) {
   if (!row || typeof row !== 'object') return false;
-  if (row.is_free === false || row.free === false || row.pricing?.free === false) return true;
+  if (isCatalogOfferNonFree(row) || row.pricing?.free === false) return true;
   const pricing = row.pricing && typeof row.pricing === 'object' && !Array.isArray(row.pricing) ? row.pricing : undefined;
   const cleaned = pricing?.free === true
     ? { ...row, pricing: Object.fromEntries(Object.entries(pricing).filter(([key]) => key !== 'free')) }
@@ -402,6 +407,16 @@ function zeroPriceCheckMode(registry, adapter) {
   return api?.zeroPriceCheck;
 }
 
+function accountCoveredOffer(registry, adapter) {
+  const id = typeof adapter === 'string' ? adapter : adapter?.id;
+  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
+    ?? registry?.openAiMigrations?.[id]
+    ?? registry?.declarativeMigrations?.[id];
+  const compat = api?.compatibleApi;
+  if (api?.zeroPriceCheck !== 'none' || !compat?.billingChecks?.length) return undefined;
+  return servedModelCheck(compat);
+}
+
 function retiredEndpoint(registry, id, previous, liveProbe) {
   if (typeof liveProbe?.endpoint === 'string') return liveProbe.endpoint;
   // Prefer the last verified endpoint recorded while the adapter was live over static defaults.
@@ -423,13 +438,31 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  // Only models the gate admits on benchmark and served context are worth promoting.
-  if (gradeModel(row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow).grade !== 'admitted') return false;
+  // Only models with a positive effective score and qualifying served context are worth promoting.
+  if (effectiveModelScore(undefined, row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow) <= 0) return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
       && Array.isArray(row.supported_parameters) && row.supported_parameters.includes('tools');
   return Boolean(chat && isCatalogOfferZeroPrice(row, undefined, Date.now(), true));
+}
+
+export function parseCatalogProbe(body, http = 200) {
+  if (!body || typeof body !== 'object' || !Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string')
+    || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) {
+    return { status: 'incomplete catalog' };
+  }
+  const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
+  const models = body.data.map(m => m.id);
+  // Published context sizes decide whether a pool model can still route (MIN_SERVED_CONTEXT).
+  const contexts = Object.fromEntries(body.data.flatMap(m => {
+    const tokens = extractCatalogTokenLimits(m)?.contextWindow;
+    return tokens === undefined ? [] : [[m.id, tokens]];
+  }));
+  const free = body.data.filter(frontierOffer).map(m => m.id);
+  const nonFree = body.data.filter(isCatalogOfferNonFree).map(m => m.id);
+  const paid = body.data.filter(isCatalogOfferPaid).map(m => m.id);
+  return { status: 'ok', http, models, contexts, free, paid, nonFree, expired };
 }
 
 async function probe(url) {
@@ -446,17 +479,7 @@ async function probe(url) {
     }
     let body;
     try { body = await readBoundedJson(response, signal, 2 * 1024 * 1024); } catch { return { status: 'incomplete catalog' }; }
-    if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) return { status: 'incomplete catalog' };
-    const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
-    const models = body.data.map(m => m.id);
-    // Published context sizes decide whether a pool model can still route (MIN_SERVED_CONTEXT).
-    const contexts = Object.fromEntries(body.data.flatMap(m => {
-      const tokens = extractCatalogTokenLimits(m)?.contextWindow;
-      return tokens === undefined ? [] : [[m.id, tokens]];
-    }));
-    const free = body.data.filter(frontierOffer).map(m => m.id);
-    const paid = body.data.filter(isCatalogOfferPaid).map(m => m.id);
-    return { status: 'ok', http: response.status, models, contexts, free, paid, expired };
+    return parseCatalogProbe(body, response.status);
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
@@ -556,8 +579,11 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
     ? expected.filter(id => priorSeen.has(id) && !catalogProbe.models.includes(id))
     : [];
   const skipCatalogPriceCheck = (bag.zeroPriceCheck ?? adapter?.declarative?.zeroPriceCheck) === 'none';
-  const paid = !skipCatalogPriceCheck && completeCatalog && Array.isArray(catalogProbe.paid)
-    ? expected.filter(id => catalogProbe.paid.includes(id))
+  const nonFree = completeCatalog && Array.isArray(catalogProbe.nonFree)
+    ? expected.filter(id => catalogProbe.nonFree.includes(id))
+    : [];
+  const paid = completeCatalog
+    ? expected.filter(id => nonFree.includes(id) || (!skipCatalogPriceCheck && Array.isArray(catalogProbe.paid) && catalogProbe.paid.includes(id)))
     : [];
   const presentFree = completeCatalog
     ? expected.filter(id => catalogProbe.models.includes(id) && !paid.includes(id))
@@ -571,7 +597,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   // Evaluate each probe source independently so a signup CAPTCHA never suppresses an independent HTTP 402 confirmation.
   const billingSource = [catalogProbe, liveProbe, liveProbe?.completion, liveProbe?.inference].find(confirmsBillingEnded);
   const billingEnded = Boolean(billingSource);
-  const allPaidOrGone = !skipCatalogPriceCheck && completeCatalog && expected.length > 0 && presentFree.length === 0 && paid.length > 0
+  const allPaidOrGone = completeCatalog && expected.length > 0 && presentFree.length === 0 && paid.length > 0
     && expected.every(id => paid.includes(id) || !catalogProbe.models.includes(id));
   const allDisappeared = !allPaidOrGone && completeCatalog && expected.length > 0 && presentFree.length === 0 && missing.length > 0;
 
@@ -721,7 +747,7 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
   const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe, options);
   const completeCatalog = hasCompleteCatalog(catalogProbe);
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const promotions = adapter.modelFamilies && !adapter.model ? []
+  const promotions = !adapter.model && !adapter.models ? []
     : (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const { failures, deadDays, failureDays, signupDays, toolDays } = eviction.streaks;
   const http = eviction.billingHttp ?? liveProbe?.http ?? catalogProbe.http;
@@ -789,13 +815,12 @@ function effectiveAdapter(registry, adapter) {
   if (adapter.install !== `builtin:${adapter.id}`) return adapter;
   const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
   const catalogModel = migration?.catalog?.equals?.id;
-  if (adapter.modelFamilies || typeof catalogModel !== 'string') return adapter;
+  if ((!adapter.model && !adapter.models) || typeof catalogModel !== 'string') return adapter;
   const { models: _models, ...rest } = adapter;
   return { ...rest, model: catalogModel };
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
-  const families = registry.modelFamilies ?? bundledModels;
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -833,16 +858,34 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
-    const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
-    const acceptable = hasCompleteCatalog(result) ? result.models.filter(id => gradeModel(id, families, served(id)).grade !== 'rejected') : [];
-    if (!report.retirement && hasCompleteCatalog(result) && !catalogModelOrder(adapter, acceptable, registry).length) {
-      report.retirement = 'complete catalog contains no model from the route\'s pool';
+    // Apply the route's free-offer checks before scoring: exclude expired offers,
+    // top-level non-free offers (is_free: false / free: false),
+    // and list-priced offers unless covered by the route's account-level billing entitlement.
+    const isCatalog = !adapter.model && !adapter.models;
+    const accountCovered = accountCoveredOffer(registry, adapter);
+    const nonFreeSet = Array.isArray(result.nonFree) ? new Set(result.nonFree) : undefined;
+    const paidSet = Array.isArray(result.paid) ? new Set(result.paid) : undefined;
+    const expiredSet = Array.isArray(result.expired) ? new Set(result.expired) : undefined;
+    const freeOffers = hasCompleteCatalog(result)
+      ? result.models.filter(id =>
+          !expiredSet?.has(id)
+          && !nonFreeSet?.has(id)
+          && (!paidSet?.has(id) || accountCovered?.(id) === true))
+      : [];
+    const eligible = hasCompleteCatalog(result)
+      ? (isCatalog
+          ? dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, freeOffers, registry, result.contexts))
+          : catalogModelOrder(adapter, freeOffers, registry, result.contexts))
+      : [];
+    if (!report.retirement && hasCompleteCatalog(result) && !eligible.length) {
+      report.retirement = (nonFreeSet && result.models.some(id => nonFreeSet.has(id)))
+        || (paidSet && result.models.some(id => paidSet.has(id)))
+        ? 'configured models became paid'
+        : 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({
       route: adapter.id,
-      tier: adapter.tier,
       reason: report.retirement,
       speed: report.evictionSpeed,
       ...(report.http !== undefined ? { http: report.http } : {}),

@@ -58,69 +58,66 @@ enables acquisition.
 
 ## Model gate
 
-Each row in `registry/models.json` records a model family and its public coding
-score (with the DeepSeek V4.1 Flash score on the same board) and/or a one-time
-coding competency verdict (`competency: { suite, verdict: "pass" | "fail", checkedAt, route? }`).
-Records also carry served context when known, source URLs and verification dates.
-Validation warns when a benchmark score or context check is more than 60 days old;
-one-time competency verdicts are never periodically re-probed. Run
-`node scripts/sync-model-benchmarks.mjs --check` (or `--write`, or `pnpm sync:models`)
-on demand to refresh public context windows (`openrouter.ai`, `models.dev`) and
-Terminal-Bench scores (`https://www.tbench.ai/`) with zero LLM tokens;
-the script validates the full candidate record list (including same-board
-reference consistency) before writing.
+Each row in `registry/models.json` records a model family and a single numeric
+`score` (`< 0` = rejected, `0` = unscored, `> 0` = admitted and ranked
+descending), plus optional per-route overrides (`routeScores`), provenance
+(`source`: board/suite, raw/reference percentages, URL, `checkedAt`, `route`),
+and served `context`. Public coding benchmark scores normalize to the
+DeepSeek V4.1 Flash = `100` scale (`Math.round((raw / reference) * 1000) / 10`,
+with scores below `28.5 / 38.5` — about 74.03% — mapped to `-1`). One-time
+coding competency quiz passes receive `score: 1`, so benchmarked models
+naturally outrank quiz-only passes with a single number. Validation warns when
+a public benchmark source or context check is more than 60 days old; one-time
+qualification verdicts are never periodically re-probed. Run
+`node scripts/sync-model-benchmarks.mjs --check` (or `--write`, or
+`pnpm sync:models`) on demand to refresh public context windows
+(`openrouter.ai`, `models.dev`) and Terminal-Bench scores
+(`https://www.tbench.ai/`) with zero LLM tokens; the script validates the full
+candidate record list (including same-board reference consistency) before
+writing.
 
-Active catalog-backed routes must use `"modelFamilies": "scored"` rather than
-maintaining hardcoded per-provider model lists (enforced by registry validation
-and CI tests). Model matching ignores provider namespaces, separators, case,
-build dates and offer suffixes such as `:free` and `-eco`. The selected ID comes
-from the provider's own catalog after the route's existing free-offer checks.
-Benchmarked admitted models rank ahead of competency-only admitted models.
+Active catalog-backed routes (including `opencode` and `freepi`) omit `model`
+and `models` in `registry/adapters.json` and dynamically select the highest
+`score > 0` model from their live free catalog (enforced by registry validation
+and CI tests). Only no-catalog single-model routes keep their literal upstream
+`model` ID. Model matching ignores provider namespaces, separators, case, build
+dates and offer suffixes such as `:free` and `-eco`. The selected ID comes from
+the provider's own catalog after the route's existing free-offer checks.
 
-- **Rejected** when its public benchmark score is below `28.5 / 38.5` (about
-  74.03%) of DeepSeek V4.1 Flash's score on the same board (benchmark rejection
-  always takes precedence over competency records), when its recorded
-  `competency.verdict` is `"fail"`, or when the context it serves is under 128K.
-  The context a provider publishes in its own model list (`context_length`,
-  OpenCode's `limit.context`, or equivalent) wins over the record's value, so a
-  provider can lift a model over the floor or drop it below. A below-floor
-  reading goes stale after a minute; the model is then graded as if its context
-  were unknown (trial), so the route is read again and is admitted only if the
-  new limit qualifies.
-- **Admitted** when its served context is known and at least 128K, and either
-  its public benchmark score meets the threshold or its one-time
-  `competency.verdict` is `"pass"`.
-- **Trial** otherwise: an unnamed CLI house model, a model with neither a public
-  benchmark nor a competency pass, an unverified revision, or one whose context
-  is unknown.
+`effectiveModelScore(routeId, model, records, servedContext)` computes one
+numeric score per candidate:
 
-Vanilla automatic routing admits only **Admitted** models (`grade === 'admitted'`).
-Setting `GRUNT_EXPERIMENTAL_MODELS=1` also admits **Trial** models (`grade === 'trial'`),
-while keeping **Rejected** models blocked. On mixed multi-model routes (such as OpenCode
-serving both `deepseek-v4.1-flash-free` and `big-pickle`), `GRUNT_EXPERIMENTAL_MODELS=1`
-samples across all eligible models so experimental models receive real traffic instead of
-sitting behind index 0. Explicit named source requests, probes, and setup run outside
-the automatic gate (`dispatchGate`) and may use any non-rejected model.
+- **Rejected (`< 0`)** when the model's `routeScores?.[routeId] ?? score` is
+  negative, or when its known served context is under 128K. The context a
+  provider publishes in its own model list (`context_length`, OpenCode's
+  `limit.context`, or equivalent) wins over the record's value, so a provider
+  can lift a model over the floor or drop it below. A below-floor reading goes
+  stale after a minute; the model is then scored as `0` (context unknown), so
+  the route is read again and admitted only if the new limit qualifies.
+  Rejected models never route automatically or explicitly.
+- **Unscored (`0`)** when the model has no positive score or its served context
+  is unknown. Unscored models are skipped in automatic routing and allowed in
+  explicit named requests, probes, and setup.
+- **Admitted (`> 0`)** when the model's effective score is positive and its
+  known served context is at least 128K. Catalog routes sort live candidates
+  descending by effective score.
 
-Managed Pi coding sessions can draw a trial on the opening dispatch. A healthy
-single-model trial source can keep serving that session. Replacements, hedges,
-continuations on mixed sources, and compaction summaries use scored models.
-Pi waits for a scored route when the pool is exhausted. The local diagnostic
-`request.finish` event records `scoredPoolDepth` at the dispatch decision and
-`sessionExhaustionMs`, the accumulated time between pool exhaustion and the next
-successful response in that session.
+Automatic routing runs inside `dispatchGate` and admits only `score > 0`
+models. Explicit named source requests, probes, and setup run outside
+`dispatchGate` and may use any non-rejected (`score >= 0`) model.
 
-A pool whose live catalog has no model passing the active gate refuses that dispatch
-locally (`request_model`) and fails over to the next eligible route. A miss against
-the pool-wide gate skips that route for 60 seconds. A miss against a Pi request's
-stricter allowance applies only to that request. `usegrunt status` shows each route's
-admission status (`admitted` or `experimental`).
+A pool whose live catalog has no model passing the gate refuses that dispatch
+locally (`request_model`) and fails over to the next eligible route, skipping
+that route for 60 seconds. `usegrunt status` shows each route's admission
+status (`admitted` or `unscored`).
 The `/v1/status` route rows also show `contextWindows` by model and `inputCeiling`.
 Catalog context windows use provider tokens. The effective input ceiling uses
 Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
-Current clients read `https://grunt.run/v10/registry.json` for route selectors and
-benchmark records. Site publication preserves the final pinned v1 through v9
+Current clients read `https://grunt.run/v10/registry.json` for unified model
+scores and adapter weights, while `--publish-v10` synthesizes legacy `tier` and
+`modelFamilies` alongside `modelScores` / `adapterWeights` so released v10
+clients keep working. Site publication preserves the final pinned v1 through v9
 feeds for older clients.
 
 The one-time coding competency qualification probe (`scripts/qualify-tool-route.mjs`)

@@ -165,8 +165,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
         : Object.hasOwn(catalog.models, signupModel) ? signupModel : undefined;
       if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       const selected = `opencode/${model}`;
-      const { modelFamilies: _selection, ...entry } = adapter;
-      return { ...entry, model, models: [model], declarativeApp: { ...adapter.declarativeApp, env: {
+      return { ...adapter, model, models: [model], declarativeApp: { ...adapter.declarativeApp, env: {
         ...adapter.declarativeApp.env,
         OPENCODE_DB: ':memory:',
         OPENCODE_DISABLE_PROJECT_CONFIG: '1',

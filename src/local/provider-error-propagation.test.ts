@@ -203,7 +203,7 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
   expect(classifySourceError(new SourceError('refused', 'Numes has no admitted free model'))).toBe('offer_ended');
   expect(classifySourceError(new SourceError('refused', 'OpenCode currently offers no allowlisted free models'))).toBe('offer_ended');
   expect(classifySourceError(new SourceError('refused', 'account suspended'))).toBe('banned');
-  const gated = dispatchGate.run({ allowExperimental: false }, () => noModelRefusal('darus has no admitted live model'));
+  const gated = dispatchGate.run({ automatic: true }, () => noModelRefusal('darus has no admitted live model'));
   expect(gated).toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_model' } });
   expect(gated.failureCause).toBeUndefined();
 });

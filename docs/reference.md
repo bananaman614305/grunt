@@ -944,10 +944,12 @@ Grunt's LiveKit qualification passed a short prompt, a tool call and a
 BeatAPI setup uses the person's existing Google or GitHub account through
 Squire and restricts the Grunt-owned key to the free DeepSeek V4.1 Flash and
 GLM 5.3 Flash routes. Both accept native function definitions and correlated
-tool results. With both routes verified, BeatAPI alternates models for plain
-chat and uses GLM for tool turns. An existing DeepSeek-only verification still
-works. Run `npx usegrunt@latest add beatapi` to enable both when GLM is available
-on the account.
+tool results. On the canonical catalog route, BeatAPI dynamically selects the
+highest-scoring eligible free model from the live catalog (falling back to the
+next highest-scoring offer on HTTP 404/410) rather than alternating away from
+its top-scoring model. An existing DeepSeek-only verification still works. Run
+`npx usegrunt@latest add beatapi` to enable both when GLM is available on the
+account.
 Grunt checks nonbillable account metadata before and after inference. Settled
 credits must remain zero and the wallet balance must match the verified zero or signup-credit
 baseline. A changed balance stops routing for repair with `usegrunt add beatapi`.
@@ -1485,10 +1487,13 @@ daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
 The static compatibility projections omit API adapters that require the newer
 catalog or vault-host fields, including Opper.
-`validateRegistry` checks the entire document. Stable weights total (0.8) and
-experimental weights total (0.2) when both tiers are present. Clients with
-transport-aware validation skip entries with future `declarative:app`
-transport types and redistribute their tier weights. Unknown adapter
+`validateRegistry` checks the entire document. Each active adapter carries a
+positive `weight` summing to `1.0` across active adapters (no `tier` split or
+`modelFamilies` field in canonical `registry/adapters.json`). `--publish-v10`
+synthesizes legacy `tier` weights and `modelFamilies` alongside canonical
+`modelScores` and `adapterWeights` so released v10 clients remain compatible.
+Clients with transport-aware validation skip entries with future `declarative:app`
+transport types and redistribute remaining active weights. Unknown adapter
 identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.
@@ -1647,7 +1652,7 @@ connection reset, a cut stream, or a provider acceptance or silence timeout) ben
 15 minutes (the router caps the source's longer policy); a success resets the
 count and a provider Retry-After wins. Failure streaks never retire the route.
 
-`freepi` pins `deepseek-v4.1-flash` and verifies the observed upstream model.
+`freepi` dynamically selects the highest-scoring eligible free model from Free-Pi's live `/client-version` catalog and verifies the observed upstream model.
 Use `npx usegrunt add freepi` for its GitHub device signup; setup automatically
 records the current material trace-sale policy. Every inference additionally requires
 `X-Grunt-Context: public`; handoff and image requests are excluded.

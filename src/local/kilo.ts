@@ -1,5 +1,5 @@
 import { bundledRegistry, type Registry } from '../registry.js';
-import { dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -119,25 +119,30 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     const body = await json(response, signal, 4 * 1024 * 1024, 'models'), rows = Array.isArray(body.data) ? body.data.map(object) : [];
     const zero = (pricing: Record<string, unknown>, key: string) => (typeof pricing[key] === 'string' || typeof pricing[key] === 'number') && String(pricing[key]).trim() !== '' && Number(pricing[key]) === 0;
     const costs = ['request', 'image', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
-    const verified = (model: Record<string, unknown>) => {
+    const isFreeEntry = (model: Record<string, unknown>) => {
       const pricing = object(model.pricing), parameters = model.supported_parameters;
       return model.isFree === true && zero(pricing, 'prompt') && zero(pricing, 'completion') && !costs.some(key => key in pricing && !zero(pricing, key))
-        && Number.isSafeInteger(model.context_length) && Number(model.context_length) >= MIN_SERVED_CONTEXT
         && Array.isArray(parameters) && ['tools', 'max_tokens'].every(key => parameters.includes(key));
     };
+    const verified = (model: Record<string, unknown>) => isFreeEntry(model)
+      && Number.isSafeInteger(model.context_length) && Number(model.context_length) >= MIN_SERVED_CONTEXT;
     const supportsImage = (model: Record<string, unknown>) => {
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
-    // The served context decides admission before the pool is graded.
-    for (const row of rows) if (typeof row.id === 'string') noteServedContext(name, row.id, Number(row.context_length));
     const registry = options.registry?.() ?? bundledRegistry;
     const route = registry.adapters.find(adapter => adapter.id === name);
     const eligible = (id: unknown): id is string => typeof id === 'string' && (!options.models || options.models.includes(id))
       && (pinned?.model ? id === pinned.model : id.endsWith(':free'));
     const ids = rows.map(row => row.id).filter(eligible), unique = ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id));
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
+    // Only record served context for free eligible offers so paid models never leak into status.
+    for (const id of unique) {
+      const row = rowById.get(id)!;
+      if (isFreeEntry(row)) noteServedContext(name, id, Number(row.context_length));
+    }
     const offers = unique.filter(id => verified(rowById.get(id)!));
+    noteLiveOffers(name, offers);
     const models = route ? catalogModelOrder(route, route.models ? route.models.filter(id => offers.includes(id)) : offers, registry) : [];
     if (!models.length) throw new SourceError('refused', 'No allowlisted Kilo :free model is currently verified free with at least 128K context');
     const imageModels = pinned && !pinned.modalities.includes('image') ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
@@ -263,7 +268,7 @@ export class Kilo implements Source {
     const configured = typeof models === 'function' ? models() : models;
     const registry = this.options.registry?.() ?? bundledRegistry;
     const route = registry.adapters.find(adapter => adapter.id === this.id);
-    const modelsKey = JSON.stringify([configured, route?.modelFamilies, route?.models, route?.model, registry.modelFamilies]);
+    const modelsKey = JSON.stringify([configured, route?.models, route?.model, registry.modelScores]);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
@@ -359,7 +364,6 @@ export class Kilo implements Source {
       const ordered = (current: KiloCatalog) => {
         const rawLive = wantsImage ? current.imageModels : current.models;
         const live = catalogModelOrder(this.id, rawLive, this.options.registry?.());
-        const pickOrder = dispatchGate.getStore()?.pickOrder;
         if (!live.length) throw noModelRefusal('No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
@@ -368,7 +372,7 @@ export class Kilo implements Source {
           })()
           : live;
         const preferred = this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL;
-        const first = !(pickOrder && !pinned && candidates.length > 1) && candidates.includes(preferred) ? preferred : undefined;
+        const first = candidates.includes(preferred) ? preferred : undefined;
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;

@@ -166,6 +166,29 @@ it('requires exact-credential billing verification for both direct vault keys an
     .rejects.toBeInstanceOf(RuncrateVerificationError);
   await expect(verifyRuncrateDirectGrant(direct2, { fetcher: makeBillingFetcher({ models: { data: [{ id: 'other-model' }] } }) }))
     .rejects.toBeInstanceOf(RuncrateVerificationError);
+  await expect(verifyRuncrateDirectGrant(direct2, {
+    fetcher: makeBillingFetcher({ models: { data: [{ id: 'tencent/hy4-preview-free', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }] } })
+  })).rejects.toBeInstanceOf(RuncrateVerificationError);
+
+  // Setup verification applies the named-request score rule (allows verified score-0 free offers),
+  // and honors route-specific -1 overrides in the active registry before probing inference.
+  const verifiedUnscored = await verifyRuncrateDirectGrant(direct2, {
+    fetcher: makeBillingFetcher({ models: { data: [{ id: 'other-model', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }] } })
+  });
+  expect(verifiedUnscored).toMatchObject({ free_account_verified: true, key_topups_disabled: true });
+
+  const { bundledRegistry } = await import('../registry.js');
+  const overriddenRegistry = {
+    ...bundledRegistry,
+    modelScores: [
+      ...bundledRegistry.modelScores!,
+      { family: 'Other Model', score: 90, routeScores: { runcrate: -1 } }
+    ]
+  };
+  await expect(verifyRuncrateDirectGrant(direct2, {
+    registry: overriddenRegistry,
+    fetcher: makeBillingFetcher({ models: { data: [{ id: 'other-model', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }] } })
+  })).rejects.toBeInstanceOf(RuncrateVerificationError);
 
   const verified2 = await verifyRuncrateDirectGrant(direct2, { fetcher: makeBillingFetcher() });
   expect(verified2).toMatchObject({
@@ -295,5 +318,60 @@ it('distinguishes account-covered list-priced DeepSeek from paid-only models in 
     expect(dispatched).toEqual([RUNCRATE_DEEPSEEK, RUNCRATE_DEEPSEEK, 'z-ai/glm-5.4']);
   } finally {
     await source2.close();
+  }
+});
+
+it('passes the active registry through Runcrate setup billing verification and probe without dispatching rejected overrides', async () => {
+  const { bundledRegistry } = await import('../registry.js');
+  const { setup } = await import('./setup.js');
+  const path = await directory();
+  const inferencePosts: string[] = [];
+  const egressBase = 'https://trusty-squire-api.fly.dev/v1/egress/g_setupoverride123456';
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    const target = String(url);
+    if (target === `${egressBase}/v1/models`) {
+      return Response.json({
+        data: [{ id: 'acme/override-free', is_free: true, pricing: { prompt: '0', completion: '0' }, context_length: 200_000 }]
+      });
+    }
+    if (target.endsWith('/v1/chat/completions')) {
+      inferencePosts.push(String(init?.body ?? ''));
+      return Response.json({ error: { message: 'should not dispatch' } }, { status: 500 });
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const squire = {
+    credentials: {
+      list: vi.fn(async () => [{ reference: 'cred_runcrate_override', service: 'runcrate', label: 'grunt', field_names: ['api_key'] }]),
+      grant: vi.fn(async () => ({ base_url: egressBase, token: 'synthetic-egress-override-token' }))
+    },
+    runs: { start: vi.fn(async () => ({ run: { id: 'runcrate', state: 'dropped' }, decision: 'drop' as const })), get: vi.fn() },
+    call: vi.fn(async (_name: string, args: Record<string, unknown>) => {
+      const http = args.http as { url: string };
+      if (http.url.endsWith('/billing/balance')) return { response: { status: 200, body: JSON.stringify({ data: { creditsBalance: 0, activeUsageCost: 0 } }) } };
+      if (http.url.endsWith('/billing/auto-recharge')) return { response: { status: 200, body: JSON.stringify({ data: { enabled: false } }) } };
+      if (http.url.endsWith('/billing/payment-methods')) return { response: { status: 200, body: JSON.stringify({ data: [] }) } };
+      return { response: { status: 404, body: '{}' } };
+    })
+  };
+  const overriddenRegistry = {
+    ...bundledRegistry,
+    modelScores: [
+      ...bundledRegistry.modelScores!,
+      { family: 'Override Free', score: 90, routeScores: { runcrate: -1 } }
+    ]
+  };
+  try {
+    await expect(setup(() => {}, ['runcrate'], {
+      directory: path,
+      registry: () => overriddenRegistry,
+      squire: squire as never
+    })).rejects.toThrow();
+    expect(squire.call).toHaveBeenCalled();
+    expect(inferencePosts).toEqual([]);
+    await expect(readRuncrateGrant(path, {})).rejects.toThrow();
+  } finally {
+    vi.unstubAllGlobals();
   }
 });

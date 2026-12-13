@@ -25,9 +25,10 @@ afterEach(async () => {
 const baseRecords: ModelRecord[] = [
   {
     family: 'DeepSeek V4.1 Flash',
-    benchmark: {
+    score: 100,
+    source: {
       board: 'terminal-bench',
-      score: 38.5,
+      raw: 38.5,
       reference: 38.5,
       url: 'https://www.tbench.ai/leaderboard',
       checkedAt: '2026-12-04'
@@ -40,9 +41,10 @@ const baseRecords: ModelRecord[] = [
   },
   {
     family: 'GLM 5.4',
-    benchmark: {
+    score: 114.8,
+    source: {
       board: 'terminal-bench',
-      score: 44.2,
+      raw: 44.2,
       reference: 38.5,
       url: 'https://www.tbench.ai/leaderboard',
       checkedAt: '2026-10-01'
@@ -55,9 +57,9 @@ const baseRecords: ModelRecord[] = [
   },
   {
     family: 'K EXAONE',
-    competency: {
-      suite: 'coding-v1',
-      verdict: 'pass',
+    score: 1,
+    source: {
+      board: 'coding-v1',
       checkedAt: '2026-12-12',
       route: 'exaone'
     }
@@ -123,7 +125,7 @@ function fixtureFetcher({
 }
 
 describe('sync-model-benchmarks', () => {
-  it('refreshes default Terminal-Bench scores and OpenRouter/models.dev contexts while preserving competency and fresh records', async () => {
+  it('refreshes default Terminal-Bench scores and OpenRouter/models.dev contexts while preserving quiz scores and fresh records', async () => {
     const result = await syncModelRecords({
       records: baseRecords,
       today: '2026-12-12',
@@ -136,23 +138,25 @@ describe('sync-model-benchmarks', () => {
 
     // Fresh unchanged record is untouched (idempotent).
     expect(result.records[0]).toEqual(baseRecords[0]);
-    // Changed context & tbench.ai benchmark updated.
+    // Changed context & tbench.ai score updated.
     expect(result.records[1]!.context).toEqual({
       tokens: 1048576,
       url: DEFAULT_OPENROUTER_URL,
       checkedAt: '2026-12-12'
     });
-    expect(result.records[1]!.benchmark).toEqual({
+    expect(result.records[1]!.score).toBe(116.9);
+    expect(result.records[1]!.source).toEqual({
       board: 'terminal-bench',
-      score: 45.0,
+      raw: 45.0,
       reference: 38.5,
       url: DEFAULT_BENCHMARKS_URL,
       checkedAt: '2026-12-12'
     });
-    // Missing context filled from models.dev while preserving competency untouched.
+    // Missing context filled from models.dev while preserving quiz score untouched.
     expect(result.records[2]).toEqual({
       family: 'K EXAONE',
-      competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone' },
+      score: 1,
+      source: { board: 'coding-v1', checkedAt: '2026-12-12', route: 'exaone' },
       context: { tokens: 262144, url: DEFAULT_MODELS_DEV_URL, checkedAt: '2026-12-12' }
     });
     expect(readModelRecords(result.records)).toEqual(result.records);
@@ -179,7 +183,7 @@ describe('sync-model-benchmarks', () => {
         {
           family: 'GLM 5.4',
           board: 'terminal-bench',
-          score: 45.0,
+          raw: 45.0,
           reference: 40.0,
           url: DEFAULT_BENCHMARKS_URL
         }
@@ -229,7 +233,8 @@ describe('sync-model-benchmarks', () => {
 
     const written = readModelRecords(JSON.parse(await readFile(modelsPath, 'utf8')));
     expect(written.find(r => r.family === 'K EXAONE')?.context?.tokens).toBe(262144);
-    expect(written.find(r => r.family === 'GLM 5.4')?.benchmark?.score).toBe(45.0);
+    expect(written.find(r => r.family === 'GLM 5.4')?.score).toBe(116.9);
+    expect(written.find(r => r.family === 'GLM 5.4')?.source?.raw).toBe(45.0);
 
     const checkClean = await runSyncCli(['--check', '--models', modelsPath, '--today', '2026-12-12'], { fetcher });
     expect(checkClean.exitCode).toBe(0);
@@ -252,22 +257,28 @@ self.__next_f.push([1,
 
     const extracted = extractTbenchLeaderboard(html);
     expect(extracted.get('amazon-ergo-1-0')).toEqual({
-      board: 'terminal-bench',
-      score: 33.9,
-      reference: 38.5,
-      url: DEFAULT_BENCHMARKS_URL
+      score: 88.1,
+      source: {
+        board: 'terminal-bench',
+        raw: 33.9,
+        reference: 38.5,
+        url: DEFAULT_BENCHMARKS_URL
+      }
     });
     expect(extracted.get('ergo-1-0')).toEqual({
-      board: 'terminal-bench',
-      score: 33.9,
-      reference: 38.5,
-      url: DEFAULT_BENCHMARKS_URL
+      score: 88.1,
+      source: {
+        board: 'terminal-bench',
+        raw: 33.9,
+        reference: 38.5,
+        url: DEFAULT_BENCHMARKS_URL
+      }
     });
     // Direct primary key wins over a higher-scoring org-stripped alias even when the alias appears first.
-    expect(extracted.get('acme-spark-1-0')?.score).toBe(61.2);
-    expect(extracted.get('spark-1-0')?.score).toBe(42.1);
+    expect(extracted.get('acme-spark-1-0')?.source.raw).toBe(61.2);
+    expect(extracted.get('spark-1-0')?.source.raw).toBe(42.1);
     // A row omitting model_org keeps its primary key without inheriting model_org from a previous row.
-    expect(extracted.get('acme-unorged-2-0')?.score).toBe(50.0);
+    expect(extracted.get('acme-unorged-2-0')?.source.raw).toBe(50.0);
     expect(extracted.has('unorged-2-0')).toBe(false);
 
     const synced = await syncModelRecords({
@@ -275,6 +286,7 @@ self.__next_f.push([1,
         baseRecords[0]!,
         {
           family: 'Ergo 1.0',
+          score: 0,
           context: { tokens: 1048576, url: DEFAULT_OPENROUTER_URL, checkedAt: '2026-12-13' }
         }
       ],
@@ -282,9 +294,10 @@ self.__next_f.push([1,
       fetcher: fixtureFetcher({ benchmarksHtml: html })
     });
     expect(synced.changed).toBe(true);
-    expect(synced.records[1]!.benchmark).toEqual({
+    expect(synced.records[1]!.score).toBe(88.1);
+    expect(synced.records[1]!.source).toEqual({
       board: 'terminal-bench',
-      score: 33.9,
+      raw: 33.9,
       reference: 38.5,
       url: DEFAULT_BENCHMARKS_URL,
       checkedAt: '2026-12-13'

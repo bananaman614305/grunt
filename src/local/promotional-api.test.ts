@@ -268,7 +268,8 @@ const preExpiryRegistry = {
 };
 
 it('includes active openference in automatic onboarding and retires expired fikra in bundledRegistry', () => {
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')?.modelFamilies).toBe('scored');
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')).toBeDefined();
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')?.model).toBeUndefined();
   expect(bundledRegistry.adapters.some(adapter => adapter.id === 'fikra')).toBe(false);
   expect(bundledRegistry.retired).toContain('fikra');
   expect(localOptInAdapters.some(adapter => adapter.id === 'openference' || adapter.id === 'fikra')).toBe(false);

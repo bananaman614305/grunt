@@ -64,58 +64,60 @@ it('honors restored quota for automatic routing, lets a named request through, a
 });
 
 it('applies the model gate to registered sources in an ordered chain over HTTP while preserving order and exact-name access', async () => {
-  const makePool = (experimentalModels: boolean) => {
+  const makePool = (scored: boolean) => {
     const kenari = { ...fake('kenari'), supportsFunctionTools: true };
     const local = { ...fake('custom-local'), supportsFunctionTools: true };
     const pool = new Sources([kenari, local]);
     pools.push(pool);
     pool.setChainRegistry(
-      () => ({ ...legacyKiloRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] }),
-      undefined,
-      experimentalModels
+      () => ({
+        ...legacyKiloRegistry,
+        retired: [],
+        adapters: [{ ...historicalAdapter('kenari'), model: scored ? 'deepseek-v4.1-flash' : 'kenari-fixture-auto' }]
+      })
     );
     return { pool, kenari, local, app: createLocalApp(pool) };
   };
 
-  const vanilla = makePool(false);
-  const autoVanilla = await vanilla.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+  const unscored = makePool(false);
+  const autoUnscored = await unscored.app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
   });
-  expect(autoVanilla.status).toBe(200);
-  expect(autoVanilla.headers.get('X-Grunt-Source')).toBe('custom-local');
-  expect(vanilla.kenari.complete).not.toHaveBeenCalled();
+  expect(autoUnscored.status).toBe(200);
+  expect(autoUnscored.headers.get('X-Grunt-Source')).toBe('custom-local');
+  expect(unscored.kenari.complete).not.toHaveBeenCalled();
 
-  const statusVanilla = await (await vanilla.app.request('http://127.0.0.1:8788/v1/status')).json() as {
+  const statusUnscored = await (await unscored.app.request('http://127.0.0.1:8788/v1/status')).json() as {
     pool?: { readyCount: number };
-    sources: { id: string; routable?: boolean; admission?: { grade: string; reason: string } }[];
+    sources: { id: string; routable?: boolean; admission?: { score: number; reason: string } }[];
   };
-  expect(statusVanilla.sources.find(row => row.id === 'kenari')).toMatchObject({
+  expect(statusUnscored.sources.find(row => row.id === 'kenari')).toMatchObject({
     routable: false,
-    admission: { grade: 'experimental', reason: expect.stringContaining('skipped in vanilla') }
+    admission: { score: 0, reason: expect.stringContaining('skipped in automatic routing') }
   });
 
-  // Explicit named requests still reach kenari even in vanilla.
-  const named = await vanilla.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+  // Explicit named requests still reach kenari even when its model is unscored (0).
+  const named = await unscored.app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'kenari', messages: [{ role: 'user', content: 'hi' }] })
   });
   expect(named.status).toBe(200);
   expect(named.headers.get('X-Grunt-Source')).toBe('kenari');
-  expect(vanilla.kenari.complete).toHaveBeenCalledOnce();
+  expect(unscored.kenari.complete).toHaveBeenCalledOnce();
 
-  // With experimentalModels enabled, ordered-chain source order puts kenari ahead of custom-local.
-  const experimental = makePool(true);
-  const autoExperimental = await experimental.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+  // With a positively scored model, ordered-chain source order puts kenari ahead of custom-local.
+  const scored = makePool(true);
+  const autoScored = await scored.app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
   });
-  expect(autoExperimental.status).toBe(200);
-  expect(autoExperimental.headers.get('X-Grunt-Source')).toBe('kenari');
-  expect(experimental.local.complete).not.toHaveBeenCalled();
+  expect(autoScored.status).toBe(200);
+  expect(autoScored.headers.get('X-Grunt-Source')).toBe('kenari');
+  expect(scored.local.complete).not.toHaveBeenCalled();
 });
 
 it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds to status and automatic readiness in %s mode while preserving named access', async mode => {

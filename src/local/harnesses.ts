@@ -575,7 +575,8 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
       if (response.ok) {
         const status = await response.json();
         if (Array.isArray(status?.sources)) {
-          sources = status.sources.filter(source => !refused.has(source?.id) && source?.admission?.grade !== 'experimental');
+          sources = status.sources.filter(source => !refused.has(source?.id)
+            && (source?.admission?.score !== undefined ? source.admission.score > 0 : source?.admission?.grade !== 'experimental'));
         }
       } else await response.body?.cancel();
     } catch { /* The daemon may be restarting while the pool recovers. */ }

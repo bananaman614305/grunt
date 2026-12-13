@@ -17,13 +17,13 @@ import { isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
-import { observeAttemptDispatch, withDiagnosticContext } from './diagnostic-types.js';
-import type { DiagnosticContext } from './diagnostic-types.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { RefusalSource } from './provider-refusal.js';
+import { RegistrySource } from './registry-source.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = admitListed({ ...legacyKiloRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -34,60 +34,133 @@ const source = (id: string): Source => ({ id, available: vi.fn(async () => true)
 function routed(random = () => 0) { const a = source('opencode'), b = source('kilo'); return { a, b, sources: new Sources([a, b], { registry: () => launchRegistry, random }) }; }
 const piTools = [{ type: 'function' as const, function: { name: 'read', parameters: {} } }];
 
-it.each(['routed', 'fixed'] as const)('keeps a healthy Pi trial and replaces it only with a scored model in the %s pool', async mode => {
-  let scoredReady = false;
-  const registry = { ...legacyKiloRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' },
-    legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
-  const trial = { ...source('kenari'), supportsFunctionTools: true };
-  const scored = { ...source('zro'), supportsFunctionTools: true, available: async () => scoredReady };
-  vi.mocked(trial.complete).mockImplementation(async () => ({ text: String(dispatchGate.getStore()?.allowExperimental) }));
-  vi.mocked(scored.complete).mockImplementation(async () => ({ text: `scored ${dispatchGate.getStore()?.allowExperimental}` }));
-  const pool = new Sources([trial, scored], mode === 'routed' ? { registry: () => registry, experimentalModels: true } : undefined);
-  if (mode === 'fixed') pool.setChainRegistry(() => registry, undefined, true);
+it.each(['routed', 'fixed'] as const)('pins a Pi session to a positively scored route and switches on failure in the %s pool', async mode => {
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [
+    { ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' },
+    legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!
+  ] };
+  const unscored = { ...source('kenari'), supportsFunctionTools: true };
+  const scored = { ...source('zro'), supportsFunctionTools: true };
+  vi.mocked(scored.complete).mockImplementation(async () => ({ text: `scored ${Boolean(dispatchGate.getStore()?.automatic)}` }));
+  const pool = new Sources([unscored, scored], mode === 'routed' ? { registry: () => registry } : undefined);
+  if (mode === 'fixed') pool.setChainRegistry(() => registry);
   const signal = AbortSignal.timeout(5000);
   const input = { ...request, piSession: true as const, sessionId: 'pi-policy', tools: piTools };
   const continuation = { ...input, messages: [...input.messages, { role: 'assistant', content: 'Opening reply' }] };
   try {
-    expect((await pool.complete(input, signal)).text).toBe('true');
-    expect((await pool.complete(continuation, signal)).text).toBe('true');
-    vi.mocked(trial.complete).mockRejectedValueOnce(requestRefusal('No eligible live model', 'request_model'));
-    scoredReady = true;
-    pool.healthy(scored.id);
-    await pool.available(scored);
-    expect((await pool.complete(continuation, signal)).text).toBe('scored false');
-    // A summary-shaped request shares the session ID and carries no assistant history or tool definitions.
-    expect((await pool.complete({ ...input, tools: [] }, signal)).text).toBe('scored false');
-    expect(trial.complete).toHaveBeenCalledTimes(3);
+    // Unscored kenari (score 0) is always skipped in automatic routing; zro (score 100) serves opening, continuation, and summary.
+    expect((await pool.complete(input, signal)).text).toBe('scored true');
+    expect((await pool.complete(continuation, signal)).text).toBe('scored true');
+    expect((await pool.complete({ ...input, tools: [] }, signal)).text).toBe('scored true');
+    expect(unscored.complete).not.toHaveBeenCalled();
+    expect(scored.complete).toHaveBeenCalledTimes(3);
   } finally { await pool.close(); }
 });
 
-it('keeps an allowance-specific live model miss out of the global gate bench and measures recovery', async () => {
+it.each(['fixed', 'weighted'] as const)('never falls through to an unscored unregistered source after a bound Pi route fails (%s)', async mode => {
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const scored = { ...source('zro'), supportsFunctionTools: true };
+  const codex = { ...source('codex'), supportsFunctionTools: true };
+  vi.mocked(scored.complete)
+    .mockResolvedValueOnce({ text: 'bound reply', servedModel: 'deepseek-v4.1-flash' })
+    .mockRejectedValueOnce(new SourceError('upstream', 'zro transient failure'));
+  const pool = mode === 'fixed'
+    ? new Sources([scored, codex])
+    : new Sources([scored, codex], { registry: () => registry, unrouted: new Set(['codex']) });
+  if (mode === 'fixed') pool.setChainRegistry(() => registry);
+  const signal = AbortSignal.timeout(5000);
+  const input = { ...request, piSession: true as const, sessionId: `pi-no-codex-${mode}`, tools: piTools };
+  try {
+    expect((await pool.complete(input, signal)).text).toBe('bound reply');
+    await expect(pool.complete({ ...input, messages: [...input.messages, { role: 'assistant', content: 'bound reply' }] }, signal)).rejects.toThrow();
+    expect(codex.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('fetches live catalog context before gating a scored catalog route, reports live status scores, and allows score-0 offers only on named HTTP requests', async () => {
+  forgetServedContexts();
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const noContextRegistry = {
+    ...legacyKiloRegistry,
+    retired: [],
+    adapters: [opencodeAdapter],
+    modelScores: [
+      { family: 'Kimi K3.1 Pro', score: 111.7, context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-13' } },
+      { family: 'DeepSeek V4.1 Flash', score: 100 }
+    ]
+  };
+  let liveOffers: { id: string; context: number }[] = [{ id: 'deepseek-v4.1-flash-free', context: 200_000 }];
+  let catalogFetches = 0;
+  const rawCatalogSource: Source = {
+    id: 'opencode',
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => {
+      catalogFetches++;
+      for (const offer of liveOffers) noteServedContext('opencode', offer.id, offer.context);
+      const selected = catalogModelOrder('opencode', liveOffers.map(offer => offer.id), noContextRegistry)[0];
+      if (!selected) throw requestRefusal('No eligible live model', 'request_model');
+      return { text: `served ${selected}`, servedModel: selected };
+    })
+  };
+  const guarded = new RegistrySource(rawCatalogSource, () => noContextRegistry);
+  const pool = new Sources([guarded], { registry: () => noContextRegistry });
+  const app = createLocalApp(pool);
+  try {
+    // 1. Positively scored model with no registry context succeeds after fetching its live catalog.
+    const autoScored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(autoScored.status).toBe(200);
+    expect(catalogFetches).toBe(1);
+    expect(autoScored.headers.get('X-Grunt-Model')).toBe('deepseek-v4.1-flash-free');
+
+    // 2. Status reports verified live DeepSeek score (100), not unseen Kimi (111.7).
+    const status = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    expect(status.sources[0]?.admission).toEqual({ score: 100, reason: 'score 100' });
+
+    // 3. With only a score-0 offer in the live catalog, named HTTP succeeds while automatic fails.
+    forgetServedContexts();
+    liveOffers = [{ id: 'unscored-free', context: 200_000 }];
+    const namedUnscored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'opencode', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(namedUnscored.status).toBe(200);
+    expect(namedUnscored.headers.get('X-Grunt-Model')).toBe('unscored-free');
+
+    const autoUnscored = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(autoUnscored.status).toBe(429);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+  }
+});
+
+it('skips a route temporarily after a live model gate miss and recovers once a scored model is offered', async () => {
   let now = 1000;
   const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
   const mixed = { ...source('opencode'), supportsFunctionTools: true };
   let scoredReady = false;
   vi.mocked(mixed.complete).mockImplementation(async () => {
-    const models = catalogModelOrder('opencode', ['deepseek-v4.1-flash-free', 'big-pickle'], registry);
-    if (!scoredReady && !models.includes('big-pickle')) throw requestRefusal('Scored model unavailable', 'request_model');
-    return { text: models.join(' '), servedModel: scoredReady ? 'deepseek-v4.1-flash-free' : 'big-pickle' };
+    const models = catalogModelOrder('opencode', scoredReady ? ['deepseek-v4.1-flash-free', 'big-pickle'] : ['big-pickle'], registry);
+    if (!models.length) throw requestRefusal('Scored model unavailable', 'request_model');
+    return { text: models.join(' '), servedModel: models[0] };
   });
-  const pool = new Sources([mixed], { registry: () => registry, experimentalModels: true, now: () => now });
+  const pool = new Sources([mixed], { registry: () => registry, now: () => now });
   const signal = AbortSignal.timeout(5000);
   const input = { ...request, piSession: true as const, sessionId: 'existing', tools: piTools };
-  const continuation = { ...input, messages: [...input.messages, { role: 'assistant', content: 'Previous assistant reply' }] };
-  const context = (): DiagnosticContext => ({ kind: 'user', requestId: 'fixture' });
   try {
     await pool.available(mixed);
-    const miss = context();
-    await expect(withDiagnosticContext(miss, () => pool.complete(continuation, signal))).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(miss).toMatchObject({ scoredPoolDepth: 1, sessionExhaustionMs: 0 });
-    expect((await pool.complete({ ...input, sessionId: 'new' }, signal)).text).toContain('big-pickle');
-    now += 12000;
+    await expect(pool.complete(input, signal)).rejects.toBeInstanceOf(PoolExhaustedError);
+    now += 61_000;
     scoredReady = true;
-    const recovered = context();
-    expect((await withDiagnosticContext(recovered, () => pool.complete(continuation, signal))).text).toBe('deepseek-v4.1-flash-free');
-    expect(recovered.sessionExhaustionMs).toBe(12000);
-    expect((await pool.complete({ ...input, sessionId: 'new' }, signal)).text).toBe('deepseek-v4.1-flash-free');
+    expect((await pool.complete(input, signal)).text).toBe('deepseek-v4.1-flash-free');
   } finally { await pool.close(); }
 });
 
@@ -502,7 +575,7 @@ it('does not hand off a turn with partial output and an unsafe-replay quota fail
 
 it('includes vetted Kilo in experimental automatic routing and falls through after its quota', async () => {
   const kilo = source('kilo'), opencode = source('opencode');
-  const sources = new Sources([opencode, kilo], { registry: () => legacyKiloRegistry, experimentalModels: true, random: () => 0.99 });
+  const sources = new Sources([opencode, kilo], { registry: () => legacyKiloRegistry, random: () => 0.99 });
   const input = { ...request, model: 'grunt' };
   expect(await sources.complete(input, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   expect(await sources.models()).toContain('kilo');
@@ -661,7 +734,7 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
 it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
   const kilo = source('kilo'), legacy = source('legacy');
   vi.mocked(kilo.complete).mockRejectedValue(new SourceError(code, 'kilo retryable failure', code === 'quota' ? 60 : undefined));
-  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     imageInput: true,
@@ -709,7 +782,7 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   });
   const kilo = new Kilo({ registry: () => legacyKiloRegistry, directory, fetcher, anonymous: () => true });
   const legacy = source('legacy');
-  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => legacyKiloRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     cwd: directory,
@@ -1078,17 +1151,17 @@ it('gates vanilla automatic routing to admitted models while explicit named requ
     }
     expect(trial.complete).not.toHaveBeenCalled();
     expect(pool.status().sources.find(row => row.id === 'kilo')?.admission).toMatchObject({
-      grade: 'experimental',
-      reason: expect.stringContaining('GRUNT_EXPERIMENTAL_MODELS=1')
+      score: 0,
+      reason: expect.stringContaining('skipped in automatic routing')
     });
-    // Explicit named request still reaches trial-only kilo unaffected by the automatic gate.
+    // Explicit named request still reaches unscored kilo unaffected by the automatic gate.
     const named = await pool.complete({ ...request, model: 'kilo' }, AbortSignal.timeout(2000));
     expect(named.text).toBe('kilo done');
     expect(trial.complete).toHaveBeenCalledOnce();
   } finally { await pool.close(); }
 });
 
-it('gives experimental routes equal Thompson footing under experimentalModels despite legacy weight and tier disparity', async () => {
+it('gives positively scored routes equal Thompson footing regardless of registry weight disparity', async () => {
   let clock = 100_000;
   const timed = (id: string): Source => ({
     id,
@@ -1097,42 +1170,37 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
     complete: vi.fn(async () => { clock += 500; return { text: `${id} done`, outputTokens: 20 }; })
   });
   const established = timed('tokenharbor');
-  const experimental = timed('kenari');
+  const other = timed('kenari');
   const registry = {
     ...legacyKiloRegistry,
     adapters: [
-      { ...legacyKiloRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
-      { ...historicalAdapter('kenari'), model: 'kenari-fixture-auto', tier: 'experimental' as const, weight: 0.009 }
+      { ...legacyKiloRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, weight: 0.99 },
+      { ...historicalAdapter('kenari'), model: 'deepseek-v4.1-flash', weight: 0.01 }
     ]
   };
-  // Interleave low and high draws so Thompson doesn't snowball on one side from a monotonic RNG;
-  // under legacy weight (0.24 vs 0.009) or 80/20 tier split, 0.75/0.85 would still miss kenari.
   const draws = [0.15, 0.85, 0.25, 0.75, 0.35, 0.65, 0.45, 0.55, 0.2, 0.8, 0.3, 0.7, 0.4, 0.6, 0.1, 0.9, 0.25, 0.75, 0.35, 0.65];
   let index = 0;
-  const pool = new Sources([established, experimental], {
+  const pool = new Sources([established, other], {
     registry: () => registry,
-    experimentalModels: true,
     now: () => clock,
     random: () => draws[index++ % draws.length]!
   });
   try {
     const counts = { tokenharbor: 0, kenari: 0 };
     for (let i = 0; i < draws.length; i++) {
-      const reply = await pool.complete({ ...request, sessionId: `exp-draw-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      const reply = await pool.complete({ ...request, sessionId: `draw-${i}`, tools: piTools }, AbortSignal.timeout(2000));
       if (reply.text.startsWith('tokenharbor')) counts.tokenharbor++;
       else counts.kenari++;
     }
-    // Equal base weight (1 vs 1) instead of 0.24 vs 0.009 gives both routes real traffic.
     expect(counts.kenari).toBeGreaterThanOrEqual(8);
     expect(counts.tokenharbor).toBeGreaterThanOrEqual(8);
-    expect(pool.status().sources.find(row => row.id === 'kenari')?.admission).toEqual({
-      grade: 'experimental',
-      reason: 'no public coding benchmark score'
+    expect(pool.status().sources.find(row => row.id === 'kenari')?.admission).toMatchObject({
+      score: 100
     });
   } finally { await pool.close(); }
 });
 
-it('samples experimental models inside mixed routes like OpenCode when experimentalModels is enabled', async () => {
+it('selects the highest positive-score model dynamically inside OpenCode while keeping unscored models explicit-only', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-routing-'));
   const adapter = resolveRegistryMigrations(legacyKiloRegistry).adapters.find(entry => entry.id === 'opencode');
   if (!isDeclarativeAppAdapter(adapter)) throw new Error('Missing OpenCode app migration');
@@ -1171,32 +1239,16 @@ it('samples experimental models inside mixed routes like OpenCode when experimen
       async close() {}
     };
   });
-  const makePool = (experimentalModels: boolean, draws: number[]) => {
-    let i = 0;
-    return new Sources([openCodeApp(directory, undefined, registry)], {
-      registry,
-      experimentalModels,
-      random: () => draws[i++ % draws.length]!
-    });
-  };
-  const vanillaPool = makePool(false, [0.1, 0.9]);
-  // drawPosterior consumes one draw per request before pickOrder draws for model order.
-  const expPool = makePool(true, [0.1, 0.1, 0.9, 0.9]);
+  const pool = new Sources([openCodeApp(directory, undefined, registry)], { registry });
   try {
-    await vanillaPool.complete({ ...request, sessionId: 'oc-v-1' }, AbortSignal.timeout(2000));
-    await vanillaPool.complete({ ...request, sessionId: 'oc-v-2' }, AbortSignal.timeout(2000));
-    await expPool.complete({ ...request, sessionId: 'oc-e-1' }, AbortSignal.timeout(2000));
-    await expPool.complete({ ...request, sessionId: 'oc-e-2' }, AbortSignal.timeout(2000));
+    await pool.complete({ ...request, sessionId: 'oc-v-1' }, AbortSignal.timeout(2000));
+    await pool.complete({ ...request, sessionId: 'oc-v-2' }, AbortSignal.timeout(2000));
     expect(served).toEqual([
-      'opencode/deepseek-v4.1-flash-free', 'opencode/deepseek-v4.1-flash-free',
-      'opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle'
+      'opencode/deepseek-v4.1-flash-free', 'opencode/deepseek-v4.1-flash-free'
     ]);
-    expect(expPool.status().sources.find(row => row.id === 'opencode')?.admission).toMatchObject({
-      grade: 'admitted',
-      reason: expect.stringContaining('experimental Big Pickle')
-    });
+    expect(pool.status().sources.find(row => row.id === 'opencode')?.admission?.score).toBeGreaterThan(0);
   } finally {
-    await Promise.all([vanillaPool.close(), expPool.close()]);
+    await pool.close();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     await rm(directory, { recursive: true, force: true });
@@ -1300,7 +1352,7 @@ it('rereads a below-floor catalog once its reading is stale and admits the route
     limit = 200000;
     clock += SERVED_CONTEXT_TTL_MS + 61_000;
     await expect(router.complete({ ...request, sessionId: 'raised' }, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'zro', servedModel: model });
-    expect(router.routeAdmission('zro')?.grade).toBe('admitted');
+    expect(router.routeAdmission('zro')?.score).toBeGreaterThan(0);
   } finally {
     forgetServedContexts();
     await router.close();

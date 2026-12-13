@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, competencyRejects, dispatchGate, gradeModel, MIN_SERVED_CONTEXT, modelKey, modelRecordWarnings, readModelRecords, servedContextReading, servedModelIds, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { BENCHMARK_BOARDS, dispatchGate, effectiveModelScore, evaluateModel, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type BenchmarkBoard, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -315,14 +315,12 @@ export interface DeclarativeAppConfig {
 export interface Adapter {
   id: string;
   kind: 'agent' | 'model';
-  tier: 'stable' | 'experimental';
   weight: number;
   modalities: ('text' | 'image')[];
   install: string;
   signup?: string;
   model?: string;
   models?: string[];
-  modelFamilies?: string[] | 'scored';
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
   // Optional page-by-page notes for the free signup: the controls to press and
@@ -356,7 +354,7 @@ export interface NativeBrowserAuth {
 }
 
 export interface Registry {
-  modelFamilies?: ModelFamily[];
+  modelScores?: ModelRecord[];
   version: 1;
   published: string;
   adapters: Adapter[];
@@ -384,15 +382,12 @@ export const MODELS_MAX = 20;
 export const ADAPTERS_MAX = 100;
 export const CANDIDATES_MAX = 100;
 export const KINDS = ['agent', 'model'] as const;
-export const TIERS = ['stable', 'experimental'] as const;
 export const MODALITIES = ['text', 'image'] as const;
-// Each row of registry/models.json is a model record (src/model-gate.ts).
-// Released clients read only `family` and `aliases` from it.
+// Each row of registry/models.json is a model score record (src/model-gate.ts).
 export type ModelFamily = ModelRecord;
-const readModelFamilies = readModelRecords;
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
-export const bundledModels = readModelFamilies(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
+export const bundledModels = readModelRecords(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
 // Routing weight does not affect the installed configuration exercised by the probe.
 export function qualificationFingerprint(adapter: Adapter): string {
   const { weight: _weight, ...settings } = adapter;
@@ -403,70 +398,58 @@ export function qualificationFingerprint(adapter: Adapter): string {
 function adapterModels(adapter: Adapter | undefined): string[] {
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
-// Catalog selectors name potential families until a transport reads live IDs.
+// Configured fixed models for no-catalog routes; catalog-backed routes return [].
 export function selectableModels(adapter: Adapter | undefined): string[] {
   if (!adapter) return [];
-  if (!adapter.model && !adapter.models && Array.isArray(adapter.modelFamilies)) return adapter.modelFamilies;
-  if (adapter.id === 'opencode') return adapterModels(adapter);
   if (isDeclarativeAppAdapter(adapter)) return adapter.model ? [adapter.model] : (adapter.models ?? []);
-  if (isDeclarativeAdapter(adapter)) {
-    const config = adapter.declarative;
-    if (!config.modelsEndpoint && !config.freeOfferGate && !config.compatibleApi?.catalogAvailabilityPath) {
-      return adapterModels(adapter);
-    }
-  }
   return adapterModels(adapter);
 }
-// Every model the adapter can dispatch, graded with the context its provider
+// Every model the adapter can dispatch, evaluated with the context its provider
 // serves when that is known, else the registry's value.
-export function modelGrades(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; verdict: ModelVerdict }[] {
+// Catalog-backed routes evaluate only their verified live offers so status never
+// attributes unrelated models from models.json to a route, and never blocks
+// catalog discovery before live context is read.
+export function modelEvaluations(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; evaluation: ModelEvaluation }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  const records = registry.modelFamilies ?? bundledModels;
-  const models = adapter?.modelFamilies === 'scored' && !adapter.model
-    ? records
-      .filter(record => record.benchmark || record.competency?.verdict === 'pass')
-      .sort((a, b) => Number(Boolean(b.benchmark)) - Number(Boolean(a.benchmark))
-        || (b.benchmark ? b.benchmark.score / b.benchmark.reference : 0) - (a.benchmark ? a.benchmark.score / a.benchmark.reference : 0))
-      .map(record => record.family)
+  if (!adapter) return [];
+  const records = registry.modelScores ?? bundledModels;
+  const models = !adapter.model && !adapter.models
+    ? liveOfferIds(adapter.id)
     : selectableModels(adapter);
-  return models.map(model => {
-    const reading = adapter ? servedContextReading(adapter.id, model) : undefined;
-    const family = Array.isArray(adapter?.modelFamilies) && adapter.modelFamilies.length === 1 ? adapter.modelFamilies[0]! : model;
-    return { model, verdict: gradeModel(family, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
-  });
+  return models
+    .map(model => {
+      const reading = servedContextReading(adapter.id, model);
+      return { model, evaluation: evaluateModel(adapter.id, model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
+    })
+    .sort((a, b) => b.evaluation.score - a.evaluation.score);
 }
-// True when a benchmark-qualified model on this adapter has a stale below-floor
-// provider context reading, so vanilla routing should refresh metadata/catalog
+// True when a positively scored model on this adapter has a stale below-floor
+// provider context reading, so automatic routing should refresh metadata/catalog
 // before deciding admission (inference stays gated until context is confirmed).
 export function hasStaleContextRecheck(source: string | Adapter, registry: Registry = bundledRegistry): boolean {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return false;
-  const records = registry.modelFamilies ?? bundledModels;
-  const models = adapter.modelFamilies && !adapter.model ? servedModelIds(adapter.id) : selectableModels(adapter);
+  const records = registry.modelScores ?? bundledModels;
+  const models = !adapter.model && !adapter.models ? servedModelIds(adapter.id) : selectableModels(adapter);
   return models.some(model => {
     const reading = servedContextReading(adapter.id, model);
-    return reading?.stale === true && gradeModel(model, records, MIN_SERVED_CONTEXT).grade === 'admitted';
+    return reading?.stale === true && effectiveModelScore(adapter.id, model, records, MIN_SERVED_CONTEXT) > 0;
   });
 }
-// The adapter's routable models: benchmark-admitted ones first, then trial ones.
-// Rejected models never route. Inside an automatic dispatch (`dispatchGate`),
-// vanilla mode offers only `admitted` models; experimental mode offers both
-// `admitted` and `trial` models and lets `pickOrder` reorder mixed pools so
-// experimental models receive real traffic.
+// The adapter's routable models, ranked descending by effective score.
+// Rejected models (< 0) never route. Inside an automatic dispatch (`dispatchGate`),
+// only positively scored models (> 0) are eligible; outside it, unscored (0) models
+// are also allowed after positively scored ones.
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
-  const graded = modelGrades(source, registry);
-  const gate = dispatchGate.getStore();
-  if (gate) {
-    const eligible = [
-      ...graded.filter(entry => entry.verdict.grade === 'admitted'),
-      ...(gate.allowExperimental ? graded.filter(entry => entry.verdict.grade === 'trial') : [])
-    ].map(entry => entry.model);
-    return gate.pickOrder && eligible.length > 1 ? gate.pickOrder(eligible) : eligible;
-  }
-  return [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
+  const evaluated = modelEvaluations(source, registry);
+  const automatic = dispatchGate.getStore() !== undefined;
+  return evaluated
+    .filter(entry => automatic ? entry.evaluation.score > 0 : entry.evaluation.score >= 0)
+    .sort((a, b) => b.evaluation.score - a.evaluation.score)
+    .map(entry => entry.model);
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
-export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'modelFamilies', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
+export const ADAPTER_FIELDS = ['id', 'kind', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
   'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
@@ -476,7 +459,9 @@ export const DECLARATIVE_FIELDS = [
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
-export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
+const LEGACY_TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
+const LEGACY_STABLE_ADAPTERS = new Set(['opencode', 'zro', 'tokenharbor', 'runcrate']);
+const legacyTierOf = (id: string): 'stable' | 'experimental' => LEGACY_STABLE_ADAPTERS.has(id) ? 'stable' : 'experimental';
 export const installers: Readonly<Record<string, string>> = { opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
 export const knownAdapters = new Set(Object.keys(installers));
 // The v1 wire format keeps these descriptors for installed clients. Current
@@ -519,10 +504,10 @@ const retiredMigrationDefaults: Readonly<Record<string, { signup?: string; expir
 };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
 export const localOptInAdapters: readonly Adapter[] = [
-  { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
-  { id: 'antseed-vikey', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:antseed-vikey' },
+  { id: 'crowllm', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
+  { id: 'antseed-vikey', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:antseed-vikey' },
   // Unverified price, terms and quality: the same low weight as the other opt-ins, and only by explicit selection.
-  { id: 'ifm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
+  { id: 'ifm', kind: 'model', weight: 0.005, modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
 ];
 export const localOptInAdapterIds = new Set(localOptInAdapters.map(adapter => adapter.id));
 // Keep retired IDs as tombstones for saved selections and explicit requests.
@@ -710,14 +695,12 @@ export const DECLARATIVE_RULES = {
 export const ADAPTER_RULES = {
   id: `must match ${ID_PATTERN}`,
   kind: `must be one of ${KINDS.join(', ')}; a shipped adapter keeps its shipped kind and a declarative adapter must be model`,
-  tier: `must be one of ${TIERS.join(', ')}`,
   weight: 'must be a number greater than 0 and at most 1',
   modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter must include text, and a declarative adapter must be text only`,
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
-  model: `must be a non-blank string of at most ${MODEL_MAX} characters that the model gate does not reject; required for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
+  model: `must be a non-blank string of at most ${MODEL_MAX} characters that the model gate does not reject; required for a declarative adapter without modelsEndpoint; a single-model shipped adapter keeps its shipped model`,
   models: `must list 1 to ${MODELS_MAX} distinct models that the model gate does not reject`,
-  modelFamilies: `must be "scored" or list 1 to ${MODELS_MAX} distinct families`,
   status: `must be one of ${STATUSES.join(', ')}`,
   expires: 'must be a YYYY-MM-DD day; required for a declarative adapter',
   hints: `must be non-blank text of at most ${HINTS_MAX} characters; required for a declarative adapter`,
@@ -1229,24 +1212,17 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   const modalities = Array.isArray(a.modalities) ? a.modalities as unknown[] : undefined;
   check(id, 'id');
   check(KINDS.includes(a.kind as never), 'kind');
-  check(TIERS.includes(a.tier as never), 'tier');
   check(typeof a.weight === 'number' && Number.isFinite(a.weight) && a.weight > 0 && a.weight <= 1, 'weight');
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || promoted || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
-  // Any model may be listed; the model gate grades it. A model scored below the
-  // margin may not. Context is checked at dispatch against the provider's own value.
-  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id)
-    && !benchmarkRejects(id, families) && !competencyRejects(id, families);
+  // Any model may be listed; the model gate scores it. Unscored (0) and unknown-context
+  // entries are allowed, while negative scores (including known below-floor context) fail.
+  const routable = (modelId: unknown) => nonBlank(modelId) && modelId.length <= MODEL_MAX && !CONTROL_CHARS.test(modelId)
+    && effectiveModelScore(id, modelId, families) >= 0;
   check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
-  const selectedFamilies = a.modelFamilies;
-  check(selectedFamilies === undefined || selectedFamilies === 'scored' && primary === undefined
-    || Array.isArray(selectedFamilies) && selectedFamilies.length > 0 && selectedFamilies.length <= MODELS_MAX
-      && selectedFamilies.every(family => nonBlank(family) && family.length <= MODEL_MAX && !CONTROL_CHARS.test(family) && modelKey(family))
-      && new Set(selectedFamilies.map(modelKey)).size === selectedFamilies.length
-      && (primary === undefined || selectedFamilies.length === 1 && a.models === undefined), 'modelFamilies');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
@@ -1257,13 +1233,14 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(promoted || a.install === installers[id as string], 'install');
     check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || primary === pinnedModels[id as string]
-      || primary === undefined && selectedFamilies !== undefined, 'model');
+      || primary === undefined && (CATALOG_BACKED_BUILTINS.has(id as string) || originalMigrations.has(id as string) || id === 'nous'), 'model');
+    check(!FIXED_MODEL_BUILTINS.has(id as string) || primary !== undefined, 'model');
     if (promoted) {
       const config = record(a.declarative);
       const trusted = promotedOpenAiConfig(id!);
       const shipped = rawRegistry.adapters.find(adapter => adapter.id === id);
-      check(shipped && primary === shipped.model && isDeepStrictEqual(selectedFamilies, shipped.modelFamilies)
-        && (a.models === undefined || isDeepStrictEqual(a.models, [shipped.model])), 'model');
+      check(shipped && primary === shipped.model
+        && (a.models === undefined || shipped.model !== undefined && isDeepStrictEqual(a.models, [shipped.model])), 'model');
       check(a.signup === shipped?.signup && safePublicHttpsUrl(a.signup), 'signup');
       check(trusted && config && sameOpenAiAccess(config, trusted), 'declarative');
       errors.push(...declarativeErrors(config));
@@ -1272,7 +1249,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   } else if (declarativeInstall && !disabled) {
     check(a.kind === 'model', 'kind');
     check(!modalities || modalities.every(m => m === 'text'), 'modalities');
-    check(primary !== undefined || selectedFamilies !== undefined && safeApiPath(record(a.declarative)?.modelsEndpoint), 'model');
+    check(primary !== undefined || safeApiPath(record(a.declarative)?.modelsEndpoint), 'model');
     check(safePublicHttpsUrl(a.signup), 'signup');
     check(hintsValid(a.hints), 'hints');
     check(dayValid(a.expires), 'expires');
@@ -1339,6 +1316,51 @@ export function candidateErrors(value: unknown): RegistryError[] {
   for (const key of Object.keys(c)) if (!CANDIDATE_FIELDS.includes(key as never)) errors.push({ field: key, rule: 'is not a candidate field' });
   return errors;
 }
+function decodeLegacyModelRecords(value: unknown): ModelRecord[] {
+  if (!Array.isArray(value)) throw new Error('Invalid model records: records must be an array');
+  const converted = value.map(row => {
+    const r = record(row);
+    if (!r) return row;
+    if (typeof r.score === 'number') return row;
+    const bench = record(r.benchmark);
+    const comp = record(r.competency);
+    let score = 0;
+    let source: ModelRecord['source'] | undefined;
+    if (bench && typeof bench.score === 'number' && typeof bench.reference === 'number') {
+      score = normalizeBenchmarkScore(bench.score, bench.reference);
+      source = {
+        ...(typeof bench.board === 'string' ? { board: bench.board } : {}),
+        raw: bench.score,
+        reference: bench.reference,
+        ...(typeof bench.url === 'string' ? { url: bench.url } : {}),
+        checkedAt: typeof bench.checkedAt === 'string' ? bench.checkedAt : ''
+      };
+    }
+    if (comp?.verdict === 'fail') {
+      score = -1;
+      source ??= {
+        ...(typeof comp.suite === 'string' ? { board: comp.suite } : {}),
+        checkedAt: typeof comp.checkedAt === 'string' ? comp.checkedAt : '',
+        ...(typeof comp.route === 'string' ? { route: comp.route } : {})
+      };
+    } else if (comp?.verdict === 'pass' && score === 0) {
+      score = 1;
+      source ??= {
+        ...(typeof comp.suite === 'string' ? { board: comp.suite } : {}),
+        checkedAt: typeof comp.checkedAt === 'string' ? comp.checkedAt : '',
+        ...(typeof comp.route === 'string' ? { route: comp.route } : {})
+      };
+    }
+    const { benchmark: _b, competency: _c, ...rest } = r;
+    return {
+      ...rest,
+      score,
+      ...(source ? { source } : {})
+    };
+  });
+  return readModelRecords(converted);
+}
+
 export function validateRegistry(value: unknown): Registry {
   const fail = () => { throw new Error('Invalid adapter registry'); };
   const registry = record(value);
@@ -1346,37 +1368,49 @@ export function validateRegistry(value: unknown): Registry {
     || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
     || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
-  const withCompetency = Object.hasOwn(registry, 'competencyModelFamilies');
-  const versioned = Object.hasOwn(registry, 'versionedModelFamilies');
-  const families = readModelFamilies(withCompetency ? registry.competencyModelFamilies : versioned ? registry.versionedModelFamilies : registry.modelFamilies ?? bundledModels);
-  const hasScoredCatalogAdapters = Object.hasOwn(registry, 'scoredCatalogAdapters');
-  const scoredAdapterIds = new Set<string>();
-  if (hasScoredCatalogAdapters) {
-    const list = (registry as Record<string, unknown>).scoredCatalogAdapters;
-    if (!Array.isArray(list) || !list.length || list.length > ADAPTERS_MAX
-      || list.some(entry => typeof entry !== 'string' || !ID_PATTERN.test(entry))) return fail();
-    for (const entry of list as string[]) scoredAdapterIds.add(entry);
+  const hasModelScores = Object.hasOwn(registry, 'modelScores');
+  const hasLegacyModels = Object.hasOwn(registry, 'competencyModelFamilies')
+    || Object.hasOwn(registry, 'versionedModelFamilies')
+    || Object.hasOwn(registry, 'modelFamilies');
+  const models = hasModelScores
+    ? readModelRecords(registry.modelScores)
+    : Object.hasOwn(registry, 'competencyModelFamilies')
+      ? decodeLegacyModelRecords(registry.competencyModelFamilies)
+      : Object.hasOwn(registry, 'versionedModelFamilies')
+        ? decodeLegacyModelRecords(registry.versionedModelFamilies)
+        : Object.hasOwn(registry, 'modelFamilies')
+          ? decodeLegacyModelRecords(registry.modelFamilies)
+          : bundledModels;
+  let adapterWeights: Record<string, number> | undefined;
+  if (Object.hasOwn(registry, 'adapterWeights')) {
+    const rawWeights = record(registry.adapterWeights);
+    if (!rawWeights) return fail();
+    adapterWeights = {};
+    for (const [adapterId, weight] of Object.entries(rawWeights)) {
+      if (!ID_PATTERN.test(adapterId) || typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0 || weight > 1) return fail();
+      adapterWeights[adapterId] = weight;
+    }
   }
   const skipped = new Set<string>();
-  const weights = { stable: 0, experimental: 0 };
+  let activeWeight = 0;
   for (const item of registry.adapters as unknown[]) {
     const entry = record(item);
     const config = record(entry?.declarativeApp);
     const transport = record(config?.transport);
     const future = entry?.install === DECLARATIVE_APP_INSTALL && typeof transport?.type === 'string'
       && ID_PATTERN.test(transport.type) && !declarativeAppTransportTypes.has(transport.type);
-    const restoreScored = typeof entry?.id === 'string' && scoredAdapterIds.has(entry.id)
-      && entry.model === undefined && entry.models === undefined;
-    const restored = restoreScored ? { ...entry, modelFamilies: 'scored' } : item;
+    const weightOverride = typeof entry?.id === 'string' && adapterWeights && Object.hasOwn(adapterWeights, entry.id)
+      ? adapterWeights[entry.id] : undefined;
+    const restored = entry && weightOverride !== undefined ? { ...entry, weight: weightOverride } : item;
     // Check the rest of the entry with an inert known transport. Unknown entries
     // cannot reach setup, routing, or a sandbox, but still count towards feed weights.
     const checked = future ? { ...(record(restored) ?? entry), declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : restored;
-    if (adapterErrors(checked, families).length) return fail();
+    if (adapterErrors(checked, models).length) return fail();
     const a = restored as Adapter;
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
     if (future) skipped.add(a.id);
-    weights[a.tier] += a.weight;
+    if (a.status !== 'inactive') activeWeight += a.weight;
   }
   for (const [field, allowed] of [['declarativeMigrations', originalMigrations], ['openAiMigrations', currentMigrations]] as const) {
     if (!(field in registry)) continue;
@@ -1387,7 +1421,7 @@ export function validateRegistry(value: unknown): Registry {
       if (!allowed.has(id) || declarativeErrors(config).length
         || (field === 'openAiMigrations') !== Boolean(record(config)?.compatibleApi || record(config)?.freeOfferGate || record(config)?.anonymousGateway)
         || adapter && (adapter.kind !== 'model' || !safePublicHttpsUrl(adapter.signup ?? (record(config)?.anonymousGateway ? record(config)?.policyUrl : undefined))
-          || adapter.model === undefined && adapter.modelFamilies === undefined)) return fail();
+          || adapter.model === undefined && !isCatalogBackedAdapter(adapter, registry as unknown as Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>))) return fail();
     }
   }
   if ('nativeBrowserAuth' in registry) {
@@ -1410,7 +1444,7 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(id);
     }
   }
-  if (weights.stable && weights.experimental && (weights.stable > TIER_TOTALS.stable + 1e-9 || weights.experimental > TIER_TOTALS.experimental + 1e-9)) return fail();
+  if (activeWeight > 1 + 1e-9) return fail();
   if ('candidates' in registry) {
     if (!Array.isArray(registry.candidates) || registry.candidates.length > CANDIDATES_MAX) return fail();
     for (const item of registry.candidates as unknown[]) {
@@ -1421,22 +1455,23 @@ export function validateRegistry(value: unknown): Registry {
     }
   }
   const result = structuredClone(value as Registry);
-  if (withCompetency || versioned) {
-    result.modelFamilies = families;
-    delete (result as Registry & { competencyModelFamilies?: unknown }).competencyModelFamilies;
-    delete (result as Registry & { versionedModelFamilies?: unknown }).versionedModelFamilies;
+  if (hasModelScores || hasLegacyModels) {
+    result.modelScores = models;
   }
-  if (hasScoredCatalogAdapters) {
-    for (const adapter of result.adapters) {
-      if (scoredAdapterIds.has(adapter.id) && adapter.model === undefined && adapter.models === undefined) {
-        adapter.modelFamilies = 'scored';
-      }
-    }
-    delete (result as Registry & { scoredCatalogAdapters?: unknown }).scoredCatalogAdapters;
-  }
+  const rawResult = result as unknown as Record<string, unknown>;
+  delete rawResult.modelFamilies;
+  delete rawResult.competencyModelFamilies;
+  delete rawResult.versionedModelFamilies;
+  delete rawResult.scoredCatalogAdapters;
+  delete rawResult.adapterWeights;
   for (const adapter of result.adapters) {
-    // Accept previous feeds without carrying the legacy verdict into the daemon or new feeds.
-    delete (adapter as Adapter & { toolQualified?: unknown }).toolQualified;
+    if (adapterWeights && Object.hasOwn(adapterWeights, adapter.id)) {
+      adapter.weight = adapterWeights[adapter.id]!;
+    }
+    // Strip legacy compatibility fields so live routing uses only the canonical shape.
+    delete (adapter as unknown as Record<string, unknown>).tier;
+    delete (adapter as unknown as Record<string, unknown>).modelFamilies;
+    delete (adapter as unknown as Record<string, unknown>).toolQualified;
     if (!adapter.model && adapter.models?.[0] && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))) adapter.model = adapter.models[0];
   }
   if (!skipped.size) return result;
@@ -1446,15 +1481,14 @@ export function validateRegistry(value: unknown): Registry {
 }
 // An adapter whose offer has ended (its `expires` day is over, UTC) is left out
 // of the published registry and the packaged copy, so clients never see it.
-// The rest of its tier is scaled up so the tier keeps its total weight.
+// Remaining active adapters scale proportionally to preserve total active weight.
 function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
   const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
-  if (registry.modelFamilies) return { ...structuredClone(registry), adapters: kept };
-  for (const tier of ['stable', 'experimental'] as const) {
-    const before = registry.adapters.filter(adapter => adapter.tier === tier).reduce((sum, adapter) => sum + adapter.weight, 0);
-    const remaining = kept.filter(adapter => adapter.tier === tier);
-    const after = remaining.reduce((sum, adapter) => sum + adapter.weight, 0);
-    if (after > 0 && after !== before) for (const adapter of remaining) adapter.weight = Math.min(1, adapter.weight * before / after);
+  const before = registry.adapters.filter(adapter => adapter.status !== 'inactive').reduce((sum, adapter) => sum + adapter.weight, 0);
+  const remaining = kept.filter(adapter => adapter.status !== 'inactive');
+  const after = remaining.reduce((sum, adapter) => sum + adapter.weight, 0);
+  if (after > 0 && Math.abs(after - before) > 1e-12) {
+    for (const adapter of remaining) adapter.weight = Math.min(1, adapter.weight * before / after);
   }
   return { ...structuredClone(registry), adapters: kept };
 }
@@ -1497,7 +1531,8 @@ export const requiresV8App = (adapter: Adapter) => {
 const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
-const CATALOG_BACKED_BUILTINS = new Set(['beatapi', 'numes']);
+const CATALOG_BACKED_BUILTINS = new Set(['opencode', 'freepi', 'beatapi', 'numes']);
+const FIXED_MODEL_BUILTINS = new Set(['zro', 'tokenharbor', 'mistral-vibe', 'livekit', 'perch', 'cloudflare', 'pollinations']);
 
 export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>): boolean {
   if (isDeclarativeAdapter(adapter)) {
@@ -1508,18 +1543,25 @@ export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registr
   return CATALOG_BACKED_BUILTINS.has(adapter.id);
 }
 
-// PR lint guard: active catalog-backed adapters must select dynamically via
-// `"modelFamilies": "scored"` rather than maintaining hardcoded per-provider model lists.
+// PR lint guard: active catalog-backed adapters must not hardcode model lists,
+// while active fixed-model adapters must declare their literal upstream model ID.
 export function catalogPolicyErrors(registry: Registry): (RegistryError & { adapterId: string })[] {
   const errors: (RegistryError & { adapterId: string })[] = [];
   for (const adapter of registry.adapters) {
     if (adapter.status === 'inactive' || adapter.status === 'expiring') continue;
-    if (!isCatalogBackedAdapter(adapter, registry)) continue;
-    if (adapter.modelFamilies !== 'scored' || adapter.model !== undefined || adapter.models !== undefined) {
+    if (isCatalogBackedAdapter(adapter, registry)) {
+      if (adapter.model !== undefined || adapter.models !== undefined) {
+        errors.push({
+          adapterId: adapter.id,
+          field: 'model',
+          rule: 'active catalog-backed adapters must not hardcode model or models; select dynamically by model score'
+        });
+      }
+    } else if (!isDeclarativeAppAdapter(adapter) && adapter.model === undefined) {
       errors.push({
         adapterId: adapter.id,
-        field: 'modelFamilies',
-        rule: 'active catalog-backed adapters must use "modelFamilies": "scored" instead of hardcoded model lists'
+        field: 'model',
+        rule: 'active fixed-model adapters must declare a literal upstream model ID'
       });
     }
   }
@@ -1528,6 +1570,15 @@ export function catalogPolicyErrors(registry: Registry): (RegistryError & { adap
 
 // Local HTTP and terminal UI apps live in the app registry overlay.
 export function validateLegacyRegistry(value: unknown): Registry {
+  const raw = record(value);
+  if (raw && Array.isArray(raw.adapters)) {
+    for (const item of raw.adapters) {
+      const entry = record(item);
+      if (entry && (Object.hasOwn(entry, 'tier') || Object.hasOwn(entry, 'modelFamilies'))) {
+        throw new Error(`Canonical adapter ${String(entry.id ?? '')} must not declare legacy tier or modelFamilies fields`);
+      }
+    }
+  }
   const registry = validateRegistry(value);
   if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
     throw new Error('Add new app transports to registry/v5-apps.json');
@@ -1535,6 +1586,10 @@ export function validateLegacyRegistry(value: unknown): Registry {
   const policyErrors = catalogPolicyErrors(registry);
   if (policyErrors.length) {
     throw new Error(`Catalog policy violation (${policyErrors[0]!.adapterId}): ${policyErrors[0]!.rule}`);
+  }
+  const activeWeight = registry.adapters.filter(adapter => adapter.status !== 'inactive').reduce((sum, adapter) => sum + adapter.weight, 0);
+  if (registry.adapters.some(adapter => adapter.status !== 'inactive') && Math.abs(activeWeight - 1) > 1e-6) {
+    throw new Error(`Active adapter weights must sum to 1.0 (got ${activeWeight})`);
   }
   return registry;
 }
@@ -1552,11 +1607,10 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
     throw new Error('Invalid v5 app registry');
   }
   const adapters = [...base.adapters, ...entries as Adapter[]].map(adapter => ({ ...adapter }));
-  for (const tier of ['stable', 'experimental'] as const) {
-    const group = adapters.filter(adapter => adapter.tier === tier);
-    const original = group.reduce((sum, adapter) => sum + adapter.weight, 0);
-    if (base.modelFamilies && original <= TIER_TOTALS[tier] + 1e-9) continue;
-    for (const adapter of group) adapter.weight *= TIER_TOTALS[tier] / original;
+  const active = adapters.filter(adapter => adapter.status !== 'inactive');
+  const total = active.reduce((sum, adapter) => sum + adapter.weight, 0);
+  if (total > 1 + 1e-9) {
+    for (const adapter of active) adapter.weight /= total;
   }
   // An older client may have cached the same base publication. Give the
   // extended feed a newer timestamp so it can replace that strict subset.
@@ -1567,18 +1621,20 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
 // Released readers retain their original routing preference for surviving providers.
 const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
 function legacyLabels(registry: Registry, kiloPool = false): Registry {
-  const { modelFamilies: _families, competencyModelFamilies: _competency, versionedModelFamilies: _versioned, scoredCatalogAdapters: _scored, ...feed } = registry as Registry & { competencyModelFamilies?: unknown; versionedModelFamilies?: unknown; scoredCatalogAdapters?: unknown };
+  const { modelScores: _scores, ...feed } = registry;
   const totals = { stable: 0, experimental: 0 };
-  for (const adapter of feed.adapters) totals[adapter.tier] += adapter.weight;
+  for (const adapter of feed.adapters) totals[legacyTierOf(adapter.id)] += adapter.weight;
   const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
   return { ...feed, ...(candidates ? { candidates } : {}), adapters: feed.adapters.map(adapter => {
+    const tier = legacyTierOf(adapter.id);
     const { models, ...scalar } = adapter;
     const { model: _primary, ...pool } = adapter;
     const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
     const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
-    const weight = Math.abs(totals[entry.tier] - TIER_TOTALS[entry.tier]) < 1e-9 ? entry.weight
-      : entry.weight * TIER_TOTALS[entry.tier] / totals[entry.tier];
-    return { ...entry, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' };
+    const weight = totals[tier] > 0 && Math.abs(totals[tier] - LEGACY_TIER_TOTALS[tier]) >= 1e-9
+      ? entry.weight * LEGACY_TIER_TOTALS[tier] / totals[tier]
+      : entry.weight;
+    return { ...entry, tier, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' } as Adapter;
   }) };
 }
 
@@ -1717,7 +1773,7 @@ function sameOpenAiAccess(candidate: Record<string, unknown>, trusted: Declarati
   return isDeepStrictEqual(candidateAccess, trustedAccess);
 }
 
-const loadedRegistry = validateRegistry({ modelFamilies: bundledModels, ...rawRegistry });
+const loadedRegistry = validateRegistry({ modelScores: bundledModels, ...rawRegistry });
 export const bundledRegistry = packageRegistry || typeof GRUNT_DAEMON_BUNDLE !== 'undefined' ? loadedRegistry : withMcpToolProxies(loadedRegistry);
 
 export function resolveRegistryMigrations(registry: Registry): Registry {
@@ -1725,10 +1781,8 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   const adapters = registry.adapters.map(adapter => {
     if (hasShippedAppMigration(adapter.id) && adapter.install === installers[adapter.id] && !registry.retired?.includes(adapter.id)) {
       const model = adapter.model ?? adapter.models?.[0];
-      if (model || adapter.modelFamilies) {
-        changed = true;
-        return { ...adapter, ...(model ? { model } : {}), install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };
-      }
+      changed = true;
+      return { ...adapter, ...(model ? { model } : {}), install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };
     }
     if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
     if (registry.retired?.includes(adapter.id)) return adapter;
@@ -1736,21 +1790,22 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     const bundled = bundledRegistry.adapters.find(entry => entry.id === adapter.id);
     const retiredDefaults = retiredMigrationDefaults[adapter.id];
     const fallback = bundledRegistry.declarativeMigrations?.[adapter.id] ?? bundledRegistry.openAiMigrations?.[adapter.id];
-    const families = adapter.modelFamilies ?? (adapter.models ? undefined : bundled?.modelFamilies);
-    const model = families ? undefined : adapter.model ?? adapter.models?.[0] ?? pinnedModels[adapter.id];
+    const isCatalog = (isCatalogBackedAdapter(adapter, registry) && !adapter.model && !adapter.models)
+      || Boolean(bundled && !bundled.model && !bundled.models && !adapter.models && isCatalogBackedAdapter(bundled, bundledRegistry));
+    const model = isCatalog ? undefined : adapter.model ?? adapter.models?.[0] ?? pinnedModels[adapter.id];
     const signup = bundled?.signup
       ?? retiredDefaults?.signup
       ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
-    if (!fallback || !model && !families || !signup) return adapter;
+    if (!fallback || (!model && !isCatalog) || !signup) return adapter;
     changed = true;
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
-    const declarative = (families && !adapter.modelFamilies ? undefined : migration) ?? promotedOpenAiConfig(adapter.id) ?? fallback;
+    const declarative = (isCatalog && adapter.model ? undefined : migration) ?? promotedOpenAiConfig(adapter.id) ?? fallback;
     // A legacy feed cannot extend the promotion baked into the client.
     const expires = [adapter.expires, bundled?.expires ?? retiredDefaults?.expires]
       .filter((day): day is string => day !== undefined).sort()[0];
     const { model: _pin, models, ...route } = adapter;
-    return { ...route, ...(families ? { modelFamilies: families } : { model: model!, ...(models ? { models } : {}) }), signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+    return { ...route, ...(isCatalog ? {} : { model: model!, ...(models ? { models } : {}) }), signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
 }
@@ -1767,54 +1822,112 @@ export function publishedCatalogRegistry(registry: Registry): Registry {
   });
 }
 
-// Competency-only routes that need legacy family selectors for older v10
-// readers (which require `record.benchmark` under `modelFamilies: "scored"`).
-// Mixed scored routes such as `cheapllm` stay `"scored"` so older clients keep
-// routing their benchmarked models.
-const LEGACY_COMPETENCY_ONLY_ROUTES = new Set(['exaone']);
+// Legacy v10 adapter family hints needed by already-released v10 clients whose
+// validator expects `tier` (0.8 stable / 0.2 experimental) and `modelFamilies`.
+const LEGACY_ADAPTER_MODEL_FAMILIES: Readonly<Record<string, string[]>> = {
+  opencode: ['DeepSeek V4.1 Flash', 'Big Pickle'],
+  runcrate: ['DeepSeek V4.1 Flash'],
+  'mistral-vibe': ['GLM 5.3 Flash'],
+  perch: ['DeepSeek V4.1 Flash'],
+  freepi: ['DeepSeek V4.1 Flash']
+};
+const LEGACY_QUIZ_ONLY_ROUTES = new Set(['exaone']);
 
-// Released v10 clients reject unknown ModelRecord fields such as `competency`
-// and require `record.benchmark` under `modelFamilies: "scored"`.
-// Keep `modelFamilies` stripped and preserve legacy family selectors only for
-// shipped migrated `runcrate` and passing competency-only routes, while
-// leaving mixed scored routes like `cheapllm` as `"scored"`. Current readers
-// decode `competencyModelFamilies` and restore `"scored"` via
-// `scoredCatalogAdapters`.
-export function withCompetencyModelRecords(
-  feed: Registry
-): Registry & { competencyModelFamilies?: ModelFamily[]; scoredCatalogAdapters?: string[] } {
-  const competencyModelFamilies = feed.modelFamilies;
-  if (!competencyModelFamilies?.some(record => record.competency !== undefined)) return feed;
-  const modelFamilies = competencyModelFamilies.map(({ competency: _competency, ...legacy }) => legacy);
-  const legacyFamiliesByRoute = new Map<string, string[]>([
-    ['runcrate', ['DeepSeek V4.1 Flash']]
-  ]);
-  for (const record of competencyModelFamilies) {
-    if (!record.benchmark && record.competency?.verdict === 'pass' && record.competency.route) {
-      if (!LEGACY_COMPETENCY_ONLY_ROUTES.has(record.competency.route)) continue;
-      const list = legacyFamiliesByRoute.get(record.competency.route) ?? [];
+export interface PublishedV10Registry extends Omit<Registry, 'adapters'> {
+  adapters: (Adapter & { tier: 'stable' | 'experimental'; modelFamilies?: string[] | 'scored' })[];
+  modelFamilies: {
+    family: string;
+    benchmark?: { board: BenchmarkBoard; score: number; reference: number; url: string; checkedAt: string };
+    context?: { tokens: number; url: string; checkedAt: string };
+  }[];
+  modelScores: ModelRecord[];
+  adapterWeights: Record<string, number>;
+}
+
+// Compatibility projection for `--publish-v10`:
+// - Released v10 clients read legacy `adapters` (`tier`, normalized 0.8/0.2 tier
+//   weights, legacy `modelFamilies`) and legacy `modelFamilies` records (only
+//   `family`, `benchmark`, `context`).
+// - Current clients decode `modelScores` and `adapterWeights` directly, stripping
+//   the synthesized legacy `tier` and `modelFamilies` fields cleanly.
+export function projectV10Compat(feed: Registry): PublishedV10Registry {
+  const modelScores = feed.modelScores ?? bundledModels;
+  const legacyModelFamilies = modelScores.map(record => {
+    const source = record.source;
+    const hasBenchmark = Boolean(
+      source?.board
+      && BENCHMARK_BOARDS.includes(source.board as BenchmarkBoard)
+      && source.raw !== undefined
+      && source.reference !== undefined
+      && source.url
+    );
+    return {
+      family: record.family,
+      ...(hasBenchmark ? {
+        benchmark: {
+          board: source!.board as BenchmarkBoard,
+          score: source!.raw!,
+          reference: source!.reference!,
+          url: source!.url!,
+          checkedAt: source!.checkedAt
+        }
+      } : {}),
+      ...(record.context ? { context: record.context } : {})
+    };
+  });
+
+  const quizFamiliesByRoute = new Map<string, string[]>();
+  for (const record of modelScores) {
+    const route = record.source?.route;
+    const isQuizOnly = record.score > 0 && !(record.source?.raw !== undefined && record.source?.url);
+    if (isQuizOnly && route && LEGACY_QUIZ_ONLY_ROUTES.has(route)) {
+      const list = quizFamiliesByRoute.get(route) ?? [];
       if (!list.includes(record.family)) list.push(record.family);
-      legacyFamiliesByRoute.set(record.competency.route, list);
+      quizFamiliesByRoute.set(route, list);
     }
   }
-  const scoredCatalogAdapters: string[] = [];
+
+  const adapterWeights: Record<string, number> = {};
+  const tierTotals = { stable: 0, experimental: 0 };
+  for (const adapter of feed.adapters) {
+    adapterWeights[adapter.id] = adapter.weight;
+    tierTotals[legacyTierOf(adapter.id)] += adapter.weight;
+  }
+  const hasBothTiers = tierTotals.stable > 0 && tierTotals.experimental > 0;
+
   const adapters = feed.adapters.map(adapter => {
-    const legacyFamilies = legacyFamiliesByRoute.get(adapter.id);
-    if (adapter.modelFamilies !== 'scored' || !legacyFamilies?.length) return adapter;
-    scoredCatalogAdapters.push(adapter.id);
-    return { ...adapter, modelFamilies: legacyFamilies };
+    const tier = legacyTierOf(adapter.id);
+    const weight = hasBothTiers
+      ? adapter.weight * LEGACY_TIER_TOTALS[tier] / tierTotals[tier]
+      : adapter.weight;
+    let modelFamilies: string[] | 'scored' | undefined;
+    if (LEGACY_QUIZ_ONLY_ROUTES.has(adapter.id)) {
+      const routeFamilies = quizFamiliesByRoute.get(adapter.id);
+      modelFamilies = routeFamilies?.length ? routeFamilies : 'scored';
+    } else if (Object.hasOwn(LEGACY_ADAPTER_MODEL_FAMILIES, adapter.id)) {
+      modelFamilies = [...LEGACY_ADAPTER_MODEL_FAMILIES[adapter.id]!];
+    } else if (adapter.model === undefined && adapter.models === undefined) {
+      modelFamilies = 'scored';
+    }
+    return {
+      ...adapter,
+      tier,
+      weight,
+      ...(modelFamilies !== undefined ? { modelFamilies } : {})
+    };
   });
+
   return {
     ...feed,
     adapters,
-    modelFamilies,
-    competencyModelFamilies,
-    ...(scoredCatalogAdapters.length ? { scoredCatalogAdapters } : {})
+    modelFamilies: legacyModelFamilies,
+    modelScores,
+    adapterWeights
   };
 }
 
 function writePublication(output: string, feed: Registry) {
-  const publication = withCompetencyModelRecords(feed);
+  const publication = projectV10Compat(feed);
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
     const floor = Date.parse(previous.published);
@@ -1841,7 +1954,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const output = process.argv[4];
     if (!output) throw new Error('Missing output for --publish-v10');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
-    const base = withMcpToolProxies({ modelFamilies: bundledModels, ...registry });
+    const base = withMcpToolProxies({ modelScores: bundledModels, ...registry });
     writePublication(output, publishedCatalogRegistry(publishedV5Registry(base, apps)));
   }
   for (const warning of modelRecordWarnings(bundledModels)) console.warn(`Recheck registry/models.json: ${warning}`);

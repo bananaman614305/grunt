@@ -211,19 +211,18 @@ export function start(env = process.env) {
   void ready.then(() => {
     for (const source of sources.sources) {
       const adapter = registry.adapters.find(entry => entry.id === source.id);
-      const catalog = adapter?.modelFamilies && !adapter.model || ['opencode', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
+      const catalog = (adapter && !adapter.model && !adapter.models) || ['opencode', 'freepi', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
         || isDeclarativeAdapter(adapter) && (adapter.declarative.modelsEndpoint || adapter.declarative.compatibleApi?.catalogAvailabilityPath);
       if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
     }
   }).catch(() => {});
   void ready.then(() => maintenance.start()).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
-  const experimentalModels = gruntEnv('EXPERIMENTAL_MODELS', env) === '1';
   const redactedSettings = ['OPENCODE_URL', 'CONFIG_DIR']
     .filter(name => gruntEnv(name, env) !== undefined);
   if (env.GRUNT_REGISTRY_URL) redactedSettings.push('REGISTRY_URL');
   const app = createLocalApp(sources, { port, log: cwd => console.error(`grunt working directory: ${cwd}`),
     observation: () => ({ version: runtimeVersion, startedAt, port, readiness, config: {
-      telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts, experimentalModels,
+      telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });
   const server = serve({ fetch: async request => {

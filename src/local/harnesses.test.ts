@@ -1325,7 +1325,7 @@ it.each([
     expect(firstResponse?.headers.get('retry-after')).toBe(scoredUnavailable ? '1' : String(retryAfter));
     if (scoredUnavailable) expect(await firstResponse?.json()).toEqual({ error: {
       type: 'server_error', code: 'quota',
-      message: 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue',
+      message: 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets',
       request_bytes: expect.any(Number)
     } });
     expect(result.code, result.stderr).toBe(0);
@@ -2165,7 +2165,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
       { ...historicalKilo, weight: 1, modalities: ['text', 'image'] as const }
     ]
   } as typeof bundledRegistry;
-  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, experimentalModels: true, random: () => 0 });
+  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, random: () => 0 });
   const port = await new Promise<number>((resolve, reject) => {
     const probe = createServer();
     probe.listen(0, '127.0.0.1', () => {

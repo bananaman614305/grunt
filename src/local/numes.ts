@@ -1,5 +1,5 @@
 import { bundledRegistry, type Registry } from '../registry.js';
-import { modelKey, noteServedContext } from '../model-gate.js';
+import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharing.js';
@@ -157,16 +157,10 @@ export class Numes implements Source {
       noteServedContext(this.id, row.id, Number(row.context_length));
       return [row.id];
     });
+    noteLiveOffers(this.id, live);
     const resolvedRegistry = registry ?? bundledRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
-    const adapter = resolvedRegistry.adapters.find(entry => entry.id === this.id);
-    const prioritized = adapter?.modelFamilies === 'scored'
-      ? ordered
-      : [
-          ...ordered.filter(id => modelKey(id) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)),
-          ...ordered.filter(id => modelKey(id) !== modelKey(NUMES_DEEPSEEK_FLASH_MODEL))
-        ];
-    for (const candidate of prioritized) {
+    for (const candidate of ordered) {
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
         if (deepSeekKey(key) && await this.deepSeekAvailable(base, headers, candidate, signal)) {
           return { model: candidate, deepSeek: true };

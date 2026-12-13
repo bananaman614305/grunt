@@ -1,5 +1,5 @@
-import { dispatchGate, findModelRecord, gradeModel, modelKey, servedContextReading } from '../model-gate.js';
-import { admittedModels, bundledModels, bundledRegistry, type Adapter, type Registry } from '../registry.js';
+import { dispatchGate, effectiveModelScore, servedContextReading } from '../model-gate.js';
+import { admittedModels, bundledModels, bundledRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
 import { SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
@@ -11,48 +11,44 @@ export function modelNotFound(error: unknown) {
     || error instanceof SourceError && error.replay !== 'unsafe' && error.diagnostics?.httpStatus === 404;
 }
 
-export function catalogModelOrder(source: string | Adapter, live: readonly string[], registry: Registry = bundledRegistry) {
+export function catalogModelOrder(
+  source: string | Adapter,
+  live: readonly string[],
+  registry: Registry = bundledRegistry,
+  contexts?: Readonly<Record<string, number>>
+) {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  const gate = dispatchGate.getStore();
-  if (!adapter?.modelFamilies || adapter.model) {
-    const admitted = admittedModels(source, registry);
-    return gate?.pickOrder ? admitted.filter(model => live.includes(model)) : live.filter(model => admitted.includes(model));
-  }
-  const families = adapter.modelFamilies;
-  const records = registry.modelFamilies ?? bundledModels;
-  const keys = families === 'scored' ? undefined : new Set(families.map(modelKey));
+  if (!adapter) return [];
+  const automatic = dispatchGate.getStore() !== undefined;
+  const records = registry.modelScores ?? bundledModels;
+  const pool = adapter.model || adapter.models ? new Set(selectableModels(adapter)) : undefined;
   const eligible = live.flatMap(model => {
-    const record = findModelRecord(model, records);
-    if (keys ? !keys.has(modelKey(model)) : !record?.benchmark && record?.competency?.verdict !== 'pass') return [];
-    const reading = servedContextReading(adapter.id, model);
-    const verdict = gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale);
-    if (verdict.grade === 'rejected' || verdict.grade === 'trial' && gate && !gate.allowExperimental) return [];
-    const benchmark = verdict.record?.benchmark;
-    return [{
-      model,
-      admitted: verdict.grade === 'admitted',
-      hasBenchmark: Boolean(benchmark),
-      score: benchmark ? benchmark.score / benchmark.reference : 0
-    }];
+    if (pool && !pool.has(model)) return [];
+    const probeContext = contexts && typeof contexts[model] === 'number' ? contexts[model] : undefined;
+    const reading = probeContext === undefined ? servedContextReading(adapter.id, model) : undefined;
+    const score = effectiveModelScore(adapter.id, model, records, probeContext ?? (reading?.stale ? undefined : reading?.tokens), reading?.stale);
+    if (score < 0 || automatic && score <= 0) return [];
+    return [{ model, score }];
   });
-  eligible.sort((a, b) => Number(b.admitted) - Number(a.admitted)
-    || Number(b.hasBenchmark) - Number(a.hasBenchmark)
-    || b.score - a.score);
-  const models = eligible.map(entry => entry.model);
-  return gate?.pickOrder?.(models) ?? models;
+  if (!pool) eligible.sort((a, b) => b.score - a.score);
+  return eligible.map(entry => entry.model);
 }
 
-export function preferredLiveModel(source: string | Adapter, preferred: readonly string[] | undefined, live: readonly string[], registry: Registry = bundledRegistry) {
+export function preferredLiveModel(
+  source: string | Adapter,
+  preferred: readonly string[] | undefined,
+  live: readonly string[],
+  registry: Registry = bundledRegistry,
+  contexts?: Readonly<Record<string, number>>
+) {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  const requested = preferred;
-  if (adapter?.modelFamilies) return catalogModelOrder(adapter, requested ? live.filter(model => requested.includes(model)) : live, registry)[0];
-  const admitted = admittedModels(source, registry);
-  preferred ??= adapter?.models ?? (adapter?.model ? [adapter.model] : []);
-  const liveSet = new Set(live);
-  if (dispatchGate.getStore()?.pickOrder) {
-    const preferredSet = new Set(preferred);
-    return admitted.find(model => preferredSet.has(model) && liveSet.has(model));
+  if (!adapter) return undefined;
+  if (!adapter.model && !adapter.models) {
+    return catalogModelOrder(adapter, preferred ? live.filter(model => preferred.includes(model)) : live, registry, contexts)[0];
   }
+  const admitted = contexts ? catalogModelOrder(adapter, live, registry, contexts) : admittedModels(adapter, registry);
+  const target = preferred ?? adapter.models ?? (adapter.model ? [adapter.model] : []);
+  const liveSet = new Set(live);
   const admittedSet = new Set(admitted);
-  return preferred.find(model => admittedSet.has(model) && liveSet.has(model));
+  return target.find(model => admittedSet.has(model) && liveSet.has(model));
 }

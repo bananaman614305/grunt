@@ -374,7 +374,7 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed 
   for (const mixed of [false, true]) for (const descriptor of localOptInAdapters) {
     const adapter = { ...descriptor, model: descriptor.model ?? 'deepseek/deepseek-v4.1-flash-free' };
     const dir = await directory();
-    const base: Registry = { ...legacyKiloRegistry, modelFamilies: [...legacyKiloRegistry.modelFamilies!, { family: 'Test', aliases: [adapter.model] }], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
+    const base: Registry = { ...legacyKiloRegistry, modelScores: [...legacyKiloRegistry.modelScores!, { family: 'Test', score: 0, aliases: [adapter.model] }], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
     let current = enrollment === 'hot-add' ? base : { ...base, adapters: [...base.adapters, adapter] };
     const managed = mixed || enrollment === 'receipt';
     const configured = ['opencode', ...(mixed ? ['codex'] : [])];

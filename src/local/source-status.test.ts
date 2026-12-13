@@ -4,7 +4,7 @@ import { NO_TOOL_SOURCE, requestRefusal, Sources, SourceError } from './source.j
 import type { Completion, ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
-import { admittedModels, modelGrades } from '../registry.js';
+import { admittedModels, modelEvaluations } from '../registry.js';
 import { forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
@@ -132,7 +132,7 @@ it('clears the status ceiling after repinning a named trial route (input-limit-t
   const app = createLocalApp(pool);
   const status = async () => (await (await app.request('http://127.0.0.1:8788/v1/status')).json()).sources[0];
   try {
-    expect(modelGrades(adapter.id, currentRegistry)).toMatchObject([{ model: originalModel, verdict: { grade: 'trial' } }]);
+    expect(modelEvaluations(adapter.id, currentRegistry)).toMatchObject([{ model: originalModel, evaluation: { score: 0 } }]);
     vi.mocked(orca.complete).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
     const refusal = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST',
@@ -143,7 +143,7 @@ it('clears the status ceiling after repinning a named trial route (input-limit-t
     expect(orca.complete).toHaveBeenCalledOnce();
     expect(await status()).toMatchObject({ inputCeiling: { source: 'learned' }, routable: false });
     currentRegistry = pinned(newModel);
-    expect(modelGrades(adapter.id, currentRegistry)).toMatchObject([{ model: newModel, verdict: { grade: 'trial' } }]);
+    expect(modelEvaluations(adapter.id, currentRegistry)).toMatchObject([{ model: newModel, evaluation: { score: 0 } }]);
     expect(await status()).toMatchObject({ model: newModel, inputCeiling: { source: 'unknown' }, routable: false });
   } finally { await pool.close(); }
 });
@@ -151,7 +151,7 @@ it('clears the status ceiling after repinning a named trial route (input-limit-t
 it('dispatches a formerly oversized request to the remaining admitted rotation model (input-limit-admission-change)', async () => {
   const models = ['deepseek-v4.1-flash-free', 'big-pickle'];
   const adapter = { ...registry.adapters.find(item => item.id === 'opencode')!, models };
-  const rotation = { ...registry, adapters: [adapter] };
+  const rotation = admitListed({ ...registry, adapters: [adapter] });
   const complete = vi.fn<Source['complete']>(async () => {
     const eligible = admittedModels(adapter, rotation);
     expect(eligible).toEqual(['big-pickle']);
@@ -589,7 +589,7 @@ it('marks vanilla-blocked routes non-routable in status and readyCount while kee
       id: 'kenari',
       routable: false,
       toolRoutable: false,
-      admission: { grade: 'experimental', reason: expect.stringContaining('skipped in vanilla') }
+      admission: { score: 0, reason: expect.stringContaining('skipped in automatic routing') }
     });
 
     // Named request still works through the HTTP API.
@@ -602,18 +602,19 @@ it('marks vanilla-blocked routes non-routable in status and readyCount while kee
     expect(named.headers.get('X-Grunt-Source')).toBe('kenari');
   } finally { await vanillaPool.close(); }
 
-  const expSource = { ...fake('kenari'), supportsFunctionTools: true };
-  const expPool = new Sources([expSource], { registry: () => kenariOnly, experimentalModels: true });
-  const expApp = createLocalApp(expPool);
+  const scoredKenari = admitListed(kenariOnly);
+  const scoredSource = { ...fake('kenari'), supportsFunctionTools: true };
+  const scoredPool = new Sources([scoredSource], { registry: () => scoredKenari });
+  const scoredApp = createLocalApp(scoredPool);
   try {
-    expect(await expPool.available(expSource)).toBe(true);
-    expect(expPool.readyRoute('kenari')).toBe(true);
-    const status = await (await expApp.request('http://127.0.0.1:8788/v1/status')).json() as {
+    expect(await scoredPool.available(scoredSource)).toBe(true);
+    expect(scoredPool.readyRoute('kenari')).toBe(true);
+    const status = await (await scoredApp.request('http://127.0.0.1:8788/v1/status')).json() as {
       pool: { readyCount: number; toolReadyCount: number };
       sources: Record<string, unknown>[];
     };
     expect(status.pool.readyCount).toBe(1);
     expect(status.pool.toolReadyCount).toBe(1);
     expect(status.sources[0]).toMatchObject({ id: 'kenari', routable: true, toolRoutable: true });
-  } finally { await expPool.close(); }
+  } finally { await scoredPool.close(); }
 });

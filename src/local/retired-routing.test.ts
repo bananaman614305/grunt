@@ -142,15 +142,15 @@ it('adopts a valid newer cached registry containing both freebuff and freebuff-c
   const path = await directory();
   const v5Apps = JSON.parse(await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8'));
   const base = publishedV5Registry(bundledRegistry, v5Apps);
-  const stableTotal = base.adapters.filter(adapter => adapter.tier === 'stable').reduce((sum, adapter) => sum + adapter.weight, 0);
-  const legacyFreebuff: Adapter = { id: 'freebuff', kind: 'agent', tier: 'stable', weight: 0.1, modalities: ['text'], install: 'npm:freebuff' };
-  const scale = (0.8 - legacyFreebuff.weight) / stableTotal;
+  const legacyFreebuff: Adapter = { id: 'freebuff', kind: 'agent', weight: 0.1, modalities: ['text'], install: 'npm:freebuff' };
+  const baseTotal = base.adapters.reduce((sum, adapter) => sum + adapter.weight, 0);
+  const scale = (1 - legacyFreebuff.weight) / baseTotal;
   const cached: Registry = validateRegistry({
     ...base,
     published: new Date(Date.parse(base.published) + 60_000).toISOString(),
     adapters: [
       legacyFreebuff,
-      ...base.adapters.map(adapter => adapter.tier === 'stable' ? { ...adapter, weight: adapter.weight * scale } : adapter)
+      ...base.adapters.map(adapter => ({ ...adapter, weight: adapter.weight * scale }))
     ]
   });
   await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: cached, etag: '"accepted-both-freebuff"', feed: 8 }), { mode: 0o600 });

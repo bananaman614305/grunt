@@ -119,9 +119,9 @@ it('falls through from a registered Kenari quota error to another free source', 
   const fallback = { id: 'kilo', supportsFunctionTools: true,
     available: async () => true, complete: vi.fn(async () => ({ text: 'fallback reply' })) };
   const registry = { ...historicalRegistry(), adapters: ['kenari', 'kilo'].map(id => ({
-    ...historicalRegistry().adapters.find(adapter => adapter.id === id)!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.5
+    ...historicalRegistry().adapters.find(adapter => adapter.id === id)!, weight: 0.5
   })) };
-  const sources = new Sources([source(fetcher), fallback], { registry: () => registry, experimentalModels: true, random: () => 0 });
+  const sources = new Sources([source(fetcher), fallback], { registry: () => registry, random: () => 0 });
   try {
     // Exercise the admitted provider's quota failover, independent of admission latency.
     await sources.models();

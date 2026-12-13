@@ -9,6 +9,7 @@ import {
   CAPTCHA_BACKOFF_SCHEDULE_MS,
   classifyEviction,
   nextCaptchaBackoffMs,
+  parseCatalogProbe,
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
@@ -65,8 +66,9 @@ it.each([
   { status: 'ok', models: ['unlisted:free'], retired: true },
   { status: 'ok', models: [], incomplete: true, retired: false },
   { status: 'failed', retired: false },
-  // A benchmark-admitted model outside a family-pinned route's pool cannot be served by it.
-  { status: 'ok', models: ['z-ai/glm-5.4'], retired: true, route: 'freepi' },
+  // Dynamically scored catalog routes accept any positive-score model (including freepi) and retire only when none qualify.
+  { status: 'ok', models: ['z-ai/glm-5.4'], retired: false, route: 'freepi' },
+  { status: 'ok', models: ['tencent/hy4-preview-free'], retired: true, route: 'freepi' },
   // A scored catalog route accepts any benchmark-admitted model and retires only when none qualify.
   { status: 'ok', models: ['z-ai/glm-5.4'], retired: false, route: 'runcrate' },
   { status: 'ok', models: ['tencent/hy4-preview-free'], retired: true, route: 'runcrate' },
@@ -83,6 +85,37 @@ it.each([
   const result = await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === route ? fixture : { status: 'failed' });
   expect(result.retirements.some(item => item.route === route)).toBe(fixture.retired);
   expect(registry).toEqual(before);
+});
+
+it('carries probe-supplied catalog context through eligibility while rejecting paid-only catalogs', async () => {
+  const registry = {
+    ...baseRegistry(),
+    modelScores: [
+      { family: 'Probe Context Model', score: 90 }
+    ]
+  };
+  const qualifying = await scan(registry, {}, {}, '2026-12-04', async (_url, target) =>
+    target.id === 'orcarouter'
+      ? { status: 'ok', models: ['acme/probe-context-model:free'], contexts: { 'acme/probe-context-model:free': 200_000 }, paid: [] }
+      : { status: 'failed' }
+  );
+  expect(qualifying.retirements.some(item => item.route === 'orcarouter')).toBe(false);
+
+  const paidOnly = await scan(registry, {}, {}, '2026-12-04', async (_url, target) =>
+    target.id === 'orcarouter'
+      ? { status: 'ok', models: ['acme/probe-context-model:free'], contexts: { 'acme/probe-context-model:free': 200_000 }, paid: ['acme/probe-context-model:free'] }
+      : { status: 'failed' }
+  );
+  expect(paidOnly.retirements).toEqual(expect.arrayContaining([
+    expect.objectContaining({ route: 'orcarouter', speed: 'immediate', reason: 'configured models became paid' })
+  ]));
+
+  const belowFloor = await scan(registry, {}, {}, '2026-12-04', async (_url, target) =>
+    target.id === 'orcarouter'
+      ? { status: 'ok', models: ['acme/probe-context-model:free'], contexts: { 'acme/probe-context-model:free': 64_000 }, paid: [] }
+      : { status: 'failed' }
+  );
+  expect(belowFloor.retirements.some(item => item.route === 'orcarouter')).toBe(true);
 });
 
 it.each([true, false])('reports Hermes catalog drift without editing either registry (available %s)', async available => {
@@ -444,11 +477,11 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('reports confirmed billing walls without retiring a family-selected route on a paid alias', async () => {
+  it('reports immediate retirement for confirmed billing walls and paid-only catalogs while keeping routes with another free offer', async () => {
     const registry = baseRegistry();
     const before = structuredClone(registry);
-    expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
-    expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
+    expect(registry.adapters.some(a => a.id === 'zro')).toBe(true);
+    expect(registry.adapters.some(a => a.id === 'beatapi')).toBe(true);
 
     const result = await scan(
       registry,
@@ -472,12 +505,28 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     );
 
     expect(result.retirements).toEqual(expect.arrayContaining([
-      expect.objectContaining({ route: 'zro', tier: 'stable', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' })
+      expect.objectContaining({ route: 'zro', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' }),
+      expect.objectContaining({ route: 'beatapi', speed: 'immediate', reason: 'configured models became paid' })
     ]));
-    expect(result.retirements.some(item => item.route === 'beatapi')).toBe(false);
     expect(registry).toEqual(before);
     // A retirement recommendation does not create a reentry lead on the same sweep.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);
+
+    // When a paid alias sits beside another eligible free offer, the catalog route stays active.
+    const mixed = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-03',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) => {
+        if (target.id === 'beatapi') {
+          const { models } = healthyAdapterCatalog(target);
+          return { status: 'ok', http: 200, models: [...models, 'z-ai/glm-5.4-free'], free: ['z-ai/glm-5.4-free'], paid: models };
+        }
+        return healthyAdapterCatalog(target);
+      }
+    );
+    expect(mixed.retirements.some(item => item.route === 'beatapi')).toBe(false);
   });
 
   it('skips catalog paid-price eviction for zeroPriceCheck: none adapters while still enforcing 402, expiry, and disappearance', async () => {
@@ -487,7 +536,11 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.openAiMigrations?.runcrate?.zeroPriceCheck).toBe('none');
 
     // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
+    // Runcrate's DeepSeek offer stays covered by its account entitlement, while models_catalog (openference) and
+    // zeroPriceCheck: "none" routes without billingChecks (exaone, cheapllm) retire on paid-only catalogs.
     const [openferenceModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'openference')!).models;
+    const [exaoneModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'exaone')!).models;
+    const cheapllmModel = 'qwen4-35b-a3b';
     const paidCatalogSweep = await scan(
       registry,
       {},
@@ -500,13 +553,80 @@ describe('two-speed eviction and retired catalog re-entry', () => {
         if (target.id === 'openference') {
           return { status: 'ok', http: 200, models: [openferenceModel], free: [], paid: [openferenceModel] };
         }
+        if (target.id === 'exaone') {
+          return { status: 'ok', http: 200, models: [exaoneModel], free: [], paid: [exaoneModel] };
+        }
+        if (target.id === 'cheapllm') {
+          return { status: 'ok', http: 200, models: [cheapllmModel], free: [], paid: [cheapllmModel] };
+        }
         return healthyAdapterCatalog(target);
       }
     );
 
-    expect(paidCatalogSweep.retirements).toEqual([]);
+    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['cheapllm', 'exaone', 'openference']);
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
+
+    // Even on Runcrate, an explicitly paid model NOT covered by its DeepSeek account entitlement is retired,
+    // and an explicit is_free: false flag on DeepSeek itself is also retired while list-only pricing is preserved.
+    const uncoveredRuncratePaid = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate'
+          ? { status: 'ok', http: 200, models: ['z-ai/glm-5.4'], free: [], paid: ['z-ai/glm-5.4'] }
+          : healthyAdapterCatalog(target)
+    );
+    expect(uncoveredRuncratePaid.retirements.map((r: { route: string }) => r.route)).toEqual(['runcrate']);
+
+    const listPricedProbe = parseCatalogProbe({
+      data: [{ id: runcrateModel, pricing: { prompt: '0.00014', completion: '0.00028' } }]
+    });
+    expect(listPricedProbe).toMatchObject({ paid: [runcrateModel], nonFree: [] });
+    const listPricedSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate' ? listPricedProbe : healthyAdapterCatalog(target)
+    );
+    expect(listPricedSweep.retirements).toEqual([]);
+
+    const pricingFreeFalseProbe = parseCatalogProbe({
+      data: [{ id: runcrateModel, is_free: true, pricing: { free: false } }]
+    });
+    expect(pricingFreeFalseProbe).toMatchObject({ paid: [runcrateModel], nonFree: [] });
+    const pricingFreeFalseSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate' ? pricingFreeFalseProbe : healthyAdapterCatalog(target)
+    );
+    expect(pricingFreeFalseSweep.retirements).toEqual([]);
+
+    for (const row of [
+      { id: runcrateModel, is_free: false, pricing: { prompt: '0.00014', completion: '0.00028' } },
+      { id: runcrateModel, free: false }
+    ]) {
+      const explicitNonFreeProbe = parseCatalogProbe({ data: [row] });
+      expect(explicitNonFreeProbe).toMatchObject({ paid: [runcrateModel], nonFree: [runcrateModel] });
+      const explicitNonFreeSweep = await scan(
+        registry,
+        {},
+        { routes: {} },
+        '2026-12-04',
+        async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+          target.id === 'runcrate' ? explicitNonFreeProbe : healthyAdapterCatalog(target)
+      );
+      expect(explicitNonFreeSweep.retirements).toEqual([
+        expect.objectContaining({ route: 'runcrate', speed: 'immediate', reason: 'configured models became paid' })
+      ]);
+    }
 
     // Direct classifyEviction with declarative.zeroPriceCheck: "none" also skips allPaidOrGone,
     // yet still honors confirmed 402 billing walls, expiry, and previously listed model disappearance.
@@ -642,9 +762,13 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
     const zai = historicalAdapter('zai');
+    delete (zai as unknown as Record<string, unknown>).tier;
     registry.retired = registry.retired?.filter(id => id !== zai.id) ?? [];
     registry.adapters.push(zai);
-    registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
+    const active = registry.adapters.filter(a => a.status !== 'inactive');
+    const total = active.reduce((sum, a) => sum + a.weight, 0);
+    if (total > 1) for (const a of active) a.weight /= total;
+    registry.modelScores!.push({ family: 'Historical Z.ai', score: 0, aliases: [zai.model!] });
     zai.declarative = {
       ...zai.declarative!,
       baseUrl: 'https://v5.z.ai',

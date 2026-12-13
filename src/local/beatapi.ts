@@ -21,7 +21,7 @@ import {
 import { abortable, readBoundedJson } from './http-transport.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
 import { catalogModelOrder } from './model-catalog.js';
-import { modelKey } from '../model-gate.js';
+import { modelKey, noteLiveOffers } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
@@ -230,7 +230,9 @@ async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: t
   }
 }
 async function readBeatAPIFreeModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
-  return (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+  const models = (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+  noteLiveOffers('beatapi', models);
+  return models;
 }
 // Enforce the same verified free-catalog policy for setup and dispatch while
 // keeping provider-side key restrictions: every reachable offer on the key must
@@ -307,7 +309,7 @@ export class BeatAPI implements Source {
       const registry = this.options.registry?.() ?? bundledRegistry;
       const live = catalogModelOrder(this.id, await this.liveModels(grant, signal), registry);
       const adapter = registry.adapters.find(entry => entry.id === this.id);
-      if (adapter?.modelFamilies === 'scored') {
+      if (!adapter?.model && !adapter?.models) {
         if (!live.length) return false;
       } else {
         const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
@@ -360,24 +362,14 @@ export class BeatAPI implements Source {
         const eligible = catalogModelOrder(this.id, live, registry);
         if (!eligible.length) return undefined;
         const adapter = registry.adapters.find(entry => entry.id === this.id);
-        if (adapter?.modelFamilies === 'scored') {
-          const candidates: string[] = grant.version === 2 ? [...grant.models] : [];
-          if (candidates.length === 2 && eligible.every(id => candidates.some(c => sameOfferFamily(id, c)))) {
-            if (toolTurn || this.nextModel === 1) candidates.reverse();
-            for (const candidate of candidates) {
-              const selected = eligible.find(id => sameOfferFamily(id, candidate));
-              if (selected) return selected;
-            }
-          }
-          return eligible[0];
-        }
-        // Keep the existing grant's family scope and tool-turn preference on non-scored registries.
+        if (!adapter?.model && !adapter?.models) return eligible[0];
         const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
         if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
         for (const candidate of candidates) {
           const selected = eligible.find(id => sameOfferFamily(id, candidate));
           if (selected) return selected;
         }
+        return undefined;
       };
       let model = await resolveModel();
       if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');

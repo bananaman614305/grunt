@@ -71,8 +71,8 @@ export interface SourceSnapshot {
   httpStatus?: number;
   detail?: string;
   maintenance?: MaintenanceEntry;
-  // Model gate: benchmark-admitted, or experimental (requires GRUNT_EXPERIMENTAL_MODELS=1).
-  admission?: { grade: 'admitted' | 'experimental'; reason: string };
+  // Model gate: unified numeric score (> 0 admitted, 0 unscored).
+  admission?: { score: number; reason: string };
 }
 export interface PoolSnapshot { version: 1; updatedAt: number; poolState?: PoolState; pool?: PoolStateInfo; sources: SourceSnapshot[]; activeRequests: number }
 interface Observation {
@@ -121,12 +121,11 @@ const detail: Record<SourceState, string> = {
   unavailable: 'Not currently available; run usegrunt setup'
 };
 
-export function inputLimitModel(id: string, registry: Registry = bundledRegistry, allowExperimental = false, modelOverride?: string) {
+export function inputLimitModel(id: string, registry: Registry = bundledRegistry, modelOverride?: string) {
   const adapter = registry.adapters.find(entry => entry.id === id);
   const configured = [...new Set(selectableModels(adapter))].sort();
-  // Use the pool's admission policy even for named calls. Sampling and per-request
-  // trial restrictions can vary between recording and reading the same ceiling.
-  const eligible = adapter ? dispatchGate.run({ allowExperimental }, () => admittedModels(adapter, registry)) : [];
+  // Use the pool's admission policy even for named calls.
+  const eligible = adapter ? dispatchGate.run({ automatic: true }, () => admittedModels(adapter, registry)) : [];
   const admitted = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
   const aliases = [...new Set(adapter?.declarative?.compatibleApi?.servedModelAliases)].sort();
   return JSON.stringify({ configured, admitted, aliases, attestation: adapter?.declarative?.compatibleApi?.modelAttestation, modelOverride });

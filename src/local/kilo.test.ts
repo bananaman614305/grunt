@@ -39,7 +39,7 @@ function fixture(options: { models?: string[]; catalog?: unknown; catalogRows?: 
   const pool = options.models ?? (pinned ? [pinned.model] : [KILO_FIXTURE_MODEL]);
   const id = pinned?.id ?? 'kilo';
   const registry = () => ({
-    ...legacyKiloRegistry, modelFamilies: [{ family: 'Fixture', aliases: pool }],
+    ...legacyKiloRegistry, modelScores: [{ family: 'Fixture', score: 100, aliases: pool }],
     adapters: [{ ...(pinned ?? legacyKiloRegistry.adapters.find(entry => entry.id === id)!), models: pool }]
   });
   const source = new Kilo({ directory, fetcher, registry, ...(pinned ? { pinned } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
@@ -69,7 +69,7 @@ it.each([true, false])('scores only choices conveyed in the Kilo POST (model sup
       expect(wire.tool_choice).toEqual(supported && choice !== 'auto' ? choice : undefined);
     }
     const events = (await store.list()).events;
-    const audit = buildRecoveryAudit(events, { since: 0, until: Date.now() + 1 }, undefined, undefined, [{ id: 'kilo', tier: 'stable' }]);
+    const audit = buildRecoveryAudit(events, { since: 0, until: Date.now() + 1 }, undefined, undefined, [{ id: 'kilo' }]);
     expect(audit.toolTiers.adapters[0]).toMatchObject({ attempts: 4, expectedCalls: supported ? 3 : 0,
       toolCallPassRate: supported ? 1 / 3 : null, passRate: supported ? 0.5 : 0.25 });
   } finally { await pool.close(); await store.close(); }
@@ -348,7 +348,7 @@ it('sets a short tool cooldown after an empty Kilo tool reply while keeping text
   let now = Date.now();
   const f = fixture({ infer: init => JSON.parse(String(init?.body)).tools?.length
     ? Response.json(result({ choices: [{ message: { content: ' ' } }] })) : Response.json(result()) });
-  const pool = new Sources([f.source], { registry: () => legacyKiloRegistry, now: () => now, experimentalModels: true });
+  const pool = new Sources([f.source], { registry: () => legacyKiloRegistry, now: () => now });
   try {
     await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
     expect(pool.status().sources[0]?.retryAt).toBeGreaterThan(now);
@@ -472,7 +472,7 @@ it.each([false, true])('revokes a cached live model after registry sync (empty f
     next.adapters = [];
     next.retired = [...(next.retired ?? []), 'kilo'];
   } else {
-    next.modelFamilies = next.modelFamilies!.filter(family => family.family !== 'Particle 1' && !family.aliases?.includes(KILO_FIXTURE_MODEL));
+    next.modelScores = next.modelScores!.filter(family => family.family !== 'Particle 1' && !family.aliases?.includes(KILO_FIXTURE_MODEL));
     delete next.adapters[0]!.model;
     next.adapters[0]!.models = ['qwen/qwen4-max:free'];
   }
@@ -696,7 +696,7 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
   ];
   const fetcher = async () => Response.json({ data: rows });
   const models = [KILO_FIXTURE_MODEL, ling, nemotronVl];
-  const registry = () => ({ ...legacyKiloRegistry, modelFamilies: [{ family: 'Vision fixtures', aliases: models }],
+  const registry = () => ({ ...legacyKiloRegistry, modelScores: [{ family: 'Vision fixtures', score: 100, aliases: models }],
     adapters: [{ ...legacyKiloRegistry.adapters.find(entry => entry.id === 'kilo')!, models }] });
   const catalog = await verifyKiloCatalog({ fetcher, registry });
   expect(catalog.models).toEqual(models);
@@ -864,7 +864,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
       available: async () => true,
       complete: vi.fn(async () => ({ text: '', calls: [call] }))
     };
-    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...legacyKiloRegistry, adapters }), experimentalModels: true, random: () => 0 });
+    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...legacyKiloRegistry, adapters }), random: () => 0 });
     const autoApp = createLocalApp(autoPool);
     try {
       const autoRes = await autoApp.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -887,7 +887,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
     infer: () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'Done with plain text.' } }] }))
   });
   const textAdapters = ['kilo'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
-  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...legacyKiloRegistry, adapters: textAdapters }), experimentalModels: true });
+  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...legacyKiloRegistry, adapters: textAdapters }) });
   const textApp = createLocalApp(textPool);
   try {
     for (const modelName of ['grunt', 'kilo'] as const) {

@@ -4,11 +4,11 @@ import { readFileSync } from 'node:fs';
 import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry, withCompetencyModelRecords } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, projectV10Compat, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { catalogModelOrder } from './local/model-catalog.js';
-import { dispatchGate } from './model-gate.js';
+import { dispatchGate, effectiveModelScore } from './model-gate.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
@@ -31,16 +31,21 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(ids).toContain(id);
     expect(bundledRegistry.retired).not.toContain(id);
   }
-  expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
-    ['opencode', 0.13714285714285715], ['zro', 0.18285714285714286], ['tokenharbor', 0.2742857142857143], ['runcrate', 0.2057142857142857]
-  ]);
-  const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
-  expect(experimental.length).toBeGreaterThanOrEqual(established.length - 5);
-  const publishedExperimental = publishedRegistry(bundledRegistry).adapters.filter(adapter => adapter.tier === 'experimental');
-  for (const adapter of publishedExperimental) expect(adapter.weight).toBeCloseTo(0.2 / 22, 12);
-  expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.8);
-  for (const adapter of experimental) expect(adapter.weight).toBeCloseTo(0.2 / 22, 12);
-  expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.3 } : a) })).toThrow();
+  const rawAdapters = JSON.parse(readFileSync(new URL('../registry/adapters.json', import.meta.url), 'utf8'));
+  expect(validateLegacyRegistry(rawAdapters).adapters.length).toBe(bundledRegistry.adapters.length);
+  for (const adapter of bundledRegistry.adapters) {
+    expect(adapter).not.toHaveProperty('tier');
+    expect(adapter).not.toHaveProperty('modelFamilies');
+  }
+  const activeAdapters = bundledRegistry.adapters.filter(adapter => adapter.status !== 'inactive');
+  expect(activeAdapters.reduce((sum, adapter) => sum + adapter.weight, 0)).toBeCloseTo(1, 9);
+  const publishedActive = publishedRegistry(bundledRegistry).adapters;
+  expect(publishedActive.reduce((sum, adapter) => sum + adapter.weight, 0)).toBeCloseTo(1, 9);
+  // No-catalog cloudflare carries an unscored (score 0) model: valid in registry, skipped in automatic routing.
+  const cloudflare = bundledRegistry.adapters.find(adapter => adapter.id === 'cloudflare')!;
+  expect(cloudflare.model).toBe('@cf/google/gemma-4-26b-a4b-it');
+  expect(effectiveModelScore(cloudflare.id, cloudflare.model!, bundledRegistry.modelScores!)).toBe(0);
+  expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.5 } : a) })).toThrow();
 });
 it.each([
   { version: 2 }, { published: 'invalid' }, { adapters: [], retired: [] },
@@ -53,7 +58,6 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   const registry = structuredClone(id === 'kilo' ? legacyKiloRegistry : bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
-  delete adapter.modelFamilies;
   adapter.models = id === 'kilo' ? ['kilo-mock:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
   for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['nvidia/nemotron-3.5-super-vl:free']]) {
@@ -144,7 +148,7 @@ it('preserves released model pools, labels and retirements when projecting an el
   const [publishedV1, publishedV2, publishedV3, publishedV4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
     .map(project => project(legacyPublication)) as [Registry, Registry, Registry, Registry];
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
-  expect(validateRegistry(publishedV1)).toEqual(publishedV1);
+  expect(validateRegistry(publishedV1).adapters.map(adapter => adapter.id)).toEqual(publishedV1.adapters.map(adapter => adapter.id));
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
@@ -175,7 +179,7 @@ it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified v
   }
 });
 
-it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
+it('runs migrated providers with the same model and weight from canonical and legacy feeds', () => {
   const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
   const previousFeed = legacyPublication;
   expect(previousFeed.declarativeMigrations).toBeUndefined();
@@ -187,13 +191,15 @@ it('runs migrated providers with the same model and tier from canonical and lega
       const expected = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === id)!;
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
-      expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
+      const actual = runtime.adapters.find(adapter => adapter.id === id)!;
+      expect(actual).toMatchObject({
         install: DECLARATIVE_OPENAI_INSTALL,
-        ...(expected.modelFamilies ? { modelFamilies: expected.modelFamilies } : { model: expected.model }),
-        weight: descriptor.weight, tier: descriptor.tier,
+        ...(expected.model ? { model: expected.model } : {}),
+        weight: descriptor.weight,
         modalities: descriptor.modalities,
         declarative: expected.declarative
       });
+      if (!expected.model) expect(actual.model).toBeUndefined();
     }
   }
   const retired = publishedRegistry(bundledRegistry, Date.parse('2027-01-01'));
@@ -201,7 +207,7 @@ it('runs migrated providers with the same model and tier from canonical and lega
   expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
 });
 
-it('publishes model APIs directly while preserving family selections and access contracts', () => {
+it('publishes model APIs directly while preserving catalog selections and access contracts', () => {
   const previous = publishedRegistry(bundledRegistry);
   const current = publishedCatalogRegistry(previous);
   for (const id of ['zro', 'tokenharbor', 'runcrate']) {
@@ -210,10 +216,11 @@ it('publishes model APIs directly while preserving family selections and access 
     expect(legacy.install).toBe(`builtin:${id}`);
     expect(modelApi).toMatchObject({
       install: DECLARATIVE_OPENAI_INSTALL,
-      ...(legacy.modelFamilies ? { modelFamilies: legacy.modelFamilies } : { model: legacy.model }),
-      weight: legacy.weight, tier: legacy.tier, modalities: legacy.modalities,
+      ...(legacy.model ? { model: legacy.model } : {}),
+      weight: legacy.weight, modalities: legacy.modalities,
       declarative: { compatibleApi: { servedModelAliases: expect.any(Array) }, quotaPolicy: expect.any(Object) }
     });
+    if (!legacy.model) expect(modelApi.model).toBeUndefined();
     expect(modelApi.declarative?.compatibleApi).not.toHaveProperty('modelAttestation');
     expect(previousCanonicalRegistry(current).adapters.find(adapter => adapter.id === id)).toEqual(legacy);
   }
@@ -231,7 +238,7 @@ it('publishes model APIs directly while preserving family selections and access 
   expect(() => validateRegistry(substituted)).toThrow();
 });
 
-it('upgrades the frozen Darus pin to the current catalog selector', () => {
+it('upgrades the frozen Darus pin to a dynamic catalog route', () => {
   const legacy = validateRegistry(legacyPublication);
   expect(legacy.adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
     install: 'builtin:darus', model: 'darus/deepseek-v4.1-flash-1017-FREE'
@@ -239,8 +246,9 @@ it('upgrades the frozen Darus pin to the current catalog selector', () => {
   for (const registry of [bundledRegistry, legacy]) {
     const migrated = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')!;
     expect(migrated).not.toHaveProperty('model');
+    expect(migrated).not.toHaveProperty('modelFamilies');
     expect(migrated).toMatchObject({
-      modelFamilies: 'scored', signup: 'https://gtw.ai.id/masuk',
+      signup: 'https://gtw.ai.id/masuk',
       declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: { free: true, owned_by: 'GatewayAI' } } }
     });
     expect(migrated.declarative?.catalog?.equals).not.toHaveProperty('id');
@@ -256,16 +264,17 @@ it('retires disabled routes in the canonical registry before publication applies
   // while honoring explicit retirement when retired lists those IDs.
   const olderAdapters = [
     ...bundledRegistry.adapters.map(a => ({ ...a })),
-    { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor' as const },
+    { id: 'reflection-beam', kind: 'model' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' },
     // Attempt to override Fikra's trusted signup URL and extend its expired offer via an older feed.
-    { id: 'fikra', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
+    { id: 'fikra', kind: 'model' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
   ];
-  const exp = olderAdapters.filter(a => a.tier === 'experimental');
-  for (const a of exp) a.weight = 0.2 / exp.length;
+  const active = olderAdapters.filter(a => a.status !== 'inactive');
+  const totalWeight = active.reduce((sum, a) => sum + a.weight, 0);
+  for (const a of active) a.weight /= totalWeight;
   const olderFeed = validateRegistry({
     ...bundledRegistry,
     adapters: olderAdapters,
-    modelFamilies: [...bundledRegistry.modelFamilies!, { family: 'Legacy Beam', aliases: ['reflection/beam-free'] }],
+    modelScores: [...bundledRegistry.modelScores!, { family: 'Legacy Beam', score: 0, aliases: ['reflection/beam-free'] }],
     retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra')
   });
   const resolved = resolveRegistryMigrations(olderFeed);
@@ -425,7 +434,7 @@ it('publishes the remaining image routes as text-only in the v1 and v2 feeds tha
     const unknownBuiltins = ['cloudflare', 'gemini'];
     expect(legacy.adapters.some(adapter => unknownBuiltins.includes(adapter.id))).toBe(false);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
-    expect(validateRegistry(legacy)).toEqual(legacy);
+    expect(validateRegistry(legacy).adapters.map(adapter => adapter.id)).toEqual(legacy.adapters.map(adapter => adapter.id));
   }
 });
 
@@ -442,7 +451,6 @@ it('keeps retired model offers out of the published pool', () => {
 const validDeclarative: Adapter = {
   id: 'promo-free',
   kind: 'model',
-  tier: 'experimental',
   weight: 0.01,
   modalities: ['text'],
   install: DECLARATIVE_OPENAI_INSTALL,
@@ -524,7 +532,7 @@ it.each([
   ['missing signup', { signup: undefined }],
   ['loopback signup', { signup: 'https://127.0.0.1/signup' }],
   ['loopback policyUrl', { declarative: { ...validDeclarative.declarative!, policyUrl: 'https://127.0.0.1/privacy' } }],
-  ['missing model', { model: undefined }],
+  ['missing model without catalog', { model: undefined, declarative: { ...validDeclarative.declarative!, modelsEndpoint: undefined, zeroPriceCheck: 'none' } }],
   ['agent kind', { kind: 'agent' }],
   ['image modality', { modalities: ['text', 'image'] }],
   ['missing declarative config', { declarative: undefined }],
@@ -538,7 +546,6 @@ it.each([
 const validDeclarativeApp: Adapter = {
   id: 'sample-cli',
   kind: 'model',
-  tier: 'experimental',
   weight: 0.01,
   modalities: ['text'],
   install: DECLARATIVE_APP_INSTALL,
@@ -698,10 +705,9 @@ it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in 
   expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
   expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
   expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
-  expect(hermes?.weight).toBe(overlay.adapters[0].weight);
-  for (const entry of publishedRegistry(bundledRegistry).adapters) {
-    expect(v5.adapters.find(a => a.id === entry.id)?.weight).toBe(entry.weight);
-  }
+  const activeTotal = v5.adapters.reduce((sum, a) => sum + a.weight, 0);
+  expect(activeTotal).toBeCloseTo(1, 9);
+  expect(hermes?.weight).toBeGreaterThan(0);
   for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
   }
@@ -945,43 +951,73 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
 });
 
-it('enforces dynamic scored modelFamilies on active catalog-backed adapters and blocks hardcoded lists in canonical registry', () => {
+it('enforces dynamic catalog selection without hardcoded model lists on active catalog-backed adapters', () => {
   expect(catalogPolicyErrors(bundledRegistry)).toEqual([]);
-  for (const id of ['openference', 'darus', 'millionseek', 'cheapllm', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
-    expect(bundledRegistry.adapters.find(adapter => adapter.id === id)?.modelFamilies, id).toBe('scored');
+  for (const id of ['opencode', 'freepi', 'openference', 'darus', 'millionseek', 'cheapllm', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
+    const adapter = bundledRegistry.adapters.find(entry => entry.id === id);
+    expect(adapter, id).toBeDefined();
+    expect(adapter?.model, id).toBeUndefined();
+    expect(adapter?.models, id).toBeUndefined();
   }
-  // Hardcoded model, models, or modelFamilies array on an active catalog-backed declarative:openai adapter must fail.
-  const catalogDeclarative: Adapter = {
-    ...validDeclarative,
-    id: 'catalog-hardcoded',
-    model: undefined,
-    modelFamilies: ['DeepSeek V4.1 Flash']
-  };
+  // Hardcoded model on an active catalog-backed declarative:openai adapter must fail.
   expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [validDeclarative] })).toEqual([
-    expect.objectContaining({ adapterId: 'promo-free', field: 'modelFamilies' })
-  ]);
-  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [catalogDeclarative] })).toEqual([
-    expect.objectContaining({ adapterId: 'catalog-hardcoded', field: 'modelFamilies' })
+    expect.objectContaining({ adapterId: 'promo-free', field: 'model' })
   ]);
   expect(() => validateLegacyRegistry({
     ...structuredClone(bundledRegistry),
-    adapters: [bundledRegistry.adapters[0]!, { ...catalogDeclarative, weight: 0.2 }]
-  })).toThrow(/Catalog policy violation \(catalog-hardcoded\)/);
+    adapters: [{ ...bundledRegistry.adapters[0]!, weight: 0.8 }, { ...validDeclarative, weight: 0.2 }]
+  })).toThrow(/Catalog policy violation \(promo-free\)/);
 
-  // Switching to modelFamilies: "scored" passes catalog policy.
-  const scoredDeclarative: Adapter = { ...validDeclarative, model: undefined, modelFamilies: 'scored' };
-  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [scoredDeclarative] })).toEqual([]);
+  // Omitting model on a catalog-backed declarative:openai adapter passes catalog policy.
+  const dynamicDeclarative: Adapter = { ...validDeclarative, model: undefined };
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [dynamicDeclarative] })).toEqual([]);
 
-  // Hardcoded modelFamilies on an active catalog-backed migrated adapter (e.g. openference) also fails.
-  const hardcodedMigrated = {
+  // Legacy tier or modelFamilies fields are rejected in canonical adapters.json validation.
+  expect(() => validateLegacyRegistry({
     ...structuredClone(bundledRegistry),
-    adapters: bundledRegistry.adapters.map(adapter => adapter.id === 'openference'
-      ? { ...adapter, modelFamilies: ['DeepSeek V4.1 Flash'] } : adapter)
+    adapters: [{ ...bundledRegistry.adapters[0]!, tier: 'stable', weight: 1 }]
+  })).toThrow(/must not declare legacy tier or modelFamilies/);
+
+  // Hardcoded model on an active catalog-backed migrated adapter (e.g. openference) or builtin (opencode, freepi) fails.
+  for (const id of ['openference', 'opencode', 'freepi']) {
+    const hardcoded = {
+      ...structuredClone(bundledRegistry),
+      adapters: bundledRegistry.adapters.map(adapter => adapter.id === id
+        ? { ...adapter, model: id === 'openference' ? 'DeepSeek-V4.1-Flash-1017-Free' : 'deepseek-v4.1-flash' } : adapter)
+    };
+    expect(catalogPolicyErrors(hardcoded), id).toEqual([
+      expect.objectContaining({ adapterId: id, field: 'model' })
+    ]);
+    expect(() => validateLegacyRegistry(hardcoded), id).toThrow(new RegExp(`Catalog policy violation \\(${id}\\)`));
+  }
+
+  // Fixed-model builtins (livekit, mistral-vibe, perch, zro, tokenharbor, cloudflare) must keep their literal model IDs.
+  for (const id of ['livekit', 'mistral-vibe', 'perch']) {
+    const missingModel = {
+      ...structuredClone(bundledRegistry),
+      adapters: bundledRegistry.adapters.map(adapter => adapter.id === id ? { ...adapter, model: undefined } : adapter)
+    };
+    expect(catalogPolicyErrors(missingModel), id).toEqual([
+      expect.objectContaining({ adapterId: id, field: 'model' })
+    ]);
+    expect(() => validateRegistry(missingModel), id).toThrow();
+    expect(() => validateLegacyRegistry(missingModel), id).toThrow();
+  }
+
+  // Fixed routes with known below-floor context fail validation, while unscored routes with valid/unknown context pass.
+  const lowContextCloudflare = {
+    ...structuredClone(bundledRegistry),
+    modelScores: [
+      ...bundledRegistry.modelScores!,
+      {
+        family: 'Gemma 4 26B A4B It',
+        score: 0,
+        context: { tokens: 65536, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-13' }
+      }
+    ]
   };
-  expect(catalogPolicyErrors(hardcodedMigrated)).toEqual([
-    expect.objectContaining({ adapterId: 'openference', field: 'modelFamilies' })
-  ]);
-  expect(() => validateLegacyRegistry(hardcodedMigrated)).toThrow(/Catalog policy violation \(openference\)/);
+  expect(() => validateRegistry(lowContextCloudflare)).toThrow();
+  expect(() => validateLegacyRegistry(lowContextCloudflare)).toThrow();
 
   // Non-catalog fixed-endpoint declarative:openai adapters (no modelsEndpoint) and inactive adapters remain allowed.
   const fixedDeclarative: Adapter = {
@@ -990,133 +1026,83 @@ it('enforces dynamic scored modelFamilies on active catalog-backed adapters and 
     declarative: { ...validDeclarative.declarative!, modelsEndpoint: undefined, zeroPriceCheck: 'none' }
   };
   expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [fixedDeclarative] })).toEqual([]);
-  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [{ ...catalogDeclarative, status: 'inactive' }] })).toEqual([]);
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [{ ...validDeclarative, status: 'inactive' }] })).toEqual([]);
 });
 
-it('strips competency and preserves legacy EXAONE selector for released v10 clients while restoring scored selection for current clients', async () => {
-  const projected = withCompetencyModelRecords(bundledRegistry);
-  expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
-  expect(projected.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
-  expect(projected.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
-  expect(projected.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
-  expect(projected.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
-  expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
-    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
-  });
+it('projects --publish-v10 for both released v10 clients and current unified-score readers', async () => {
+  const projected = projectV10Compat(publishedCatalogRegistry(bundledRegistry));
 
-  // Simulate a released v10 client that ignores competencyModelFamilies and scoredCatalogAdapters.
-  const { competencyModelFamilies: _ignoredComp, scoredCatalogAdapters: _ignoredScored, ...releasedView } = JSON.parse(JSON.stringify(projected));
-  const releasedValidated = validateRegistry(releasedView);
-  expect(releasedValidated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
-  expect(releasedValidated.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
-  expect(releasedValidated.modelFamilies?.find(record => record.family === 'K EXAONE')?.context?.tokens).toBe(1048576);
+  // Legacy v10 schema assertions (what released v10 clients validate):
+  // 1. Every adapter has tier ('stable' or 'experimental') with weights summing to 0.8 and 0.2.
+  const stableWeight = projected.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0);
+  const expWeight = projected.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
+  expect(stableWeight).toBeCloseTo(0.8, 9);
+  expect(expWeight).toBeCloseTo(0.2, 9);
+  // 2. Legacy modelFamilies records contain only { family, benchmark?, context? } (no score/routeScores/source/aliases/competency).
+  for (const row of projected.modelFamilies) {
+    expect(Object.keys(row).every(key => ['family', 'benchmark', 'context'].includes(key))).toBe(true);
+    expect(row).not.toHaveProperty('score');
+    expect(row).not.toHaveProperty('routeScores');
+    expect(row).not.toHaveProperty('source');
+    expect(row).not.toHaveProperty('aliases');
+    expect(row).not.toHaveProperty('competency');
+  }
+  // 3. Legacy adapter modelFamilies selectors match released v10 expectations.
+  expect(projected.adapters.find(a => a.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(projected.adapters.find(a => a.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.adapters.find(a => a.id === 'opencode')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash', 'Big Pickle']);
+  expect(projected.adapters.find(a => a.id === 'freepi')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.adapters.find(a => a.id === 'mistral-vibe')?.modelFamilies).toEqual(['GLM 5.3 Flash']);
+  expect(projected.adapters.find(a => a.id === 'perch')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.adapters.find(a => a.id === 'cheapllm')?.modelFamilies).toBe('scored');
+  expect(projected.adapters.find(a => a.id === 'zro')?.modelFamilies).toBeUndefined();
+  expect(projected.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
 
-  // Current clients decode competencyModelFamilies and restore modelFamilies: "scored".
+  // Current clients decode modelScores and adapterWeights cleanly and strip legacy tier/modelFamilies.
   const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
-  expect(decoded.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
-  expect(decoded.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
-  expect(decoded.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
-    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
-  });
-  expect(decoded.modelFamilies?.find(record => record.family === 'Qwen4 35B A3B')?.competency).toEqual({
-    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-13', route: 'cheapllm'
-  });
-  expect(decoded).not.toHaveProperty('competencyModelFamilies');
-  expect(decoded).not.toHaveProperty('scoredCatalogAdapters');
+  expect(decoded).not.toHaveProperty('modelFamilies');
+  expect(decoded).not.toHaveProperty('adapterWeights');
+  for (const adapter of decoded.adapters) {
+    expect(adapter).not.toHaveProperty('tier');
+    expect(adapter).not.toHaveProperty('modelFamilies');
+  }
+  expect(decoded.adapters.reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(1, 9);
+  expect(decoded.modelScores?.find(record => record.family === 'K EXAONE')?.score).toBe(1);
+  expect(decoded.modelScores?.find(record => record.family === 'Ergo 1.0')?.score).toBe(88.1);
+  expect(decoded.modelScores?.find(record => record.family === 'DeepSeek V4 Flash')?.score).toBe(-1);
 
   for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     const legacy = validateRegistry(publish(bundledRegistry));
+    expect(legacy).not.toHaveProperty('modelScores');
     expect(legacy).not.toHaveProperty('modelFamilies');
-    expect(legacy).not.toHaveProperty('competencyModelFamilies');
-    expect(legacy).not.toHaveProperty('scoredCatalogAdapters');
+    expect(legacy).not.toHaveProperty('adapterWeights');
   }
 
+  // CLI --publish-v10 round-trip verification.
   const path = await directory();
   const inPath = join(path, 'in.json');
   const outPath = join(path, 'v10.json');
   await writeFile(inPath, JSON.stringify(bundledRegistry));
   const { execFileSync } = await import('node:child_process');
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inPath, '--publish-v10', outPath], { stdio: 'pipe' });
-  const raw = JSON.parse(await readFile(outPath, 'utf8')) as {
-    adapters?: Adapter[];
-    modelFamilies?: Record<string, unknown>[];
-    competencyModelFamilies?: Record<string, unknown>[];
-    scoredCatalogAdapters?: string[];
-  };
-  expect(raw.modelFamilies?.every(record => !Object.hasOwn(record, 'competency'))).toBe(true);
-  expect(raw.adapters?.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
-  expect(raw.adapters?.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
-  expect(raw.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
-  expect(raw.competencyModelFamilies?.some(record => record.family === 'K EXAONE' && Object.hasOwn(record, 'competency'))).toBe(true);
+  const raw = JSON.parse(await readFile(outPath, 'utf8'));
+  expect(raw.modelFamilies.every((row: Record<string, unknown>) => !Object.hasOwn(row, 'score') && !Object.hasOwn(row, 'routeScores'))).toBe(true);
+  expect(raw.modelScores.some((row: Record<string, unknown>) => row.family === 'DeepSeek V4.1 Flash' && row.score === 100)).toBe(true);
   const validated = validateRegistry(raw);
-  expect(validated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
-  expect(validated.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toBe('scored');
-  expect(validated.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('pass');
+  expect(validated.adapters.find(a => a.id === 'exaone')?.model).toBeUndefined();
+  expect(validated.adapters.find(a => a.id === 'runcrate')?.model).toBeUndefined();
+  expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder('exaone', ['k-exaone'], validated))).toEqual(['k-exaone']);
+  expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder('numes', ['amazon/ergo-1.0:free'], validated))).toEqual(['amazon/ergo-1.0:free']);
 
-  // Round-trip publication with a competency-only record on a promoted migrated adapter (runcrate)
-  // must restore modelFamilies: "scored" before adapterErrors validates against the shipped descriptor.
-  const withRuncrateCompetency: Registry = {
-    ...structuredClone(bundledRegistry),
-    modelFamilies: [
-      ...(bundledRegistry.modelFamilies ?? []),
-      {
-        family: 'Runcrate Preview Coder',
-        competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'runcrate' },
-        context: { tokens: 262144, url: 'https://www.runcrate.ai/inference/free', checkedAt: '2026-12-12' }
-      }
-    ]
-  };
-  const promotedFeed = publishedCatalogRegistry(withRuncrateCompetency);
-  const projectedPromoted = withCompetencyModelRecords(promotedFeed);
-  expect(projectedPromoted.scoredCatalogAdapters).toContain('runcrate');
-  const revalidatedPromoted = validateRegistry(JSON.parse(JSON.stringify(projectedPromoted)));
-  expect(revalidatedPromoted.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toBe('scored');
-  expect(revalidatedPromoted.modelFamilies?.find(record => record.family === 'Runcrate Preview Coder')?.competency?.verdict).toBe('pass');
-
-  // A failed EXAONE competency verdict must drop the legacy EXAONE family selector so
-  // released v10 clients cannot select k-exaone even in experimental mode.
+  // A negative score on K EXAONE drops its legacy EXAONE family selector so released v10 clients don't route it.
   const withFailedExaone: Registry = {
     ...structuredClone(bundledRegistry),
-    modelFamilies: (bundledRegistry.modelFamilies ?? []).map(record => record.family === 'K EXAONE'
-      ? { ...record, competency: { suite: 'coding-v1', verdict: 'fail', checkedAt: '2026-12-13', route: 'exaone' } }
+    modelScores: (bundledRegistry.modelScores ?? []).map(record => record.family === 'K EXAONE'
+      ? { ...record, score: -1 }
       : record)
   };
-  const projectedFailed = withCompetencyModelRecords(withFailedExaone);
-  expect(projectedFailed.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
-  expect(projectedFailed.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
-  expect(projectedFailed.scoredCatalogAdapters).toEqual(['runcrate']);
-  const { competencyModelFamilies: _failedComp, scoredCatalogAdapters: _failedScored, ...releasedFailedView } = JSON.parse(JSON.stringify(projectedFailed));
-  const releasedFailed = validateRegistry(releasedFailedView);
-  expect(releasedFailed.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
-  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone'], releasedFailed))).toEqual([]);
+  const projectedFailed = projectV10Compat(withFailedExaone);
+  expect(projectedFailed.adapters.find(a => a.id === 'exaone')?.modelFamilies).toBe('scored');
   const decodedFailed = validateRegistry(JSON.parse(JSON.stringify(projectedFailed)));
-  expect(decodedFailed.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('fail');
-  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone'], decodedFailed))).toEqual([]);
-
-  // A passing replacement family on EXAONE must drive the legacy v10 selector dynamically
-  // while leaving mixed scored routes like cheapllm as "scored".
-  const withReplacementExaone: Registry = {
-    ...structuredClone(withFailedExaone),
-    modelFamilies: [
-      ...(withFailedExaone.modelFamilies ?? []),
-      {
-        family: 'K EXAONE Next',
-        competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-13', route: 'exaone' },
-        context: { tokens: 1048576, url: 'https://docs.exaone.ai/en/docs/k-exaone', checkedAt: '2026-12-13' }
-      }
-    ]
-  };
-  const projectedReplacement = withCompetencyModelRecords(withReplacementExaone);
-  expect(projectedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE Next']);
-  expect(projectedReplacement.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
-  expect(projectedReplacement.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
-  const { competencyModelFamilies: _repComp, scoredCatalogAdapters: _repScored, ...releasedReplacementView } = JSON.parse(JSON.stringify(projectedReplacement));
-  const releasedReplacement = validateRegistry(releasedReplacementView);
-  expect(releasedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE Next']);
-  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone', 'k-exaone-next'], releasedReplacement))).toEqual(['k-exaone-next']);
-  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('cheapllm', ['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b'], releasedReplacement))).toEqual(['deepseek-v4.1-flash-1017']);
-  const decodedReplacement = validateRegistry(JSON.parse(JSON.stringify(projectedReplacement)));
-  expect(decodedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
-  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('exaone', ['k-exaone', 'k-exaone-next'], decodedReplacement))).toEqual(['k-exaone-next']);
-  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('cheapllm', ['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b'], decodedReplacement))).toEqual(['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b']);
+  expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder('exaone', ['k-exaone'], decodedFailed))).toEqual([]);
 });

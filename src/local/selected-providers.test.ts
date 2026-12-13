@@ -148,10 +148,10 @@ it('uses a validated Kilo model pool in setup and inference when Particle is abs
   const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = [promoted];
-  feed.modelFamilies!.push({ family: 'Test model', aliases: [promoted] });
+  feed.modelScores!.push({ family: 'Test model', score: 100, aliases: [promoted], context: { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } });
   const registry = validateRegistry(feed);
   const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
-  const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo', GRUNT_EXPERIMENTAL_MODELS: '1' }, () => registry);
+  const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
   const rows = ['unknown/unvetted:free', promoted].map(id => ({ ...billed().data[0], id }));
   const posted: string[] = [];
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {

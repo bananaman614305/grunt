@@ -211,7 +211,7 @@ it('selects the verified DeepSeek route on the next request after an unhinted up
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(exactEndpoint())
     .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
-  const numes = source(fetcher, false, true, undefined, [offer, { ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }]);
+  const numes = source(fetcher, false, true, undefined, [{ ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }, offer]);
   const signal = new AbortController().signal;
   await expect(numes.complete(request, signal)).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   expect(fetcher).toHaveBeenCalledTimes(3);
@@ -227,7 +227,7 @@ it('keeps using GLM when the exact DeepSeek endpoint is missing', async () => {
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
-  const numes = source(fetcher, false, true, undefined, [offer, { ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }]);
+  const numes = source(fetcher, false, true, undefined, [{ ...offer, id: NUMES_DEEPSEEK_FLASH_MODEL }, offer]);
   await expect(numes.complete(request, new AbortController().signal)).resolves.toMatchObject({ text: 'hello' });
   expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body)).model).toBe(model);
 });

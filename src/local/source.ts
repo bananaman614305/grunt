@@ -1,5 +1,5 @@
 import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations, selectableModels } from '../registry.js';
-import { dispatchGate, servedContext, servedModelIds } from '../model-gate.js';
+import { dispatchGate, liveOfferIds, servedContext } from '../model-gate.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +17,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError, withAvailabilityFailureCapture } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
-import type { PiTrialPolicy, RoutingOptions } from './routing.js';
+import type { RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
@@ -92,7 +92,7 @@ export class Sources {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
       limitModel: id => {
         const override = modelOverride?.(id);
-        return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, false, override);
+        return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, override);
       },
     });
     this.observation.observePositiveAvailability(id => {
@@ -101,14 +101,13 @@ export class Sources {
     });
     if (routing) this.router = this.createRouter(routing);
   }
-  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns'], experimentalModels = false) {
+  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns']) {
     // Mixed source configurations preserve their normal fixed route chain. This router never
     // draws or dispatches; it only tracks retirement, model-gate policy, and back-off over the shared observations.
     if (!this.router) {
       this.chainRouter = this.createRouter({
         registry,
-        ...(localOptIns ? { localOptIns } : {}),
-        ...(experimentalModels ? { experimentalModels } : {})
+        ...(localOptIns ? { localOptIns } : {})
       });
     }
   }
@@ -359,7 +358,7 @@ export class Sources {
         // A rotation is a configured set, not an assertion about which model
         // generated the latest answer. Never inspect private adapter configs.
         const models = selectableModels(adapter);
-        const model = adapter?.modelFamilies === 'scored' || models.length > 1 ? 'Free model rotation' : models[0];
+        const model = (adapter && !adapter.model && !adapter.models) || models.length > 1 ? 'Free model rotation' : models[0];
         return model && /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,159}$/.test(model) ? model : undefined;
       }
     });
@@ -368,8 +367,8 @@ export class Sources {
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
       const adapter = router?.adapter(row.id);
-      const catalogModels = adapter?.modelFamilies && !adapter.model
-        ? catalogModelOrder(adapter, servedModelIds(row.id), this.routing?.registry()) : [];
+      const catalogModels = adapter && !adapter.model && !adapter.models
+        ? catalogModelOrder(adapter, liveOfferIds(row.id), this.routing?.registry()) : [];
       const models = catalogModels.length ? catalogModels : selectableModels(adapter);
       row.contextWindows = models.map(model => {
         const tokens = servedContext(row.id, model);
@@ -750,12 +749,7 @@ export class Sources {
       answeredBy.set(completion, source.id);
       return completion;
     }
-    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => {
-      if (request.piSession && this.chainRouter && !this.sources.some(source => source.id === request.model)) {
-        return this.chainRouter.completeFixedPi(request, policy => this.chain(request, signal, skipped, this.sources, undefined, policy));
-      }
-      return this.chain(request, signal, skipped);
-    });
+    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => this.chain(request, signal, skipped));
     if (this.router) {
       const unrouted = this.sources.filter(source => this.unrouted(source.id));
       if (!unrouted.length) return this.router.complete(request, signal, undefined, skipped);
@@ -767,7 +761,7 @@ export class Sources {
   }
   // The fixed chain follows source order.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources,
-    routedFailure?: SourceError, policy?: PiTrialPolicy): Promise<Completion> {
+    routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
     const known = this.sources.some(s => s.id === request.model);
@@ -777,10 +771,7 @@ export class Sources {
     const router = this.registeredRouter;
     const piLimited = automatic && request.piSession === true && router !== undefined;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    let candidates = automatic ? pool : pool.filter(s => s.id === request.model);
-    const pinned = candidates.find(source => source.id === policy?.pinnedSource());
-    if (pinned) candidates = [pinned, ...candidates.filter(source => source !== pinned)];
-    if (policy) policy.observeDepth(this.status(false).sources.filter(row => row.toolRoutable && row.admission?.grade === 'admitted').length);
+    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
@@ -794,11 +785,11 @@ export class Sources {
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
-      const chain = this.chainRouter?.registered(source.id) ? this.chainRouter : undefined;
-      const allowExperimental = policy ? policy.allows(source.id) : piLimited ? false : chain?.experimentalModels;
-      if (piLimited && (!chain || !chain.gateEligibleForDispatch(source.id, allowExperimental, true))) {
+      const chain = router?.registered(source.id) ? router : undefined;
+      if (piLimited && (!chain || !chain.gateEligibleForDispatch(source.id))) {
         this.observeRoute(source.id, 'request_refused', true);
         skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
+        if (!attempted && !routedFailure) last = new SourceError('refused', 'no scored model admitted for this Pi request');
         continue;
       }
       const now = (this.routing?.now ?? Date.now)();
@@ -854,11 +845,11 @@ export class Sources {
       }
       if (automatic && chain) {
         const missUntil = chain.gateMissUntil(source.id);
-        if (missUntil > 0 || !piLimited && !chain.gateEligibleForDispatch(source.id)) {
+        if (missUntil > 0 || !chain.gateEligibleForDispatch(source.id)) {
           this.observeRoute(source.id, 'request_refused', true);
           const detail = missUntil > 0
             ? 'no live model passed the model gate'
-            : 'model not admitted (set GRUNT_EXPERIMENTAL_MODELS=1 to enable experimental models)';
+            : 'model not admitted (score <= 0)';
           skipped.set(source.id, { detail });
           if (!attempted && !routedFailure) {
             last = new SourceError('refused', detail);
@@ -873,9 +864,8 @@ export class Sources {
       const release = automatic ? this.registeredRouter?.claimTrial(source.id) ?? (() => {}) : () => {};
       const admittedAt = (this.routing?.now ?? Date.now)();
       try {
-        policy?.dispatched(source.id);
         completion = automatic && chain
-          ? await dispatchGate.run(chain.gateContext(allowExperimental), async () => {
+          ? await dispatchGate.run({ automatic: true }, async () => {
               const result = await this.attempt(source, payload, signal);
               chain.clearGateMiss(source.id);
               return result;
@@ -889,9 +879,8 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
-        policy?.failed(source.id);
         if (automatic && chain && failure.diagnostics?.failureReason === 'request_model') {
-          if (!piLimited || !chain.experimentalModels || allowExperimental) chain.recordGateMiss(source.id);
+          chain.recordGateMiss(source.id);
           skipped.set(source.id, { detail: 'no live model passed the model gate' });
           if (!(routedFailure instanceof RequestError)) last = failure;
           continue;
@@ -911,7 +900,6 @@ export class Sources {
         }
         continue;
       } finally { release(); }
-      policy?.succeeded(source.id, completion, allowExperimental === true);
       if (completion.finishReason !== 'length') this.registeredRouter?.succeeded(source.id);
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);

@@ -816,7 +816,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const source = new DeclarativeApi(exaoneLike.id, {
     directory,
     adapter: () => exaoneLike,
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaoneLike.model] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [exaoneLike.model], context: { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } }] }),
     fetcher,
     now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
@@ -855,7 +855,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const notifications: string[] = [];
   await setupDeclarativeApi(exaone, {
     directory,
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaone.model] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [exaone.model] }] }),
     squire: squire as never,
     notify: line => notifications.push(line),
     background: false,
@@ -963,7 +963,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   const source = new DeclarativeApi('runcrate', {
     directory,
     adapter: () => makeEntry(),
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [currentModel] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [currentModel] }] }),
     loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
     fetcher,
     now: () => NOW
@@ -1584,17 +1584,17 @@ it('reuses cached preflight metadata while applying per-dispatch gate and model 
   });
   const req: ModelRequest = { model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false };
   try {
-    // First dispatch populates the preflight cache in vanilla mode (deepseek only).
-    const first = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    // First dispatch populates the preflight cache in automatic mode (positive-score deepseek only).
+    const first = await dispatchGate.run({ automatic: true }, () => source.complete(req, AbortSignal.timeout(2000)));
     expect(first.text).toBe('ok:deepseek-v4.1-flash-free');
-    // Second dispatch hits the preflight cache under experimental mode with reversed pickOrder: must pick big-pickle without re-fetching /models.
-    const second = await dispatchGate.run({ allowExperimental: true, pickOrder: models => [...models].reverse() }, () => source.complete(req, AbortSignal.timeout(2000)));
-    expect(second.text).toBe('ok:big-pickle');
-    // Third dispatch hits the preflight cache in vanilla mode again: must stay on deepseek-v4.1-flash-free.
-    const third = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    // Second dispatch outside dispatchGate (explicit) still reuses the preflight cache and ranks deepseek ahead of unscored big-pickle.
+    const second = await source.complete(req, AbortSignal.timeout(2000));
+    expect(second.text).toBe('ok:deepseek-v4.1-flash-free');
+    // Third dispatch hits the preflight cache in automatic mode again without re-fetching /models.
+    const third = await dispatchGate.run({ automatic: true }, () => source.complete(req, AbortSignal.timeout(2000)));
     expect(third.text).toBe('ok:deepseek-v4.1-flash-free');
     expect(modelsFetches).toBe(1);
-    expect(dispatchedModels).toEqual(['deepseek-v4.1-flash-free', 'big-pickle', 'deepseek-v4.1-flash-free']);
+    expect(dispatchedModels).toEqual(['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free']);
   } finally {
     await source.close();
   }
@@ -1854,13 +1854,25 @@ it('preserves Cloudflare plain text and image requests with function tools avail
     const isVision = Array.isArray(lastContent) && lastContent.some(part => (part as { type?: string }).type === 'image_url');
     return sseReply(isVision ? 'cloudflare-vision-ok' : 'cloudflare-plain-ok');
   });
+  const admittedRegistry = {
+    ...bundledRegistry,
+    modelScores: [
+      ...(bundledRegistry.modelScores ?? []),
+      {
+        family: 'Gemma 4 26B A4B',
+        score: 100,
+        aliases: [bundled.model!],
+        context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' }
+      }
+    ]
+  };
   const source = new DeclarativeApi('cloudflare', {
-    registry: () => bundledRegistry,
+    registry: () => admittedRegistry,
     directory,
     fetcher,
     now: () => NOW
   });
-  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
+  const sources = new Sources([source], { registry: () => admittedRegistry });
   const app = createLocalApp(sources);
   try {
     // Plain text chat without tools still succeeds on cloudflare.
@@ -2269,7 +2281,7 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
   }
 
   // 2. Post-output error_event on a streaming request: replay is blocked once visible text was emitted to the client.
-  const { modelFamilies: _openferenceFamilies, ...openference } = bundledDeclarativeEntry('openference')!;
+  const openference = bundledDeclarativeEntry('openference')!;
   const openferenceAdapter: DeclarativeAdapter = {
     ...openference,
     model: PROMO_MODEL,
@@ -2304,5 +2316,142 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
   } finally {
     await postPool.close();
     await postSource.close();
+  }
+});
+
+it('builds catalog /v1/status from the latest verified free offers only, falling back to registry context when omitted', async () => {
+  const { forgetServedContexts } = await import('../model-gate.js');
+  const { createLocalApp } = await import('./api.js');
+  forgetServedContexts();
+  const entry = bundledDeclarativeEntry('orcarouter')!;
+  const registry = { ...bundledRegistry, adapters: [entry] };
+  await approve(entry);
+  let now = NOW;
+  let rows: Record<string, unknown>[] = [
+    // Higher-scoring paid offer must NOT leak into /v1/status.
+    { id: 'moonshotai/kimi-k3.1-pro', context_length: 262144, is_free: false, pricing: { prompt: '0.001', completion: '0.002' } },
+    // Lower-scoring free offer omits live context_length and falls back to registry context.
+    { id: 'deepseek/deepseek-v4.1-flash-free', is_free: true, pricing: { prompt: '0', completion: '0' } }
+  ];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith(entry.declarative.modelsEndpoint!)) {
+      return Response.json({ data: rows });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    return new Response(
+      `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { role: 'assistant', content: `ok ${model}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0 } })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    );
+  });
+  const source = new DeclarativeApi(entry.id, {
+    directory,
+    adapter: () => entry,
+    registry: () => registry,
+    loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-orca-token' }),
+    fetcher,
+    now: () => now
+  });
+  const pool = new Sources([source], { registry: () => registry, now: () => now });
+  const app = createLocalApp(pool);
+  try {
+    const first = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(first.status).toBe(200);
+    expect(first.headers.get('X-Grunt-Model')).toBe('deepseek/deepseek-v4.1-flash-free');
+
+    const status1 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    // Reports DeepSeek (100) using registry context fallback, never paid Kimi (111.7).
+    expect(status1.sources[0]?.admission).toMatchObject({ score: 100 });
+
+    // Catalog refresh removes DeepSeek and leaves only an unscored free offer.
+    rows = [{ id: 'acme/unscored-free', context_length: 200_000, is_free: true, pricing: { prompt: '0', completion: '0' } }];
+    now += 600_000;
+    const second = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: entry.id, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-Grunt-Model')).toBe('acme/unscored-free');
+
+    const status2 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number; reason: string } }[];
+    };
+    // Removed DeepSeek offer is no longer reported in /v1/status.
+    expect(status2.sources[0]?.admission).toMatchObject({ score: 0 });
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+    await source.close();
+  }
+});
+
+it('clears obsolete served context when a refreshed free offer stops reporting context and has no registry fallback', async () => {
+  const { forgetServedContexts } = await import('../model-gate.js');
+  const { createLocalApp } = await import('./api.js');
+  forgetServedContexts();
+  const entry = bundledDeclarativeEntry('orcarouter')!;
+  const registry = {
+    ...bundledRegistry,
+    adapters: [entry],
+    modelScores: [{ family: 'Ephemeral Context', score: 90 }]
+  };
+  await approve(entry);
+  let now = NOW;
+  let rows: Record<string, unknown>[] = [
+    { id: 'acme/ephemeral-context-free', context_length: 200_000, is_free: true, pricing: { prompt: '0', completion: '0' } }
+  ];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith(entry.declarative.modelsEndpoint!)) {
+      return Response.json({ data: rows });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    return new Response(
+      `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { role: 'assistant', content: `ok ${model}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0 } })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    );
+  });
+  const source = new DeclarativeApi(entry.id, {
+    directory,
+    adapter: () => entry,
+    registry: () => registry,
+    loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-orca-token' }),
+    fetcher,
+    now: () => now
+  });
+  const pool = new Sources([source], { registry: () => registry, now: () => now });
+  const app = createLocalApp(pool);
+  try {
+    const first = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(first.status).toBe(200);
+    const status1 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number }; contextWindows?: { model: string; tokens?: number; source: string }[] }[];
+    };
+    expect(status1.sources[0]?.admission).toMatchObject({ score: 90 });
+    expect(status1.sources[0]?.contextWindows).toEqual([{ model: 'acme/ephemeral-context-free', tokens: 200_000, source: 'catalog-advertised' }]);
+
+    // Refresh drops context_length on the same offer; neither live catalog nor registry provides context now.
+    rows = [{ id: 'acme/ephemeral-context-free', is_free: true, pricing: { prompt: '0', completion: '0' } }];
+    now += 600_000;
+    const second = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(second.status).toBe(429);
+    const status2 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number }; contextWindows?: { model: string; tokens?: number; source: string }[] }[];
+    };
+    expect(status2.sources[0]?.admission).toMatchObject({ score: 0 });
+    expect(status2.sources[0]?.contextWindows).toEqual([{ model: 'acme/ephemeral-context-free', source: 'unknown' }]);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+    await source.close();
   }
 });

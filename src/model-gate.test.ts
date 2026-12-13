@@ -1,27 +1,54 @@
 import { describe, expect, it } from 'vitest';
-import { describeRouteAdmission, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
-import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, validateRegistry, type Adapter } from './registry.js';
+import {
+  describeRouteAdmission,
+  dispatchGate,
+  effectiveModelScore,
+  evaluateModel,
+  findModelRecord,
+  forgetServedContexts,
+  MIN_SERVED_CONTEXT,
+  modelRecordErrors,
+  modelRecordWarnings,
+  normalizeBenchmarkScore,
+  noteServedContext,
+  readModelRecords,
+  type ModelRecord
+} from './model-gate.js';
+import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelEvaluations, validateRegistry, type Adapter } from './registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
-const routeGrade = (adapter: Adapter, registry = bundledRegistry) => modelGrades(adapter, registry)[0]!.verdict;
+const routeEvaluation = (adapter: Adapter, registry = bundledRegistry) => modelEvaluations(adapter, registry)[0]!.evaluation;
 
-const scored = (family: string, score: number, extra: Partial<ModelRecord> = {}): ModelRecord => ({
-  family, aliases: [family.toLowerCase().replaceAll(' ', '-')],
-  benchmark: { board: 'terminal-bench', score, reference: 38.5, url: 'https://www.tbench.ai/leaderboard', checkedAt: '2026-12-04' },
+const scored = (family: string, raw: number, reference = 38.5, extra: Partial<ModelRecord> = {}): ModelRecord => ({
+  family,
+  score: normalizeBenchmarkScore(raw, reference),
+  aliases: [family.toLowerCase().replaceAll(' ', '-')],
+  source: { board: 'terminal-bench', raw, reference, url: 'https://www.tbench.ai/leaderboard', checkedAt: '2026-12-04' },
   context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' },
   ...extra
 });
-const orca: Adapter = { id: 'orca-fixture', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'npm:orcarouter', model: 'deepseek/deepseek-v4.1-flash-free' };
-const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
+const orca: Adapter = { id: 'orca-fixture', kind: 'model', weight: 0.005, modalities: ['text'], install: 'npm:orcarouter', model: 'deepseek/deepseek-v4.1-flash-free' };
+const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', weight: 0.005, modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
 
 describe('model gate', () => {
   it('admits a benchmark-qualified model under a new provider spelling without a list edit', () => {
     expect(bundledModels.some(record => record.aliases?.includes(orca.model!))).toBe(false);
-    expect(gradeModel(orca.model!, bundledModels)).toMatchObject({ grade: 'admitted', record: { family: 'DeepSeek V4.1 Flash' } });
+    expect(evaluateModel(orca.id, orca.model!, bundledModels)).toMatchObject({ score: 100, record: { family: 'DeepSeek V4.1 Flash' } });
     expect(adapterErrors(orca)).toEqual([]);
     expect(admittedModels(orca)).toEqual([orca.model]);
-    expect(routeGrade(orca).grade).toBe('admitted');
-    for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'amazon/ergo-1.0:free']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+    expect(routeEvaluation(orca).score).toBe(100);
+    for (const model of [
+      'z-ai/glm-5.4',
+      'moonshotai/kimi-k3.1-pro:free',
+      'DeepSeek-V4.1-Flash-1017-Free',
+      'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+      'amazon/ergo-1.0:free',
+      'deepseek-flash-starter',
+      'zai-glm-5-3-flash-vibe-free'
+    ]) {
+      expect(effectiveModelScore(undefined, model, bundledModels)).toBeGreaterThan(0);
+    }
+    expect(effectiveModelScore(undefined, 'amazon/ergo-1.0:free', bundledModels)).toBe(88.1);
   });
 
   it('admits build and tier renames while preserving the scored family and generation', () => {
@@ -29,190 +56,218 @@ describe('model gate', () => {
       'deepseek/deepseek-v4.1-flash-0101-free',
       'new-gateway/deepseek-v4.1-flash-2026-12-11-eco',
       'someone/deepseek-v4.1-flash-free'
-    ]) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+    ]) expect(effectiveModelScore(undefined, model, bundledModels)).toBe(100);
 
     for (const model of ['deepseek-v4.1-flash-9999', 'DeepSeek-V4.1-Flash-Turbo', 'deepseek-v4.2-flash']) {
       expect(findModelRecord(model, bundledModels)).toBeUndefined();
-      expect(gradeModel(model, bundledModels).grade).toBe('trial');
+      expect(effectiveModelScore(undefined, model, bundledModels)).toBe(0);
     }
-    expect(gradeModel('deepseek/deepseek-v4-pro', bundledModels).grade).toBe('rejected');
+    expect(effectiveModelScore(undefined, 'deepseek/deepseek-v4-pro', bundledModels)).toBeLessThan(0);
   });
 
-  it('preserves the Terminal-Bench 4.1 cutoff and scales the margin to other boards', () => {
-    expect(gradeModel('edge', [scored('Edge', 28.5)]).grade).toBe('admitted');
-    expect(gradeModel('weak', [scored('Weak', 28.4)])).toMatchObject({
-      grade: 'rejected', reason: 'terminal-bench 28.4 is below the required share (about 74.03%) of DeepSeek V4.1 Flash (38.5)'
+  it('normalizes cross-board benchmark scores onto DeepSeek V4.1 Flash = 100 and rejects below cutoff', () => {
+    expect(normalizeBenchmarkScore(38.5, 38.5)).toBe(100);
+    expect(normalizeBenchmarkScore(33.9, 38.5)).toBe(88.1);
+    expect(normalizeBenchmarkScore(28.5, 38.5)).toBe(74);
+    expect(normalizeBenchmarkScore(28.4, 38.5)).toBe(-1);
+    expect(normalizeBenchmarkScore(67.07, 90.6)).toBe(74);
+    expect(normalizeBenchmarkScore(67.06, 90.6)).toBe(-1);
+    expect(effectiveModelScore(undefined, 'edge', [scored('Edge', 28.5)])).toBe(74);
+    expect(effectiveModelScore(undefined, 'weak', [scored('Weak', 28.4)])).toBe(-1);
+    expect(effectiveModelScore(undefined, 'deepseek/deepseek-v4-pro-0813', bundledModels)).toBe(-1);
+  });
+
+  it('applies per-route score overrides without poisoning healthy routes', () => {
+    const records: ModelRecord[] = [
+      {
+        ...bundledModels.find(record => record.family === 'DeepSeek V4.1 Flash')!,
+        routeScores: { darus: -1 }
+      }
+    ];
+    expect(effectiveModelScore('darus', 'gtw/deepseek-v4.1-flash-FREE', records)).toBe(-1);
+    expect(evaluateModel('darus', 'gtw/deepseek-v4.1-flash-FREE', records)).toMatchObject({
+      score: -1,
+      reason: 'rejected on darus (score -1)'
     });
-    const otherBoard = scored('Other Board', 67.07);
-    otherBoard.benchmark = { ...otherBoard.benchmark!, board: 'terminal-bench-2.1', reference: 90.6 };
-    expect(gradeModel('other-board', [otherBoard]).grade).toBe('admitted');
-    otherBoard.benchmark.score = 67.06;
-    expect(gradeModel('other-board', [otherBoard]).grade).toBe('rejected');
-    expect(gradeModel('deepseek/deepseek-v4-pro-0813', bundledModels).grade).toBe('rejected');
+    expect(effectiveModelScore('runcrate', 'deepseek-ai/DeepSeek-V4.1-Flash', records)).toBe(100);
+    expect(effectiveModelScore(undefined, 'deepseek/deepseek-v4.1-flash:free', records)).toBe(100);
   });
 
-  it('routes an unnamed or unscored model on trial, not rejection', () => {
-    expect(gradeModel(houseCli.model!, bundledModels)).toEqual({ grade: 'trial', reason: 'no public coding benchmark score' });
-    expect(gradeModel('big-pickle', bundledModels).grade).toBe('trial');
+  it('scores unnamed or context-unknown models as 0 (skipped in automatic routing, allowed explicitly)', () => {
+    expect(evaluateModel(houseCli.id, houseCli.model!, bundledModels)).toEqual({ score: 0, reason: 'unscored (score 0)' });
+    expect(effectiveModelScore(undefined, 'big-pickle', bundledModels)).toBe(0);
     expect(adapterErrors(houseCli)).toEqual([]);
     expect(admittedModels(houseCli)).toEqual(['qoder-auto']);
-    expect(routeGrade(houseCli).grade).toBe('trial');
-    // A scored model whose served context is unknown is not yet proven either.
-    expect(gradeModel('nocontext', [{ ...scored('Nocontext', 40), context: undefined }]).grade).toBe('trial');
+    expect(routeEvaluation(houseCli).score).toBe(0);
+    // A positively scored model whose served context is unknown scores 0 until context is confirmed.
+    expect(evaluateModel(undefined, 'nocontext', [{ ...scored('Nocontext', 40), context: undefined }])).toMatchObject({
+      score: 0,
+      reason: 'served context unknown'
+    });
+    expect(effectiveModelScore(undefined, 'deepseek-v4.1-flash', bundledModels, undefined, true)).toBe(0);
   });
 
   it('lets the served context win over the model card on both sides of the floor', () => {
-    expect(gradeModel(orca.model!, bundledModels, MIN_SERVED_CONTEXT - 1)).toMatchObject({ grade: 'rejected', reason: expect.stringContaining('needs 128000') });
-    expect(gradeModel(orca.model!, bundledModels, MIN_SERVED_CONTEXT).grade).toBe('admitted');
+    forgetServedContexts();
+    expect(evaluateModel(orca.id, orca.model!, bundledModels, MIN_SERVED_CONTEXT - 1)).toMatchObject({
+      score: -1,
+      reason: expect.stringContaining('needs 128000')
+    });
+    expect(effectiveModelScore(orca.id, orca.model!, bundledModels, MIN_SERVED_CONTEXT)).toBe(100);
     // MiniMax M2.5's card says 65,536 tokens: rejected until a provider publishes more.
     const minimax = { ...orca, model: 'minimax/minimax-m2.5' };
     expect(adapterErrors(minimax)).toEqual([]);
-    const registry = { ...bundledRegistry, modelFamilies: [...bundledModels, {
-      family: 'MiniMax M2.5', context: { tokens: 65536, url: 'https://example.com/models', checkedAt: '2026-12-04' }
-    }] };
+    const registry = {
+      ...bundledRegistry,
+      modelScores: [...bundledModels, {
+        family: 'MiniMax M2.5',
+        score: 0,
+        context: { tokens: 65536, url: 'https://example.com/models', checkedAt: '2026-12-04' }
+      }]
+    };
     expect(admittedModels(minimax, registry)).toEqual([]);
     noteServedContext(minimax.id, minimax.model, 200000);
-    expect(modelGrades(minimax, registry)[0]!.verdict).toMatchObject({ grade: 'trial', reason: 'no public coding benchmark score' });
+    expect(modelEvaluations(minimax, registry)[0]!.evaluation).toMatchObject({ score: 0, reason: 'unscored (score 0)' });
     expect(admittedModels(minimax, registry)).toEqual(['minimax/minimax-m2.5']);
-    // And a provider serving less than the card turns an admitted model away.
+    // And a provider serving less than the card rejects an admitted model.
     noteServedContext(orca.id, orca.model!, 64000);
     expect(admittedModels(orca)).toEqual([]);
+    forgetServedContexts();
   });
 
-  it('gates automatic dispatches to admitted models in vanilla and includes trial models with experimental sampling when enabled', () => {
-    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'deepseek-v4.1-flash-free', 'deepseek/deepseek-v4-pro-0813'] };
-    // Vanilla automatic dispatch admits only benchmark-admitted models.
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free']);
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(houseCli))).toEqual([]);
-    // Experimental automatic dispatch admits both admitted and trial models (never rejected ones).
-    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free', 'qoder-auto']);
-    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(houseCli))).toEqual(['qoder-auto']);
-    // Mixed-route pickOrder rotates/samples so experimental models get first-choice slots.
-    expect(dispatchGate.run({
-      allowExperimental: true,
-      pickOrder: models => [...models.slice(1), models[0]!]
-    }, () => admittedModels(pool))).toEqual(['qoder-auto', 'deepseek-v4.1-flash-free']);
-    // Admission status reflects vanilla vs experimental modes cleanly.
-    expect(describeRouteAdmission(modelGrades(houseCli), false)).toMatchObject({ grade: 'experimental', reason: expect.stringContaining('GRUNT_EXPERIMENTAL_MODELS=1') });
-    expect(describeRouteAdmission(modelGrades(houseCli), true)).toEqual({ grade: 'experimental', reason: 'no public coding benchmark score' });
-    expect(describeRouteAdmission(modelGrades(pool), false)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('terminal-bench') });
-    expect(describeRouteAdmission(modelGrades(pool), true)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('experimental qoder-auto') });
+  it('gates automatic dispatches to positive-score models and ranks descending', () => {
+    forgetServedContexts();
+    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'k-exaone', 'deepseek-v4.1-flash-free', 'z-ai/glm-5.4', 'deepseek/deepseek-v4-pro-0813'] };
+    // Automatic dispatch admits only score > 0 models, ranked descending by score.
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(pool))).toEqual([
+      'z-ai/glm-5.4',
+      'deepseek-v4.1-flash-free',
+      'k-exaone'
+    ]);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(houseCli))).toEqual([]);
+    // Explicit dispatch outside dispatchGate keeps unscored (0) models after positive-score models, dropping rejected (< 0).
+    expect(admittedModels(pool)).toEqual([
+      'z-ai/glm-5.4',
+      'deepseek-v4.1-flash-free',
+      'k-exaone',
+      'qoder-auto'
+    ]);
+    expect(admittedModels(houseCli)).toEqual(['qoder-auto']);
+    expect(describeRouteAdmission(modelEvaluations(houseCli))).toMatchObject({
+      score: 0,
+      reason: expect.stringContaining('skipped in automatic routing')
+    });
+    expect(describeRouteAdmission(modelEvaluations(pool))).toMatchObject({
+      score: 114.8,
+      reason: expect.stringContaining('score 114.8')
+    });
   });
 
-  it('orders admitted models before trial models and drops rejected ones', () => {
-    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'deepseek-v4.1-flash-free'] };
-    expect(admittedModels(pool)).toEqual(['deepseek-v4.1-flash-free', 'qoder-auto']);
-    expect(admittedModels(pool, { ...bundledRegistry, modelFamilies: [...bundledModels, scored('Qoder Auto', 1)] })).toEqual(['deepseek-v4.1-flash-free']);
-  });
-
-  it('rejects score records without a source, date or reference', () => {
+  it('validates unified model record schema and rejects malformed fields', () => {
     expect(modelRecordErrors(bundledModels)).toEqual([]);
+    expect(modelRecordErrors([{ family: 'Missing Score' }])).toEqual(['0.score: must be a finite number']);
+    expect(modelRecordErrors([{ family: 'Bad Route', score: 100, routeScores: { 'INVALID!': -1, darus: Number.NaN } }])).toEqual([
+      '0.routeScores.INVALID!: must be a valid adapter ID',
+      '0.routeScores.darus: must be a finite number'
+    ]);
+    expect(modelRecordErrors([{ family: 'Bad Source', score: 100, source: { checkedAt: 'not-a-day', raw: 50, url: 'http://example.com', route: 'BAD!', extra: true } }])).toEqual([
+      '0.source.checkedAt: must be a YYYY-MM-DD day',
+      '0.source.reference: raw and reference must be provided together',
+      '0.source.url: must be the HTTPS source',
+      '0.source.route: must be a valid adapter ID',
+      '0.source.extra: is not a source field'
+    ]);
     const record = scored('Sample', 40);
-    for (const field of ['url', 'checkedAt', 'reference', 'board', 'score'] as const) {
-      const { [field]: _removed, ...benchmark } = record.benchmark!;
-      expect(modelRecordErrors([{ ...record, benchmark }])).toEqual([expect.stringContaining(`0.benchmark.${field}`)]);
-    }
     expect(modelRecordErrors([{ ...record, context: { tokens: 200000 } }])).toEqual([
       '0.context.url: must be the HTTPS source', '0.context.checkedAt: must be a YYYY-MM-DD day'
     ]);
-    expect(modelRecordErrors([record, { ...scored('Other', 40), benchmark: { ...record.benchmark!, reference: 40 } }]))
-      .toEqual(['1.benchmark.reference: differs from another record on terminal-bench']);
-    expect(() => readModelRecords([{ ...record, benchmark: { ...record.benchmark!, url: 'http://example.com' } }])).toThrow('0.benchmark.url');
+    expect(modelRecordErrors([record, { ...scored('Other', 40, 40) }]))
+      .toEqual(['1.source.reference: differs from another record on terminal-bench']);
+    expect(() => readModelRecords([{ ...record, source: { ...record.source!, url: 'http://example.com' } }])).toThrow('0.source.url');
+    // Legacy benchmark/competency fields are rejected by canonical modelRecordErrors.
+    expect(modelRecordErrors([{ family: 'Legacy', score: 100, benchmark: {} }])).toEqual(['0.benchmark: is not a model record field']);
+    expect(modelRecordErrors([{ family: 'Legacy', score: 1, competency: {} }])).toEqual(['0.competency: is not a model record field']);
   });
 
-  it('warns when a score or context check is older than 60 days', () => {
+  it('warns when a public benchmark source or context check is older than 60 days, but not for one-time quiz scores', () => {
     const record = scored('Sample', 40);
     expect(modelRecordWarnings([record], Date.parse('2027-02-02'))).toEqual([]);
     expect(modelRecordWarnings([record], Date.parse('2027-02-03T00:00:01Z'))).toEqual([
-      'Sample: benchmark checked 2026-12-04, more than 60 days ago', 'Sample: context checked 2026-12-04, more than 60 days ago'
+      'Sample: source checked 2026-12-04, more than 60 days ago',
+      'Sample: context checked 2026-12-04, more than 60 days ago'
     ]);
+    expect(modelRecordWarnings([{ family: 'One Time', score: 1, source: { board: 'coding-v1', checkedAt: '2025-01-01', route: 'exaone' } }], Date.parse('2026-12-12'))).toEqual([]);
   });
 
-  it('decodes benchmark boards from older feeds', () => {
-    const feed = {
-      ...bundledRegistry, versionedModelFamilies: bundledModels,
-      modelFamilies: bundledModels.map(({ benchmark, ...record }) =>
-        benchmark?.board === 'terminal-bench' ? { ...record, benchmark } : record)
+  it('decodes legacy benchmark feeds into canonical modelScores', () => {
+    const legacyFeed = {
+      ...bundledRegistry,
+      modelScores: undefined,
+      modelFamilies: [
+        {
+          family: 'Particle 1',
+          benchmark: { board: 'terminal-bench-2.1', score: 79.93, reference: 90.6, url: 'https://particle.ai/blog/introducing-particle-1', checkedAt: '2026-12-08' },
+          context: { tokens: 1048576, url: 'https://api.kilo.ai/api/openrouter/models', checkedAt: '2026-12-04' }
+        },
+        {
+          family: 'K EXAONE',
+          competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone' },
+          context: { tokens: 1048576, url: 'https://docs.exaone.ai/en/docs/k-exaone', checkedAt: '2026-12-12' }
+        },
+        {
+          family: 'Hy3',
+          competency: { suite: 'coding-v1', verdict: 'fail', checkedAt: '2026-12-13', route: 'orcarouter' }
+        }
+      ]
     };
-    expect(feed.modelFamilies?.every(model => !model.benchmark || model.benchmark.board === 'terminal-bench')).toBe(true);
-    expect(validateRegistry(JSON.parse(JSON.stringify(feed)))).toEqual(bundledRegistry);
-    expect(() => validateRegistry({ ...feed, versionedModelFamilies: null })).toThrow('Invalid model records');
-    const models = validateRegistry(feed).modelFamilies!;
-    expect(gradeModel('particle-ai/particle-1:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('90.6') });
-    expect(gradeModel('upstage/solar-mini-4-5:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('90.6') });
-    expect(gradeModel('baidu/ernie-5.5-flash-preview:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('42.3') });
+    delete legacyFeed.modelScores;
+    const decoded = validateRegistry(JSON.parse(JSON.stringify(legacyFeed)));
+    const models = decoded.modelScores!;
+    expect(effectiveModelScore(undefined, 'particle-ai/particle-1:free', models)).toBe(88.2);
+    expect(effectiveModelScore(undefined, 'k-exaone', models)).toBe(1);
+    expect(effectiveModelScore(undefined, 'tencent/hy3-free', models)).toBe(-1);
+    expect(() => validateRegistry({ ...legacyFeed, modelScores: null })).toThrow('Invalid model records');
   });
 
   it('keeps Particle 1 admitted on a historical feed and closes automatic Kilo dispatch on the current feed', () => {
-    const admitted = () => dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo'));
-    expect(admitted()).toEqual([]);
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo', legacyKiloRegistry)))
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels('kilo'))).toEqual([]);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels('kilo', legacyKiloRegistry)))
       .toEqual(['particle-ai/particle-1:free']);
   });
 
-  it('stores one benchmark or competency row per family without model aliases', () => {
-    expect(bundledModels.every(record => (record.benchmark || record.competency) && !record.aliases && !record.publishers)).toBe(true);
-    expect(modelRecordErrors([...bundledModels, { ...bundledModels[0], family: 'deepseek-v4-1-flash' }]))
+  it('stores unique families and valid numeric scores in bundled models', () => {
+    expect(bundledModels.every(record => typeof record.score === 'number' && Number.isFinite(record.score) && !record.publishers)).toBe(true);
+    expect(modelRecordErrors([...bundledModels, { family: 'deepseek-v4-1-flash', score: 100 }]))
       .toEqual([expect.stringContaining('family: must be a unique')]);
   });
 
-  it('validates competency records and grades one-time competency admission below benchmark fast-reject', () => {
-    const validComp: ModelRecord = {
-      family: 'Competent Model',
-      competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone' },
-      context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-12' }
-    };
-    expect(modelRecordErrors([validComp])).toEqual([]);
-    expect(modelRecordErrors([{ family: 'Bad', competency: null }])).toEqual(['0.competency: must be an object']);
-    expect(modelRecordErrors([{ family: 'Bad', competency: { suite: '', verdict: 'maybe', checkedAt: '2026-13-40', route: 'INVALID!', extra: true } }])).toEqual([
-      '0.competency.suite: must be a non-empty suite identifier',
-      '0.competency.verdict: must be one of pass, fail',
-      '0.competency.checkedAt: must be a YYYY-MM-DD day',
-      '0.competency.route: must be a valid adapter ID',
-      '0.competency.extra: is not a competency field'
-    ]);
-
-    // Competency pass admits when context >= 128k, trials when context unknown, rejects when context < 128k.
-    expect(gradeModel('competent-model', [validComp])).toMatchObject({ grade: 'admitted', reason: 'coding competency coding-v1 pass' });
-    expect(gradeModel('competent-model', [{ ...validComp, context: undefined }])).toMatchObject({ grade: 'trial', reason: 'served context unknown' });
-    expect(gradeModel('competent-model', [{ ...validComp, context: undefined }], MIN_SERVED_CONTEXT)).toMatchObject({ grade: 'admitted' });
-    expect(gradeModel('competent-model', [validComp], MIN_SERVED_CONTEXT - 1)).toMatchObject({ grade: 'rejected' });
-
-    // Competency fail rejects regardless of context or benchmark.
-    const failedComp: ModelRecord = { ...scored('Failed Comp', 45), competency: { suite: 'coding-v1', verdict: 'fail', checkedAt: '2026-12-12' } };
-    expect(gradeModel('failed-comp', [failedComp])).toMatchObject({ grade: 'rejected', reason: 'failed coding competency (coding-v1)' });
-
-    // Public benchmark fast-reject always runs BEFORE competency.verdict === 'pass'.
-    const weakBenchWithPass: ModelRecord = {
-      ...scored('Weak Long Horizon', 6.7),
-      competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12' }
-    };
-    expect(gradeModel('weak-long-horizon', [weakBenchWithPass])).toMatchObject({
-      grade: 'rejected',
-      reason: expect.stringContaining('below the required share')
-    });
-
-    // One-time competency records do not trigger 60-day staleness warnings.
-    expect(modelRecordWarnings([{ family: 'One Time', competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2025-01-01' } }], Date.parse('2026-12-12'))).toEqual([]);
-
-    // Scored adapters sort benchmarked models first by normalized score, then competency-only models.
-    const scoredAdapter: Adapter = { ...orca, model: undefined, modelFamilies: 'scored' };
+  it('ranks verified live offers on catalog routes and never attributes unseen models from models.json', () => {
+    const catalogAdapter: Adapter = { ...orca, id: 'catalog-rank-fixture', model: undefined };
     const records: ModelRecord[] = [
-      validComp,
+      { family: 'Quiz Model', score: 1, source: { board: 'coding-v1', checkedAt: '2026-12-12', route: 'exaone' }, context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-12' } },
       scored('Mid Coder', 38.5),
-      scored('Top Coder', 55.0)
+      scored('Top Coder', 55.0),
+      scored('Unseen Highest', 70.0)
     ];
-    const registry = { ...bundledRegistry, modelFamilies: records };
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(scoredAdapter, registry))).toEqual([
-      'Top Coder', 'Mid Coder', 'Competent Model'
+    const registry = { ...bundledRegistry, modelScores: records };
+    // Before any live catalog read, no unseen models are attributed to the route.
+    expect(modelEvaluations(catalogAdapter, registry)).toEqual([]);
+    noteServedContext(catalogAdapter.id, 'quiz-model', 262144);
+    noteServedContext(catalogAdapter.id, 'mid-coder', 262144);
+    noteServedContext(catalogAdapter.id, 'top-coder', 262144);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(catalogAdapter, registry))).toEqual([
+      'top-coder', 'mid-coder', 'quiz-model'
     ]);
+    expect(describeRouteAdmission(modelEvaluations(catalogAdapter, registry))).toMatchObject({
+      score: 142.9,
+      reason: expect.stringContaining('top-coder: score 142.9')
+    });
   });
 
   it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {
-    const pinnedTrial: Adapter = {
+    const pinnedUnscored: Adapter = {
       id: 'pinned-app',
       kind: 'model',
-      tier: 'experimental',
       weight: 0.005,
       modalities: ['text'],
       install: 'declarative:app',
@@ -229,9 +284,9 @@ describe('model gate', () => {
         name: 'Pinned App'
       }
     };
-    const registry = { ...bundledRegistry, adapters: [pinnedTrial] };
-    expect(modelGrades(pinnedTrial, registry).map(entry => [entry.model, entry.verdict.grade])).toEqual([['qoder-auto', 'trial']]);
-    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(pinnedTrial, registry))).toEqual([]);
-    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(pinnedTrial, registry))).toEqual(['qoder-auto']);
+    const registry = { ...bundledRegistry, adapters: [pinnedUnscored] };
+    expect(modelEvaluations(pinnedUnscored, registry).map(entry => [entry.model, entry.evaluation.score])).toEqual([['qoder-auto', 0]]);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(pinnedUnscored, registry))).toEqual([]);
+    expect(admittedModels(pinnedUnscored, registry)).toEqual(['qoder-auto']);
   });
 });
