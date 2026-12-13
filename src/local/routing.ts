@@ -519,7 +519,9 @@ export class StickyRouter {
             () => run(source, controller.signal, () => { dispatch(); entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
-          if (budgetExpired && failedSources.has(source)) {
+          // A known failure is recorded even when the deadline or a surviving
+          // hedge has already ended this race.
+          if (failedSources.has(source) && (done || budgetExpired || controller.signal.aborted)) {
             const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
             void fail(source, failure, entry.admittedAt).catch(() => {});
             return;

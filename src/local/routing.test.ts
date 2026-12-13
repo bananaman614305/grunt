@@ -1255,6 +1255,43 @@ it.each(['routed', 'unrouted'] as const)('keeps a %s provider\'s unsafe failure 
   } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
 });
 
+it('records a known failure once when its write crosses the deadline while an accepted hedge keeps running', async () => {
+  let primaryStarted = false;
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    primaryStarted = true;
+    await delay(150);
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    throw failure;
+  }) };
+  // The hedge accepts before the deadline and answers after it.
+  const hedge: Source = { ...source('zro'), acceptsRequest: () => primaryStarted, complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(550);
+    return { text: 'hedge done' };
+  }) };
+  type Performance = { performance: (...args: unknown[]) => Promise<void> };
+  const performance = (SourceStatus.prototype as unknown as Performance).performance;
+  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // The primary's failure write is held across the 250ms deadline.
+      if (args[0] === 'kilo' && args[1] === false) await delay(400);
+      return performance.apply(this, args);
+    });
+  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const pool = new Sources([primary, hedge], { registry: () => recoveryRegistry(['kilo', 'zro']), random: () => 0, hedgeAfterMs: 50, failedAttemptBudgetMs: 250 });
+  try {
+    await pool.available(hedge);
+    await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
+    const kiloRecords = () => recorded.mock.calls.filter(([id]) => id === 'kilo').length;
+    await vi.waitFor(() => expect(kiloRecords()).toBe(1), { timeout: 2000 });
+    await delay(100);
+    expect(kiloRecords()).toBe(1);
+    expect(hedge.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+});
+
 it('tries a pending backup when the original cold-probe window ends, not a fresh window per retry', async () => {
   const ids = ['kilo', 'zro', 'tokenharbor'];
   const sources = [failing('kilo', 0, failAfter(200)), failing('zro', 0, failAfter(200))];
