@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry, withCompetencyModelRecords } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
+import { catalogModelOrder } from './local/model-catalog.js';
+import { dispatchGate } from './model-gate.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
@@ -996,6 +998,7 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
   expect(projected.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
   expect(projected.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(projected.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
   expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
@@ -1005,13 +1008,18 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   const { competencyModelFamilies: _ignoredComp, scoredCatalogAdapters: _ignoredScored, ...releasedView } = JSON.parse(JSON.stringify(projected));
   const releasedValidated = validateRegistry(releasedView);
   expect(releasedValidated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(releasedValidated.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(releasedValidated.modelFamilies?.find(record => record.family === 'K EXAONE')?.context?.tokens).toBe(1048576);
 
   // Current clients decode competencyModelFamilies and restore modelFamilies: "scored".
   const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
   expect(decoded.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(decoded.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(decoded.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
+  });
+  expect(decoded.modelFamilies?.find(record => record.family === 'Qwen4 35B A3B')?.competency).toEqual({
+    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-13', route: 'cheapllm'
   });
   expect(decoded).not.toHaveProperty('competencyModelFamilies');
   expect(decoded).not.toHaveProperty('scoredCatalogAdapters');
@@ -1064,4 +1072,51 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   const revalidatedPromoted = validateRegistry(JSON.parse(JSON.stringify(projectedPromoted)));
   expect(revalidatedPromoted.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toBe('scored');
   expect(revalidatedPromoted.modelFamilies?.find(record => record.family === 'Runcrate Preview Coder')?.competency?.verdict).toBe('pass');
+
+  // A failed EXAONE competency verdict must drop the legacy EXAONE family selector so
+  // released v10 clients cannot select k-exaone even in experimental mode.
+  const withFailedExaone: Registry = {
+    ...structuredClone(bundledRegistry),
+    modelFamilies: (bundledRegistry.modelFamilies ?? []).map(record => record.family === 'K EXAONE'
+      ? { ...record, competency: { suite: 'coding-v1', verdict: 'fail', checkedAt: '2026-12-13', route: 'exaone' } }
+      : record)
+  };
+  const projectedFailed = withCompetencyModelRecords(withFailedExaone);
+  expect(projectedFailed.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(projectedFailed.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
+  expect(projectedFailed.scoredCatalogAdapters).toEqual(['runcrate']);
+  const { competencyModelFamilies: _failedComp, scoredCatalogAdapters: _failedScored, ...releasedFailedView } = JSON.parse(JSON.stringify(projectedFailed));
+  const releasedFailed = validateRegistry(releasedFailedView);
+  expect(releasedFailed.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone'], releasedFailed))).toEqual([]);
+  const decodedFailed = validateRegistry(JSON.parse(JSON.stringify(projectedFailed)));
+  expect(decodedFailed.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('fail');
+  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone'], decodedFailed))).toEqual([]);
+
+  // A passing replacement family on EXAONE must drive the legacy v10 selector dynamically
+  // while leaving mixed scored routes like cheapllm as "scored".
+  const withReplacementExaone: Registry = {
+    ...structuredClone(withFailedExaone),
+    modelFamilies: [
+      ...(withFailedExaone.modelFamilies ?? []),
+      {
+        family: 'K EXAONE Next',
+        competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-13', route: 'exaone' },
+        context: { tokens: 1048576, url: 'https://docs.exaone.ai/en/docs/k-exaone', checkedAt: '2026-12-13' }
+      }
+    ]
+  };
+  const projectedReplacement = withCompetencyModelRecords(withReplacementExaone);
+  expect(projectedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE Next']);
+  expect(projectedReplacement.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
+  expect(projectedReplacement.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
+  const { competencyModelFamilies: _repComp, scoredCatalogAdapters: _repScored, ...releasedReplacementView } = JSON.parse(JSON.stringify(projectedReplacement));
+  const releasedReplacement = validateRegistry(releasedReplacementView);
+  expect(releasedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE Next']);
+  expect(dispatchGate.run({ allowExperimental: true }, () => catalogModelOrder('exaone', ['k-exaone', 'k-exaone-next'], releasedReplacement))).toEqual(['k-exaone-next']);
+  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('cheapllm', ['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b'], releasedReplacement))).toEqual(['deepseek-v4.1-flash-1017']);
+  const decodedReplacement = validateRegistry(JSON.parse(JSON.stringify(projectedReplacement)));
+  expect(decodedReplacement.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('exaone', ['k-exaone', 'k-exaone-next'], decodedReplacement))).toEqual(['k-exaone-next']);
+  expect(dispatchGate.run({ allowExperimental: false }, () => catalogModelOrder('cheapllm', ['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b'], decodedReplacement))).toEqual(['deepseek-v4.1-flash-1017', 'qwen4-35b-a3b']);
 });
