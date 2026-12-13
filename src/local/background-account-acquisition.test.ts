@@ -339,3 +339,50 @@ it('keeps status and maintenance passive until setup hands off its released sess
     }
   }
 });
+
+it('shows all concurrently opening background providers as connecting in /v1/status', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-concurrent-status-')); directories.push(directory);
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
+  const adapters = [
+    { ...template, id: 'cand-a', fit: 'great' as const },
+    { ...template, id: 'cand-b', fit: 'great' as const }
+  ];
+  const opened = new Set<string>();
+  const gates = new Map<string, () => void>();
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockImplementation(async function (this: DeclarativeApi) { return opened.has(this.id); });
+  vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => !opened.has(id));
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    await new Promise<void>(resolve => { gates.set(id, resolve); });
+    opened.add(id);
+    return { unavailable: [] };
+  });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18798', GRUNT_BACKGROUND_SIGNUP_CONCURRENCY: '2' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(gates.size).toBe(2), WAIT);
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const status = async () => (await fetch(new Request('http://127.0.0.1:18798/v1/status'))).json() as Promise<{ sources: { id: string; state: string }[] }>;
+    const bothConnecting = (await status()).sources.filter(source => source.state === 'connecting').map(source => source.id).sort();
+    expect(bothConnecting).toEqual(['cand-a', 'cand-b']);
+    gates.get('cand-a')!();
+    await vi.waitFor(async () => {
+      const connecting = (await status()).sources.filter(source => source.state === 'connecting').map(source => source.id);
+      expect(connecting).toEqual(['cand-b']);
+    }, WAIT);
+    gates.get('cand-b')!();
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    const finalConnecting = (await status()).sources.filter(source => source.state === 'connecting');
+    expect(finalConnecting).toEqual([]);
+  } finally {
+    for (const release of gates.values()) release();
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);

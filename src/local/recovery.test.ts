@@ -7,6 +7,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
+import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { openCodeApp } from './opencode-app.js';
 import { FreePi } from './freepi.js';
 import { DeclarativeApi } from './declarative-api.js';
@@ -27,7 +28,7 @@ const finished = (dir: string) => vi.waitFor(async () => {
 });
 
 describe('source recovery', () => {
-  it('adds providers with their data-sharing terms accepted by default, one run at a time', async () => {
+  it('adds providers with their data-sharing terms accepted by default, bounded within one pass at a time', async () => {
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo']);
     let release!: () => void;
@@ -35,7 +36,7 @@ describe('source recovery', () => {
     const setup = vi.fn(async () => { await gate; return { unavailable: [] }; });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['kilo', 'perch', 'kenari', 'zro'], open: async () => 0, notify: () => {}, setup });
     recovery.trigger(); recovery.trigger();
-    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(BROWSER_CONCURRENCY));
     expect(setup.mock.calls[0]![0]).toMatchObject({ adapters: ['kilo'], background: true });
     release();
     await vi.waitFor(() => expect(setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters)).toEqual([['kilo'], ['perch'], ['kenari'], ['zro']]));
@@ -123,7 +124,7 @@ describe('low open routes', () => {
     const setup = vi.fn(async () => { await gate; return { unavailable: [] }; });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro', 'livekit'], open: async () => 0, notify: () => {}, setup });
     recovery.synced();
-    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(2));
     await recovery.lowRoutes(); await recovery.lowRoutes();
     release();
     await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'livekit']));
@@ -523,6 +524,7 @@ describe('confirmed exhaustion and demand checks', () => {
       directory: dir,
       candidates: async () => ['opencode', 'runcrate', 'livekit'],
       open: async () => RESERVE_CODING_ROUTES + 2,
+      concurrency: 1,
       notify,
       setup
     });
@@ -561,6 +563,7 @@ describe('confirmed exhaustion and demand checks', () => {
       directory: dir,
       candidates: async () => candidates.filter(id => !opened.has(id)),
       open: async () => RESERVE_CODING_ROUTES,
+      concurrency: 1,
       notify: () => {},
       setup
     });
@@ -614,6 +617,7 @@ describe('confirmed exhaustion and demand checks', () => {
       directory: dir,
       candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference'],
       open: async () => 0,
+      concurrency: 1,
       notify: () => {},
       setup
     });
@@ -650,6 +654,7 @@ describe('confirmed exhaustion and demand checks', () => {
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
       open,
+      concurrency: 1,
       notify: () => {},
       setup
     });
@@ -680,6 +685,7 @@ describe('confirmed exhaustion and demand checks', () => {
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
       open: async () => RESERVE_CODING_ROUTES,
+      concurrency: 1,
       beginSession: async (sessionDir, ids) => {
         const real = await beginSetupSession(sessionDir, ids);
         if (++sessions > 1) return real;
@@ -896,4 +902,409 @@ it('records one fixed-text outcome line per opening', async () => {
   await vi.waitFor(() => expect(lines).toContain('grunt routes: zro opened'));
   expect(lines).toContain('grunt routes: perch not opened (browser account check failed)');
   await recovery.close();
+});
+
+describe('concurrent background signups', () => {
+  const adapters = (setup: ReturnType<typeof vi.fn>) => setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters[0]);
+
+  it('opens healthy backups while a slow failing provider at the head of the queue is still pending', async () => {
+    const dir = await directory();
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const lines: string[] = [];
+    let active = 0;
+    let maxActive = 0;
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (id === 'perch') {
+          await slowGate;
+          return { unavailable: ['perch'] };
+        }
+        return { unavailable: [] };
+      } finally {
+        active--;
+      }
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro', 'livekit'],
+      open: async () => 0,
+      notify: line => lines.push(line),
+      setup
+    });
+    try {
+      recovery.trigger();
+      // Healthy providers behind perch open and notify while perch is still pending.
+      await vi.waitFor(() => {
+        expect(lines).toContain('grunt routes: zro opened');
+        expect(lines).toContain('grunt routes: livekit opened');
+      });
+      expect(lines).not.toContain('grunt routes: perch not opened (setup failed)');
+      expect(maxActive).toBeGreaterThanOrEqual(2);
+      releaseSlow();
+      await vi.waitFor(() => expect(lines).toContain('grunt routes: perch not opened (setup failed)'));
+      await finished(dir);
+    } finally {
+      releaseSlow?.();
+      await recovery.close();
+    }
+  });
+
+  it('respects maxOpenRoutes without over-opening while allowing retries after a worker fails', async () => {
+    const dir = await directory();
+    // Subcase A: open=0 with maxOpenRoutes=2 and 5 candidates -> launches at most 2 concurrently even with concurrency=3.
+    let openA = 0;
+    const gatesA = new Map<string, () => void>();
+    const setupA = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      await new Promise<void>(resolve => { gatesA.set(id, resolve); });
+      openA++;
+      return { unavailable: [] };
+    });
+    const recoveryA = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi'],
+      open: async () => openA,
+      maxOpenRoutes: 2,
+      concurrency: 3,
+      notify: () => {},
+      setup: setupA
+    });
+    try {
+      recoveryA.trigger();
+      await vi.waitFor(() => expect(setupA).toHaveBeenCalledTimes(2));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(adapters(setupA)).toEqual(['zro', 'runcrate']);
+      for (const release of gatesA.values()) release();
+      await finished(dir);
+      expect(adapters(setupA)).toEqual(['zro', 'runcrate']);
+      expect(openA).toBe(2);
+    } finally {
+      for (const release of gatesA.values()) release();
+      await recoveryA.close();
+    }
+
+    // Subcase B: open=1 with maxOpenRoutes=2 -> only 1 reserve slot remains, so launches 1 at a time;
+    // when the first fails, retries with the second candidate to fill the reserve.
+    let openB = 1;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const setupB = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'zro') {
+        await firstGate;
+        return { unavailable: ['zro'] };
+      }
+      openB++;
+      return { unavailable: [] };
+    });
+    const recoveryB = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi'],
+      open: async () => openB,
+      maxOpenRoutes: 2,
+      concurrency: 3,
+      notify: () => {},
+      setup: setupB
+    });
+    try {
+      recoveryB.trigger();
+      await vi.waitFor(() => expect(setupB).toHaveBeenCalledTimes(1));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(adapters(setupB)).toEqual(['zro']);
+      releaseFirst();
+      await vi.waitFor(() => expect(adapters(setupB)).toEqual(['zro', 'runcrate']));
+      await finished(dir);
+      expect(openB).toBe(2);
+    } finally {
+      releaseFirst?.();
+      await recoveryB.close();
+    }
+  });
+
+  it('reuses one shared squire per pass and closes it on completion and on abort', async () => {
+    const dir = await directory();
+    const created: { connect: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }[] = [];
+    const seenSquires: unknown[] = [];
+    const createSquire = vi.fn(() => {
+      const instance = {
+        signup: vi.fn(async () => {}),
+        credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://example.test', token: 'k' })) },
+        connect: vi.fn(async () => {}),
+        close: vi.fn(async () => {})
+      };
+      created.push(instance);
+      return instance;
+    });
+
+    // Pass 1: completes normally across 3 providers, reusing 1 squire and deduplicating connect().
+    const setupComplete = vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => {
+      seenSquires.push(options.squire);
+      await options.connect?.();
+      return { unavailable: [] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'livekit'],
+      open: async () => 0,
+      notify: () => {},
+      createSquire,
+      setup: setupComplete
+    });
+    try {
+      recovery.trigger();
+      await vi.waitFor(() => expect(setupComplete).toHaveBeenCalledTimes(3));
+      await finished(dir);
+      expect(createSquire).toHaveBeenCalledTimes(1);
+      expect(new Set(seenSquires).size).toBe(1);
+      expect(seenSquires[0]).toBe(created[0]);
+      expect(created[0]!.connect).toHaveBeenCalledTimes(1);
+      expect(created[0]!.close).toHaveBeenCalledTimes(1);
+    } finally {
+      await recovery.close();
+    }
+
+    // Pass 2: skipped when already at reserve target -> does not instantiate a squire.
+    const skipOpen = vi.fn(async () => RESERVE_CODING_ROUTES);
+    const skipRecovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro'],
+      open: skipOpen,
+      notify: () => {},
+      createSquire,
+      setup: setupComplete
+    });
+    try {
+      skipRecovery.trigger();
+      await vi.waitFor(() => expect(skipOpen).toHaveBeenCalledTimes(1));
+      await finished(dir);
+      expect(createSquire).toHaveBeenCalledTimes(1);
+    } finally {
+      await skipRecovery.close();
+    }
+
+    // Pass 3: aborted mid-pass -> shared squire is still closed once in finally.
+    let startedCount = 0;
+    const setupAbort = vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => {
+      startedCount++;
+      await new Promise<void>(resolve => {
+        if (options.signal?.aborted) { resolve(); return; }
+        options.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { unavailable: options.adapters ?? [] };
+    });
+    const abortRecovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate'],
+      open: async () => 0,
+      notify: () => {},
+      createSquire,
+      setup: setupAbort
+    });
+    abortRecovery.trigger();
+    await vi.waitFor(() => expect(startedCount).toBe(2));
+    expect(createSquire).toHaveBeenCalledTimes(2);
+    expect(created[1]!.close).not.toHaveBeenCalled();
+    await abortRecovery.close();
+    expect(created[1]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks all concurrently opening providers via openingChange and cleans up on success and error', async () => {
+    const dir = await directory();
+    const snapshots: string[][] = [];
+    const openingEvents: (string | undefined)[] = [];
+    const gates = new Map<string, () => void>();
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      await new Promise<void>(resolve => { gates.set(id, resolve); });
+      if (id === 'perch') throw new Error('provider error');
+      return { unavailable: [] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro'],
+      open: async () => 0,
+      notify: () => {},
+      opening: id => { openingEvents.push(id); },
+      openingChange: active => { snapshots.push([...active].sort()); },
+      setup
+    });
+    try {
+      recovery.trigger();
+      await vi.waitFor(() => expect(gates.size).toBe(2));
+      expect(snapshots).toContainEqual(['perch', 'zro']);
+      // perch errors out while zro is still running -> zro remains active in both openingChange and opening.
+      gates.get('perch')!();
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual(['zro']));
+      expect(openingEvents.at(-1)).toBe('zro');
+      // zro completes -> active set empties and opening emits undefined.
+      gates.get('zro')!();
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual([]));
+      expect(openingEvents.at(-1)).toBeUndefined();
+      await finished(dir);
+    } finally {
+      for (const release of gates.values()) release();
+      await recovery.close();
+    }
+  });
+
+  it('dedupes concurrent queueResignup calls across active workers', async () => {
+    const dir = await directory();
+    await recordDataSharingConsent(dir, ['kilo', 'numes']);
+    const gates = new Map<string, () => void>();
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      await new Promise<void>(resolve => { gates.set(id, resolve); });
+      return id === 'kilo' ? { unavailable: [] } : { unavailable: [id] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => [],
+      open: async () => RESERVE_CODING_ROUTES + 1,
+      eligible: () => false,
+      resignupEligible: id => id === 'kilo' || id === 'numes',
+      notify: () => {},
+      setup
+    });
+    try {
+      expect(recovery.queueResignup('kilo')).toBe(true);
+      expect(recovery.queueResignup('numes')).toBe(true);
+      await vi.waitFor(() => expect(gates.size).toBe(2));
+      // Both kilo and numes are actively resigning in parallel; duplicate queues must dedupe.
+      expect(recovery.queueResignup('kilo')).toBe(false);
+      expect(recovery.queueResignup('numes')).toBe(false);
+      gates.get('kilo')!();
+      gates.get('numes')!();
+      await finished(dir);
+      expect(adapters(setup)).toEqual(['kilo', 'numes']);
+      // kilo succeeded (retired), numes failed (kept queued for next sync).
+      expect(recovery.queuedResignups()).toEqual(['numes']);
+    } finally {
+      for (const release of gates.values()) release();
+      await recovery.close();
+    }
+  });
+
+  it('opens a backup concurrently during exhaustion and wakes parked workers when exhaustion arrives mid-pass', async () => {
+    const dir = await directory();
+    // Subcase A: exhaustion starts with a slow head provider -> second worker opens backup without waiting,
+    // and no further candidates are pulled once openedSinceExhaustion > 0.
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+    const setupA = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'perch') { await slowGate; return { unavailable: ['perch'] }; }
+      return { unavailable: [] };
+    });
+    const recoveryA = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro', 'livekit', 'beatapi'],
+      open: async () => RESERVE_CODING_ROUTES,
+      concurrency: 2,
+      notify: () => {},
+      setup: setupA
+    });
+    try {
+      recoveryA.exhausted();
+      await vi.waitFor(() => expect(adapters(setupA)).toEqual(['perch', 'zro']));
+      // zro finished and satisfied exhaustion; releasing perch must not pull livekit or beatapi.
+      releaseSlow();
+      await finished(dir);
+      expect(adapters(setupA)).toEqual(['perch', 'zro']);
+    } finally {
+      releaseSlow?.();
+      await recoveryA.close();
+    }
+
+    // Subcase B: mid-pass exhaustion wakes a worker parked on the reserve cap without waiting for the slow head provider.
+    let releaseHead!: () => void;
+    const headGate = new Promise<void>(resolve => { releaseHead = resolve; });
+    let zroOpened = false;
+    const setupB = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'perch') { await headGate; return { unavailable: ['perch'] }; }
+      zroOpened = true;
+      return { unavailable: [] };
+    });
+    const recoveryB = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro', 'livekit'],
+      open: async () => 1,
+      maxOpenRoutes: 2,
+      concurrency: 2,
+      notify: () => {},
+      setup: setupB
+    });
+    try {
+      recoveryB.trigger();
+      await vi.waitFor(() => expect(adapters(setupB)).toEqual(['perch']));
+      // Worker 2 is parked because open(1) + inFlightReserve(1) == maxOpenRoutes(2).
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(adapters(setupB)).toEqual(['perch']);
+      // Mid-pass exhaustion immediately wakes worker 2 to open zro while perch is still blocked.
+      recoveryB.exhausted();
+      await vi.waitFor(() => expect(zroOpened).toBe(true));
+      expect(adapters(setupB)).toEqual(['perch', 'zro']);
+      releaseHead();
+      await finished(dir);
+    } finally {
+      releaseHead?.();
+      await recoveryB.close();
+    }
+  });
+
+  it('respects GRUNT_BACKGROUND_SIGNUP_CONCURRENCY and caps concurrency at SETUP_CONCURRENCY', async () => {
+    const dir = await directory();
+    vi.stubEnv('GRUNT_BACKGROUND_SIGNUP_CONCURRENCY', '2');
+    let releaseEnv!: () => void;
+    const envGate = new Promise<void>(resolve => { releaseEnv = resolve; });
+    const setupEnv = vi.fn(async () => { await envGate; return { unavailable: [] }; });
+    const envRecovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit'],
+      open: async () => 0,
+      notify: () => {},
+      setup: setupEnv
+    });
+    try {
+      envRecovery.trigger();
+      await vi.waitFor(() => expect(setupEnv).toHaveBeenCalledTimes(2));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(setupEnv).toHaveBeenCalledTimes(2);
+      releaseEnv();
+      await finished(dir);
+    } finally {
+      releaseEnv?.();
+      await envRecovery.close();
+    }
+
+    // Explicit or env concurrency above SETUP_CONCURRENCY is capped at SETUP_CONCURRENCY.
+    let releaseCap!: () => void;
+    const capGate = new Promise<void>(resolve => { releaseCap = resolve; });
+    const setupCap = vi.fn(async () => { await capGate; return { unavailable: [] }; });
+    const capRecovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek'],
+      open: async () => 0,
+      maxOpenRoutes: 8,
+      concurrency: 99,
+      notify: () => {},
+      setup: setupCap
+    });
+    try {
+      capRecovery.trigger();
+      await vi.waitFor(() => expect(setupCap).toHaveBeenCalledTimes(SETUP_CONCURRENCY));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(setupCap).toHaveBeenCalledTimes(SETUP_CONCURRENCY);
+      releaseCap();
+      await finished(dir);
+      expect(setupCap).toHaveBeenCalledTimes(8);
+    } finally {
+      releaseCap?.();
+      await capRecovery.close();
+    }
+  });
 });
