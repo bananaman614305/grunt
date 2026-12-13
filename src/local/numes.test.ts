@@ -7,7 +7,11 @@ import { NUMES_DEEPSEEK_FLASH_CONSENT, recordDataSharingConsent } from './data-s
 import { FREE_API_PROVIDERS } from './free-api.js';
 import { configure } from './main.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
+import { randomUUID } from 'node:crypto';
 import { Sources } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const { model } = FREE_API_PROVIDERS.numes;
@@ -313,5 +317,56 @@ it('selects and dispatches a qualifying zero-price GLM 5.4 offer under dynamic s
     });
   } finally {
     await numes.close();
+  }
+});
+
+it('clamps outgoing max_tokens and attempt diagnostics against live Numes catalog and DeepSeek endpoint limits', async () => {
+  await recordDataSharingConsent(directory, ['numes', NUMES_DEEPSEEK_FLASH_CONSENT]);
+  const cappedOffer = { ...offer, context_length: 200_000, max_output_tokens: 16384 };
+  const cappedFetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'ok' } }], usage: { cost: 0, prompt_tokens: 12, completion_tokens: 4 } }));
+  const cappedNumes = source(cappedFetcher, false, true, [model], [cappedOffer]);
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  try {
+    await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+      cappedNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000)));
+    expect(JSON.parse(String(cappedFetcher.mock.calls[1]?.[1]?.body)).max_tokens).toBe(16384);
+    const dispatch = events.find(event => event.type === 'attempt.dispatch');
+    expect(dispatch).toMatchObject({ model, maxOutputTokens: 16384 });
+  } finally {
+    await cappedNumes.close();
+  }
+
+  const headroomOffer = { ...offer, context_length: 200_000 };
+  const longMessages = [{ role: 'user', content: 'x'.repeat(500_000) }];
+  const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 200_000 })!;
+  expect(expectedClamped).toBeLessThan(65536);
+  const headroomFetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'short' } }], usage: { cost: 0 } }))
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'long' } }], usage: { cost: 0 } }));
+  const headroomNumes = source(headroomFetcher, false, true, [model], [headroomOffer]);
+  try {
+    await headroomNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(headroomFetcher.mock.calls[1]?.[1]?.body)).max_tokens).toBe(65536);
+    await headroomNumes.complete({ ...request, messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(headroomFetcher.mock.calls[3]?.[1]?.body)).max_tokens).toBe(expectedClamped);
+  } finally {
+    await headroomNumes.close();
+  }
+
+  const dsFetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: zeroCap }))
+    .mockResolvedValueOnce(exactEndpoint({ ...endpoint, context_length: 200_000, max_completion_tokens: 32768 } as typeof endpoint))
+    .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'ds' } }], usage: { cost: 0 } }));
+  const dsNumes = source(dsFetcher, true);
+  try {
+    await dsNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(dsFetcher.mock.calls[2]?.[1]?.body)).max_tokens).toBe(32768);
+  } finally {
+    await dsNumes.close();
   }
 });

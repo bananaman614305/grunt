@@ -20,8 +20,8 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { classifyHttpFailure, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { extractCachedInputTokens, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
-import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { clampMaxTokens, extractCachedInputTokens, extractCatalogTokenLimits, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
 
@@ -163,7 +163,7 @@ function status(response: Response, policyRefusal = false) {
 // Nonbillable metadata only. The authoritative server's zero-budget rule
 // rejects every non-free model even when account funds exist. Quest-only keys
 // cannot consume purchased Pollen. Recheck before each actual inference.
-export async function verifyPollinationsAccess(grant: AccessGrant, options: { fetcher?: typeof fetch; signal?: AbortSignal; onBalance?: (tierBalance: number) => void } = {}): Promise<void> {
+export async function verifyPollinationsAccess(grant: AccessGrant, options: { fetcher?: typeof fetch; signal?: AbortSignal; onBalance?: (tierBalance: number) => void; onLimits?: (limits: ModelTokenLimits | undefined) => void } = {}): Promise<void> {
   const access = accessGrant(grant), deadline = AbortSignal.timeout(5000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const controller = new AbortController(), combined = AbortSignal.any([signal, controller.signal]);
@@ -206,6 +206,7 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
       || !Array.isArray(catalog!.supported_endpoints) || !catalog!.supported_endpoints.includes('/v1/chat/completions')) {
       throw new SourceError('refused', 'Pollinations vetted community route is no longer verified as zero priced');
     }
+    options.onLimits?.(extractCatalogTokenLimits(catalog));
   } catch (error) {
     options.signal?.throwIfAborted();
     if (signal.aborted) throw new SourceError('timeout', 'Pollinations free-access check timed out');
@@ -230,13 +231,18 @@ export class Pollinations implements Source {
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
   private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>): Promise<T> { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
-  private verifyAccess(grant: PollinationsGrant, signal: AbortSignal) {
+  private verifyAccess(grant: PollinationsGrant, signal: AbortSignal): Promise<ModelTokenLimits | undefined> {
     const key = createHash('sha256').update(JSON.stringify([grant.base_url, grant.token])).digest('hex');
-    return this.metadata.run(key, shared => verifyPollinationsAccess(grant, {
-      fetcher: this.options.fetcher ?? fetch,
-      signal: shared,
-      onBalance: remaining => { this.observed = { unit: 'credits', remaining, observedAt: Date.now(), source: 'provider_api' }; }
-    }), signal);
+    return this.metadata.run(key, async shared => {
+      let limits: ModelTokenLimits | undefined;
+      await verifyPollinationsAccess(grant, {
+        fetcher: this.options.fetcher ?? fetch,
+        signal: shared,
+        onBalance: remaining => { this.observed = { unit: 'credits', remaining, observedAt: Date.now(), source: 'provider_api' }; },
+        onLimits: extracted => { limits = extracted; }
+      });
+      return limits;
+    }, signal);
   }
   async available(caller?: AbortSignal) {
     return this.track((async () => {
@@ -266,13 +272,15 @@ export class Pollinations implements Source {
       if (!await this.approved()) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
       const grant = await this.grant();
-      await this.verifyAccess(grant, signal);
-      observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: request.maxTokens });
+      const limits = await this.verifyAccess(grant, signal);
+      const messages = stripReasoningHistory(request.messages);
+      const maxTokens = clampMaxTokens({ messages, tools: [], maxTokens: request.maxTokens }, limits);
+      observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, 'pollinations', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-        body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages: stripReasoningHistory(request.messages),
-          tools: [], stream: false, max_tokens: request.maxTokens })
+        body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages,
+          tools: [], stream: false, max_tokens: maxTokens })
       });
       const policyRefusal = response.status === 403 && hasPromptPolicySignal(await readBoundedJson(response, signal, 16384).catch(() => ({})));
       status(response, policyRefusal);

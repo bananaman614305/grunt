@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
+import { randomUUID } from 'node:crypto';
 import { Sources } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { configure } from './main.js';
 import { Nvidia, NVIDIA_DEEPSEEK, readNvidiaGrant, writeNvidiaGrant } from './nvidia.js';
 import { setup } from './setup.js';
@@ -105,4 +109,39 @@ it('continues other setup jobs when NVIDIA needs attention', async () => {
   const result = await setupFallbacks({ directory: await directory(), adapters: ['nvidia', 'opencode'], squire, run: async () => {}, verify, notify: () => {},
     setupProvider: async () => { throw new Error('verification needed'); } });
   expect(result).toEqual({ unavailable: ['nvidia'] }); expect(verify).toHaveBeenCalledOnce();
+});
+
+it('clamps outgoing max_tokens and attempt diagnostics when NVIDIA catalog lists token limits', async () => {
+  const cappedFetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models')
+    ? Response.json({ data: [{ id: NVIDIA_DEEPSEEK, context_length: 131072, max_output_tokens: 16384 }] })
+    : Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 8 } }));
+  const cappedSource = new Nvidia({ loadGrant: async () => grant, fetcher: cappedFetcher });
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  try {
+    await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+      cappedSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000)));
+    expect(JSON.parse(String(cappedFetcher.mock.calls[1]![1]?.body)).max_tokens).toBe(16384);
+    const dispatch = events.find(event => event.type === 'attempt.dispatch');
+    expect(dispatch?.maxOutputTokens).toBe(16384);
+  } finally {
+    await cappedSource.close();
+  }
+
+  const headroomFetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models')
+    ? Response.json({ data: [{ id: NVIDIA_DEEPSEEK, context_length: 131072 }] })
+    : Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 4, completion_tokens: 8 } }));
+  const source = new Nvidia({ loadGrant: async () => grant, fetcher: headroomFetcher });
+  try {
+    await source.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(headroomFetcher.mock.calls[1]![1]?.body)).max_tokens).toBe(65536);
+
+    const longMessages = [{ role: 'user', content: 'x'.repeat(300_000) }];
+    const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 131072 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+    await source.complete({ ...request, messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(JSON.parse(String(headroomFetcher.mock.calls[2]![1]?.body)).max_tokens).toBe(expectedClamped);
+  } finally {
+    await source.close();
+  }
 });

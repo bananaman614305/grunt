@@ -24,12 +24,12 @@ import { catalogModelOrder } from './model-catalog.js';
 import { modelKey, noteLiveOffers } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
-import { stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
+import { clampMaxTokens, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
 import { classifyRefusalResponse } from './provider-refusal.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { hasNonZeroMonetaryField, servesEnoughContext } from './declarative-api.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
-import type { Completion, ModelRequest, Source } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 
 export const BEATAPI_MODEL = 'deepseek-v4.1-flash-free';
 export const BEATAPI_GLM_MODEL = 'glm-5.3-flash-free';
@@ -229,10 +229,17 @@ async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: t
     throw new SourceError('upstream', 'BeatAPI model access check failed');
   }
 }
-async function readBeatAPIFreeModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
-  const models = (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow).map(row => String(row.id));
+async function readBeatAPIFreeCatalog(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<{ models: string[]; modelLimits: Record<string, ModelTokenLimits> }> {
+  const rows = (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIDispatchableRow);
+  const models = rows.map(row => String(row.id));
+  const modelLimits: Record<string, ModelTokenLimits> = {};
+  for (const row of rows) {
+    const id = String(row.id);
+    const limits = extractCatalogTokenLimits(row);
+    if (limits && !modelLimits[id]) modelLimits[id] = limits;
+  }
   noteLiveOffers('beatapi', models);
-  return models;
+  return { models, modelLimits };
 }
 // Enforce the same verified free-catalog policy for setup and dispatch while
 // keeping provider-side key restrictions: every reachable offer on the key must
@@ -265,7 +272,7 @@ export class BeatAPI implements Source {
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private next = 0; private busy = false;
   private metadata = new MetadataFlights();
   private nextModel: 0 | 1 = 0;
-  private catalog: { key: string; at: number; models: string[] } | undefined;
+  private catalog: { key: string; at: number; models: string[]; modelLimits: Record<string, ModelTokenLimits> } | undefined;
   constructor(private options: { registry?: () => Registry; directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<BeatAPIGrant>; now?: () => number } = {}) {}
   private now() { return (this.options.now ?? Date.now)(); }
   private grant() { return (this.options.loadGrant?.() ?? readBeatAPIGrant(this.options.directory)).then(validate); }
@@ -287,13 +294,13 @@ export class BeatAPI implements Source {
       finally { await Promise.allSettled([...pending]); }
     }, signal);
   }
-  private liveModels(grant: BeatAPIGrant, signal: AbortSignal) {
+  private liveCatalog(grant: BeatAPIGrant, signal: AbortSignal) {
     const key = credentialFingerprint({ base_url: grant.base_url, token: grant.token });
-    if (this.catalog?.key === key && this.now() - this.catalog.at < 60000) return Promise.resolve(this.catalog.models);
+    if (this.catalog?.key === key && this.now() - this.catalog.at < 60000) return Promise.resolve({ models: this.catalog.models, modelLimits: this.catalog.modelLimits });
     return this.metadata.run(`models:${key}`, async shared => {
-      const models = await readBeatAPIFreeModels(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
-      this.catalog = { key, at: this.now(), models };
-      return models;
+      const catalog = await readBeatAPIFreeCatalog(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
+      this.catalog = { key, at: this.now(), ...catalog };
+      return catalog;
     }, signal);
   }
   async available(caller?: AbortSignal) {
@@ -307,7 +314,7 @@ export class BeatAPI implements Source {
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
       const registry = this.options.registry?.() ?? bundledRegistry;
-      const live = catalogModelOrder(this.id, await this.liveModels(grant, signal), registry);
+      const live = catalogModelOrder(this.id, (await this.liveCatalog(grant, signal)).models, registry);
       const adapter = registry.adapters.find(entry => entry.id === this.id);
       if (!adapter?.model && !adapter?.models) {
         if (!live.length) return false;
@@ -358,44 +365,48 @@ export class BeatAPI implements Source {
       };
       const resolveModel = async (rejected?: string) => {
         const registry = this.options.registry?.() ?? bundledRegistry;
-        const live = (await this.liveModels(grant, signal)).filter(id => id !== rejected);
+        const catalog = await this.liveCatalog(grant, signal);
+        const live = catalog.models.filter(id => id !== rejected);
         const eligible = catalogModelOrder(this.id, live, registry);
         if (!eligible.length) return undefined;
         const adapter = registry.adapters.find(entry => entry.id === this.id);
-        if (!adapter?.model && !adapter?.models) return eligible[0];
+        if (!adapter?.model && !adapter?.models) return { model: eligible[0]!, limits: catalog.modelLimits[eligible[0]!] };
         const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
         if (candidates.length === 2 && (toolTurn || this.nextModel === 1)) candidates.reverse();
         for (const candidate of candidates) {
           const selected = eligible.find(id => sameOfferFamily(id, candidate));
-          if (selected) return selected;
+          if (selected) return { model: selected, limits: catalog.modelLimits[selected] };
         }
         return undefined;
       };
-      let model = await resolveModel();
-      if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
-      const dispatch = async (selected: string) => {
+      let resolved = await resolveModel();
+      if (!resolved) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
+      let model = resolved.model;
+      const dispatch = async (selected: string, limits?: ModelTokenLimits) => {
         signal.throwIfAborted();
+        const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
         awaitingInferenceResponse = true;
-        observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
+        observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
         liveness?.awaitAcceptance();
         const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,
             tools: request.tools.length ? request.tools : undefined, tool_choice: toolChoice,
             // Native named selection and tool history work in non-thinking mode.
             ...(toolTurn ? { thinking: { type: 'disabled' } } : {}),
-            stream: true, stream_options: { include_usage: true }, max_tokens: request.maxTokens }) }), signal);
+            stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens }) }), signal);
         awaitingInferenceResponse = false;
         if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
         return response;
       };
-      let response = await dispatch(model);
+      let response = await dispatch(model, resolved.limits);
       if (response.status === 404 || response.status === 410) {
         this.catalog = undefined;
         const original = await status(response).catch((error: unknown) => error);
         const replacement = await resolveModel(model);
         if (!replacement) throw original;
-        model = replacement;
-        response = await dispatch(model);
+        resolved = replacement;
+        model = replacement.model;
+        response = await dispatch(model, replacement.limits);
         if (response.status === 404 || response.status === 410) this.catalog = undefined;
       }
       await status(response);

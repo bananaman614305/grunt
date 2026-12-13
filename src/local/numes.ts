@@ -6,8 +6,8 @@ import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharin
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { SourceError } from './source-contract.js';
-import type { ModelRequest, Source } from './source-contract.js';
+import { extractCatalogTokenLimits, SourceError } from './source-contract.js';
+import type { ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
@@ -21,6 +21,7 @@ const DEEPSEEK_BACKOFF_MS = 15 * 60_000;
 const matchesModel = (value: unknown, selected: string) => value === selected || value === selected.replace(/:free$/, '');
 interface Offer {
   id?: string; context_length?: number; pricing?: Record<string, unknown>; supported_parameters?: unknown;
+  [key: string]: unknown;
 }
 interface Endpoint extends Offer {
   tag?: string; billing_currency?: string; max_prompt_tokens?: number;
@@ -84,8 +85,8 @@ export class Numes implements Source {
 
   private async deepSeekAvailable(base: string, headers: Headers, selected: string, signal?: AbortSignal | null) {
     if (Date.now() < this.deepSeekRetryAt
-      || !dataSharingAccepted(NUMES_DEEPSEEK_FLASH_CONSENT)) return false;
-    return this.hasDeepSeekOffer(base, headers, selected, signal).catch(() => false);
+      || !dataSharingAccepted(NUMES_DEEPSEEK_FLASH_CONSENT)) return undefined;
+    return this.deepSeekOffer(base, headers, selected, signal).catch(() => undefined);
   }
 
   private usableKey(base: string, headers: Headers, caller?: AbortSignal | null) {
@@ -108,11 +109,11 @@ export class Numes implements Source {
     return undefined;
   }
 
-  private hasDeepSeekOffer(base: string, headers: Headers, selected: string, caller?: AbortSignal | null) {
+  private deepSeekOffer(base: string, headers: Headers, selected: string, caller?: AbortSignal | null) {
     return this.metadata.run(this.metadataKey(base, headers, selected), signal => this.readDeepSeekOffer(base, headers, selected, signal), caller);
   }
-  private async readDeepSeekOffer(base: string, headers: Headers, selected: string, signal: AbortSignal) {
-    if (!/^[a-z0-9][a-z0-9._:-]*(?:\/[a-z0-9][a-z0-9._:-]*)?$/i.test(selected)) return false;
+  private async readDeepSeekOffer(base: string, headers: Headers, selected: string, signal: AbortSignal): Promise<Endpoint | undefined> {
+    if (!/^[a-z0-9][a-z0-9._:-]*(?:\/[a-z0-9][a-z0-9._:-]*)?$/i.test(selected)) return undefined;
     const response = await diagnosticFetch(this.fetcher, this.id, 'models')(`${base}${prefix}/models/${selected}/endpoints`, {
       headers, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
     });
@@ -120,10 +121,11 @@ export class Numes implements Source {
     const age = Date.now() - captured;
     if (!response.ok || response.headers.get('X-Catalogue-Stale') === 'true' || !Number.isFinite(age) || age < -5000 || age > 60000) {
       await response.body?.cancel();
-      return false;
+      return undefined;
     }
     const { data } = await response.json() as { data?: { id?: string; endpoints?: Endpoint[] } };
-    return data?.id === selected && Array.isArray(data.endpoints) && data.endpoints.some(endpoint =>
+    if (data?.id !== selected || !Array.isArray(data.endpoints)) return undefined;
+    return data.endpoints.find(endpoint =>
       endpoint.tag === preferredFreeEndpoint && endpoint.billing_currency === 'USD' && Number(endpoint.max_prompt_tokens) >= 200_000
       && freeOffer(endpoint) && Array.isArray(endpoint.supported_parameters) && endpoint.supported_parameters.includes('max_tokens'));
   }
@@ -143,17 +145,21 @@ export class Numes implements Source {
     }, caller);
   }
 
-  private async selectModel(base: string, headers: Headers, key: Key, signal?: AbortSignal | null) {
+  private async selectModel(base: string, headers: Headers, key: Key, signal?: AbortSignal | null): Promise<{ model: string; deepSeek: boolean; limits?: ModelTokenLimits } | undefined> {
     const registry = this.options.registry?.();
     if (this.options.deepSeekFlash) {
-      return deepSeekKey(key) && catalogModelOrder(this.id, [NUMES_DEEPSEEK_FLASH_MODEL], registry).length > 0 &&
-        await this.hasDeepSeekOffer(base, headers, NUMES_DEEPSEEK_FLASH_MODEL, signal)
-        ? { model: NUMES_DEEPSEEK_FLASH_MODEL, deepSeek: true } : undefined;
+      if (!deepSeekKey(key) || catalogModelOrder(this.id, [NUMES_DEEPSEEK_FLASH_MODEL], registry).length === 0) return undefined;
+      const endpoint = await this.deepSeekOffer(base, headers, NUMES_DEEPSEEK_FLASH_MODEL, signal);
+      if (!endpoint) return undefined;
+      const limits = extractCatalogTokenLimits(endpoint);
+      return { model: NUMES_DEEPSEEK_FLASH_MODEL, deepSeek: true, ...(limits ? { limits } : {}) };
     }
     const data = await this.offers(base, headers, signal);
     if (!data) return;
+    const rowById = new Map<string, Offer>();
     const live = data.flatMap(row => {
       if (typeof row.id !== 'string' || !freeOffer(row)) return [];
+      if (!rowById.has(row.id)) rowById.set(row.id, row);
       noteServedContext(this.id, row.id, Number(row.context_length));
       return [row.id];
     });
@@ -161,13 +167,17 @@ export class Numes implements Source {
     const resolvedRegistry = registry ?? bundledRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
     for (const candidate of ordered) {
+      const rowLimits = extractCatalogTokenLimits(rowById.get(candidate));
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
-        if (deepSeekKey(key) && await this.deepSeekAvailable(base, headers, candidate, signal)) {
-          return { model: candidate, deepSeek: true };
+        const endpoint = deepSeekKey(key) ? await this.deepSeekAvailable(base, headers, candidate, signal) : undefined;
+        if (endpoint) {
+          const endpointLimits = extractCatalogTokenLimits(endpoint);
+          const limits = rowLimits || endpointLimits ? { ...rowLimits, ...endpointLimits } : undefined;
+          return { model: candidate, deepSeek: true, ...(limits ? { limits } : {}) };
         }
         continue;
       }
-      return { model: candidate, deepSeek: false };
+      return { model: candidate, deepSeek: false, ...(rowLimits ? { limits: rowLimits } : {}) };
     }
   }
 
@@ -194,18 +204,10 @@ export class Numes implements Source {
   private async checkedCompletion(input: RequestInfo | URL, init?: RequestInit) {
     const url = String(input);
     if (!url.endsWith(chatEndpoint) || typeof init?.body !== 'string') return new Response(null, { status: 403 });
-    const base = url.slice(0, -chatEndpoint.length);
-    const headers = new Headers(init.headers);
-    const key = await this.usableKey(base, headers, init.signal);
-    if (!key || (this.options.deepSeekFlash && !deepSeekKey(key))) return new Response(null, { status: 403 });
-    const selected = await this.selectModel(base, headers, key, init.signal);
-    if (!selected) {
-      if (this.options.deepSeekFlash) return new Response(null, { status: 503 });
-      throw new SourceError('refused', 'Numes has no admitted free model');
-    }
     init.signal?.throwIfAborted();
     const body = JSON.parse(init.body) as Record<string, unknown>;
-    const { model: selectedModel, deepSeek: deepSeekFlash } = selected;
+    const selectedModel = typeof body.model === 'string' ? body.model : '';
+    const deepSeekFlash = modelKey(selectedModel) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL);
     const routing = deepSeekFlash ? { only: [preferredFreeEndpoint], allow_fallbacks: false } : { order: [preferredFreeEndpoint] };
     const response = await this.fetcher(url, {
       ...init,
@@ -229,7 +231,37 @@ export class Numes implements Source {
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {
     signal.throwIfAborted();
     if (!await this.approved()) throw new SourceError('refused', 'Numes data sharing needs approval before routing');
-    return this.client.complete({ ...request, model: this.id }, signal, output);
+    if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
+    let grant: FreeApiGrant;
+    try { grant = await this.grant(); }
+    catch {
+      const missing = new SourceError('logged_out', `${this.id} access is not configured`);
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
+    const base = grant.base_url.replace(/\/$/, '');
+    const headers = new Headers({ Authorization: `Bearer ${grant.token}` });
+    let selected: { model: string; deepSeek: boolean; limits?: ModelTokenLimits } | undefined;
+    try {
+      const key = await this.usableKey(base, headers, signal);
+      if (!key || (this.options.deepSeekFlash && !deepSeekKey(key))) {
+        throw new SourceError('refused', 'Numes key is not eligible for free routing');
+      }
+      selected = await this.selectModel(base, headers, key, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof SourceError) throw error;
+      throw new SourceError(
+        error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'upstream',
+        'Numes verification failed'
+      );
+    }
+    if (!selected) {
+      if (this.options.deepSeekFlash) throw new SourceError('upstream', 'Numes DeepSeek endpoint is unavailable');
+      throw new SourceError('refused', 'Numes has no admitted free model');
+    }
+    signal.throwIfAborted();
+    return this.client.completeWithGrant({ ...request, model: this.id }, signal, { ...grant, base_url: base }, output, selected.limits, selected.model);
   }
 
   async close() { this.metadata.close(); await this.client.close(); }

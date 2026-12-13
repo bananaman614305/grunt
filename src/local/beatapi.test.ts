@@ -11,6 +11,7 @@ import { BeatAPI, BEATAPI_GLM_MODEL, BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIG
 import type { BeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { Sources, SourceError } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
 import type { Source } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { createLocalApp } from './api.js';
@@ -20,6 +21,7 @@ import { RegistrySource } from './registry-source.js';
 import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { randomUUID } from 'node:crypto';
 import { PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 let directory: string;
@@ -823,5 +825,41 @@ it('keeps dynamic BeatAPI dispatch on the highest-scoring live offer across repe
     expect(dispatched).toEqual([BEATAPI_MODEL, BEATAPI_MODEL]);
   } finally {
     await pool.close();
+  }
+});
+
+it('clamps outgoing max_tokens and attempt diagnostics against live BeatAPI catalog limits', async () => {
+  let now = 1_000_000;
+  const sentMaxTokens: (number | undefined)[] = [];
+  let modelRow: Record<string, unknown> = { id: BEATAPI_MODEL, context_length: 131072, max_output_tokens: 16384 };
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/usage')) return Response.json(usage());
+    if (String(url).endsWith('/models')) return Response.json({ data: [modelRow] });
+    sentMaxTokens.push(JSON.parse(String(init?.body)).max_tokens);
+    return completion();
+  });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher, now: () => now });
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  try {
+    await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+      source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000)));
+    expect(sentMaxTokens.at(-1)).toBe(16384);
+    const dispatch = events.find(event => event.type === 'attempt.dispatch');
+    expect(dispatch?.maxOutputTokens).toBe(16384);
+
+    now += 61_000;
+    modelRow = { id: BEATAPI_MODEL, context_length: 131072 };
+    await source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(65536);
+
+    now += 61_000;
+    const longMessages = [{ role: 'user', content: 'x'.repeat(300_000) }];
+    const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 131072 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+    await source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(expectedClamped);
+  } finally {
+    await source.close();
   }
 });
