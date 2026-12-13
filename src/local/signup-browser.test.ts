@@ -179,6 +179,31 @@ it('re-observes after a blocker immediately following a successful widget that d
   expect(browser.observe).toHaveBeenCalledTimes(3);
 });
 
+it('waits for a submitted form while its successful verification widget remains visible', async () => {
+  const { browser, choose, input, select } = fixture();
+  const submit = control('submit', 'Create my key', { type: 'submit' });
+  const notices = [verificationNotice('Cloudflare'), verificationNotice('Success!')];
+  browser.observe.mockResolvedValueOnce(reply({ elements: [submit], notices }))
+    .mockResolvedValueOnce(reply({ elements: [submit], notices }))
+    .mockResolvedValueOnce(reply({ elements: [{ ...submit, disabled: true }], notices }))
+    .mockResolvedValueOnce(reply({ elements: [control('copy', 'Copy API key')], notices }));
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  choose.mockResolvedValueOnce(select({ action: 'wait' }))
+    .mockImplementationOnce(async () => {
+      now = 15_000;
+      return select({ action: 'click', control: 1 });
+    })
+    .mockResolvedValueOnce(select({ action: 'wait' }))
+    .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
+
+  try {
+    await expect(driveSignupBrowser(input)).resolves.toEqual({ captured: true });
+    expect(browser.click).toHaveBeenCalledOnce();
+    expect(browser.vaultCaptureFromPage).toHaveBeenCalledOnce();
+  } finally { clock.mockRestore(); }
+}, 10_000);
+
 it('reports a human-verification timeout while the widget stays pending across document changes', async () => {
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'grunt-signup-widget-'));
   const { browser, choose, input, select } = fixture();

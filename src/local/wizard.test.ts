@@ -437,8 +437,24 @@ it('adds the portable Antseed source without an unrelated browser sign-in', asyn
   await wizard('antseed-vikey', actions);
   expect(actions.connectSquire).not.toHaveBeenCalled();
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['antseed-vikey'], expect.any(Object));
-  expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['antseed-vikey']);
+  expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['antseed-vikey'], expect.any(Object));
 });
+it.each([['quota', 'quota exhausted'], ['timeout', 'provider timed out']] as const)(
+  'reports a configured route when its first completion fails with %s', async (code, reason) => {
+    const complete = vi.fn(async () => { throw new SourceError(code, 'synthetic completion failure'); });
+    const live = await service(new Sources([fake('cheapllm', complete)]));
+    const check: typeof checkFallbackServices = (unavailable, _port, notify, ids, wait) =>
+      checkFallbackServices(unavailable, live.port, notify, ids, wait);
+    const actions = stubActions([], { checkFallbackServices: check });
+    const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await wizard('cheapllm', actions);
+      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']));
+      expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(`configured (${reason})`);
+      expect(complete).toHaveBeenCalledOnce();
+    } finally { await live.close(); }
+  }
+);
 it('does not restart the daemon or report success when Kilo setup fails', async () => {
   const actions = stubActions([]);
   actions.setup.mockRejectedValue(new Error('No Kilo access'));

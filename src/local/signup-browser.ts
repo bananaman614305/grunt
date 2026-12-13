@@ -376,7 +376,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const verificationPage = JSON.stringify([page.contextId, page.pageId]);
     const justVerified = widget === 'succeeded' || lastVerifiedDocument === document;
     lastVerifiedDocument = widget === 'succeeded' ? document : undefined;
-    if (verificationWait?.page !== verificationPage) verificationWait = undefined;
+    if (verificationWait?.page !== verificationPage || widget === 'succeeded') verificationWait = undefined;
     // The empty-state text and the key dialog are missing from Token Harbor's AX view.
     const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
     const controls = observation.elements.flatMap(control => {
@@ -508,15 +508,25 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const ref = target ? { kind: 'ref' as const, ref: target.ref } : undefined;
     const label = target?.label ?? '';
     feedback = '';
-    const verificationObserved = widget === 'pending' || justVerified;
-    const verificationBlocked = args.action === 'blocked' && (verificationObserved || args.wall === 'captcha' || args.wall === 'verification');
-    if (verificationBlocked || (args.action === 'wait' && verificationObserved)) {
+    const verificationReported = args.wall === 'captcha' || args.wall === 'verification';
+    const verificationPending = widget === 'pending';
+    const verificationBlocked = args.action === 'blocked' && (verificationPending || (verificationReported && !justVerified));
+    if (verificationBlocked || (args.action === 'wait' && verificationPending)) {
       verificationWait ??= { page: verificationPage, deadline: performance.now() + verificationWaitMs };
       if (await waitForVerification(verificationWait.deadline)) {
         prior = '';
         continue;
       }
       return stopWithDiagnostic('Signup page stopped progressing after waiting for browser verification', { blockerReason: choice.blockerReason });
+    }
+    // A passed widget can remain visible during form submission. Use the page
+    // progress check while the provider processes the form.
+    const staleVerificationBlocker = args.action === 'blocked' && justVerified && (args.wall === 'other' || verificationReported);
+    if (args.action === 'wait' || staleVerificationBlocker) {
+      progress.waitingFor = 'waiting for the signup page to change';
+      await delay(2000, undefined, call);
+      previousPassiveAction = 'wait';
+      continue;
     }
     if (args.action === 'blocked') {
       if (args.wall === 'phone' || args.wall === 'payment' || args.wall === 'quota') {
@@ -526,17 +536,11 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       const blocker = args.wall === 'other' ? 'other' : args.wall == null ? 'missing reason' : 'unsupported reason';
       return stopWithDiagnostic('Signup driver reported a blocker without a supported reason', { blocker, blockerReason: choice.blockerReason });
     }
-    if (!verificationObserved && args.action !== 'wait') verificationWait = undefined;
+    if (!verificationPending) verificationWait = undefined;
     if (args.action === 'done') {
       if (!input.expectsKey) return {};
       reportedDone = true;
       feedback = 'The browser must capture a key to finish signup.';
-      continue;
-    }
-    if (args.action === 'wait') {
-      progress.waitingFor = 'waiting for the signup page to change';
-      await delay(2000, undefined, { signal });
-      previousPassiveAction = 'wait';
       continue;
     }
     progress.waitingFor = 'waiting for a broker action';

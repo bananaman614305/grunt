@@ -527,16 +527,20 @@ export async function checkServiceSources(unavailable: string[], notify = consol
     notify(`${id}: FAIL — ${unit.origin} sets ${unit.variable}=${unit.sources.join(',')}, which lacks ${id}. Setup does not edit it; add ${id} there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`);
   }
 }
-export async function checkFallbackServices(unavailable: string[], port = 8788, notify = console.log, adapters = ['opencode'], wait: { limit: number; interval: number; signal?: AbortSignal; retryPreparing?: boolean } = { limit: 180000, interval: 2000 }) {
+const defaultFallbackWait = { limit: 180000, interval: 2000 };
+export async function checkFallbackServices(unavailable: string[], port = 8788, notify = console.log, adapters = ['opencode'], wait: {
+  limit: number; interval: number; signal?: AbortSignal; retryPreparing?: boolean; onDeferred?: (reason: string) => void;
+} = defaultFallbackWait) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-check-'));
   try {
     for (const source of adapters) {
       wait.signal?.throwIfAborted();
       if (unavailable.includes(source)) { notify(`${source}: FAIL — setup incomplete`); continue; }
       const deadline = Date.now() + wait.limit;
-      let failure: string | undefined, waiting = false;
+      let failure: string | undefined, deferred: string | undefined, waiting = false;
       for (let attempt = 1; ; attempt++) {
         wait.signal?.throwIfAborted();
+        deferred = undefined;
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -547,7 +551,14 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
           preparing = response.headers.get('x-grunt-preparing')?.split(',').includes(source) ?? false;
           const answered = response.headers.get('x-grunt-source');
           const result = await response.json().catch(() => ({})) as { error?: { code?: string }; choices?: { message?: { content?: string } }[] };
-          if (!response.ok) failure = result.error?.code === 'quota' || result.error?.code === 'globally_exhausted' || response.status === 429 || response.status === 402 ? 'quota exhausted' : `grunt returned HTTP ${response.status}`;
+          if (!response.ok) {
+            if (result.error?.code === 'quota' || result.error?.code === 'globally_exhausted' || response.status === 429 || response.status === 402) {
+              deferred = 'quota exhausted';
+            } else if (result.error?.code === 'timeout' || response.status === 504) {
+              deferred = 'provider timed out';
+            }
+            failure = deferred ?? `grunt returned HTTP ${response.status}`;
+          }
           else if (answered !== source) failure = `${answered ?? 'an unnamed source'} answered instead of ${source}`;
           else if (!result.choices?.[0]?.message?.content?.trim()) failure = 'no text returned';
           else failure = undefined;
@@ -558,7 +569,11 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         if (!waiting) { waiting = true; notify(`${source}: grunt is still preparing this adapter; waiting`); }
         await delay(wait.interval, undefined, wait.signal ? { signal: wait.signal } : {});
       }
-      if (failure) { unavailable.push(source); notify(`${source}: FAIL — ${failure}`); }
+      if (failure) {
+        unavailable.push(source);
+        if (deferred && wait.onDeferred) wait.onDeferred(deferred);
+        else notify(`${source}: FAIL — ${failure}`);
+      }
       else notify(`${source}: PASS — ${source} answered through the grunt service`);
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -807,9 +822,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           return port;
         }, { tty: true, log: true });
         const unavailable: string[] = [];
-        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), { tty: true, log: true });
+        let deferred: string | undefined;
+        await table.wait(`Verifying ${add}`, () => add === 'opencode'
+          ? actions.checkFallbackServices(unavailable, port, notify, [add])
+          : actions.checkFallbackServices(unavailable, port, notify, [add], {
+            ...defaultFallbackWait, onDeferred: reason => { deferred = reason; }
+          }), { tty: true, log: true });
         if (add === 'opencode' && unavailable.includes(add)) throw new Error('OpenCode did not answer through the local service. Run: usegrunt add opencode');
-        table.set('source', add, unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
+        table.set('source', add, deferred ? `configured (${deferred})` : unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
       table.finish();
       emitDisclosure();
