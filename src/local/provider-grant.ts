@@ -42,10 +42,10 @@ export async function standingSquireGrant(directory: string, reference: string, 
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         return undefined;
       }) as { grant_id?: string } | undefined;
-      if (!saved?.grant_id || !active.some(grant => grant.grant_id === saved.grant_id)) {
-        throw new Error('The active Grunt Squire grant has no matching local token. Revoke it in Squire before creating a replacement');
+      if (saved?.grant_id && active.some(grant => grant.grant_id === saved.grant_id)) {
+        return validateSquireEgressGrant(saved);
       }
-      return validateSquireEgressGrant(saved);
+      // Another installation may still be using the active grant.
     }
     const result = await call('grant_app_access', { reference, label: SQUIRE_GRANT_LABEL });
     if (typeof result.grant_id !== 'string' || !result.grant_id) {

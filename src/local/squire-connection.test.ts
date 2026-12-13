@@ -91,22 +91,19 @@ it.each(['active', 'revoked', 'expired', 'missing-token'])('uses standing Squire
   const entry = (await readdir(location)).find(file => file.endsWith('.json'));
   expect(entry).toBeDefined();
   if (process.platform !== 'win32') expect((await stat(join(location, entry!))).mode & 0o777).toBe(0o600);
-  const needsReplacement = status === 'revoked' || status === 'expired';
-  if (needsReplacement) await writeFile(metadata, JSON.stringify([{ ...grant, status }]));
-  if (status === 'missing-token') {
-    await rm(join(location, entry!));
-    await expect(runSetup()).rejects.toThrow('has no matching local token');
-  } else if (needsReplacement) {
-    expect(await runSetup()).not.toEqual(first);
-  } else {
-    expect(await runSetup()).toEqual(first);
-  }
+  if (status === 'revoked' || status === 'expired') await writeFile(metadata, JSON.stringify([{ ...grant, status }]));
+  if (status === 'missing-token') await rm(join(location, entry!));
+
+  const second = await runSetup();
+  if (status === 'active') expect(second).toEqual(first);
+  else expect(second).not.toEqual(first);
+  if (status === 'missing-token') expect(await runSetup()).toEqual(second);
+
   const requests = (await readFile(calls, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  expect(requests.filter(request => request.name === 'list_app_access')).toEqual([
-    { name: 'list_app_access', arguments: { active_only: true } },
-    { name: 'list_app_access', arguments: { active_only: true } },
-  ]);
-  expect(requests.filter(request => request.name === 'grant_app_access')).toEqual(Array.from({ length: needsReplacement ? 2 : 1 }, () => ({
+  expect(requests.filter(request => request.name === 'list_app_access')).toEqual(Array.from({ length: status === 'missing-token' ? 3 : 2 }, () => ({
+    name: 'list_app_access', arguments: { active_only: true },
+  })));
+  expect(requests.filter(request => request.name === 'grant_app_access')).toEqual(Array.from({ length: status === 'active' ? 1 : 2 }, () => ({
     name: 'grant_app_access', arguments: { reference, label: 'Grunt' },
   })));
   expect(requests.some(request => request.name === 'revoke_app_access')).toBe(false);
