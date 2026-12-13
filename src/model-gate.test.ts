@@ -21,7 +21,7 @@ describe('model gate', () => {
     expect(adapterErrors(orca)).toEqual([]);
     expect(admittedModels(orca)).toEqual([orca.model]);
     expect(routeGrade(orca).grade).toBe('admitted');
-    for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free', 'deepseek-ai/DeepSeek-V4.1-Flash-1017']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+    for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'amazon/ergo-1.0:free']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
   });
 
   it('admits build and tier renames while preserving the scored family and generation', () => {

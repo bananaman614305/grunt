@@ -18,6 +18,7 @@ describe('historical registry repins', () => {
     ['orcarouter', 'deepseek/deepseek-v4.1-flash-free'], // 6809af6
     ['numes', 'z-ai/glm-5.3-flash:free'], // 6e0aa0e, before
     ['numes', 'deepseek/deepseek-v4.1-flash:free'], // 6e0aa0e, after
+    ['numes', 'amazon/ergo-1.0:free'],
     ['openference', 'DeepSeek-V4.1-Flash-1017-Free'],
     ['runcrate', 'deepseek-ai/DeepSeek-V4.1-Flash']
   ])('%s resolves the catalog ID %s', (route, id) => {
@@ -68,7 +69,6 @@ describe('historical registry repins', () => {
   });
 
   it.each([
-    ['numes', 'amazon/ergo-1.0:free', 'Ergo 1.0'],
     ['orcarouter', 'deepseek/deepseek-v4-flash-free', 'DeepSeek V4 Flash'],
     ['orcarouter', 'tencent/hy3-free', 'Hy3']
   ])('recognizes and rejects %s offer %s by failed coding competency', (route, id, family) => {

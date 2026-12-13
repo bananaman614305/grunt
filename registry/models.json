@@ -264,15 +264,16 @@
   },
   {
     "family": "Ergo 1.0",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "fail",
-      "checkedAt": "2026-12-13",
-      "route": "numes"
-    },
     "context": {
       "tokens": 1048576,
       "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
+    },
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 33.9,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/",
       "checkedAt": "2026-12-13"
     }
   },

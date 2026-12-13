@@ -7,6 +7,7 @@ import {
   DEFAULT_BENCHMARKS_URL,
   DEFAULT_MODELS_DEV_URL,
   DEFAULT_OPENROUTER_URL,
+  extractTbenchLeaderboard,
   runSyncCli,
   syncModelRecords
 } from '../../scripts/sync-model-benchmarks.mjs';
@@ -233,5 +234,60 @@ describe('sync-model-benchmarks', () => {
     const checkClean = await runSyncCli(['--check', '--models', modelsPath, '--today', '2026-12-12'], { fetcher });
     expect(checkClean.exitCode).toBe(0);
     expect(JSON.parse(checkClean.stdout)).toMatchObject({ mode: 'check', changed: false, changeCount: 0 });
+  });
+
+  it('indexes org-stripped Terminal-Bench alias keys without overriding direct primary keys or leaking model_org across rows', async () => {
+    const html = `
+<!DOCTYPE html><html><body><script>
+self.__next_f.push([1,
+  "{\\"metadata\\":{\\"model_org\\":{\\"url\\":\\"https://deepseek.com/\\",\\"label\\":\\"DeepSeek\\"},\\"model_display\\":{\\"url\\":\\"https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017\\",\\"label\\":\\"DeepSeek V4.1 Flash 1017\\"}},\\"metrics\\":{\\"accuracy\\":38.48}}," +
+  "{\\"metadata\\":{\\"agent_org\\":{\\"label\\":\\"SWE-agent\\"},\\"model_org\\":{\\"url\\":\\"https://aws.amazon.com/\\",\\"label\\":\\"Amazon\\"},\\"display_date\\":\\"Dec 1, 2026\\",\\"model_display\\":{\\"url\\":\\"https://docs.aws.amazon.com/bedrock/model-card-amazon-ergo-1-0.html\\",\\"label\\":\\"Amazon Ergo 1.0\\"}},\\"metrics\\":{\\"accuracy\\":30.12}}," +
+  "{\\"metadata\\":{\\"model_org\\":{\\"url\\":\\"https://aws.amazon.com/\\",\\"label\\":\\"Amazon\\"},\\"model_display\\":{\\"url\\":\\"https://docs.aws.amazon.com/bedrock/model-card-amazon-ergo-1-0.html\\",\\"label\\":\\"Amazon Ergo 1.0\\"}},\\"metrics\\":{\\"accuracy\\":33.94}}," +
+  "{\\"metadata\\":{\\"model_org\\":{\\"label\\":\\"Acme\\"},\\"model_display\\":{\\"label\\":\\"Acme Spark 1.0\\"}},\\"metrics\\":{\\"accuracy\\":61.24}}," +
+  "{\\"metadata\\":{\\"model_org\\":{\\"label\\":\\"Other\\"},\\"model_display\\":{\\"label\\":\\"Spark 1.0\\"}},\\"metrics\\":{\\"accuracy\\":42.12}}," +
+  "{\\"metadata\\":{\\"model_display\\":{\\"label\\":\\"Acme Unorged 2.0\\"}},\\"metrics\\":{\\"accuracy\\":50.04}}"
+]);
+</script></body></html>
+`;
+
+    const extracted = extractTbenchLeaderboard(html);
+    expect(extracted.get('amazon-ergo-1-0')).toEqual({
+      board: 'terminal-bench',
+      score: 33.9,
+      reference: 38.5,
+      url: DEFAULT_BENCHMARKS_URL
+    });
+    expect(extracted.get('ergo-1-0')).toEqual({
+      board: 'terminal-bench',
+      score: 33.9,
+      reference: 38.5,
+      url: DEFAULT_BENCHMARKS_URL
+    });
+    // Direct primary key wins over a higher-scoring org-stripped alias even when the alias appears first.
+    expect(extracted.get('acme-spark-1-0')?.score).toBe(61.2);
+    expect(extracted.get('spark-1-0')?.score).toBe(42.1);
+    // A row omitting model_org keeps its primary key without inheriting model_org from a previous row.
+    expect(extracted.get('acme-unorged-2-0')?.score).toBe(50.0);
+    expect(extracted.has('unorged-2-0')).toBe(false);
+
+    const synced = await syncModelRecords({
+      records: [
+        baseRecords[0]!,
+        {
+          family: 'Ergo 1.0',
+          context: { tokens: 1048576, url: DEFAULT_OPENROUTER_URL, checkedAt: '2026-12-13' }
+        }
+      ],
+      today: '2026-12-13',
+      fetcher: fixtureFetcher({ benchmarksHtml: html })
+    });
+    expect(synced.changed).toBe(true);
+    expect(synced.records[1]!.benchmark).toEqual({
+      board: 'terminal-bench',
+      score: 33.9,
+      reference: 38.5,
+      url: DEFAULT_BENCHMARKS_URL,
+      checkedAt: '2026-12-13'
+    });
   });
 });
