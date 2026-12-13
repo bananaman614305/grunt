@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { installedConfigRoot } from './service-migration.js';
+import { configRoot } from '../brand.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
@@ -62,7 +62,7 @@ export function parsePort(
 }
 
 export async function installedPort(env: NodeJS.ProcessEnv): Promise<number> {
-  const directory = installedConfigRoot(env);
+  const directory = configRoot(env);
   let file;
   try { file = await openPrivateFile(join(directory, 'installed-port.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788; throw new Error('Cannot read installed Grunt port; use --port explicitly'); }

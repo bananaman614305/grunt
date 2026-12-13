@@ -2,9 +2,9 @@ import { expect, test } from 'vitest';
 import { configRoot, gruntEnv } from './brand.js';
 
 test('uses only Grunt environment settings, including explicit empty values', () => {
-  expect(gruntEnv('PORT', { GRUNT_PORT: '8792', MILO_PORT: '8788' })).toBe('8792');
-  expect(gruntEnv('PORT', { MILO_PORT: '8792' })).toBeUndefined();
-  expect(gruntEnv('SOURCES', { GRUNT_SOURCES: '', MILO_SOURCES: 'custom' })).toBe('');
+  expect(gruntEnv('PORT', { GRUNT_PORT: '8792', OTHER_PORT: '8788' })).toBe('8792');
+  expect(gruntEnv('PORT', { OTHER_PORT: '8792' })).toBeUndefined();
+  expect(gruntEnv('SOURCES', { GRUNT_SOURCES: '', OTHER_SOURCES: 'custom' })).toBe('');
   expect(gruntEnv('PORT', {})).toBeUndefined();
 });
 

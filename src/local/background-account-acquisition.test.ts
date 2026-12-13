@@ -239,11 +239,8 @@ it('triggers background signups dynamically on reserve dip (4->3), concurrency s
 
 it.each([
   { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' }, enabled: false },
-  { settings: { MILO_BACKGROUND_ACCOUNT_ACQUISITION: '0' }, enabled: true },
-  { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0', MILO_BACKGROUND_ACCOUNT_ACQUISITION: '1' }, enabled: false },
   { settings: {}, enabled: true },
-  { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '1' }, enabled: true },
-  { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '1', MILO_BACKGROUND_ACCOUNT_ACQUISITION: '0' }, enabled: true }
+  { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '1' }, enabled: true }
 ])('gates startup/sync and request-failure acquisition without disabling registry or daily health: $settings', async ({ settings, enabled }) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-account-acquisition-')); directories.push(directory);
   await recordDataSharingConsent(directory, ['pollinations']);
