@@ -10,7 +10,7 @@
 - Run Freebuff as a patched local client for tool-calling requests so write, edit, patch, file-read, search, and shell actions bridge back to the caller's tools inside a neutral sandbox (#425).
 - Fix silent-stream acceptance hangs, post-acceptance retry budget accounting, and per-endpoint preflight timeout classification (#528).
 - Improve automated browser signup and key management: recover existing accounts through Trusty Squire (#529), require declarative key capture and handle native key-name prompts (#531), retain newly captured signup keys through temporary test failures (#532), and reuse standing Trusty Squire egress grants with `@trusty-squire/mcp` `1.4.1-rc.4` (#536).
-- Remove legacy Milo migration paths, environment variables, service units, and configuration directory fallback so Grunt resolves configuration solely under `$GRUNT_CONFIG_DIR` or `~/.config/grunt` and manages only `grunt.service` / `ai.grunt.service` (#540).
+- Remove legacy Milo migration paths, environment variables, service units, and configuration directory fallback (#540). Grunt now resolves state solely from `GRUNT_CONFIG_DIR` or its platform default (`$XDG_CONFIG_HOME/grunt` or `~/.config/grunt` on Linux and macOS; `%LOCALAPPDATA%\grunt` or `~\AppData\Local\grunt` on Windows) and manages only the Grunt service identity (`grunt.service` on Linux, `ai.grunt.service` on macOS, and the Grunt Scheduled Task on Windows). Operators upgrading from an older pre-rename installation must migrate their service unit, `GRUNT_*` environment variables, and state directory first; see [Compatibility with existing installations](docs/reference.md#compatibility-with-existing-installations).
 
 ## 0.10.85 — 2026-12-12
 
