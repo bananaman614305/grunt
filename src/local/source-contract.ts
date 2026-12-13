@@ -277,6 +277,8 @@ export interface ModelRequest {
   userMessages?: string[];
   tools: Tool[];
   expectedFunctionCall?: { name?: string };
+  // Shared by attempts so pool exhaustion cannot hide an invalid setup reply.
+  setupProbe?: { invalidReply: boolean };
   cwd: string;
   stream: boolean;
   maxTokens?: number;
@@ -1038,6 +1040,15 @@ function usableArguments(value: unknown): string | undefined {
   catch { return undefined; }
 }
 
+export function validSetupCall(calls: unknown): boolean {
+  const call = Array.isArray(calls) && calls.length === 1 ? calls[0] : undefined;
+  if (call?.type !== 'function' || call.function?.name !== 'setup_ready' || typeof call.function.arguments !== 'string') return false;
+  try {
+    const args: unknown = JSON.parse(call.function.arguments);
+    return args !== null && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0;
+  } catch { return false; }
+}
+
 // The one gate every source reply passes before routing or a client sees it. An unparseable call is
 // never returned as complete: the client would store it, and the unusable arguments then make every
 // later request of that conversation fail validation. A reply that hit its output budget keeps its
@@ -1045,9 +1056,14 @@ function usableArguments(value: unknown): string | undefined {
 // an invalid sample, so routing records a short bench and the task continues on another source.
 export function guardToolCalls(
   result: Completion,
-  request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'tools' | 'expectedFunctionCall' | 'model'>>,
+  request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'tools' | 'expectedFunctionCall' | 'model' | 'setupProbe'>>,
   options?: { enforceExpectedToolCall?: boolean }
 ): Completion {
+  // Keep automatic tool choice upstream, but reject even adapter text fallbacks before routing accepts a reply.
+  if (request.setupProbe && !validSetupCall(result.calls)) {
+    request.setupProbe.invalidReply = true;
+    throw new SourceError('upstream', 'Invalid setup tool reply', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+  }
   const enforceExpected = options?.enforceExpectedToolCall !== false && request.expectedFunctionCall !== undefined;
   const expected = request.expectedFunctionCall;
   if (!result.calls?.length) {

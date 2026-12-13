@@ -1,3 +1,5 @@
+import { admitListed } from './fixtures/admitted-models.js';
+import { withEnding } from './source-contract.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import * as childProcess from 'node:child_process';
@@ -214,13 +216,19 @@ async function service(sources: Sources) {
 const fake = (id: string, complete: Source['complete'] = async () => ({ text: `${id} ready` })): Source => ({ id, available: async () => true, complete });
 const toolSource = (id: string, complete: Source['complete']): Source => ({ ...fake(id, complete), supportsFunctionTools: true });
 const readyCall = { id: 'setup-call', type: 'function' as const, function: { name: 'setup_ready', arguments: '  { }  ' } };
-it.each([false, true])('gates Ready on a routed tool call (second provider supports tools: %s)', async coding => {
+it.each([
+  { coding: false, first: 'text fallback' },
+  { coding: true, first: 'text fallback' },
+  { coding: true, first: 'unexpected arguments' }
+])('gates Ready on a routed tool call (first reply: $first, second provider supports tools: $coding)', async ({ coding, first }) => {
   const ids = ['kilo', 'opencode', ...(coding ? ['zro'] : [])];
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const stub = stubActions([]);
   const live = await service(new Sources([
-    toolSource('kilo', async () => ({ text: 'grunt is ready.' })),
-    { ...toolSource('opencode', async request => coding && request.tools.length ? { text: '', calls: [readyCall] } : { text: 'grunt is ready.' }),
+    toolSource('kilo', async request => request.tools.length && first === 'unexpected arguments'
+      ? { text: '', calls: [{ ...readyCall, function: { name: 'setup_ready', arguments: '{"x":1}' } }] }
+      : withEnding({ text: 'grunt is ready.' }, { toolChoiceFallback: true })),
+    { ...toolSource('opencode', async request => coding && request.tools.length && !request.expectedFunctionCall ? { text: '', calls: [readyCall] } : { text: 'grunt is ready.' }),
       acceptsRequest: () => stub.setupFallbacks.mock.calls.length > 0 }
   ]));
   vi.stubEnv('GRUNT_PORT', String(live.port));
@@ -233,6 +241,28 @@ it.each([false, true])('gates Ready on a routed tool call (second provider suppo
     expect(log.mock.calls.map(([line]) => line).includes('└  Ready! Use Grunt with any coding tool:')).toBe(coding);
     expect(stub.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([['opencode']]);
   } finally { await live.close(); }
+});
+it.each(['invalid tool reply', 'quota exhausted'])('reports %s when the routed setup pool is exhausted', async reason => {
+  const ids = ['opencode', 'kilo'];
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
+  const attempts: string[] = [];
+  const sources = new Sources(ids.map(id => toolSource(id, async () => {
+    attempts.push(id);
+    if (reason === 'quota exhausted') throw new SourceError('quota', 'synthetic quota');
+    return { text: 'grunt is ready.' };
+  })), { registry: () => registry, random: () => 0 });
+  const live = await service(sources);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    const running = wizard(undefined, { ...stubActions([]), smokeTest,
+      loadRegistry: async () => ({ registry: { ...registry, adapters: registry.adapters.filter(a => a.id === 'kilo') }, origin: 'remote' }),
+      chooseHarness: async () => undefined, installedSources: async () => '' });
+    await expect(running).rejects.toThrow('Chat available, coding unavailable');
+    expect(new Set(attempts)).toEqual(new Set(ids));
+    expect(log).toHaveBeenCalledWith(`│  · Smoke test failed (${reason}); retrying`);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic quota');
+  } finally { await live.close(); await sources.close(); }
 });
 it.each([
   { reason: 'text only', calls: undefined },

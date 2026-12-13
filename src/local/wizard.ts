@@ -27,7 +27,8 @@ import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, s
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
-import { setupFailureReason } from './setup-failure.js';
+import { validSetupCall } from './source-contract.js';
+import { SetupRefusal, setupFailureReason } from './setup-failure.js';
 import { accountParkedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
@@ -600,12 +601,8 @@ export async function probeSetupOperator(port: number, source: string, signal: A
   if (calls?.length === 1 && calls[0]?.function?.name === 'setup_ready' && /^\{\s*\}$/.test(calls[0].function.arguments ?? '')) return true;
   throw new OperatorProbeFailure(calls?.length ? 'model made the wrong tool call' : 'model answered without a tool call');
 }
-function emptySetupArguments(value: unknown) {
-  if (typeof value !== 'string') return false;
-  try {
-    const args: unknown = JSON.parse(value);
-    return args !== null && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0;
-  } catch { return false; }
+function invalidSetupReply() {
+  return new SetupRefusal('invalid tool reply', 'Grunt did not return the expected setup_ready tool call');
 }
 // One real completion through model grunt: the router picks the route, as it
 // will for the person's own requests. Fixed outcomes; model text is never copied.
@@ -613,22 +610,17 @@ export async function smokeTest(port: number, signal: AbortSignal) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-smoke-'));
   try {
     const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Setup-Probe': '1' }, signal,
       body: JSON.stringify({ model: 'grunt', cwd: directory, stream: false, max_tokens: 256,
         messages: [{ role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }],
         tools: [{ type: 'function', function: { name: 'setup_ready', parameters: { type: 'object', properties: {}, additionalProperties: false } } }],
-        // A text-only reply must fail routing so Grunt can try another provider.
-        tool_choice: 'required' })
+        tool_choice: 'auto' })
     });
     if (response.status === 429 || response.status === 402) throw new Error('quota exhausted');
+    if (response.status === 502 && (await response.json().catch(() => null))?.error?.code === 'invalid_setup_call') throw invalidSetupReply();
     if (!response.ok) throw new Error(`grunt returned HTTP ${response.status}`);
-    type ToolCall = { type?: string; function?: { name?: string; arguments?: string } };
-    const result = await response.json().catch(() => ({})) as { choices?: { message?: { tool_calls?: ToolCall[] } }[] };
-    const calls = result?.choices?.[0]?.message?.tool_calls;
-    const call = Array.isArray(calls) && calls.length === 1 ? calls[0] : undefined;
-    if (call?.type !== 'function' || call.function?.name !== 'setup_ready' || !emptySetupArguments(call.function.arguments)) {
-      throw new Error('Grunt did not return the expected setup_ready tool call');
-    }
+    const result = await response.json().catch(() => null);
+    if (!validSetupCall(result?.choices?.[0]?.message?.tool_calls)) throw invalidSetupReply();
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 // Setup explicitly hands off the remaining signups after releasing its session.
