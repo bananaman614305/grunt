@@ -41,6 +41,7 @@ if (process.argv[2] === '--daemon-only') {
 
 await rm('dist', { recursive: true, force: true });
 execFileSync(process.execPath, [fileURLToPath(import.meta.resolve('typescript/bin/tsc'))], { stdio: 'inherit' });
+await copyFile('src/local/grunt-session.js', 'dist/local/grunt-session.js');
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.
 if (posthogKey) await writeFile('dist/local/telemetry-key.js', `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
 await bundleDaemon('dist/local/daemon.mjs');
