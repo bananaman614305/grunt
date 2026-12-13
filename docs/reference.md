@@ -16,10 +16,10 @@ Use `usegrunt` for setup and updates, `grunt` as the local model, and
 `GRUNT_*` for environment settings. Setup and update only manage the
 `grunt.service` (Linux), `ai.grunt.service` (macOS), and Grunt Task Scheduler
 (Windows) identities and resolve state solely from `GRUNT_CONFIG_DIR` or the
-default Grunt configuration directory. Operators with older pre-rename
-installations must migrate their service unit, environment variables, and
-configuration directory to Grunt (or run an earlier release's `usegrunt update`)
-before upgrading to this release.
+default Grunt configuration directory. Operators with older pre-rename installations must migrate their service unit
+and `GRUNT_*` environment variables, and either move their state into the
+default Grunt configuration directory or set the same `GRUNT_CONFIG_DIR` for
+both the service and CLI before upgrading to this release.
 The former `usegrunt add <base-URL>` command belonged to the retired custom router.
 Current installs take a provider ID from the supported list.
 
@@ -1080,8 +1080,9 @@ Setup does not pair with Beeline or create agents or Rooms.
 Grunt state lives under `GRUNT_CONFIG_DIR`, otherwise `$XDG_CONFIG_HOME/grunt`
 or `~/.config/grunt` on Linux and macOS, and `%LOCALAPPDATA%\grunt` on Windows.
 Setup and update do not fall back to pre-rename configuration directories;
-operators migrating an older installation must move its state to the Grunt
-directory (or set `GRUNT_CONFIG_DIR`) and update its service unit to `GRUNT_*`
+operators migrating an older installation must update its service unit to the
+Grunt identity with `GRUNT_*` settings and either move its state to the default
+Grunt directory or set the same `GRUNT_CONFIG_DIR` for both the service and CLI
 before running this release. Keep the selected directory across service restarts.
 
 Setup offers the bundled pool and records enabled providers in
