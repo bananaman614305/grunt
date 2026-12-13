@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
 import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveFallbackSquirePackage, resolveSquirePackage, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
@@ -11,6 +13,41 @@ export type SignupCeremonyOpenInfo = { browserLocation: { kind: 'virtual'; url: 
 export interface SignupRuntime {
   connect?: typeof connectSignupBrowser;
   openSession?: OpenSignupBrowser;
+}
+
+interface SquireVaultTools {
+  call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  close(): Promise<void>;
+}
+
+async function openSquireVault(candidate: ResolvedSquirePackage, options: SquireResolutionOptions) {
+  const env = sanitizeSquireEnv(options.env ?? process.env);
+  const transport = new StdioClientTransport({
+    command: options.execPath ?? process.execPath,
+    args: [candidate.binPath, 'server'],
+    env: {
+      ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup',
+    },
+    stderr: 'ignore',
+  });
+  const client = new Client({ name: 'grunt', version: '1' });
+  const requestOptions = options.signal ? { signal: options.signal } : undefined;
+  try {
+    await client.connect(transport, requestOptions);
+  } catch (error) {
+    await transport.close().catch(() => {});
+    throw error;
+  }
+  return {
+    async call(name, args) {
+      const result = await client.callTool({ name, arguments: args }, undefined, requestOptions);
+      const data = result.structuredContent;
+      if (result.isError || !data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`Squire ${name} did not complete`);
+      return { ...data };
+    },
+    close: () => client.close(),
+  } satisfies SquireVaultTools;
 }
 export const SQUIRE_CLIENT_TOO_OLD = withRunHint('Trusty Squire must support the native browser client.', SQUIRE_UPDATE_COMMAND, 'npx usegrunt setup');
 
@@ -88,9 +125,10 @@ export async function connectSignupBrowser(input: {
   onBrokerStart?: () => void;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   options?: SquireResolutionOptions;
-}): Promise<{ openSession: OpenSignupBrowser; state: 'existing' | 'installed' }> {
+}): Promise<{ openSession: OpenSignupBrowser; state: 'existing' | 'installed'; openVault?: () => Promise<SquireVaultTools> }> {
   const options = { ...input.options, signal: input.signal };
   const { entry: candidate, client } = await loadSquireClient(input.directory, options);
+  const openVault = () => openSquireVault(candidate, options);
   const socketPath = process.env.TRUSTY_SQUIRE_BROKER_SOCKET;
   if (socketPath) {
     return { state: 'existing', openSession: session => client.openSession({ ...session, socketPath }) };
@@ -113,7 +151,7 @@ export async function connectSignupBrowser(input: {
       try { return [JSON.parse(line) as ConnectReport]; } catch { return []; }
     });
     if (reports.some(report => report?.state === 'connected' && report.account?.providers?.includes('google'))) {
-      return { state: notified ? 'installed' : 'existing', openSession: client.openSession };
+      return { state: notified ? 'installed' : 'existing', openSession: client.openSession, openVault };
     }
     const last = reports.findLast(report => report?.terminal);
     if (!last || (last.state !== 'needs-sign-in' && last.state !== 'busy')) {

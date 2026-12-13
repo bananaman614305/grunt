@@ -28,7 +28,7 @@ import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess, verifyKiloGrant } from './kilo.js';
 import { clearDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { dataSharingAccepted, dataSharingPolicies, registryDataSharingPolicies } from './data-sharing.js';
-import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
+import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, standingSquireGrant, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
 import type { FreeApiGrant } from './free-api.js';
 import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import {
@@ -481,6 +481,8 @@ export class BrowserSquire implements SetupSquire {
   signupFailureDetail(provider: string) { return this.failureDetails.get(provider); }
   private readonly models: SignupModels;
   private openSession: OpenSignupBrowser | undefined;
+  private openVault: Awaited<ReturnType<typeof connectSignupBrowser>>['openVault'];
+  private remoteVault: ReturnType<NonNullable<typeof this.openVault>> | undefined;
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
   private stagedProviders = new Map<string, number>();
@@ -566,12 +568,20 @@ export class BrowserSquire implements SetupSquire {
       const credentials = filter
         ? summaries.filter(item => filter.includes(item.service.toLowerCase()))
         : summaries;
-      return { credentials };
+      if (!this.openVault) return { credentials };
+      const remote = await this.callRemoteVault(name, args).catch(() => {
+        this.signal.throwIfAborted();
+        return undefined;
+      });
+      return { credentials: [...credentials, ...(Array.isArray(remote?.credentials) ? remote.credentials : [])] };
     }
     if (name === 'grant_app_access') {
       const reference = typeof args.reference === 'string' ? args.reference : '';
       const providerId = parseLocalVaultReference(reference);
       if (!providerId) {
+        if (this.openVault && reference.startsWith('vault://') && !isLocalVaultReference(reference)) {
+          return { ...await standingSquireGrant(this.directory, reference, (tool, input) => this.callRemoteVault(tool, input)) };
+        }
         throw new Error('No local Grunt vault credential matches the requested reference');
       }
       const inMemory = this.capturedInMemory.get(providerId);
@@ -586,9 +596,21 @@ export class BrowserSquire implements SetupSquire {
       throw new Error(`No captured credential available for ${providerId}`);
     }
     if (name === 'fetch_credential' || name === 'use_credential') {
+      if (this.openVault && (args.action === 'resume' || typeof args.reference === 'string' && !isLocalVaultReference(args.reference))) {
+        return this.callRemoteVault(name, args);
+      }
       return { status: 'refused', reason: 'Signup stores captured keys directly in Grunt local vault' };
     }
     throw new Error(`Unsupported local signup operation: ${name}`);
+  }
+  private async callRemoteVault(name: string, args: ObjectValue) {
+    this.signal.throwIfAborted();
+    if (!this.openVault) throw new Error('Squire vault is unavailable');
+    const vault = await (this.remoteVault ??= this.openVault().catch(error => {
+      this.remoteVault = undefined;
+      throw error;
+    }));
+    return vault.call(name, args);
   }
   private serviceSignal(provider: string) {
     let controller = this.services.get(provider);
@@ -650,6 +672,7 @@ export class BrowserSquire implements SetupSquire {
         ...(this.options.squireOptions ? { options: this.options.squireOptions } : {}),
       });
       this.openSession = this.options.signupRuntime?.openSession ?? connected.openSession;
+      this.openVault = connected.openVault;
       this.connectionState = connected.state;
     } catch (error) {
       this.signal.throwIfAborted();
@@ -671,7 +694,16 @@ export class BrowserSquire implements SetupSquire {
     },
     grant: async (reference: string) => {
       let grant = this.grants.get(reference);
-      if (!grant) { grant = this.grant(reference).catch(error => { this.grants.delete(reference); throw error; }); this.grants.set(reference, grant); }
+      if (!grant) {
+        grant = this.grant(reference).then(result => {
+          if (!isLocalVaultReference(reference)) this.grants.delete(reference);
+          return result;
+        }, error => {
+          this.grants.delete(reference);
+          throw error;
+        });
+        this.grants.set(reference, grant);
+      }
       return grant;
     }
   };
@@ -949,7 +981,7 @@ export class BrowserSquire implements SetupSquire {
     this.shutdown.abort();
     await Promise.allSettled(this.pending.values());
     this.capturedInMemory.clear();
-    await this.models.close();
+    await Promise.all([this.models.close(), this.remoteVault?.then(vault => vault.close(), () => {})]);
   }
 }
 
