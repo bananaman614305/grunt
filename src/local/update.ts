@@ -7,8 +7,8 @@ import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginSetupSession } from './setup-session.js';
-import { gruntEnv } from '../brand.js';
-import { bootoutService, installedConfigRoot, legacyService, migrateServiceEnvironment, prepareServiceMigration, serviceEnvironment, serviceEnvironmentTokens as environmentTokens } from './service-migration.js';
+import { configRoot, gruntEnv } from '../brand.js';
+import { bootoutService, serviceEnvironment, serviceEnvironmentTokens as environmentTokens } from './service-helpers.js';
 import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
@@ -33,7 +33,7 @@ export interface UpdateOptions {
   signal?: AbortSignal; platform?: 'linux' | 'darwin' | 'win32'; notify?: (line: string) => void;
   now?: () => number; wait?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
-interface Service { identity: string; port: number; node: string; entry: string; active: boolean; automaticSources?: string[]; windowsEnv?: Record<string, string>; migration?: Awaited<ReturnType<typeof prepareServiceMigration>>; stop(): Promise<void>; start(): Promise<void> }
+interface Service { identity: string; port: number; node: string; entry: string; active: boolean; automaticSources?: string[]; windowsEnv?: Record<string, string>; stop(): Promise<void>; start(): Promise<void> }
 const failed = (message: string) => new Error(message);
 const runCommand: UpdateRun = async (binary, args, options = {}) => {
   try { return (await execute(binary, args, { ...options, timeout: options.timeout ?? 30000, maxBuffer: 2 * 1024 * 1024 })).stdout; }
@@ -68,24 +68,16 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
   }
   const recoveryRun = (binary: string, args: string[]) => run(binary, args, { env, timeout: 210000 });
   if (platform === 'linux') {
+    const identity = 'grunt.service';
     const properties = ['LoadState', 'ExecStart', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment', 'ActiveState'];
-    const candidates = await Promise.all(['grunt.service', `${legacyService}.service`].map(async identity => {
-      const values = await Promise.all(properties.map(property => run('systemctl', ['--user', 'show', identity, '-p', property, '--value'], opts))).catch(() => undefined);
-      if (!values || values[0]?.trim() !== 'loaded') return;
-      const original = serviceEnvironment(values[2] ?? '');
-      const legacy = identity === `${legacyService}.service`;
-      return { identity, values, effective: legacy ? migrateServiceEnvironment(original) : original, original, legacy };
-    }));
-    const loaded = candidates.filter(candidate => candidate !== undefined);
-    const matching = loaded.filter(candidate => {
-      const stateDirectory = gruntEnv('CONFIG_DIR', candidate.effective);
-      return stateDirectory?.startsWith('/') && resolve(stateDirectory) === directory;
-    });
-    if (matching.length > 1) throw failed(`Multiple Grunt services own this configuration directory; stop the duplicate before updating. Inspect with: ${serviceStatusCommand({ platform: 'linux' })}`);
-    const selectedService = matching[0];
-    if (!selectedService) throw failed(loaded.length ? `The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'linux' })}` : 'No installed Grunt service was found; run npx usegrunt setup first');
-    const { identity, effective, original, legacy } = selectedService;
-    const [, rawExec, , files, unset, state] = selectedService.values as [string, string, string, string, string, string];
+    const values = await Promise.all(properties.map(property => run('systemctl', ['--user', 'show', identity, '-p', property, '--value'], opts))).catch(() => undefined);
+    if (!values || values[0]?.trim() !== 'loaded') throw failed('No installed Grunt service was found; run npx usegrunt setup first');
+    const effective = serviceEnvironment(values[2] ?? '');
+    const stateDirectory = gruntEnv('CONFIG_DIR', effective);
+    if (!stateDirectory?.startsWith('/') || resolve(stateDirectory) !== directory) {
+      throw failed(`The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'linux' })}`);
+    }
+    const [, rawExec, , files, unset, state] = values as [string, string, string, string, string, string];
     const exec = systemdDecode(rawExec), node = unquote(exec.match(/(?:^|[ {])path=([^;]+);/)?.[1]?.trim() ?? '');
     const argv = exec.match(/argv\[\]=(.*?);/)?.[1]?.trim();
     const managedEntry = supportedEntries.find(file => [`${node} ${file}`, `"${node}" "${file}"`, `${node} "${file}"`, `"${node}" ${file}`].includes(argv ?? ''));
@@ -96,60 +88,41 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
     // an ambiguous endpoint rather than probing another project's port.
     const removedSettings = environmentTokens(unset).map(value => value.split('=', 1)[0]!);
     const removed = Object.fromEntries(removedSettings.map(name => [name, '1']));
-    const normalizedRemoved = legacy ? migrateServiceEnvironment(removed) : removed;
-    if (files.trim() || normalizedRemoved.GRUNT_PORT || normalizedRemoved.GRUNT_CONFIG_DIR) throw failed('The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service');
+    if (files.trim() || removed.GRUNT_PORT || removed.GRUNT_CONFIG_DIR) throw failed('The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service');
     const selected = port(gruntEnv('PORT', effective));
     if (!['active', 'inactive', 'failed'].includes(state.trim())) throw failed('The Grunt service is changing state; retry the update after it settles. Run: systemctl --user status grunt.service && usegrunt update');
-    const selectionOverride = normalizedRemoved.GRUNT_SOURCES || normalizedRemoved.GRUNT_DAEMON;
+    const selectionOverride = removed.GRUNT_SOURCES || removed.GRUNT_DAEMON;
     const automaticSources = !selectionOverride && gruntEnv('DAEMON', effective) === '1' ? gruntEnv('SOURCES', effective)?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
-    const property = (name: string) => run('systemctl', ['--user', 'show', identity, '-p', name, '--value'], opts).then(value => value.trim());
-    const migration = legacy ? await prepareServiceMigration({ platform, file: await property('FragmentPath'),
-      node, entry: managedEntry, effective: migrateServiceEnvironment(original), original, enabled: await property('UnitFileState'), run: recoveryRun }) : undefined;
     return { identity, port: selected, node, entry: managedEntry, active: state.trim() === 'active', ...(automaticSources ? { automaticSources } : {}),
-      ...(migration ? { migration } : {}),
       stop: () => run('systemctl', ['--user', 'stop', identity], { env, timeout: 210000 }).then(() => {}),
       start: () => run('systemctl', ['--user', 'start', identity], { env }).then(() => {}) };
   }
   const domain = `gui/${process.getuid!()}`;
+  const identity = 'ai.grunt.service';
   const readVariable = (plist: string, name: string) => run('plutil', ['-extract', `EnvironmentVariables.${name}`, 'raw', '-o', '-', plist], opts).then(value => value.replace(/\r?\n$/, '')).catch(() => undefined);
-  const candidates = await Promise.all(['ai.grunt.service', `ai.${legacyService}.service`].map(async identity => {
-    const target = `${domain}/${identity}`;
-    const print = await run('launchctl', ['print', target], opts).catch(() => undefined);
-    if (print === undefined) return;
-    const plist = unquote(print.match(/^\s*path = (.+)$/m)?.[1]?.trim() ?? '');
-    if (!plist.startsWith('/')) throw failed('No installed Grunt service was found; run npx usegrunt setup first');
-    const stat = await lstat(plist);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o022)) throw failed(`The existing Grunt service file is unsafe. Run: ${privateFileFixCommand(plist, { platform: 'darwin' })} && usegrunt update`);
-    const legacy = identity === `ai.${legacyService}.service`;
-    const original: NodeJS.ProcessEnv | undefined = legacy
-      ? JSON.parse(await run('plutil', ['-extract', 'EnvironmentVariables', 'json', '-o', '-', plist], opts)) : undefined;
-    const effective = original ? migrateServiceEnvironment(original) : undefined;
-    const stateDirectory = effective?.GRUNT_CONFIG_DIR ?? await readVariable(plist, 'GRUNT_CONFIG_DIR');
-    return { identity, print, plist, stateDirectory, original, effective };
-  }));
-  const loaded = candidates.filter(candidate => candidate !== undefined);
-  const matching = loaded.filter(candidate => candidate.stateDirectory?.startsWith('/') && resolve(candidate.stateDirectory) === directory);
-  if (matching.length > 1) throw failed(`Multiple Grunt services own this configuration directory; stop the duplicate before updating. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}`);
-  const selectedService = matching[0];
-  if (!selectedService) throw failed(loaded.length ? `The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}` : 'No installed Grunt service was found; run npx usegrunt setup first');
-  const { identity, print, plist, original, effective } = selectedService;
+  const print = await run('launchctl', ['print', `${domain}/${identity}`], opts).catch(() => undefined);
+  if (print === undefined) throw failed('No installed Grunt service was found; run npx usegrunt setup first');
+  const plist = unquote(print.match(/^\s*path = (.+)$/m)?.[1]?.trim() ?? '');
+  if (!plist.startsWith('/')) throw failed('No installed Grunt service was found; run npx usegrunt setup first');
+  const stat = await lstat(plist);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o022)) throw failed(`The existing Grunt service file is unsafe. Run: ${privateFileFixCommand(plist, { platform: 'darwin' })} && usegrunt update`);
+  const stateDirectory = await readVariable(plist, 'GRUNT_CONFIG_DIR');
+  if (!stateDirectory?.startsWith('/') || resolve(stateDirectory) !== directory) {
+    throw failed(`The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}`);
+  }
   // Loaded waiting/exited KeepAlive jobs can restart themselves during a
   // filesystem swap. Support running jobs only until their intent can be
   // distinguished safely from an intentionally paused launchd service.
   if (!/^\s*state = running\s*$/m.test(print)) throw failed(`Start the installed Grunt macOS service before updating; its configuration was not changed. Run: ${serviceStartCommand({ platform: 'darwin' })}`);
   // plutil preserves paths containing spaces without evaluating shell text.
-  const readSetting = (name: string) => effective ? effective['GRUNT_' + name] : readVariable(plist, 'GRUNT_' + name);
   const [argumentsText, portText, managed, selected] = await Promise.all([
     run('plutil', ['-extract', 'ProgramArguments', 'json', '-o', '-', plist], opts),
-    readSetting('PORT'), readSetting('DAEMON'), readSetting('SOURCES')
+    readVariable(plist, 'GRUNT_PORT'), readVariable(plist, 'GRUNT_DAEMON'), readVariable(plist, 'GRUNT_SOURCES')
   ]);
   let args: unknown; try { args = JSON.parse(argumentsText); } catch { throw failed(`The existing Grunt service arguments could not be verified. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}`); }
   if (!Array.isArray(args) || args.length !== 2 || typeof args[0] !== 'string' || !args[0].startsWith('/') || !['node', 'nodejs'].includes(basename(args[0])) || !supportedEntries.includes(args[1])) throw failed(`The existing Grunt service does not use the managed runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}`);
   const automaticSources = managed === '1' ? selected?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
-  const migration = original && effective ? await prepareServiceMigration({ platform: 'darwin', file: plist,
-    node: args[0], entry: args[1], effective, original, run: recoveryRun }) : undefined;
   return { identity, port: port(portText), node: args[0], entry: args[1], active: true, ...(automaticSources ? { automaticSources } : {}),
-    ...(migration ? { migration } : {}),
     stop: () => bootoutService(recoveryRun, domain, identity),
     start: () => run('launchctl', ['bootstrap', domain, plist], { env }).then(() => {}) };
 }
@@ -206,7 +179,7 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
   options.signal?.throwIfAborted();
   const env = options.env ?? process.env, platform = options.platform ?? process.platform;
   if (!['linux', 'darwin', 'win32'].includes(platform)) throw failed('Grunt update requires Linux with systemd, macOS with launchd, or Windows with Task Scheduler');
-  const directory = resolve(options.directory ?? installedConfigRoot(env));
+  const directory = resolve(options.directory ?? configRoot(env));
   const runtime = join(directory, 'runtime');
   try {
     await privateDirectory(directory);
@@ -234,7 +207,7 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     }
   };
   let temporary: string | undefined, backup: string | undefined, stopped = false, swapped = false;
-  let service: Service | undefined, migration: Service['migration'];
+  let service: Service | undefined;
   let rollbackSelection: (() => Promise<void>) | undefined;
   try {
     signal.throwIfAborted();
@@ -243,7 +216,7 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     notify('Fetching the latest Grunt release from npm');
     const download = await latest(fetcher, AbortSignal.any([signal, AbortSignal.timeout(60000)]));
     signal.throwIfAborted();
-    if (service.active && !service.migration && await runningRuntimeVersion(service.port, signal, fetcher) === download.version) {
+    if (service.active && await runningRuntimeVersion(service.port, signal, fetcher) === download.version) {
       await migratePi(service.port);
       return { version: download.version, port: service.port, active: true };
     }
@@ -300,16 +273,12 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     signal.throwIfAborted();
     rollbackSelection = await migrateAutomaticPool(directory, service.automaticSources);
     signal.throwIfAborted();
-    migration = service.migration;
-    if (migration) { await migration.apply(); signal.throwIfAborted(); }
     if (!service.active) {
-      await migration?.finish();
       notify(`Grunt ${download.version} is installed; the service remains stopped`);
       await migratePi(service.port);
       return { version: download.version, port: service.port, backup, active: false };
     }
-    if (migration) await migration.start();
-    else await service.start();
+    await service.start();
     const readyBy = now() + 30000; let ready = false;
     while (now() < readyBy) {
       signal.throwIfAborted();
@@ -317,7 +286,6 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
       await wait(250, signal);
     }
     if (!ready) throw failed(`The updated Grunt daemon did not become ready. Inspect with: ${serviceStatusCommand({ platform })}`);
-    await migration?.finish();
     notify(`Grunt ${download.version} is ready on port ${service.port}`);
     await migratePi(service.port);
     return { version: download.version, port: service.port, backup, active: true };
@@ -325,8 +293,7 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     if (rollbackSelection) await rollbackSelection().catch(() => notify('Automatic source selection cleanup needs attention; restoring the previous runtime'));
     if ((stopped || swapped) && service) {
       try {
-        if (migration) await migration.restore();
-        else if (stopped) await service.stop();
+        if (stopped) await service.stop();
         if (swapped && backup) { await rename(runtime, join(directory, `runtime-failed-${randomUUID()}`)); await rename(backup, runtime); }
         if (stopped) await service.start();
       } catch { throw failed(`Grunt update failed and the previous service could not be restarted; the saved runtime backup was retained. Inspect with: ${serviceStatusCommand({ platform })}`); }

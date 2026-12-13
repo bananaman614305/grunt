@@ -1,7 +1,7 @@
 # Grunt reference
 
-Grunt uses `usegrunt`, the `grunt` model/provider ID, `GRUNT_*` settings and
-`~/.config/grunt` for new installations.
+Grunt uses `usegrunt`, the `grunt` model/provider ID, `GRUNT_*` settings, and
+`~/.config/grunt` (or `GRUNT_CONFIG_DIR`).
 
 [Website](https://grunt.run) · [npm package](https://www.npmjs.com/package/usegrunt) ·
 [Vision](../VISION.md) · [Changelog](../CHANGELOG.md) · [Project instructions](../CLAUDE.md)
@@ -13,8 +13,13 @@ Grunt uses `usegrunt`, the `grunt` model/provider ID, `GRUNT_*` settings and
 ## Compatibility with existing installations
 
 Use `usegrunt` for setup and updates, `grunt` as the local model, and
-`GRUNT_*` for environment settings. Setup and update migrate an earlier managed
-daemon to the Grunt service identity and keep its private configuration directory.
+`GRUNT_*` for environment settings. Setup and update only manage the
+`grunt.service` (Linux), `ai.grunt.service` (macOS), and Grunt Task Scheduler
+(Windows) identities and resolve state solely from `GRUNT_CONFIG_DIR` or the
+default Grunt configuration directory. Operators with older pre-rename installations must migrate their service unit
+and `GRUNT_*` environment variables, and either move their state into the
+default Grunt configuration directory or set the same `GRUNT_CONFIG_DIR` for
+both the service and CLI before upgrading to this release.
 The former `usegrunt add <base-URL>` command belonged to the retired custom router.
 Current installs take a provider ID from the supported list.
 
@@ -1074,8 +1079,11 @@ Setup does not pair with Beeline or create agents or Rooms.
 
 Grunt state lives under `GRUNT_CONFIG_DIR`, otherwise `$XDG_CONFIG_HOME/grunt`
 or `~/.config/grunt` on Linux and macOS, and `%LOCALAPPDATA%\grunt` on Windows.
-Upgrades keep existing managed state at
-its original path. Keep the selected directory across service restarts.
+Setup and update do not fall back to pre-rename configuration directories;
+operators migrating an older installation must update its service unit to the
+Grunt identity with `GRUNT_*` settings and either move its state to the default
+Grunt directory or set the same `GRUNT_CONFIG_DIR` for both the service and CLI
+before running this release. Keep the selected directory across service restarts.
 
 Setup offers the bundled pool and records enabled providers in
 `installed-sources.json`. It copies the daemon and registry to a runtime
@@ -1084,8 +1092,10 @@ restarts after a crash. Setup attempts to enable lingering so the service starts
 at boot and survives logout. If that fails, run `loginctl enable-linger` as the
 installing user. On macOS, the `ai.grunt.service` LaunchAgent starts at login
 and restarts after a crash. On Windows, a limited Scheduled Task starts the
-daemon in the installing user's session at sign-in. When setup or update replaces an older service
-identity, it carries forward the effective port and Linux unit overrides.
+daemon in the installing user's session at sign-in. Setup and update only
+manage the Grunt service identity (`grunt.service` on Linux, `ai.grunt.service`
+on macOS, and the Grunt Scheduled Task on Windows) and do not migrate earlier
+service units automatically.
 
 In the ready-first flow, providers join the installed runtime as their checks
 finish. Setup preserves other Pi providers. `PI_CODING_AGENT_DIR` selects a

@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { daemonFile } from './daemon-files.js';
 import { openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { xml } from './service-migration.js';
+import { xml } from './service-helpers.js';
 import { serviceStatusCommand } from './dependency-hints.js';
 
 type Run = (command: string, args: string[]) => Promise<string>;

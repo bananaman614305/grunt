@@ -1369,8 +1369,7 @@ function piModels(provider: Record<string, unknown>) {
   if (!Array.isArray(provider.models) || provider.models.some(model => !model || typeof model !== 'object' || Array.isArray(model))) throw piFailure('Pi grunt provider has invalid models');
   return provider.models as Record<string, unknown>[];
 }
-async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown, migrateMilo = false): Promise<Change> {
-  const saved = migrateMilo ? migrateMiloPiSettings(current.saved) : current.saved;
+async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown): Promise<Change> {
   let override: { reserveTokens: number; keepRecentTokens: number } = PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
   if (typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS) override = PI_COMPACTION_MODEL_OVERRIDE;
   else if (typeof contextWindow === 'number' && contextWindow >= 131072) override = PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE;
@@ -1391,9 +1390,9 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
     && (existingOverride as Record<string, unknown>).keepRecentTokens === override.keepRecentTokens
     && Object.keys(existingOverride as Record<string, unknown>).length === 2
   );
-  if (overrideMatches && saved.retry !== undefined && JSON.stringify(saved) === JSON.stringify(current.saved)) return { changed: false };
+  if (overrideMatches && current.saved.retry !== undefined) return { changed: false };
   const updated: Record<string, unknown> = {
-    ...saved,
+    ...current.saved,
     compaction: {
       ...compaction,
       modelOverrides: {
@@ -1406,24 +1405,6 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
   return writePiConfig(current, updated);
 }
 
-function migrateMiloPiSettings(saved: Record<string, unknown>) {
-  const settings = { ...saved };
-  if (settings.defaultProvider === 'milo') {
-    settings.defaultProvider = 'grunt';
-    settings.defaultModel = 'grunt';
-  } else if (settings.defaultModel === 'milo/auto' || settings.defaultModel === 'milo/milo/auto') {
-    settings.defaultModel = 'grunt';
-  }
-  if (Array.isArray(settings.enabledModels)) {
-    const legacy = (model: unknown) => typeof model === 'string' && (model === 'milo' || model.startsWith('milo/'));
-    if (settings.enabledModels.some(legacy)) {
-      const models = settings.enabledModels.filter(model => !legacy(model));
-      if (!models.includes('grunt/grunt')) models.push('grunt/grunt');
-      settings.enabledModels = models;
-    }
-  }
-  return settings;
-}
 export async function configurePi(port = 8788, options: PiConfigureOptions = {}): Promise<Change> {
   const env = options.env ?? process.env, current = await readPiConfig(env), providers = objectOrEmpty(current.saved.providers, 'Pi models config');
   const previous = providers.grunt;
@@ -1436,15 +1417,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const explicit = options.workingContextTokens !== undefined || env.GRUNT_WORKING_CONTEXT_TOKENS !== undefined;
   const from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
   const contextWindow = piContext(env, options.workingContextTokens), generated = piProvider(port, contextWindow);
-  // Milo used a different models/auth schema. Keep named providers and
-  // credentials outside that retired namespace, along with the user's settings.
-  const { milo: _milo, ...activeProviders } = providers;
-  const saved = { ...current.saved };
-  if (saved.default === 'milo/auto' || saved.default === 'milo/milo/auto') delete saved.default;
-  const [currentSettings, currentAuth] = await Promise.all([
-    readPiSettings(current.directory), readPiProfile(current.directory, 'auth.json')
-  ]);
-  const { milo: _miloAuth, ...activeAuth } = currentAuth.saved;
+  const currentSettings = await readPiSettings(current.directory);
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
@@ -1452,11 +1425,10 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
       ...(explicit || managed && typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
-  const configChange = await writePiConfig(current, { ...saved, providers: { ...activeProviders, grunt: { ...provider, ...generated, models: merged } } });
-  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow, true);
-  const authChange: Change = Object.hasOwn(currentAuth.saved, 'milo') ? await writePiConfig(currentAuth, activeAuth) : { changed: false };
+  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow);
   const extensionChange = await writePiSessionExtension(current.directory);
-  return combine(configChange, settingsChange, authChange, extensionChange);
+  return combine(configChange, settingsChange, extensionChange);
 }
 /** Update the output budget, input modalities, reasoning capability, compaction/retry defaults, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {

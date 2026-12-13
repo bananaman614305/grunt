@@ -23,7 +23,7 @@ import type { Harness } from './harnesses.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrateServiceEnvironment, prepareServiceMigration, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-migration.js';
+import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
@@ -125,7 +125,7 @@ export async function connectSquire(options: {
 } = {}) {
   options.signal?.throwIfAborted();
   const squire = options.squire ?? new BrowserSquire({
-    directory: options.directory ?? installedConfigRoot(),
+    directory: options.directory ?? configRoot(),
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.onBrokerStart ? { onBrokerStart: options.onBrokerStart } : {}),
     onSignInOpen: options.onSignInOpen ?? logEmbeddedSignInOpen,
@@ -170,7 +170,7 @@ async function enableLinger(signal?: AbortSignal) {
 }
 const isPublicContextSource = (source: string) => {
   if (source === 'freepi') return true;
-  const entry = resolveRegistryMigrations(readEffectiveRegistry(installedConfigRoot())).adapters.find(adapter => adapter.id === source);
+  const entry = resolveRegistryMigrations(readEffectiveRegistry(configRoot())).adapters.find(adapter => adapter.id === source);
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 };
 const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
@@ -181,7 +181,7 @@ const supportedAddIds = (registry: Registry) => [
     ...registry.adapters.filter(adapter => isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter)).map(adapter => adapter.id)
   ])
 ];
-export async function installedSources(directory = installedConfigRoot(), registry = readEffectiveRegistry(directory)) {
+export async function installedSources(directory = configRoot(), registry = readEffectiveRegistry(directory)) {
   try {
     const sources: unknown = JSON.parse(await readFile(join(directory, 'installed-sources.json'), 'utf8'));
     if (!Array.isArray(sources) || sources.some(id => typeof id !== 'string')) throw new Error('Invalid saved grunt sources');
@@ -210,7 +210,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   };
   options.signal?.throwIfAborted();
   if (!['linux', 'darwin', 'win32'].includes(process.platform)) throw new Error('grunt background service requires systemd, launchd, or Task Scheduler');
-  const directory = resolve(installedConfigRoot()), runtime = join(directory, 'runtime');
+  const directory = resolve(configRoot()), runtime = join(directory, 'runtime');
   const effectiveRegistry = options.registry ?? readEffectiveRegistry(directory);
   const selected = [...new Set(adapters ?? (await stage(() => installedSources(directory, effectiveRegistry))).split(','))].filter(id => id && !disabledAdapters.has(id));
   if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection. Run: npx usegrunt setup');
@@ -344,40 +344,34 @@ export async function installBackgroundService(entry: string, env: Record<string
   options.signal?.throwIfAborted();
   const linux = process.platform === 'linux';
   const domain = `gui/${process.getuid!()}`;
-  const existing: { identity: string; file: string; contents: string }[] = [];
+  const file = linux
+    ? join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', `${name}.service`)
+    : join(homedir(), 'Library', 'LaunchAgents', `ai.${name}.service.plist`);
+  let existingContents: string | undefined;
   const read = async (binary: string, args: string[]) =>
     (await stage(() => promisify(execFile)(binary, args, { timeout: 10000, ...(options.signal ? { signal: options.signal } : {}) }))).stdout.trimEnd();
-  for (const identity of [name, legacyService]) {
-    const file = linux
-      ? join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', `${identity}.service`)
-      : join(homedir(), 'Library', 'LaunchAgents', `ai.${identity}.service.plist`);
-    try {
-      const info = await stage(() => lstat(file));
-      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) throw new Error(withRunHint('The existing Grunt service file is unsafe.', privateFileFixCommand(file), 'npx usegrunt setup'));
-      existing.push({ identity, file, contents: await stage(() => readFile(file, 'utf8')) });
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  }
-  if (existing.length > 1) throw new Error(`Multiple Grunt service identities are installed; resolve the duplicate before setup. Run: ${linux ? 'ls -la ~/.config/systemd/user/*.service' : 'ls -la ~/Library/LaunchAgents/ai.*.service.plist'}`);
-  if (existing[0]) {
-    const { identity, file, contents } = existing[0];
-    const legacy = identity === legacyService;
+  try {
+    const info = await stage(() => lstat(file));
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) throw new Error(withRunHint('The existing Grunt service file is unsafe.', privateFileFixCommand(file), 'npx usegrunt setup'));
+    existingContents = await stage(() => readFile(file, 'utf8'));
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  if (existingContents !== undefined) {
+    const contents = existingContents;
     const previousEntry = join(dirname(entry), legacyDaemonFile);
     const replacement = replaceServiceEntry(contents, linux, previousEntry, entry);
     if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
-    const property = (name: string) => read('systemctl', ['--user', 'show', `${identity}.service`, '-p', name, '--value']);
+    const property = (prop: string) => read('systemctl', ['--user', 'show', `${name}.service`, '-p', prop, '--value']);
     const plist = (key: string, format: string) => read('plutil', ['-extract', key, format, '-o', '-', file]);
-    const installed: NodeJS.ProcessEnv = linux ? serviceEnvironment(await property('Environment'))
-      : legacy ? JSON.parse(await plist('EnvironmentVariables', 'json'))
-        : { GRUNT_CONFIG_DIR: await plist('EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw'),
-          GRUNT_PORT: await plist('EnvironmentVariables.GRUNT_PORT', 'raw'),
-          GRUNT_SOURCES: await plist('EnvironmentVariables.GRUNT_SOURCES', 'raw').catch(() => undefined) };
-    const effective = legacy ? migrateServiceEnvironment(installed) : installed;
+    const effective: NodeJS.ProcessEnv = linux ? serviceEnvironment(await property('Environment'))
+      : { GRUNT_CONFIG_DIR: await plist('EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw'),
+        GRUNT_PORT: await plist('EnvironmentVariables.GRUNT_PORT', 'raw'),
+        GRUNT_SOURCES: await plist('EnvironmentVariables.GRUNT_SOURCES', 'raw').catch(() => undefined) };
     if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error(`The existing Grunt service uses a different configuration directory; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const port = effective.GRUNT_PORT;
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
     if (options.selectedSources && serviceSources?.length) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, [...new Set(serviceSources)], options.selectedSources, options.registry));
-    const loaded = linux ? undefined : await read('launchctl', ['print', `${domain}/ai.${identity}.service`]).catch(() => undefined);
+    const loaded = linux ? undefined : await read('launchctl', ['print', `${domain}/ai.${name}.service`]).catch(() => undefined);
     const wasActive = linux ? await property('ActiveState') === 'active' : /^\s*state = running\s*$/m.test(loaded ?? '');
     const versionChanged = wasActive && await stage(() => runtimeVersionChanged(port, options.signal));
     // Leave a working runtime in place during provider setup. An older daemon
@@ -386,72 +380,44 @@ export async function installBackgroundService(entry: string, env: Record<string
     await options.installRuntime?.();
     const recoveryRun = async (binary: string, args: string[]) =>
       (await promisify(execFile)(binary, args, { timeout: 30000 })).stdout;
-    if (legacy) {
-      const enabled = linux ? await property('UnitFileState') : undefined;
-      const migration = await stage(() => prepareServiceMigration({
-        platform: linux ? 'linux' : 'darwin', file, node: process.execPath, entry, previousEntry,
-        effective: migrateServiceEnvironment(installed), original: installed,
-        ...(enabled !== undefined ? { enabled, enableNew: true } : {}), run: recoveryRun
-      }));
-      try {
-        if (linux) await run('systemctl', ['--user', 'stop', `${identity}.service`]);
-        else await stage(() => bootoutService(recoveryRun, domain, `ai.${identity}.service`));
-        await stage(() => migration.apply());
-        if (linux) await stage(() => enableLinger(options.signal));
-        await stage(() => migration.start());
-        await checkService(Number(port), 90000, options.signal);
-        await migration.finish();
-      } catch (error) {
-        try {
-          await migration.restore();
-          await options.restoreRuntime?.();
-          if (wasActive) {
-            if (linux) await recoveryRun('systemctl', ['--user', 'start', `${identity}.service`]);
-            else await recoveryRun('launchctl', ['bootstrap', domain, file]);
-          }
-        } catch { throw new ServiceRecoveryError(`Grunt setup could not restore the previous service. Inspect the user service manager before retrying. Run: ${serviceStatusCommand()}`); }
-        throw error;
+    const replace = async (value: string) => {
+      const temporary = file + '-' + randomUUID();
+      try { await writeFile(temporary, value, { mode: 0o600, flag: 'wx' }); await rename(temporary, file); }
+      finally { await rm(temporary, { force: true }); }
+    };
+    let replaced = false, activating = false;
+    try {
+      if (replacement !== contents) {
+        await replace(replacement);
+        replaced = true;
+        if (linux) await run('systemctl', ['--user', 'daemon-reload']);
       }
-    } else {
-      const replace = async (value: string) => {
-        const temporary = file + '-' + randomUUID();
-        try { await writeFile(temporary, value, { mode: 0o600, flag: 'wx' }); await rename(temporary, file); }
-        finally { await rm(temporary, { force: true }); }
-      };
-      let replaced = false, activating = false;
-      try {
-        if (replacement !== contents) {
-          await replace(replacement);
-          replaced = true;
-          if (linux) await run('systemctl', ['--user', 'daemon-reload']);
-        }
-        if (linux) {
-          await run('systemctl', ['--user', 'enable', 'grunt.service']);
-          await stage(() => enableLinger(options.signal));
-          activating = true;
-          await run('systemctl', ['--user', replaced || versionChanged ? 'restart' : 'start', 'grunt.service']);
-        } else {
-          activating = true;
-          await run('launchctl', ['bootout', `${domain}/ai.grunt.service`]).catch(() => {});
-          options.signal?.throwIfAborted();
-          await run('launchctl', ['bootstrap', domain, file]);
-        }
-        await checkService(Number(port), 90000, options.signal);
-      } catch (error) {
-        try {
-          if (replaced) await replace(contents);
-          await options.restoreRuntime?.();
-          if (linux && replaced) await recoveryRun('systemctl', ['--user', 'daemon-reload']);
-          if (activating && wasActive) {
-            if (linux) await recoveryRun('systemctl', ['--user', 'restart', 'grunt.service']);
-            else {
-              await bootoutService(recoveryRun, domain, 'ai.grunt.service');
-              await recoveryRun('launchctl', ['bootstrap', domain, file]);
-            }
-          }
-        } catch { throw new ServiceRecoveryError(`Grunt setup could not restore the previous service. Inspect the user service manager before retrying. Run: ${serviceStatusCommand()}`); }
-        throw error;
+      if (linux) {
+        await run('systemctl', ['--user', 'enable', 'grunt.service']);
+        await stage(() => enableLinger(options.signal));
+        activating = true;
+        await run('systemctl', ['--user', replaced || versionChanged ? 'restart' : 'start', 'grunt.service']);
+      } else {
+        activating = true;
+        await run('launchctl', ['bootout', `${domain}/ai.grunt.service`]).catch(() => {});
+        options.signal?.throwIfAborted();
+        await run('launchctl', ['bootstrap', domain, file]);
       }
+      await checkService(Number(port), 90000, options.signal);
+    } catch (error) {
+      try {
+        if (replaced) await replace(contents);
+        await options.restoreRuntime?.();
+        if (linux && replaced) await recoveryRun('systemctl', ['--user', 'daemon-reload']);
+        if (activating && wasActive) {
+          if (linux) await recoveryRun('systemctl', ['--user', 'restart', 'grunt.service']);
+          else {
+            await bootoutService(recoveryRun, domain, 'ai.grunt.service');
+            await recoveryRun('launchctl', ['bootstrap', domain, file]);
+          }
+        }
+      } catch { throw new ServiceRecoveryError(`Grunt setup could not restore the previous service. Inspect the user service manager before retrying. Run: ${serviceStatusCommand()}`); }
+      throw error;
     }
     return port;
   }
@@ -513,7 +479,7 @@ export async function serviceSources(run: Systemctl = systemctl): Promise<{ sour
 }
 async function setupPort() {
   try {
-    const saved: unknown = JSON.parse(await readFile(join(installedConfigRoot(), 'installed-port.json'), 'utf8'));
+    const saved: unknown = JSON.parse(await readFile(join(configRoot(), 'installed-port.json'), 'utf8'));
     if (typeof saved === 'number' && Number.isInteger(saved) && saved >= 1 && saved <= 65535) return saved;
   } catch { /* A new installation uses its requested port until service admission. */ }
   return Number(gruntEnv('PORT') || '8788');
@@ -583,7 +549,7 @@ export type RegistryOrigin = 'remote' | 'cache' | 'bundled';
 // Same URL and validation as the daemon's RegistrySync; says where the list came from.
 export async function loadRegistry(options: { url?: string; fetcher?: typeof fetch } = {}) {
   let offline = false, cached = false;
-  const registry = new RegistrySync({ directory: installedConfigRoot(), ...options, notify: () => { offline = true; } });
+  const registry = new RegistrySync({ directory: configRoot(), ...options, notify: () => { offline = true; } });
   try {
     await registry.load();
     cached = registry.current.published !== bundledRegistry.published || JSON.stringify(registry.current) !== JSON.stringify(bundledRegistry);
@@ -680,7 +646,7 @@ export async function connectHarnesses(port: number, options: HarnessOptions = {
 }
 const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, installedSources,
   createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void, onBrokerStart: () => void) =>
-    new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen, onBrokerStart }),
+    new BrowserSquire({ directory: configRoot(), onSignInOpen, onBrokerStart }),
   banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
 type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
@@ -698,7 +664,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
       ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
-      : readEffectiveRegistry(installedConfigRoot());
+      : readEffectiveRegistry(configRoot());
     const effectiveAddIds = supportedAddIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
@@ -751,26 +717,26 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     const registry = loadedRegistry ?? (actions.loadRegistry
       ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
-      : readEffectiveRegistry(installedConfigRoot()));
+      : readEffectiveRegistry(configRoot()));
     if (add) {
       if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired. Run: usegrunt status`);
-      const directory = installedConfigRoot();
+      const directory = configRoot();
       if (!options.force && !accountParkedLocally(directory, add)) await assertProviderNotRefused(directory, add);
     }
-    const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? [])
+    const previous = ((await actions.installedSources?.(configRoot(), registry))?.split(',') ?? [])
       .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));
     squire?.useRegistry?.(() => registry);
     const defaults = registry.adapters.filter(adapter =>
       isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)
     ).map(adapter => adapter.id);
     const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
-      if (!await readProviderRefusal(installedConfigRoot(), id)) return id;
+      if (!await readProviderRefusal(configRoot(), id)) return id;
       table.set('source', id, 'off (account refused)');
     }))).filter(id => id !== undefined);
     const sources = add ? [...new Set([...(previous.length ? previous : defaults), add])] : requested;
     const extraPolicies = registryDataSharingPolicies(registry);
     const consent = await table.wait('Checking data sharing settings', () => (actions.approveDataSharing ?? approveDataSharing)({
-      directory: installedConfigRoot(), providers: [...new Set([...sources, 'opencode'])],
+      directory: configRoot(), providers: [...new Set([...sources, 'opencode'])],
       ...(extraPolicies.length ? { extraPolicies } : {}), notice: () => {}
     }), { tty: true, log: false });
     const emitDisclosure = () => {
@@ -799,7 +765,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       table.start();
       try {
-        const directory = installedConfigRoot();
+        const directory = configRoot();
         await table.wait(`Setting up ${add}`, async () => {
           await clearProviderRefusal(directory, add, true);
           if (add === 'opencode') {
@@ -840,7 +806,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const pool = [...new Set(ids)];
     const skipAnonymous = gruntEnv('SETUP_NO_ANONYMOUS') === '1';
     session = await table.wait('Preparing local setup session', () =>
-      beginSetupSession(installedConfigRoot(), revised ? pool : ids, { anonymousKilo: revised && !skipAnonymous }));
+      beginSetupSession(configRoot(), revised ? pool : ids, { anonymousKilo: revised && !skipAnonymous }));
     session.signal.addEventListener('abort', abortSetup, { once: true });
     session.signal.throwIfAborted();
     await table.wait('Starting local service', () => actions.installService(pool, { signal: session!.signal, registry }), { tty: true, log: false });
@@ -927,7 +893,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       if (ids.includes(id) && !settled.has(id)) table.set('source', id, state === 'waiting' ? 'waiting' : 'connecting');
     });
     const provision = async (adapters: string[], kiloAccount = false) => {
-      const outcome = await actions.setupFallbacks({ directory: installedConfigRoot(), run: command, adapters, notify, onSettled, connect,
+      const outcome = await actions.setupFallbacks({ directory: configRoot(), run: command, adapters, notify, onSettled, connect,
         registry: () => registry,
         onStarted: (id: string) => { if (!settled.has(id)) table.set('source', id, 'connecting'); },
         signal: session!.signal, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });
@@ -979,7 +945,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (revised && !smoked) throw new Error('Grunt did not answer a request through model grunt. Run usegrunt status, then usegrunt setup to resume.');
     const version = installedRuntimeVersion();
     // Queued for the daemon to send, so setup never waits on the network.
-    await queueSetupCompleted({ directory: installedConfigRoot(), sourcesConfigured: readyCount, ...(version ? { version } : {}) });
+    await queueSetupCompleted({ directory: configRoot(), sourcesConfigured: readyCount, ...(version ? { version } : {}) });
     if (plan?.discoverLater && actions.connectHarnesses) {
       firstReady = table.wait('Configuring coding tools', () => actions.connectHarnesses!(port, { table }));
     }

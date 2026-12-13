@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { chmod, link, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -22,13 +22,12 @@ vi.mock('node:os', async original => {
 vi.mock('./squire-client-path.js', () => ({ saveSquireClientPath: vi.fn(async () => {}) }));
 vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 
-import { checkFallbackServices, checkService, installedSources, installService, installBackgroundService, preflight, resumeBackground, wizard } from './wizard.js';
+import { checkFallbackServices, checkService, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import { AntseedVikey } from './antseed-vikey.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { installedPort } from './dashboard.js';
 import { start } from './main.js';
-import { serviceEnvironment } from './service-migration.js';
 
 let directory: string;
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -63,20 +62,6 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-async function effectiveEnvironment(unit: string, inherited: string[] = []) {
-  const files = (await readdir(unit + '.d')).filter(name => name.endsWith('.conf')).map(name => join(unit + '.d', name));
-  const byName = new Map([...inherited, ...files].map(file => [basename(file), file]));
-  const overrides = [...byName.values()].sort((a, b) => Buffer.compare(Buffer.from(basename(a)), Buffer.from(basename(b))));
-  let environment: NodeJS.ProcessEnv = {};
-  for (const file of [unit, ...overrides]) {
-    for (const [, assignment] of (await readFile(file, 'utf8')).matchAll(/^Environment=(.*)$/gm)) {
-      if (assignment) Object.assign(environment, serviceEnvironment(assignment));
-      else environment = {};
-    }
-  }
-  return environment;
-}
-
 it('does not start an already-cancelled runtime installation', async () => {
   fixture.controller!.abort();
   await expect(installService(['kilo'], { signal: fixture.controller!.signal })).rejects.toThrow();
@@ -86,11 +71,11 @@ it('does not start an already-cancelled runtime installation', async () => {
 
 it('cancels a held daemon copy before publishing files or changing the service', async () => {
   const config = join(directory, 'grunt');
-  const unit = join(directory, 'xdg', 'systemd', 'user', 'milo.service');
+  const unit = join(directory, 'xdg', 'systemd', 'user', 'grunt.service');
   const original = `[Service]\nExecStart="${process.execPath}" "${join(config, 'runtime/dist/local/main.js')}"\n`;
   await mkdir(join(directory, 'xdg', 'systemd', 'user'), { recursive: true });
   await writeFile(unit, original, { mode: 0o600 });
-  fixture.serviceEnvironment = `MILO_CONFIG_DIR=${config} MILO_PORT=18792`;
+  fixture.serviceEnvironment = `GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792`;
   const before = await stat(unit);
   let finishCopy!: () => void;
   fixture.copy.mockImplementationOnce(async (source: string, destination: string) => {
@@ -177,7 +162,6 @@ it('copies just the daemon and registry and points the new systemd unit at the b
   expect(unit).toContain('GRUNT_CONFIG_DIR='); expect(unit).toContain('GRUNT_PORT=18792');
   expect(unit).toContain('GRUNT_SOURCES=kilo');
   expect(unit).toContain(join(directory, 'grunt/runtime/daemon.mjs'));
-  expect(unit).not.toContain('MILO_');
   expect(await readFile(join(directory, 'grunt/runtime/daemon.mjs'), 'utf8')).toBe('daemon.mjs');
   expect(await readFile(join(directory, 'grunt/runtime/registry/adapters.json'), 'utf8')).toBe('adapters.json');
   await expect(stat(join(directory, 'grunt/runtime/package.json'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -226,134 +210,25 @@ it('adds a provider to the running daemon with the same unit and runtime', async
   }
 });
 
-it.each(['milo', 'grunt'])('moves the installed %s unit to the bundle and keeps its custom drop-in and port', async identity => {
-  const units = join(directory, 'xdg/systemd/user'), unit = join(units, `${identity}.service`), dropIn = join(units, `${identity}.service.d/custom.conf`);
-  const prefix = identity.toUpperCase();
+it('moves the installed grunt unit to the bundle and keeps its custom drop-in and port', async () => {
+  const units = join(directory, 'xdg/systemd/user'), unit = join(units, 'grunt.service'), dropIn = join(units, 'grunt.service.d/custom.conf');
   const entry = join(directory, 'grunt/runtime/dist/local/main.js');
-  const original = `[Service]\nExecStart="${process.execPath}" "${entry}"\nEnvironment="${prefix}_CONFIG_DIR=${join(directory, 'grunt')}"\nEnvironment="${prefix}_PORT=8788"\n`;
-  const custom = `[Service]\nEnvironment="${prefix}_PORT=8792"\nEnvironment="${prefix}_OPENCODE_URL=http://127.0.0.1:3301/v1"\n`;
-  await mkdir(join(units, `${identity}.service.d`), { recursive: true });
+  const original = `[Service]\nExecStart="${process.execPath}" "${entry}"\nEnvironment="GRUNT_CONFIG_DIR=${join(directory, 'grunt')}"\nEnvironment="GRUNT_PORT=8788"\n`;
+  const custom = '[Service]\nEnvironment="GRUNT_PORT=8792"\nEnvironment="GRUNT_OPENCODE_URL=http://127.0.0.1:3301/v1"\n';
+  await mkdir(join(units, 'grunt.service.d'), { recursive: true });
   await writeFile(unit, original, { mode: 0o600 }); await writeFile(dropIn, custom, { mode: 0o600 });
-  fixture.serviceEnvironment = `${prefix}_CONFIG_DIR=${join(directory, 'grunt')} ${prefix}_PORT=8792 ${prefix}_SOURCES=opencode,kilo ${prefix}_OPENCODE_URL=http://127.0.0.1:3301/v1`;
+  fixture.serviceEnvironment = `GRUNT_CONFIG_DIR=${join(directory, 'grunt')} GRUNT_PORT=8792 GRUNT_SOURCES=opencode,kilo GRUNT_OPENCODE_URL=http://127.0.0.1:3301/v1`;
   await installService(['kilo', 'antseed-vikey']);
   const current = await readFile(join(units, 'grunt.service'), 'utf8');
   expect(await readFile(join(units, 'grunt.service.d/custom.conf'), 'utf8')).toBe(custom);
   expect(current).toBe(original.replace(entry, join(directory, 'grunt/runtime/daemon.mjs')));
-  if (identity === 'milo') {
-    expect(await effectiveEnvironment(join(units, 'grunt.service'))).toMatchObject({
-      GRUNT_PORT: '8792', GRUNT_OPENCODE_URL: 'http://127.0.0.1:3301/v1'
-    });
-    expect(fixture.spawn.mock.calls.map(([, args]) => args)).toContainEqual(['--user', 'stop', 'milo.service']);
-    expect(fixture.execFile.mock.calls.map(([, args]) => args)).toEqual(expect.arrayContaining([
-      ['--user', 'disable', 'milo.service'], ['--user', 'enable', 'grunt.service'], ['--user', 'start', 'grunt.service']
-    ]));
-  } else {
-    expect(fixture.spawn.mock.calls.map(([, args]) => args)).toContainEqual(['--user', 'restart', 'grunt.service']);
-  }
+  expect(fixture.spawn.mock.calls.map(([, args]) => args)).toContainEqual(['--user', 'restart', 'grunt.service']);
   expect(JSON.parse(await readFile(join(directory, 'grunt/installed-port.json'), 'utf8'))).toBe(8792);
   // The owned service file can keep its old source environment while setup
   // enrolls newly curated sources through a private, matching selection anchor.
   expect(automaticPoolSelection(join(directory, 'grunt'), ['opencode', 'kilo'], ['opencode', 'kilo', 'reflection-beam'], true).sources).toEqual(['opencode', 'kilo', 'antseed-vikey', 'reflection-beam']);
   expect(automaticPoolSelection(join(directory, 'grunt'), ['kilo'], ['opencode', 'kilo', 'reflection-beam'], true).sources).toEqual(['kilo']);
   expect(JSON.parse(await readFile(join(directory, 'grunt/installed-sources.json'), 'utf8'))).toEqual(['kilo', 'antseed-vikey']);
-  await expect(readFile(join(units, 'milo.service'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-});
-
-const lastOverrideName = '\u{10fffd}'.repeat(62) + '\u07ff.conf';
-it.each([
-  { label: 'service override', ownerOverride: 'zz-owner.conf' },
-  { label: 'inherited override', ownerOverride: 'zz-owner.conf', inheritedOverride: 'zzzz-type.conf' },
-  { label: 'maximum-length service override', ownerOverride: 'z'.repeat(250) + '.conf' },
-  { label: 'maximum-length inherited override', ownerOverride: 'zz-owner.conf', inheritedOverride: 'é'.repeat(125) + '.conf' },
-  { label: 'last possible service override', ownerOverride: lastOverrideName },
-  { label: 'last possible hard-linked service override', ownerOverride: lastOverrideName, hardLinked: true },
-  { label: 'last possible inherited override', ownerOverride: 'zz-owner.conf', inheritedOverride: lastOverrideName }
-])('keeps the effective state directory and port after a reset in a $label', async ({ ownerOverride, inheritedOverride, hardLinked }) => {
-  const units = join(directory, 'xdg/systemd/user');
-  const legacy = join(units, 'milo.service'), current = join(units, 'grunt.service');
-  const state = join(directory, 'grunt'), entry = join(state, 'runtime/dist/local/main.js');
-  const reset = `[Service]\nEnvironment=\nEnvironment="MILO_CONFIG_DIR=${state}" "MILO_PORT=8792"\n`;
-  const inheritedFiles = inheritedOverride ? [join(units, 'service.d', inheritedOverride)] : [];
-  if (inheritedFiles[0]) {
-    await mkdir(join(units, 'service.d'), { recursive: true });
-    await writeFile(inheritedFiles[0], reset, { mode: 0o600 });
-  }
-  await mkdir(legacy + '.d', { recursive: true });
-  await writeFile(legacy, `[Service]\nExecStart="${process.execPath}" "${entry}"\nEnvironment="MILO_PORT=8788"\n`, { mode: 0o600 });
-  await writeFile(join(legacy + '.d', ownerOverride), reset, { mode: 0o600 });
-  const otherOverride = join(units, 'other.service.d', 'shared.conf');
-  if (hardLinked) {
-    await mkdir(join(units, 'other.service.d'));
-    await link(join(legacy + '.d', ownerOverride), otherOverride);
-  }
-  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => {
-    if (args.includes('Environment')) {
-      const effective = await effectiveEnvironment(legacy, inheritedFiles);
-      return { stdout: Object.entries(effective).map(([name, value]) => `"${name}=${value}"`).join(' ') };
-    }
-    if (args.includes('DropInPaths')) return { stdout: [join(legacy + '.d', ownerOverride), ...inheritedFiles].join(' ') };
-    if (args.includes('start') && args.includes('grunt.service')) {
-      expect(await effectiveEnvironment(current, inheritedFiles)).toMatchObject({ GRUNT_CONFIG_DIR: state, GRUNT_PORT: '8792' });
-    }
-    return { stdout: '' };
-  });
-  await installService(['kilo']);
-  const ownerOverrideContents = await readFile(join(current + '.d', ownerOverride), 'utf8');
-  if (ownerOverride === lastOverrideName) expect(ownerOverrideContents.startsWith(reset)).toBe(true);
-  else expect(ownerOverrideContents).toBe(reset);
-  if (hardLinked) {
-    expect(await readFile(otherOverride)).toEqual(Buffer.from(reset));
-    const replacement = await stat(join(current + '.d', ownerOverride));
-    expect(replacement.ino).not.toBe((await stat(otherOverride)).ino);
-    expect(replacement.mode & 0o777).toBe(0o600);
-  }
-  if (inheritedFiles[0]) expect(await readFile(inheritedFiles[0], 'utf8')).toBe(reset);
-  expect(await readFile(join(state, 'installed-port.json'), 'utf8')).toBe('8792');
-});
-
-it.each(['owner.conf', lastOverrideName])('restores the old runtime and override when migration cannot start Grunt', async ownerOverride => {
-  const units = join(directory, 'xdg/systemd/user'), oldUnit = join(units, 'milo.service');
-  const state = join(directory, 'grunt'), runtime = join(state, 'runtime');
-  const entry = join(runtime, 'dist/local/main.js');
-  const original = `[Service]\nExecStart="${process.execPath}" "${entry}"\n`;
-  await mkdir(oldUnit + '.d', { recursive: true });
-  await writeFile(oldUnit, original, { mode: 0o600 });
-  const override = '[Service]\nEnvironment=MILO_PORT=8792\n';
-  const originalOverride = join(oldUnit + '.d', ownerOverride), otherOverride = join(units, 'linked-override');
-  await writeFile(originalOverride, override, { mode: 0o600 });
-  await link(originalOverride, otherOverride);
-  await mkdir(runtime, { mode: 0o700 });
-  const oldRuntime = join(runtime, 'previous-runtime');
-  await writeFile(oldRuntime, 'old runtime');
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ version: 1, daemon: { version: '0.1.0' } })));
-  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => {
-    if (args.includes('Environment')) return { stdout: `MILO_CONFIG_DIR=${state} MILO_PORT=8792 MILO_SOURCES=opencode` };
-    if (args.includes('ActiveState')) return { stdout: 'active' };
-    if (args.includes('UnitFileState')) return { stdout: 'enabled' };
-    if (args.includes('start') && args.includes('grunt.service')) {
-      expect(await readFile(otherOverride)).toEqual(Buffer.from(override));
-      throw new Error('Synthetic start failure');
-    }
-    if (args.includes('start') && args.includes('milo.service')) expect(await readFile(oldRuntime, 'utf8')).toBe('old runtime');
-    return { stdout: '' };
-  });
-  await expect(installService(['kilo'])).rejects.toThrow('Synthetic start failure');
-  expect(await readFile(oldUnit, 'utf8')).toBe(original);
-  expect(await readdir(oldUnit + '.d')).toEqual([ownerOverride]);
-  expect(await readFile(originalOverride, 'utf8')).toBe(override);
-  expect((await stat(originalOverride)).ino).toBe((await stat(otherOverride)).ino);
-  await expect(readFile(join(units, 'grunt.service'))).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(readdir(join(units, 'grunt.service.d'))).rejects.toMatchObject({ code: 'ENOENT' });
-  expect(fixture.execFile.mock.calls.map(([, args]) => args)).toContainEqual(['--user', 'start', 'milo.service']);
-});
-
-it('does not start either identity when duplicate legacy and Grunt services are installed', async () => {
-  const units = join(directory, 'xdg/systemd/user'), entry = join(directory, 'grunt/runtime/dist/local/main.js');
-  const original = `[Service]\nExecStart="${process.execPath}" "${entry}"\n`;
-  await mkdir(units, { recursive: true });
-  for (const name of ['grunt', 'milo']) await writeFile(join(units, `${name}.service`), original, { mode: 0o600 });
-  await expect(installBackgroundService(entry, {})).rejects.toThrow('Multiple Grunt service identities');
-  expect(fixture.spawn).not.toHaveBeenCalled();
 });
 
 it('writes a primary Grunt launch agent for a fresh macOS installation', async () => {
@@ -361,31 +236,8 @@ it('writes a primary Grunt launch agent for a fresh macOS installation', async (
   await installService(['kilo']);
   const plist = await readFile(join(directory, 'home/Library/LaunchAgents/ai.grunt.service.plist'), 'utf8');
   expect(plist).toContain('<string>ai.grunt.service</string>'); expect(plist).toContain('<key>GRUNT_CONFIG_DIR</key>');
-  expect(plist).toContain('<key>GRUNT_PORT</key>'); expect(plist).not.toContain('MILO_');
+  expect(plist).toContain('<key>GRUNT_PORT</key>');
   expect(fixture.spawn.mock.calls.at(-1)![1]).toEqual(['bootstrap', `gui/${process.getuid!()}`, join(directory, 'home/Library/LaunchAgents/ai.grunt.service.plist')]);
-});
-
-it('replaces the legacy macOS launch agent and preserves its port and endpoint settings', async () => {
-  Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
-  const file = join(directory, 'home/Library/LaunchAgents/ai.milo.service.plist');
-  const entry = join(directory, 'grunt/runtime/dist/local/main.js');
-  const original = `<plist><array><string>${process.execPath}</string><string>${entry}</string></array><dict><key>MILO_PORT</key><string>8792</string><key>MILO_OPENCODE_URL</key><string>http://127.0.0.1:3301/v1</string></dict></plist>`;
-  await mkdir(join(directory, 'home/Library/LaunchAgents'), { recursive: true }); await writeFile(file, original, { mode: 0o600 });
-  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => {
-    if (args.includes('EnvironmentVariables')) return { stdout: JSON.stringify({
-      MILO_CONFIG_DIR: join(directory, 'grunt'), MILO_PORT: '8792', MILO_OPENCODE_URL: 'http://127.0.0.1:3301'
-    }) };
-    return { stdout: '' };
-  });
-  await installService(['kilo']);
-  const replacement = join(directory, 'home/Library/LaunchAgents/ai.grunt.service.plist');
-  expect(await readFile(replacement, 'utf8')).toContain(join(directory, 'grunt/runtime/daemon.mjs'));
-  expect(await readFile(replacement, 'utf8')).toContain('<key>GRUNT_OPENCODE_URL</key><string>http://127.0.0.1:3301</string>');
-  expect(fixture.execFile.mock.calls.map(([, args]) => args)).toEqual(expect.arrayContaining([
-    ['bootout', `gui/${process.getuid!()}/ai.milo.service`], ['bootstrap', `gui/${process.getuid!()}`, replacement]
-  ]));
-  expect(JSON.parse(await readFile(join(directory, 'grunt/installed-port.json'), 'utf8'))).toBe(8792);
-  await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('preflights Windows through Task Scheduler without npm or tar', async () => {
