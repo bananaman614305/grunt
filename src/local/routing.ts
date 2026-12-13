@@ -607,8 +607,27 @@ export class StickyRouter {
       withDiagnosticContext(context, () => observeEligible(id, at));
     };
     let hedged = false;
-    let failedAttemptMs = 0;
     const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
+    const recoveryBudgeted = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0;
+    // One recovery deadline starts at the first failed attempt and keeps that
+    // attempt's elapsed time. Later attempts and every checking_routes wait
+    // spend the same deadline. Both clocks count, as for attempt elapsed time.
+    let recoveryStart: { wall: number; clock: number } | undefined;
+    const recoveryLeft = () => recoveryStart === undefined ? Infinity
+      : failedAttemptBudgetMs - Math.max(0, Date.now() - recoveryStart.wall, this.now() - recoveryStart.clock);
+    const recoveryError = (output?: string, replay: SourceError['replay'] = 'safe') => {
+      const budgetError = new SourceError(
+        'timeout',
+        `Failed-attempt recovery budget (${Math.max(1, Math.round(failedAttemptBudgetMs / 1000))}s) exhausted after ${attempted.size} route${attempted.size === 1 ? '' : 's'}`,
+        undefined,
+        output,
+        { failureReason: 'deadline' }
+      );
+      budgetError.replay = replay;
+      return budgetError;
+    };
+    // A wait never runs past the recovery deadline.
+    const capWait = (left: number) => Math.min(left, recoveryLeft());
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
@@ -647,6 +666,7 @@ export class StickyRouter {
     try {
       for (;;) {
         signal.throwIfAborted();
+        if (recoveryBudgeted && recoveryLeft() <= 0) throw recoveryError();
         const currentRegistry = this.options.registry();
         const registered = currentRegistry.adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
@@ -811,7 +831,7 @@ export class StickyRouter {
         if (!eligible.length && unknown.length && this.availability.hasPending()) {
           const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
           coldProbeEnds ??= Date.now() + probeBudgetMs;
-          const left = coldProbeEnds - Date.now();
+          const left = capWait(coldProbeEnds - Date.now());
           if (left > 0) {
             observeRequestPhase('checking_routes');
             await this.availability.changed(signal, left);
@@ -849,7 +869,7 @@ export class StickyRouter {
             const nowMs = Date.now();
             const cap = coldProbeEnds ?? (nowMs + COLD_PROBE_SETTLE_MS);
             coldSettleEnds ??= Math.min(cap, nowMs + COLD_PROBE_SETTLE_MS);
-            const waitLeft = coldSettleEnds - nowMs;
+            const waitLeft = capWait(coldSettleEnds - nowMs);
             if (waitLeft > 0) {
               observeRequestPhase('checking_routes');
               await this.availability.changed(signal, waitLeft);
@@ -865,7 +885,7 @@ export class StickyRouter {
         const joining = unknownCandidates.map(candidate => candidate.source);
         if (!boundMain && !idle.length && joining.length && this.availability.hasPending()) {
           idleWaitEnds ??= Date.now() + (task.source === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
-          const left = idleWaitEnds - Date.now();
+          const left = capWait(idleWaitEnds - Date.now());
           if (left > 0) { observeRequestPhase('checking_routes'); await this.availability.changed(signal, Number.isFinite(left) ? left : undefined); continue; }
         }
         const ready = boundMain || !idle.length ? eligible : idle;
@@ -994,8 +1014,8 @@ export class StickyRouter {
               : observation.routeFailure(source.id, failure.code) ?? 'request failed' });
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
-          const liveBudget = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
-            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs,
+          const liveBudget = recoveryBudgeted
+            ? { remainingMs: Math.max(1, Math.min(failedAttemptBudgetMs, recoveryLeft())), totalMs: failedAttemptBudgetMs,
                 attemptedCount: () => attempted.size }
             : undefined;
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
@@ -1025,23 +1045,18 @@ export class StickyRouter {
             throw new RequestError(failure.message);
           }
           if (explicit && !localRequestRefusal(failure)) throw failure;
-          failedAttemptMs += elapsed();
-          if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
-            const budgetError = new SourceError(
-              'timeout',
-              `Failed-attempt recovery budget (${Math.max(1, Math.round(failedAttemptBudgetMs / 1000))}s) exhausted after ${attempted.size} route${attempted.size === 1 ? '' : 's'}`,
-              undefined,
-              failure.output,
-              { failureReason: 'deadline' }
-            );
-            budgetError.replay = failure.replay ?? 'safe';
-            throw budgetError;
+          if (recoveryBudgeted && recoveryStart === undefined) {
+            const spent = elapsed();
+            recoveryStart = { wall: Date.now() - spent, clock: this.now() - spent };
           }
+          if (recoveryBudgeted && recoveryLeft() <= 0) throw recoveryError(failure.output, failure.replay ?? 'safe');
           task.switched = true;
           yieldedMetadata = false;
           idleWaitEnds = undefined;
-          coldProbeEnds = undefined;
           coldSettleEnds = undefined;
+          // With a recovery deadline, the cold-probe wait is granted once per
+          // request, so retries spend the budget on routes, not fresh probe waits.
+          if (!recoveryBudgeted) coldProbeEnds = undefined;
         } finally { release(); unreserve(); endSwitch(); }
       }
     } finally {

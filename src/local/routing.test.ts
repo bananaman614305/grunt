@@ -889,6 +889,85 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   }
 });
 
+// Reproduction recovery-deadline-1: checking_routes waits after a failed attempt spend the same recovery deadline.
+const recoveryRegistry = (ids: string[]) => admitListed({
+  ...legacyKiloRegistry,
+  adapters: ids.map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)! }))
+});
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const failing = (id: string, probeMs: number, attempt: (signal: AbortSignal) => Promise<never>): Source => ({
+  id,
+  available: vi.fn(async () => { await delay(probeMs); return true; }),
+  complete: vi.fn((_input, signal) => attempt(signal))
+});
+const failAfter = (ms: number) => async () => { await delay(ms); throw new SourceError('upstream', 'route failed'); };
+const hang = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+
+it.each([
+  // Fast failures between slow probes: the probe waits count toward the 1s deadline.
+  { name: 'fast failures with slow probes', firstMs: 100, probeMs: 900, backup: failAfter(100) },
+  // A 700ms first failure leaves 300ms, so a probe wait that ends at 1.3s cannot grant the backup a fresh window.
+  { name: 'first-attempt time kept', firstMs: 700, probeMs: 1300, backup: hang }
+])('ends recovery at one wall-clock deadline across attempts and probe waits ($name)', async ({ firstMs, probeMs, backup }) => {
+  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'livekit'];
+  const sources = [
+    failing(ids[0]!, 0, failAfter(firstMs)),
+    ...ids.slice(1).map(id => failing(id, probeMs, backup))
+  ];
+  const router = new StickyRouter(sources, {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    hedgeAfterMs: 60_000,
+    failedAttemptBudgetMs: 1000,
+    coldProbeBudgetMs: 6000
+  });
+  try {
+    let failedAt = 0;
+    vi.mocked(sources[0]!.complete).mockImplementationOnce(async () => {
+      await delay(firstMs);
+      failedAt = Date.now();
+      throw new SourceError('upstream', 'route failed');
+    });
+    const error = await router.complete(request, AbortSignal.timeout(5000)).catch(e => e);
+    const recovery = Date.now() - failedAt + firstMs;
+    expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+    expect(error.message).toContain('Failed-attempt recovery budget (1s) exhausted');
+    expect(recovery).toBeLessThan(1200);
+  } finally {
+    await router.close();
+  }
+});
+
+it('caps the busy-pool idle wait at the recovery deadline instead of waiting forever', async () => {
+  const ids = ['kilo', 'zro', 'tokenharbor'];
+  const first = failing('kilo', 0, failAfter(100));
+  const busy = { ...source('zro'), available: vi.fn(async () => true) };
+  const stalled: Source = { ...source('tokenharbor'), available: vi.fn((signal?: AbortSignal) => hang(signal ?? new AbortController().signal)) };
+  const router = new StickyRouter([first, busy, stalled], {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    hedgeAfterMs: 60_000,
+    failedAttemptBudgetMs: 1000
+  });
+  let releaseBusy = () => {};
+  vi.mocked(busy.complete).mockImplementationOnce(() => new Promise(resolve => { releaseBusy = () => resolve({ text: 'other task done' }); }));
+  try {
+    // Another task holds zro busy through an explicit request.
+    const other = router.complete({ ...request, model: 'zro', messages: [{ role: 'user', content: 'Other task' }] }, AbortSignal.timeout(5000));
+    await delay(10);
+    const started = Date.now();
+    const error = await router.complete(request, AbortSignal.timeout(4000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(first.complete).toHaveBeenCalledOnce();
+    releaseBusy();
+    await expect(other).resolves.toEqual({ text: 'other task done' });
+  } finally {
+    releaseBusy();
+    await router.close();
+  }
+});
+
 it('keeps a route whose admission check stalls eligible once the probe budget ends', async () => {
   const denied: Source = {
     id: 'opencode',
