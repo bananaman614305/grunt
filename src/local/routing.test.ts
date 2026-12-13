@@ -1215,6 +1215,46 @@ it.each([
   } finally { await pool.close(); }
 });
 
+it.each(['routed', 'unrouted'] as const)('keeps a %s provider\'s unsafe failure known before the deadline while its health write runs past it', async mode => {
+  const unsafeFailure = () => {
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    return failure;
+  };
+  const id = mode === 'routed' ? 'kilo' : 'codex';
+  const accepting: Source = { ...source(id), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(100);
+    throw unsafeFailure();
+  }) };
+  const next = source('codex-next');
+  type Performance = { performance: (...args: unknown[]) => Promise<void> };
+  const performance = (SourceStatus.prototype as unknown as Performance).performance;
+  let written = false;
+  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // The failure's health write is held past the 250ms deadline.
+      if (args[0] === id && args[1] === false) { await delay(400); written = true; }
+      return performance.apply(this, args);
+    });
+  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const pool = mode === 'routed'
+    ? new Sources([accepting], { registry: () => recoveryRegistry(['kilo']), random: () => 0, hedgeAfterMs: 60_000, failedAttemptBudgetMs: 250 })
+    : new Sources([failing('zro', 0, failAfter(0)), accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const error = await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'upstream', replay: 'unsafe', message: 'side effects started' });
+    expect(next.complete).not.toHaveBeenCalled();
+    // The known failure is still recorded once its write finishes.
+    await vi.waitFor(() => {
+      expect(written).toBe(true);
+      // Only routed providers keep cooldowns in the router.
+      if (mode === 'routed') expect(recorded.mock.calls.some(([source]) => source === id)).toBe(true);
+    }, { timeout: 2000 });
+  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+});
+
 it('tries a pending backup when the original cold-probe window ends, not a fresh window per retry', async () => {
   const ids = ['kilo', 'zro', 'tokenharbor'];
   const sources = [failing('kilo', 0, failAfter(200)), failing('zro', 0, failAfter(200))];

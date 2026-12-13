@@ -414,6 +414,9 @@ export class StickyRouter {
       // Routes that accepted the request before the deadline may finish past it.
       // Acceptance belongs to that route only; if it fails, the deadline applies again.
       const acceptedSources = new Set<Source>();
+      // Routes whose own failure is already known. A deadline during their
+      // health write keeps that failure: it is recorded in the background.
+      const failedSources = new Set<Source>();
       // A final failure is being recorded while the recovery deadline stays live.
       let recording = false;
       // A late timer callback cannot extend the deadline: dispatch and commit check it too.
@@ -454,7 +457,10 @@ export class StickyRouter {
         recoveryBudgetFailures.add(budgetError);
         // This is the request's deadline. An interrupted route never got
         // its own full attempt and supplies no provider failure evidence.
-        for (const source of active.keys()) stop(source, budgetError);
+        for (const source of [...active.keys()]) {
+          if (failedSources.has(source)) active.delete(source);
+          else stop(source, budgetError);
+        }
         reject(replayBarrier ?? budgetError);
       };
       // At the deadline only routes that already accepted keep running.
@@ -469,7 +475,6 @@ export class StickyRouter {
         const entry = { controller, release, admittedAt: this.now() };
         active.set(source, entry);
         const late = () => lateFor(source);
-        let endedAtDeadline = false;
         // A route that missed the deadline cannot start or win.
         const dropLate = () => { if (acceptedSources.size) stop(source, lateError()); else expireBudget(); };
         const dispatch = () => {
@@ -503,20 +508,18 @@ export class StickyRouter {
         };
         // A failed or rejected reply ends acceptance before health writes run.
         const failed = (error: unknown) => {
-          if (!acceptedSources.delete(source) || !lateFor() || acceptedSources.size) return;
-          if (error instanceof SourceError && !canReplay(error)) replayBarrier ??= error;
-          // This route really failed: keep it out of the deadline's interruption
-          // so its failure is still recorded, in the background.
-          endedAtDeadline = true;
-          active.delete(source);
-          expireBudget();
+          if (done || budgetExpired || controller.signal.aborted || !active.has(source)) return;
+          // Keep the provider's replay restriction as soon as it is known.
+          if (error instanceof SourceError && error.code !== 'cancelled' && !canReplay(error)) replayBarrier ??= error;
+          failedSources.add(source);
+          if (acceptedSources.delete(source) && lateFor() && !acceptedSources.size) expireBudget();
         };
         try {
           const result = await withRoutingAttemptProgress({ commit, progress, accepted, dispatch, failed }, () => withStreamTextGate({ allow: canCommit, commit },
             () => run(source, controller.signal, () => { dispatch(); entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
-          if (endedAtDeadline) {
+          if (budgetExpired && failedSources.has(source)) {
             const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
             void fail(source, failure, entry.admittedAt).catch(() => {});
             return;
@@ -710,6 +713,7 @@ export class StickyRouter {
       if (left <= 0) throw recoveryError();
       const deadline = new AbortController();
       let accepted = false, committed = false, sideEffects = false;
+      let unsafeFailure: SourceError | undefined;
       let timer: NodeJS.Timeout | undefined;
       let rejectAtDeadline: (reason: unknown) => void = () => {};
       const atDeadline = new Promise<never>((_resolve, reject) => { rejectAtDeadline = reject; });
@@ -719,7 +723,7 @@ export class StickyRouter {
         // A provider's own unsafe-replay error wins. Otherwise, work that may
         // have had side effects must not be replayed.
         const error = failure instanceof SourceError && !canReplay(failure) ? failure
-          : recoveryError(undefined, sideEffects ? 'unsafe' : 'safe');
+          : unsafeFailure ?? recoveryError(undefined, sideEffects ? 'unsafe' : 'safe');
         deadline.abort(error);
         rejectAtDeadline(error);
       };
@@ -740,6 +744,8 @@ export class StickyRouter {
         accepted: () => { if (open()) accepted = true; },
         dispatch: () => { if (!open()) throw deadline.signal.reason; },
         failed: (error: unknown) => {
+          // Keep the provider's replay restriction as soon as it is known.
+          if (error instanceof SourceError && error.code !== 'cancelled' && !canReplay(error)) unsafeFailure ??= error;
           if (committed || !accepted) return;
           accepted = false;
           if (recoveryLeft() <= 0) expire(error);
