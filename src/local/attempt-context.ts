@@ -22,6 +22,12 @@ interface RoutingAttemptHooks {
   commit(): boolean;
   progress(): void;
   accepted(): void;
+  // Runs right before the provider is invoked; throws when the request's deadline has passed.
+  dispatch?(): void;
+  // The provider attempt failed (after or before acceptance), before any health write.
+  failed?(error: unknown): void;
+  // The provider started work that may have side effects.
+  nativeWork?(): void;
 }
 const routingAttemptProgress = new AsyncLocalStorage<RoutingAttemptHooks>();
 
@@ -125,3 +131,4 @@ export function withRoutingAttemptProgress<T>(hooks: RoutingAttemptHooks, work: 
 export const acceptRoutingCompletion = () => routingAttemptProgress.getStore()?.commit() ?? true;
 export const routingOutputProgress = () => routingAttemptProgress.getStore()?.progress;
 export const routingAcceptance = () => routingAttemptProgress.getStore()?.accepted;
+export const routingAttemptHooks = () => routingAttemptProgress.getStore();
