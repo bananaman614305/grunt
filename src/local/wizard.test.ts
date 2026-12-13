@@ -213,13 +213,13 @@ async function service(sources: Sources) {
 }
 const fake = (id: string, complete: Source['complete'] = async () => ({ text: `${id} ready` })): Source => ({ id, available: async () => true, complete });
 const toolSource = (id: string, complete: Source['complete']): Source => ({ ...fake(id, complete), supportsFunctionTools: true });
-const readyCall = { id: 'setup-call', type: 'function' as const, function: { name: 'setup_ready', arguments: '{}' } };
+const readyCall = { id: 'setup-call', type: 'function' as const, function: { name: 'setup_ready', arguments: '  { }  ' } };
 it.each([false, true])('gates Ready on a routed tool call (second provider supports tools: %s)', async coding => {
   const ids = ['kilo', 'opencode', ...(coding ? ['zro'] : [])];
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const stub = stubActions([]);
   const live = await service(new Sources([
-    fake('kilo', async () => ({ text: 'grunt is ready.' })),
+    toolSource('kilo', async () => ({ text: 'grunt is ready.' })),
     { ...toolSource('opencode', async request => coding && request.tools.length ? { text: '', calls: [readyCall] } : { text: 'grunt is ready.' }),
       acceptsRequest: () => stub.setupFallbacks.mock.calls.length > 0 }
   ]));
