@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
+import { servedModelCheck } from '../src/local/deepseek-response.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
 import { dispatchGate, effectiveModelScore } from '../src/model-gate.ts';
@@ -400,6 +401,16 @@ function zeroPriceCheckMode(registry, adapter) {
     ?? registry?.openAiMigrations?.[id]
     ?? registry?.declarativeMigrations?.[id];
   return api?.zeroPriceCheck;
+}
+
+function accountCoveredOffer(registry, adapter) {
+  const id = typeof adapter === 'string' ? adapter : adapter?.id;
+  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
+    ?? registry?.openAiMigrations?.[id]
+    ?? registry?.declarativeMigrations?.[id];
+  const compat = api?.compatibleApi;
+  if (api?.zeroPriceCheck !== 'none' || !compat?.billingChecks?.length) return undefined;
+  return servedModelCheck(compat);
 }
 
 function retiredEndpoint(registry, id, previous, liveProbe) {
@@ -832,15 +843,15 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    // Apply the route's free-offer checks before scoring: exclude expired offers and,
-    // unless the route uses zeroPriceCheck: "none" (account-level billing checks),
-    // exclude explicitly paid offers before checking pool/score eligibility.
+    // Apply the route's free-offer checks before scoring: exclude expired offers and
+    // explicitly paid offers, preserving list-price exceptions only for models covered
+    // by the route's account-level billing entitlement (e.g. Runcrate's DeepSeek offer).
     const isCatalog = !adapter.model && !adapter.models;
-    const skipCatalogPriceCheck = zeroPriceCheckMode(registry, adapter) === 'none';
-    const paidSet = skipCatalogPriceCheck || !Array.isArray(result.paid) ? undefined : new Set(result.paid);
+    const accountCovered = accountCoveredOffer(registry, adapter);
+    const paidSet = Array.isArray(result.paid) ? new Set(result.paid) : undefined;
     const expiredSet = Array.isArray(result.expired) ? new Set(result.expired) : undefined;
     const freeOffers = hasCompleteCatalog(result)
-      ? result.models.filter(id => !paidSet?.has(id) && !expiredSet?.has(id))
+      ? result.models.filter(id => !expiredSet?.has(id) && (!paidSet?.has(id) || accountCovered?.(id) === true))
       : [];
     const eligible = hasCompleteCatalog(result)
       ? (isCatalog

@@ -535,8 +535,11 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.openAiMigrations?.runcrate?.zeroPriceCheck).toBe('none');
 
     // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
-    // Runcrate must NOT be retired as "configured models became paid", while a models_catalog adapter (openference) still is.
+    // Runcrate's DeepSeek offer stays covered by its account entitlement, while models_catalog (openference) and
+    // zeroPriceCheck: "none" routes without billingChecks (exaone, cheapllm) retire on paid-only catalogs.
     const [openferenceModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'openference')!).models;
+    const [exaoneModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'exaone')!).models;
+    const cheapllmModel = 'qwen4-35b-a3b';
     const paidCatalogSweep = await scan(
       registry,
       {},
@@ -549,13 +552,32 @@ describe('two-speed eviction and retired catalog re-entry', () => {
         if (target.id === 'openference') {
           return { status: 'ok', http: 200, models: [openferenceModel], free: [], paid: [openferenceModel] };
         }
+        if (target.id === 'exaone') {
+          return { status: 'ok', http: 200, models: [exaoneModel], free: [], paid: [exaoneModel] };
+        }
+        if (target.id === 'cheapllm') {
+          return { status: 'ok', http: 200, models: [cheapllmModel], free: [], paid: [cheapllmModel] };
+        }
         return healthyAdapterCatalog(target);
       }
     );
 
-    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route)).toEqual(['openference']);
+    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['cheapllm', 'exaone', 'openference']);
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
+
+    // Even on Runcrate, an explicitly paid model NOT covered by its DeepSeek account entitlement is retired.
+    const uncoveredRuncratePaid = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate'
+          ? { status: 'ok', http: 200, models: ['z-ai/glm-5.4'], free: [], paid: ['z-ai/glm-5.4'] }
+          : healthyAdapterCatalog(target)
+    );
+    expect(uncoveredRuncratePaid.retirements.map((r: { route: string }) => r.route)).toEqual(['runcrate']);
 
     // Direct classifyEviction with declarative.zeroPriceCheck: "none" also skips allPaidOrGone,
     // yet still honors confirmed 402 billing walls, expiry, and previously listed model disappearance.

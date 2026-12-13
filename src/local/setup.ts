@@ -287,14 +287,14 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
 }
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
-  directory: string; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
+  directory: string; registry: Registry; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
   onAccessReused?: (id: string) => void;
 }) {
   const { id } = adapter;
-  const { directory, signal } = options;
+  const { directory, registry, signal } = options;
   const { receipt, billingChecks } = adapter.declarative.compatibleApi!;
   if (!isVaultProvider(id)) throw new Error(`Unsupported vault provider ${id}`);
-  const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
+  const source = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry });
   const staged = receipt?.allowPreviousCredential === true;
   const loadReceipt = () => receipt ? readGrantReceipt(id, receipt, directory).catch(() => undefined) : undefined;
   const isQuota = (error: unknown) => error instanceof SourceError && error.code === 'quota';
@@ -330,7 +330,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
   const addGrant = async (_provider: string, input: FreeApiGrant, context?: { exported?: boolean; staged?: boolean }) => {
     const grant = validateProviderGrant(input);
     if (!receipt) {
-      const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, loadGrant: async () => grant });
+      const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry, loadGrant: async () => grant });
       let transientError: unknown;
       try { await probe(candidate, 60000); }
       catch (error) {
@@ -369,7 +369,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       const saved = await loadReceipt();
       if (!saved || fingerprint(saved) !== fingerprint(grant)) throw new Error(`${id} key verified but the daemon cannot load it; review the ${id} entry with usegrunt vault`);
     });
-    const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, loadGrant: async () => proof });
+    const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry, loadGrant: async () => proof });
     try { await probe(candidate, 60000); }
     catch (error) {
       signal?.throwIfAborted();
@@ -388,12 +388,12 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     let transport: 'direct' | 'egress' = 'egress';
     try { validateDirectOrigin(id, grant.base_url); transport = 'direct'; } catch { /* Squire egress grant. */ }
     const caller = squire as SetupSquire & Partial<Pick<BrowserSquire, 'call'>>;
-    const proof = await verifyBillingGrant(adapter, grant, { ...context, transport,
+    const proof = await verifyBillingGrant(adapter, grant, { ...context, transport, registry,
       ...(caller.call ? { squire: { call: caller.call.bind(caller) } } : {}),
       ...(signal ? { signal } : {})
     });
     const checked = checkGrantProof(adapter, grant, proof);
-    const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, loadGrant: async () => checked });
+    const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry, loadGrant: async () => checked });
     try { await probe(candidate, 60000); }
     catch (error) {
       signal?.throwIfAborted();
@@ -1168,7 +1168,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       declarative.compatibleApi?.billingChecks ? 0 : declarative.compatibleApi?.receipt ? 1 : 2;
     for (const entry of compatible.sort((a, b) => setupOrder(a) - setupOrder(b))) {
       await consume(entry.id, () => setupCompatibleApi(entry, squire, {
-        directory: location, notify, signal: options.signal, ...reuseOpt,
+        directory: location, registry: currentRegistry, notify, signal: options.signal, ...reuseOpt,
         ...(options.background !== undefined ? { background: options.background } : {}),
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
       }));

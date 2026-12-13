@@ -213,13 +213,26 @@ export function servedModelIds(route: string): string[] {
   return [...servedContexts.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
 }
 export function noteLiveOffers(route: string, models: readonly string[]) {
-  liveOffers.set(route, [...new Set(models)]);
+  const current = [...new Set(models)];
+  const keep = new Set(current);
+  const prefix = `${route}\n`;
+  for (const [key, reading] of servedContexts) {
+    // Keep below-floor readings so stale-context recheck still runs; drop obsolete context for removed offers.
+    if (key.startsWith(prefix) && !keep.has(key.slice(prefix.length)) && reading.tokens >= MIN_SERVED_CONTEXT) {
+      servedContexts.delete(key);
+    }
+  }
+  liveOffers.set(route, current);
 }
 export function liveOfferIds(route: string): string[] {
   return liveOffers.get(route) ?? servedModelIds(route);
 }
 export function noteServedContext(route: string, model: string, tokens: number | undefined) {
-  if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), { tokens, at: Date.now() });
+  if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) {
+    servedContexts.set(servedKey(route, model), { tokens, at: Date.now() });
+  } else {
+    servedContexts.delete(servedKey(route, model));
+  }
 }
 // The provider's published limit; `stale` marks a below-floor reading old enough to recheck.
 export function servedContextReading(route: string, model: string): { tokens: number; stale: boolean } | undefined {

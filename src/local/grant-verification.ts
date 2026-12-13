@@ -1,4 +1,4 @@
-import { bundledRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck } from '../registry.js';
+import { bundledRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck, type Registry } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { isCompatibleCatalogOffer } from './declarative-api.js';
@@ -54,6 +54,7 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
   squire?: SquireCaller;
   fetcher?: typeof fetch;
   signal?: AbortSignal;
+  registry?: Registry;
 }) {
   const { id } = adapter;
   const { billingChecks, catalogAvailabilityPath } = adapter.declarative.compatibleApi ?? {};
@@ -120,7 +121,8 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
       const tokens = extractCatalogTokenLimits(row)?.contextWindow;
       return tokens === undefined ? [] : [[String(row.id), tokens]];
     }));
-    if (!preferredLiveModel(adapter, undefined, offered, bundledRegistry, contexts)) {
+    const activeRegistry = options.registry ?? bundledRegistry;
+    if (!preferredLiveModel(adapter, undefined, offered, activeRegistry, contexts)) {
       throw new GrantVerificationError(`${id} key does not have access to ${adapter.model ?? 'an eligible catalog model'}`);
     }
     return newGrantProof(adapter, grant);

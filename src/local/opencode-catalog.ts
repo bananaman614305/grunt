@@ -29,9 +29,9 @@ export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch, 
     const valid = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/.test(id) && model.id === id && model.status !== 'deprecated'
       && free(record(model.cost));
     if (!valid) return false;
-    // The catalog's own context limit wins over the registry record.
+    // The catalog's own context limit wins over the registry record; clear stale readings when omitted.
     const context = record(model.limit).context;
-    if (purpose === 'coding' && typeof context === 'number') noteServedContext('opencode', id, context);
+    if (purpose === 'coding') noteServedContext('opencode', id, typeof context === 'number' ? context : undefined);
     return purpose === 'signup' || typeof context !== 'number' || context >= MIN_SERVED_CONTEXT;
   }));
   if (purpose === 'coding') noteLiveOffers('opencode', Object.keys(models));

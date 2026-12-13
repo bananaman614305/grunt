@@ -2388,3 +2388,70 @@ it('builds catalog /v1/status from the latest verified free offers only, falling
     await source.close();
   }
 });
+
+it('clears obsolete served context when a refreshed free offer stops reporting context and has no registry fallback', async () => {
+  const { forgetServedContexts } = await import('../model-gate.js');
+  const { createLocalApp } = await import('./api.js');
+  forgetServedContexts();
+  const entry = bundledDeclarativeEntry('orcarouter')!;
+  const registry = {
+    ...bundledRegistry,
+    adapters: [entry],
+    modelScores: [{ family: 'Ephemeral Context', score: 90 }]
+  };
+  await approve(entry);
+  let now = NOW;
+  let rows: Record<string, unknown>[] = [
+    { id: 'acme/ephemeral-context-free', context_length: 200_000, is_free: true, pricing: { prompt: '0', completion: '0' } }
+  ];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith(entry.declarative.modelsEndpoint!)) {
+      return Response.json({ data: rows });
+    }
+    const { model } = JSON.parse(String(init?.body)) as { model: string };
+    return new Response(
+      `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { role: 'assistant', content: `ok ${model}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2, cost: 0 } })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    );
+  });
+  const source = new DeclarativeApi(entry.id, {
+    directory,
+    adapter: () => entry,
+    registry: () => registry,
+    loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-orca-token' }),
+    fetcher,
+    now: () => now
+  });
+  const pool = new Sources([source], { registry: () => registry, now: () => now });
+  const app = createLocalApp(pool);
+  try {
+    const first = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(first.status).toBe(200);
+    const status1 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number }; contextWindows?: { model: string; tokens?: number; source: string }[] }[];
+    };
+    expect(status1.sources[0]?.admission).toMatchObject({ score: 90 });
+    expect(status1.sources[0]?.contextWindows).toEqual([{ model: 'acme/ephemeral-context-free', tokens: 200_000, source: 'catalog-advertised' }]);
+
+    // Refresh drops context_length on the same offer; neither live catalog nor registry provides context now.
+    rows = [{ id: 'acme/ephemeral-context-free', is_free: true, pricing: { prompt: '0', completion: '0' } }];
+    now += 600_000;
+    const second = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(second.status).toBe(429);
+    const status2 = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+      sources: { id: string; admission?: { score: number }; contextWindows?: { model: string; tokens?: number; source: string }[] }[];
+    };
+    expect(status2.sources[0]?.admission).toMatchObject({ score: 0 });
+    expect(status2.sources[0]?.contextWindows).toEqual([{ model: 'acme/ephemeral-context-free', source: 'unknown' }]);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+    await source.close();
+  }
+});
