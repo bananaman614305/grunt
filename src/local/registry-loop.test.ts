@@ -595,21 +595,38 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     );
     expect(listPricedSweep.retirements).toEqual([]);
 
-    const explicitNonFreeProbe = parseCatalogProbe({
-      data: [{ id: runcrateModel, is_free: false, pricing: { prompt: '0.00014', completion: '0.00028' } }]
+    const pricingFreeFalseProbe = parseCatalogProbe({
+      data: [{ id: runcrateModel, is_free: true, pricing: { free: false } }]
     });
-    expect(explicitNonFreeProbe).toMatchObject({ paid: [runcrateModel], nonFree: [runcrateModel] });
-    const explicitNonFreeSweep = await scan(
+    expect(pricingFreeFalseProbe).toMatchObject({ paid: [runcrateModel], nonFree: [] });
+    const pricingFreeFalseSweep = await scan(
       registry,
       {},
       { routes: {} },
       '2026-12-04',
       async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
-        target.id === 'runcrate' ? explicitNonFreeProbe : healthyAdapterCatalog(target)
+        target.id === 'runcrate' ? pricingFreeFalseProbe : healthyAdapterCatalog(target)
     );
-    expect(explicitNonFreeSweep.retirements).toEqual([
-      expect.objectContaining({ route: 'runcrate', speed: 'immediate', reason: 'configured models became paid' })
-    ]);
+    expect(pricingFreeFalseSweep.retirements).toEqual([]);
+
+    for (const row of [
+      { id: runcrateModel, is_free: false, pricing: { prompt: '0.00014', completion: '0.00028' } },
+      { id: runcrateModel, free: false }
+    ]) {
+      const explicitNonFreeProbe = parseCatalogProbe({ data: [row] });
+      expect(explicitNonFreeProbe).toMatchObject({ paid: [runcrateModel], nonFree: [runcrateModel] });
+      const explicitNonFreeSweep = await scan(
+        registry,
+        {},
+        { routes: {} },
+        '2026-12-04',
+        async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+          target.id === 'runcrate' ? explicitNonFreeProbe : healthyAdapterCatalog(target)
+      );
+      expect(explicitNonFreeSweep.retirements).toEqual([
+        expect.objectContaining({ route: 'runcrate', speed: 'immediate', reason: 'configured models became paid' })
+      ]);
+    }
 
     // Direct classifyEviction with declarative.zeroPriceCheck: "none" also skips allPaidOrGone,
     // yet still honors confirmed 402 billing walls, expiry, and previously listed model disappearance.

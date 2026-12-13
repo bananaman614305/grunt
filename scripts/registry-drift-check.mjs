@@ -145,12 +145,12 @@ function confirmsBillingEnded(probeResult) {
 }
 
 function isCatalogOfferNonFree(row) {
-  return Boolean(row && typeof row === 'object' && (row.is_free === false || row.free === false || row.pricing?.free === false));
+  return Boolean(row && typeof row === 'object' && (row.is_free === false || row.free === false));
 }
 
 function isCatalogOfferPaid(row) {
   if (!row || typeof row !== 'object') return false;
-  if (isCatalogOfferNonFree(row)) return true;
+  if (isCatalogOfferNonFree(row) || row.pricing?.free === false) return true;
   const pricing = row.pricing && typeof row.pricing === 'object' && !Array.isArray(row.pricing) ? row.pricing : undefined;
   const cleaned = pricing?.free === true
     ? { ...row, pricing: Object.fromEntries(Object.entries(pricing).filter(([key]) => key !== 'free')) }
@@ -859,7 +859,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       }
     );
     // Apply the route's free-offer checks before scoring: exclude expired offers,
-    // explicitly non-free offers (is_free: false / free: false / pricing.free: false),
+    // top-level non-free offers (is_free: false / free: false),
     // and list-priced offers unless covered by the route's account-level billing entitlement.
     const isCatalog = !adapter.model && !adapter.models;
     const accountCovered = accountCoveredOffer(registry, adapter);
