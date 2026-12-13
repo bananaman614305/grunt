@@ -20,6 +20,8 @@ const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
+const DEFAULT_MAX_RETRY_WAIT_MS = 120_000;
+const MAX_NODE_TIMEOUT_MS = 2 ** 31 - 1;
 const SANDBOX_EXEC_TIMEOUT_MS = 1500;
 const SANDBOX_WALL_TIMEOUT_MS = 3000;
 const SANDBOX_MEMORY_MB = 64;
@@ -339,130 +341,340 @@ function normalizeVirtualPath(path) {
 const SANDBOX_RUNNER_SCRIPT = `
 'use strict';
 const vm = require('node:vm');
+const outerJsonStringify = JSON.stringify;
+const outerJsonParse = JSON.parse;
+const outerObjectIs = Object.is;
+const outerIsArray = Array.isArray;
+const outerOwnKeys = Reflect.ownKeys;
+const outerReflectApply = Reflect.apply;
+const outerHasOwn = Object.prototype.hasOwnProperty;
+const outerError = Error;
 for (const key of ['fetch', 'WebSocket', 'XMLHttpRequest', 'EventSource']) {
   try { delete globalThis[key]; } catch {}
 }
+
 let raw = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { raw += chunk; });
 process.stdin.on('end', () => {
-  const payload = JSON.parse(raw);
-  const script = '(function() {\\n' +
-    '  "use strict";\\n' +
-    '  const payload = JSON.parse(' + JSON.stringify(raw) + ');\\n' +
-    '  const files = Object.assign(Object.create(null), payload.files);\\n' +
-    '  const testPath = payload.testPath;\\n' +
-    '  const testCode = payload.testCode;\\n' +
-    '  const bail = Boolean(payload.bail);\\n' +
-    '  const normalizePath = p => String(p).replace(/^\\\\.\\\\//, "").replace(/\\\\/+/g, "/");\\n' +
-    '  const resolveImport = (fromPath, specifier) => {\\n' +
-    '    const baseParts = normalizePath(fromPath).split("/").slice(0, -1);\\n' +
-    '    for (const part of String(specifier).split("/")) {\\n' +
-    '      if (!part || part === ".") continue;\\n' +
-    '      if (part === "..") {\\n' +
-    '        if (!baseParts.length) throw new Error("Import escapes virtual workspace: " + specifier);\\n' +
-    '        baseParts.pop();\\n' +
-    '      } else {\\n' +
-    '        baseParts.push(part);\\n' +
-    '      }\\n' +
-    '    }\\n' +
-    '    const resolved = baseParts.join("/");\\n' +
-    '    return resolved.endsWith(".js") ? resolved : resolved + ".js";\\n' +
-    '  };\\n' +
-    '  const cache = new Map();\\n' +
-    '  const loadModule = targetPath => {\\n' +
-    '    const normalized = normalizePath(targetPath);\\n' +
-    '    if (cache.has(normalized)) return cache.get(normalized).exports;\\n' +
-    '    if (!Object.prototype.hasOwnProperty.call(files, normalized)) throw new Error("Module not found: " + normalized);\\n' +
-    '    const mod = { exports: {} };\\n' +
-    '    cache.set(normalized, mod);\\n' +
-    '    const localRequire = specifier => {\\n' +
-    '      if (!String(specifier).startsWith(".")) throw new Error("External module imports are not allowed: " + specifier);\\n' +
-    '      return loadModule(resolveImport(normalized, specifier));\\n' +
-    '    };\\n' +
-    '    const fn = new Function("exports", "require", "module", files[normalized]);\\n' +
-    '    fn(mod.exports, localRequire, mod);\\n' +
-    '    return mod.exports;\\n' +
-    '  };\\n' +
-    '  const cases = [];\\n' +
-    '  const assertEqual = (actual, expected, detail) => {\\n' +
-    '    if (!Object.is(actual, expected)) throw new Error(detail ?? ("Expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual)));\\n' +
-    '  };\\n' +
-    '  const assertDeepEqual = (actual, expected, detail) => {\\n' +
-    '    const a = JSON.stringify(actual), b = JSON.stringify(expected);\\n' +
-    '    if (a !== b) throw new Error(detail ?? ("Expected " + b + ", got " + a));\\n' +
-    '  };\\n' +
-    '  const assertThrows = (fn, pattern) => {\\n' +
-    '    let threw = false, thrown;\\n' +
-    '    try { fn(); } catch (error) { threw = true; thrown = error; }\\n' +
-    '    if (!threw) throw new Error("Expected function to throw an error");\\n' +
-    '    const msg = thrown && typeof thrown.message === "string" ? thrown.message : String(thrown);\\n' +
-    '    if (pattern && !pattern.test(msg)) throw new Error("Expected error matching " + pattern + ", got: " + msg);\\n' +
-    '  };\\n' +
-    '  const testRequire = specifier => {\\n' +
-    '    if (!String(specifier).startsWith(".")) throw new Error("External module imports are not allowed: " + specifier);\\n' +
-    '    return loadModule(resolveImport(testPath, specifier));\\n' +
-    '  };\\n' +
-    '  const test = (name, fn) => { cases.push({ name: String(name), fn }); };\\n' +
-    '  try {\\n' +
-    '    const runner = new Function("require", "test", "assertEqual", "assertDeepEqual", "assertThrows", testCode);\\n' +
-    '    runner(testRequire, test, assertEqual, assertDeepEqual, assertThrows);\\n' +
-    '  } catch (error) {\\n' +
-    '    return JSON.stringify({ passed: false, passedCount: 0, total: 1, failures: ["load error: " + (error && error.message ? error.message : String(error))] });\\n' +
-    '  }\\n' +
-    '  let passedCount = 0;\\n' +
-    '  const failures = [];\\n' +
-    '  for (const entry of cases) {\\n' +
-    '    try {\\n' +
-    '      entry.fn();\\n' +
-    '      passedCount += 1;\\n' +
-    '    } catch (error) {\\n' +
-    '      failures.push(entry.name + ": " + (error && error.message ? error.message : String(error)));\\n' +
-    '      if (bail) break;\\n' +
-    '    }\\n' +
-    '  }\\n' +
-    '  return JSON.stringify({ passed: failures.length === 0 && cases.length > 0, passedCount, total: cases.length, failures });\\n' +
-    '})()';
-  const resultJson = vm.runInNewContext(script, Object.create(null), { filename: 'sandbox.js', timeout: payload.timeoutMs });
-  process.stdout.write(resultJson);
+  const payload = outerJsonParse(raw);
+  const files = Object.assign(Object.create(null), payload.files);
+  const testPath = String(payload.testPath);
+  const testCode = String(payload.testCode);
+  const bail = Boolean(payload.bail);
+  const timeoutMs = Number(payload.timeoutMs) || 1500;
+
+  const normalizePath = p => String(p).replace(/^\\.\\//, '').replace(/\\/+/g, '/');
+  const resolveImport = (fromPath, specifier) => {
+    const baseParts = normalizePath(fromPath).split('/').slice(0, -1);
+    for (const part of String(specifier).split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (!baseParts.length) throw new outerError('Import escapes virtual workspace: ' + specifier);
+        baseParts.pop();
+      } else {
+        baseParts.push(part);
+      }
+    }
+    const resolved = baseParts.join('/');
+    return resolved.endsWith('.js') ? resolved : resolved + '.js';
+  };
+
+  // Run untrusted edits inside a separate VM realm so they cannot mutate the
+  // trusted test harness's globals, primordials, or assertion state.
+  const untrustedCtx = vm.createContext(Object.create(null));
+  const untrustedPrimordials = vm.runInContext(\`({
+    jsonParse: JSON.parse,
+    isArray: Array.isArray,
+    ownKeys: Reflect.ownKeys,
+    getDesc: Object.getOwnPropertyDescriptor,
+    toString: Object.prototype.toString,
+    mapEntries: Map.prototype.entries
+  })\`, untrustedCtx, { timeout: timeoutMs });
+
+  const untrustedCallInvoker = vm.runInContext(\`(function() {
+    'use strict';
+    const apply = Reflect.apply;
+    let pending = null;
+    Object.defineProperty(globalThis, '__grunt_run_call__', {
+      value() {
+        const call = pending;
+        pending = null;
+        return apply(call[0], call[1], call[2]);
+      },
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+    return function setCall(fn, thisArg, args) { pending = [fn, thisArg, args]; };
+  })()\`, untrustedCtx, { filename: 'untrusted-invoker.js', timeout: timeoutMs });
+
+  const untrustedFilesJson = outerJsonStringify(files);
+  const untrustedLoader = vm.runInContext(\`(function() {
+    'use strict';
+    const hasOwn = Object.prototype.hasOwnProperty;
+    const Fn = Function;
+    const Err = Error;
+    const Str = String;
+    const apply = Reflect.apply;
+    const strStartsWith = String.prototype.startsWith;
+    const strEndsWith = String.prototype.endsWith;
+    const strReplace = String.prototype.replace;
+    const strSplit = String.prototype.split;
+    const arrSlice = Array.prototype.slice;
+    const arrPush = Array.prototype.push;
+    const arrPop = Array.prototype.pop;
+    const arrJoin = Array.prototype.join;
+    const mapHas = Map.prototype.has;
+    const mapGet = Map.prototype.get;
+    const mapSet = Map.prototype.set;
+    const files = Object.assign(Object.create(null), JSON.parse(\${outerJsonStringify(untrustedFilesJson)}));
+    const normalizePath = p => apply(strReplace, apply(strReplace, Str(p), [/^\\\\.\\\\//, '']), [/\\\\/+/g, '/']);
+    const resolveImport = (fromPath, specifier) => {
+      const baseParts = apply(arrSlice, apply(strSplit, normalizePath(fromPath), ['/']), [0, -1]);
+      for (const part of apply(strSplit, Str(specifier), ['/'])) {
+        if (!part || part === '.') continue;
+        if (part === '..') {
+          if (!baseParts.length) throw new Err('Import escapes virtual workspace: ' + specifier);
+          apply(arrPop, baseParts, []);
+        } else {
+          apply(arrPush, baseParts, [part]);
+        }
+      }
+      const resolved = apply(arrJoin, baseParts, ['/']);
+      return apply(strEndsWith, resolved, ['.js']) ? resolved : resolved + '.js';
+    };
+    const cache = new Map();
+    const loadModule = targetPath => {
+      const normalized = normalizePath(targetPath);
+      if (apply(mapHas, cache, [normalized])) return apply(mapGet, cache, [normalized]).exports;
+      if (!apply(hasOwn, files, [normalized])) throw new Err('Module not found: ' + normalized);
+      const mod = { exports: {} };
+      apply(mapSet, cache, [normalized, mod]);
+      const localRequire = specifier => {
+        if (!apply(strStartsWith, Str(specifier), ['.'])) throw new Err('External module imports are not allowed: ' + specifier);
+        return loadModule(resolveImport(normalized, specifier));
+      };
+      const fn = new Fn('exports', 'require', 'module', files[normalized]);
+      apply(fn, undefined, [mod.exports, localRequire, mod]);
+      return mod.exports;
+    };
+    return loadModule;
+  })()\`, untrustedCtx, { filename: 'untrusted-loader.js', timeout: timeoutMs });
+
+  // Pure structural snapshot / clone using captured primordials (immune to untrusted toJSON or JSON.stringify).
+  function cloneFromUntrusted(value, depth = 0) {
+    if (depth > 32) throw new outerError('Return value nesting depth exceeded');
+    if (value === null || value === undefined) return value;
+    const t = typeof value;
+    if (t === 'boolean' || t === 'number' || t === 'string') return value;
+    if (t === 'function') return wrapUntrustedFn(value, undefined);
+    if (t !== 'object') return undefined;
+    if (untrustedPrimordials.isArray(value)) {
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const desc = untrustedPrimordials.getDesc(value, i);
+        out.push(desc && 'value' in desc ? cloneFromUntrusted(desc.value, depth + 1) : undefined);
+      }
+      return out;
+    }
+    const tag = outerReflectApply(untrustedPrimordials.toString, value, []);
+    if (tag === '[object Map]') {
+      const out = new Map();
+      const iter = outerReflectApply(untrustedPrimordials.mapEntries, value, []);
+      for (const pair of iter) {
+        out.set(cloneFromUntrusted(pair[0], depth + 1), cloneFromUntrusted(pair[1], depth + 1));
+      }
+      return out;
+    }
+    const out = Object.create(null);
+    for (const key of untrustedPrimordials.ownKeys(value)) {
+      if (typeof key !== 'string') continue;
+      const desc = untrustedPrimordials.getDesc(value, key);
+      if (!desc || !desc.enumerable || !('value' in desc)) continue;
+      out[key] = typeof desc.value === 'function'
+        ? wrapUntrustedFn(desc.value, value)
+        : cloneFromUntrusted(desc.value, depth + 1);
+    }
+    return out;
+  }
+
+  function invokeInUntrusted(fn, thisArg, args) {
+    untrustedCallInvoker(fn, thisArg, args);
+    return vm.runInContext('__grunt_run_call__()', untrustedCtx, { filename: 'untrusted-call.js', timeout: timeoutMs });
+  }
+
+  function extractUntrustedErrorMessage(err) {
+    if (typeof err === 'string') return err;
+    if (err && typeof err === 'object') {
+      const desc = untrustedPrimordials.getDesc(err, 'message');
+      if (desc && 'value' in desc && typeof desc.value === 'string') return desc.value;
+    }
+    return 'Untrusted code threw an error';
+  }
+
+  function wrapUntrustedFn(fn, thisArg) {
+    return function wrappedUntrusted(...args) {
+      const clonedArgs = args.map(arg => arg === undefined ? undefined : untrustedPrimordials.jsonParse(outerJsonStringify(arg)));
+      const beforeSnapshots = args.map((arg, index) => outerIsArray(arg) ? outerJsonStringify(cloneFromUntrusted(clonedArgs[index])) : null);
+      let rawResult;
+      try {
+        rawResult = invokeInUntrusted(fn, thisArg, clonedArgs);
+      } catch (err) {
+        throw new outerError(extractUntrustedErrorMessage(err));
+      }
+      for (let i = 0; i < args.length; i += 1) {
+        if (beforeSnapshots[i] !== null) {
+          const after = cloneFromUntrusted(clonedArgs[i]);
+          if (outerJsonStringify(after) !== beforeSnapshots[i] && outerIsArray(after)) {
+            args[i].splice(0, args[i].length, ...after);
+          }
+        }
+      }
+      return cloneFromUntrusted(rawResult);
+    };
+  }
+
+  function canonicalJson(value) {
+    if (value instanceof Map) {
+      const entries = [];
+      for (const [k, v] of value.entries()) entries.push([k, v]);
+      return outerJsonStringify({ __map: entries });
+    }
+    if (value && typeof value === 'object' && !outerIsArray(value)) {
+      const ordered = {};
+      for (const key of outerOwnKeys(value).filter(k => typeof k === 'string').sort()) {
+        if (outerHasOwn.call(value, key)) ordered[key] = value[key];
+      }
+      return outerJsonStringify(ordered);
+    }
+    return outerJsonStringify(value);
+  }
+
+  const cases = [];
+  const assertEqual = (actual, expected, detail) => {
+    if (!outerObjectIs(actual, expected)) {
+      throw new outerError(detail ?? ('Expected ' + outerJsonStringify(expected) + ', got ' + outerJsonStringify(actual)));
+    }
+  };
+  const assertDeepEqual = (actual, expected, detail) => {
+    const a = canonicalJson(actual);
+    const b = canonicalJson(expected);
+    if (a !== b) throw new outerError(detail ?? ('Expected ' + b + ', got ' + a));
+  };
+  const assertThrows = (fn, pattern) => {
+    let threw = false, thrown;
+    try { fn(); } catch (error) { threw = true; thrown = error; }
+    if (!threw) throw new outerError('Expected function to throw an error');
+    const msg = thrown && typeof thrown.message === 'string' ? thrown.message : String(thrown);
+    if (pattern && !pattern.test(msg)) throw new outerError('Expected error matching ' + pattern + ', got: ' + msg);
+  };
+  const testRequire = specifier => {
+    if (!String(specifier).startsWith('.')) throw new outerError('External module imports are not allowed: ' + specifier);
+    const target = resolveImport(testPath, specifier);
+    const exportsObj = invokeInUntrusted(untrustedLoader, undefined, [target]);
+    return cloneFromUntrusted(exportsObj);
+  };
+  const test = (name, fn) => { cases.push({ name: String(name), fn }); };
+
+  try {
+    const runner = new Function('require', 'test', 'assertEqual', 'assertDeepEqual', 'assertThrows', testCode);
+    runner(testRequire, test, assertEqual, assertDeepEqual, assertThrows);
+  } catch (error) {
+    process.stdout.write(outerJsonStringify({ passed: false, passedCount: 0, total: 1, failures: ['load error: ' + (error && error.message ? error.message : String(error))] }));
+    return;
+  }
+
+  let passedCount = 0;
+  const failures = [];
+  for (const entry of cases) {
+    try {
+      entry.fn();
+      passedCount += 1;
+    } catch (error) {
+      failures.push(entry.name + ': ' + (error && error.message ? error.message : String(error)));
+      if (bail) break;
+    }
+  }
+  process.stdout.write(outerJsonStringify({ passed: failures.length === 0 && cases.length > 0, passedCount, total: cases.length, failures }));
 });
 `;
 
-let bwrapAvailable;
-function hasBwrapNetIsolation() {
-  if (bwrapAvailable !== undefined) return bwrapAvailable;
+const isolationProbeCache = new Map();
+function verifyIsolationTools(bwrapBin = 'bwrap', prlimitBin = 'prlimit') {
+  const cacheKey = `${bwrapBin}\0${prlimitBin}`;
+  if (isolationProbeCache.has(cacheKey)) return isolationProbeCache.get(cacheKey);
   if (process.platform !== 'linux') {
-    bwrapAvailable = false;
+    isolationProbeCache.set(cacheKey, false);
     return false;
   }
-  const probe = spawnSync('bwrap', ['--ro-bind', '/', '/', '--unshare-net', '--die-with-parent', '--', process.execPath, '-e', ''], {
-    env: {},
-    stdio: 'ignore',
-    timeout: 2000
-  });
-  bwrapAvailable = probe.status === 0;
-  return bwrapAvailable;
+  const probe = spawnSync(
+    prlimitBin,
+    [
+      '--data=100663296',
+      '--',
+      bwrapBin,
+      '--ro-bind', '/', '/',
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '--tmpfs', '/tmp',
+      '--unshare-net',
+      '--die-with-parent',
+      '--',
+      process.execPath,
+      '--jitless',
+      '--permission',
+      '--max-old-space-size=32',
+      '-e',
+      ''
+    ],
+    { env: {}, stdio: 'ignore', timeout: 2000 }
+  );
+  const ok = probe.status === 0;
+  isolationProbeCache.set(cacheKey, ok);
+  return ok;
 }
 
 export function runVirtualTestCode(files, testPath, testCode, bail = false, {
   timeoutMs = SANDBOX_EXEC_TIMEOUT_MS,
   wallTimeoutMs = SANDBOX_WALL_TIMEOUT_MS,
-  memoryMb = SANDBOX_MEMORY_MB
+  memoryMb = SANDBOX_MEMORY_MB,
+  bwrapBin = 'bwrap',
+  prlimitBin = 'prlimit'
 } = {}) {
+  if (!verifyIsolationTools(bwrapBin, prlimitBin)) {
+    return {
+      passed: false,
+      passedCount: 0,
+      total: 1,
+      sandboxUnavailable: true,
+      failures: ['isolated sandbox (bwrap + prlimit) is unavailable; refusing to execute untrusted code']
+    };
+  }
   const input = JSON.stringify({ files, testPath, testCode, bail, timeoutMs });
-  const nodeArgs = [
+  // Process-wide RLIMIT_DATA (baseline Node RSS overhead + memoryMb) plus V8 heap cap.
+  const dataLimitBytes = Math.max(80, memoryMb + 32) * 1024 * 1024;
+  const heapMb = Math.max(16, Math.floor(memoryMb / 2));
+  const args = [
+    `--data=${dataLimitBytes}`,
+    '--',
+    bwrapBin,
+    '--ro-bind', '/', '/',
+    '--dev', '/dev',
+    '--proc', '/proc',
+    '--tmpfs', '/tmp',
+    '--unshare-net',
+    '--die-with-parent',
+    '--',
+    process.execPath,
+    '--jitless',
     '--permission',
-    `--max-old-space-size=${memoryMb}`,
+    `--max-old-space-size=${heapMb}`,
     '--disable-proto=throw',
     '-e',
     SANDBOX_RUNNER_SCRIPT
   ];
-  const useBwrap = hasBwrapNetIsolation();
-  const cmd = useBwrap ? 'bwrap' : process.execPath;
-  const args = useBwrap
-    ? ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--unshare-net', '--die-with-parent', '--', process.execPath, ...nodeArgs]
-    : nodeArgs;
-  const result = spawnSync(cmd, args, {
+  const result = spawnSync(prlimitBin, args, {
     input,
     encoding: 'utf8',
     env: {},
@@ -525,6 +737,9 @@ function executeSandboxTool(call, args, workspace, task) {
         continue;
       }
       const result = runVirtualTestCode(workspace, path, workspace[path], args.bail);
+      if (result.sandboxUnavailable) {
+        throw new ProbeError(result.failures[0] ?? 'Isolated sandbox is unavailable', 'route');
+      }
       if (result.passed) {
         reports.push(`PASS ${path} (${result.passedCount}/${result.total} passed)`);
         if (path === task.testPath) targetPassed = true;
@@ -710,7 +925,7 @@ function resetAttemptFields(sample) {
 
 async function sendTurn({
   baseUrl, model, source, apiKey, messages, tools, toolChoice, maxTokens,
-  latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+  latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
   cooldownMs, hasPriorTurns, sample
 }) {
   if (cooldownMs && hasPriorTurns) await sleep(cooldownMs);
@@ -763,6 +978,12 @@ async function sendTurn({
           ? retryAfterMs
           : Math.min(baseBackoffMs * (2 ** (attempt - 1)), maxRetryDelayMs);
         const waitMs = Math.max(retryWaitMs, cooldownMs);
+        // Never overflow Node's 32-bit timer or sleep across long rate-limit windows;
+        // exit inconclusive immediately instead of sending an early retry.
+        if (waitMs > maxRetryWaitMs || waitMs > MAX_NODE_TIMEOUT_MS) {
+          sample.failure = `${probeError.message} (retry wait ${Math.ceil(waitMs / 1000)}s exceeds ${Math.floor(maxRetryWaitMs / 1000)}s limit)`;
+          throw new ProbeError(sample.failure, 'transient');
+        }
         if (waitMs > 0) await sleep(waitMs);
         continue;
       }
@@ -781,6 +1002,7 @@ export async function qualifyToolRoute({
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
   maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
+  maxRetryWaitMs = DEFAULT_MAX_RETRY_WAIT_MS,
   fetcher = fetch,
   sleep = delay
 }) {
@@ -840,7 +1062,7 @@ export async function qualifyToolRoute({
     try {
       const message = await sendTurn({
         baseUrl, model, source, apiKey, messages, tools: choiceTools, toolChoice: control.choice,
-        maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+        maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
         cooldownMs, hasPriorTurns: hadPrior, sample
       });
       assertConsistentAttestation(sample);
@@ -892,7 +1114,7 @@ export async function qualifyToolRoute({
       try {
         const message = await sendTurn({
           baseUrl, model, source, apiKey, messages, tools: repairTools, toolChoice: 'auto',
-          maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs,
+          maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
           cooldownMs, hasPriorTurns: hadPrior, sample
         });
         assertConsistentAttestation(sample);
@@ -901,8 +1123,10 @@ export async function qualifyToolRoute({
           check(editedAny, 'Stopped without editing any implementation file', 'model');
           check(testsGreenSinceEdit, 'Stopped without verifying passing tests after the latest edit', 'model');
           const visible = runVirtualTestCode(workspace, task.testPath, workspace[task.testPath], false);
+          if (visible.sandboxUnavailable) throw new ProbeError(visible.failures[0] ?? 'Isolated sandbox is unavailable', 'route');
           check(visible.passed, `Visible tests failed: ${visible.failures.join('; ')}`, 'model');
           const hidden = runVirtualTestCode(workspace, `${task.testPath}.hidden`, task.hiddenTests, false);
+          if (hidden.sandboxUnavailable) throw new ProbeError(hidden.failures[0] ?? 'Isolated sandbox is unavailable', 'route');
           check(hidden.passed, `Hidden specification checks failed: ${hidden.failures.join('; ')}`, 'model');
           sample.passed = true;
           completedCleanly = true;

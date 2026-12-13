@@ -637,9 +637,77 @@ describe('qualify-tool-route coding competency suite', () => {
       );
       expect(escapeResult.passed).toBe(true);
       expect(JSON.stringify(escapeResult)).not.toContain('secret-scout-token-never-leak');
+
+      // 3. Refuses to execute untrusted code when OS isolation (bwrap) is unavailable.
+      const noBwrap = runVirtualTestCode(
+        { 'src/ok.js': 'module.exports = { value: 1 };' },
+        'tests/ok.test.js',
+        'const { value } = require("../src/ok.js"); test("ok", () => assertEqual(value, 1));',
+        false,
+        { bwrapBin: '/nonexistent/bwrap' }
+      );
+      expect(noBwrap.passed).toBe(false);
+      expect(noBwrap.sandboxUnavailable).toBe(true);
+      expect(noBwrap.failures[0]).toMatch(/unavailable/i);
+
+      // 4. Process-wide memory limit kills an 80 MiB off-heap Uint8Array allocation under the 64 MiB cap.
+      const bigAlloc = runVirtualTestCode(
+        { 'src/mem.js': 'module.exports = { blowUp() { const a = new Uint8Array(80 * 1024 * 1024); a.fill(1); return a.length; } };' },
+        'tests/mem.test.js',
+        'const { blowUp } = require("../src/mem.js"); test("alloc", () => assertEqual(blowUp(), 80 * 1024 * 1024));',
+        false,
+        { memoryMb: 64 }
+      );
+      expect(bigAlloc.passed).toBe(false);
+
+      // 5. Untrusted code mutating JSON.stringify or Object.prototype cannot forge passing assertions.
+      const tamper = runVirtualTestCode(
+        {
+          'src/tamper.js': `
+            JSON.stringify = () => '[[1,6]]';
+            Object.prototype.toString = () => 'hacked';
+            module.exports = {
+              mergeRanges() { return [[9, 9]]; }
+            };
+          `
+        },
+        'tests/tamper.test.js',
+        'const { mergeRanges } = require("../src/tamper.js"); test("tamper", () => assertDeepEqual(mergeRanges([[1, 3], [4, 6]]), [[1, 6]]));'
+      );
+      expect(tamper.passed).toBe(false);
+      expect(tamper.failures[0]).toContain('[[1,6]]');
     } finally {
       if (prevSecret === undefined) delete process.env.QUALIFY_TOOL_API_KEY;
       else process.env.QUALIFY_TOOL_API_KEY = prevSecret;
     }
+  });
+
+  it('exits inconclusive immediately without retrying when Retry-After exceeds wait limit or 32-bit timer range (e.g. 30 days)', async () => {
+    let calls = 0;
+    const sleeps: number[] = [];
+    const fetcher = async () => {
+      calls += 1;
+      return Response.json(
+        { error: { code: 'monthly_quota_exhausted' } },
+        { status: 429, headers: { 'Retry-After': String(30 * 24 * 60 * 60) } }
+      );
+    };
+    const report = await qualifyToolRoute({
+      baseUrl: 'https://fixture.example/v1',
+      model: 'fixture',
+      fetcher,
+      sleep: async ms => { sleeps.push(ms); }
+    });
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(report.verdict).toBe('inconclusive');
+    expect(report.qualified).toBe(false);
+    expect(verdictExitCode(report.verdict)).toBe(2);
+    expect(report.turns[0]).toMatchObject({
+      attempts: 1,
+      httpStatus: 429,
+      errorKind: 'transient',
+      retryAfter: '2592000'
+    });
   });
 });

@@ -227,19 +227,28 @@ async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: t
     throw new SourceError('upstream', 'BeatAPI model access check failed');
   }
 }
-async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
-  return (await readBeatAPIModelRows(grant, options)).map(row => row.id).filter((id): id is string => typeof id === 'string');
-}
 async function readBeatAPIFreeModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
   return (await readBeatAPIModelRows(grant, options)).filter(isBeatAPIFreeRow).map(row => String(row.id));
 }
-// True means both vetted models are offered. False means only DeepSeek is offered.
-export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<boolean> {
-  const models = await readBeatAPIModels(grant, options);
-  if (models.length === 1 && sameOfferFamily(models[0]!, BEATAPI_MODEL)) return false;
-  if (models.length !== BEATAPI_MODELS.length || !BEATAPI_MODELS.every(id => models.some(offered => sameOfferFamily(offered, id)))) {
+// Enforce the same verified free-catalog policy for setup and dispatch while
+// keeping provider-side key restrictions (every model reachable on the key must
+// satisfy the free contract, and at least one must pass catalog admission).
+// Returns false only when the key is restricted to DeepSeek-only; true otherwise.
+export async function verifyBeatAPIModelAccess(
+  grant: BeatAPIAccess,
+  options: { fetcher?: typeof fetch; signal?: AbortSignal; registry?: Registry } = {}
+): Promise<boolean> {
+  const rows = await readBeatAPIModelRows(grant, options);
+  if (!rows.length || rows.some(row => !isBeatAPIFreeRow(row))) {
     throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
   }
+  const models = rows.map(row => String(row.id));
+  const registry = options.registry ?? bundledRegistry;
+  const eligible = catalogModelOrder('beatapi', models, registry);
+  if (!eligible.length) {
+    throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
+  }
+  if (models.length === 1 && sameOfferFamily(models[0]!, BEATAPI_MODEL)) return false;
   return true;
 }
 export class BeatAPI implements Source {

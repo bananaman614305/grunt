@@ -238,23 +238,28 @@ it('requires exact-credential billing verification for both direct vault keys an
   });
 });
 
-it('filters explicitly paid models from a mixed Runcrate catalog before ranking scored offers', async () => {
+it('distinguishes account-covered list-priced DeepSeek from paid-only models in a mixed Runcrate catalog', async () => {
   const path = await directory();
   await writeRuncrateGrant(grant, path, { verification: verified(grant) });
   const dispatched: string[] = [];
+  let zeroPriceGlm = false;
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).endsWith('/models')) {
       return Response.json({
         data: [
-          { id: 'z-ai/glm-5.4', pricing: { prompt: '0.001', completion: '0.002' } },
+          {
+            id: 'z-ai/glm-5.4',
+            pricing: zeroPriceGlm ? { prompt: '0', completion: '0' } : { prompt: '0.001', completion: '0.002' }
+          },
           { id: 'moonshotai/kimi-k3.1-pro', is_free: false },
-          { id: RUNCRATE_DEEPSEEK }
+          // Standard list prices on the account-covered free DeepSeek offer must still qualify.
+          { id: RUNCRATE_DEEPSEEK, pricing: { prompt: '0.00014', completion: '0.00028' } }
         ]
       });
     }
     const body = JSON.parse(String(init?.body)) as { model: string };
     dispatched.push(body.model);
-    if (body.model !== RUNCRATE_DEEPSEEK) {
+    if (!zeroPriceGlm && body.model !== RUNCRATE_DEEPSEEK) {
       return Response.json({ error: { message: 'payment required' } }, { status: 402 });
     }
     return reply(body.model);
@@ -266,5 +271,16 @@ it('filters explicitly paid models from a mixed Runcrate catalog before ranking 
     expect(dispatched).toEqual([RUNCRATE_DEEPSEEK]);
   } finally {
     await source.close();
+  }
+
+  // When another scored model carries explicit zero pricing in the same catalog, it ranks ahead of DeepSeek.
+  zeroPriceGlm = true;
+  const source2 = new DeclarativeApi('runcrate', { directory: path, fetcher });
+  try {
+    expect(await source2.available()).toBe(true);
+    await expect(source2.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello from Runcrate' });
+    expect(dispatched).toEqual([RUNCRATE_DEEPSEEK, 'z-ai/glm-5.4']);
+  } finally {
+    await source2.close();
   }
 });

@@ -1041,4 +1041,24 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   const validated = validateRegistry(raw);
   expect(validated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
   expect(validated.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('pass');
+
+  // Round-trip publication with a competency-only record on a promoted migrated adapter (runcrate)
+  // must restore modelFamilies: "scored" before adapterErrors validates against the shipped descriptor.
+  const withRuncrateCompetency: Registry = {
+    ...structuredClone(bundledRegistry),
+    modelFamilies: [
+      ...(bundledRegistry.modelFamilies ?? []),
+      {
+        family: 'Runcrate Preview Coder',
+        competency: { suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'runcrate' },
+        context: { tokens: 262144, url: 'https://www.runcrate.ai/inference/free', checkedAt: '2026-12-12' }
+      }
+    ]
+  };
+  const promotedFeed = publishedCatalogRegistry(withRuncrateCompetency);
+  const projectedPromoted = withCompetencyModelRecords(promotedFeed);
+  expect(projectedPromoted.scoredCatalogAdapters).toContain('runcrate');
+  const revalidatedPromoted = validateRegistry(JSON.parse(JSON.stringify(projectedPromoted)));
+  expect(revalidatedPromoted.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toBe('scored');
+  expect(revalidatedPromoted.modelFamilies?.find(record => record.family === 'Runcrate Preview Coder')?.competency?.verdict).toBe('pass');
 });

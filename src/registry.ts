@@ -1349,6 +1349,14 @@ export function validateRegistry(value: unknown): Registry {
   const withCompetency = Object.hasOwn(registry, 'competencyModelFamilies');
   const versioned = Object.hasOwn(registry, 'versionedModelFamilies');
   const families = readModelFamilies(withCompetency ? registry.competencyModelFamilies : versioned ? registry.versionedModelFamilies : registry.modelFamilies ?? bundledModels);
+  const hasScoredCatalogAdapters = Object.hasOwn(registry, 'scoredCatalogAdapters');
+  const scoredAdapterIds = new Set<string>();
+  if (hasScoredCatalogAdapters) {
+    const list = (registry as Record<string, unknown>).scoredCatalogAdapters;
+    if (!Array.isArray(list) || !list.length || list.length > ADAPTERS_MAX
+      || list.some(entry => typeof entry !== 'string' || !ID_PATTERN.test(entry))) return fail();
+    for (const entry of list as string[]) scoredAdapterIds.add(entry);
+  }
   const skipped = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
@@ -1357,11 +1365,14 @@ export function validateRegistry(value: unknown): Registry {
     const transport = record(config?.transport);
     const future = entry?.install === DECLARATIVE_APP_INSTALL && typeof transport?.type === 'string'
       && ID_PATTERN.test(transport.type) && !declarativeAppTransportTypes.has(transport.type);
+    const restoreScored = typeof entry?.id === 'string' && scoredAdapterIds.has(entry.id)
+      && entry.model === undefined && entry.models === undefined;
+    const restored = restoreScored ? { ...entry, modelFamilies: 'scored' } : item;
     // Check the rest of the entry with an inert known transport. Unknown entries
     // cannot reach setup, routing, or a sandbox, but still count towards feed weights.
-    const checked = future ? { ...entry, declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : item;
+    const checked = future ? { ...(record(restored) ?? entry), declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : restored;
     if (adapterErrors(checked, families).length) return fail();
-    const a = item as Adapter;
+    const a = restored as Adapter;
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
     if (future) skipped.add(a.id);
@@ -1408,14 +1419,6 @@ export function validateRegistry(value: unknown): Registry {
       if (ids.has(candidate.id)) return fail();
       ids.add(candidate.id);
     }
-  }
-  const hasScoredCatalogAdapters = Object.hasOwn(registry, 'scoredCatalogAdapters');
-  const scoredAdapterIds = new Set<string>();
-  if (hasScoredCatalogAdapters) {
-    const list = (registry as Record<string, unknown>).scoredCatalogAdapters;
-    if (!Array.isArray(list) || !list.length || list.length > ADAPTERS_MAX
-      || list.some(entry => typeof entry !== 'string' || !ID_PATTERN.test(entry))) return fail();
-    for (const entry of list as string[]) scoredAdapterIds.add(entry);
   }
   const result = structuredClone(value as Registry);
   if (withCompetency || versioned) {

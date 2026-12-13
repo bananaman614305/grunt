@@ -29,7 +29,7 @@ it('reuses fresh vault metadata after browser free-account/key verification', as
   const f = fixture(); await setupBeatAPI({ directory, ...f }); expect(f.squire.call).toHaveBeenCalledTimes(2); expect(f.squire.credentials.list).not.toHaveBeenCalled(); expect(f.squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(credential.reference);
   expect(f.squire.signup).toHaveBeenCalledWith('beatapi', 'https://beatapi.io/dashboard/apikeys', expect.stringContaining('Go straight to API keys; do not open Credits & billing'));
   expect(planSteps(String((f.squire.signup.mock.calls[0] as unknown[])[2]))).toEqual([]);
-  expect(f.squire.signup).toHaveBeenCalledWith('beatapi', 'https://beatapi.io/dashboard/apikeys', expect.stringContaining(`Usage restrictions to allow exactly ${BEATAPI_MODELS.join(' and ')}`));
+  expect(f.squire.signup).toHaveBeenCalledWith('beatapi', 'https://beatapi.io/dashboard/apikeys', expect.stringContaining(`Usage restrictions to allow only verified free (-free) models offered on the account (such as ${BEATAPI_MODELS.join(' and ')})`));
   expect((await readBeatAPIGrant(directory))).toMatchObject({ version: 2, lifetime_paid: 0, baseline_balance: 2, credit_provenance: 'signup', model: BEATAPI_MODEL, models: BEATAPI_MODELS });
   expect(f.fetcher.mock.calls.map(([url]) => String(url).split('/').at(-1))).toEqual(['usage', 'models']);
 });
@@ -234,4 +234,51 @@ it("reuses a saved Grunt-owned BeatAPI key in Squire's real summary shape when i
   expect(f.squire.signup).not.toHaveBeenCalled();
   expect(f.squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(credential.reference);
   expect(await readBeatAPIGrant(directory)).toMatchObject({ version: 2, lifetime_paid: 0, models: BEATAPI_MODELS });
+});
+
+it('provisions and dispatches a newly offered zero-price GLM 5.4 model while refusing keys with paid access', async () => {
+  const f = fixture();
+  const dispatched: string[] = [];
+  const sseReply = (model: string) => new Response(
+    `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n`
+    + `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 5 } })}\n\n`
+    + 'data: [DONE]\n\n',
+    { headers: { 'Content-Type': 'text/event-stream' } }
+  );
+  f.fetcher.mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/usage')) return freeUsage();
+    if (url.endsWith('/v1/models')) return Response.json({ data: [{ id: 'glm-5.4-free', pricing: { prompt: '0', completion: '0' } }] });
+    const body = JSON.parse(String(init?.body)) as { model: string };
+    dispatched.push(body.model);
+    return sseReply(body.model);
+  });
+
+  await setupBeatAPI({ directory, ...f });
+  expect(await readBeatAPIGrant(directory)).toMatchObject({ version: 2, lifetime_paid: 0 });
+
+  const beatapi = new BeatAPI({ directory, fetcher: f.fetcher });
+  try {
+    expect(await beatapi.available()).toBe(true);
+    await expect(beatapi.complete(
+      { model: 'beatapi', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false, maxTokens: 64 },
+      AbortSignal.timeout(1000)
+    )).resolves.toMatchObject({ text: 'ok' });
+    expect(dispatched).toEqual(['glm-5.4-free']);
+  } finally {
+    await beatapi.close();
+  }
+
+  // A key that can also reach a non-free paid model is still rejected during setup.
+  const dir2 = await mkdtemp(join(tmpdir(), 'grunt-beatapi-paid-'));
+  try {
+    await recordDataSharingConsent(dir2, ['beatapi']);
+    const f2 = fixture();
+    f2.fetcher.mockImplementation(async input => String(input).endsWith('/v1/models')
+      ? Response.json({ data: [{ id: 'glm-5.4-free' }, { id: 'glm-5.4' }] })
+      : freeUsage());
+    await expect(setupBeatAPI({ directory: dir2, ...f2 })).rejects.toThrow('verification did not complete');
+  } finally {
+    await rm(dir2, { recursive: true, force: true });
+  }
 });
