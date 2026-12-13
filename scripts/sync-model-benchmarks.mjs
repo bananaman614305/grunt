@@ -189,12 +189,40 @@ export function extractModelsDevContexts(payload, sourceUrl = DEFAULT_MODELS_DEV
   return map;
 }
 
+function isEscapedQuote(text, index) {
+  let backslashes = 0;
+  for (let j = index - 1; j >= 0 && text[j] === '\\'; j--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function precedingObjectSlice(text) {
+  let depth = 0;
+  let inString = false;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === '"' && !isEscapedQuote(text, i)) {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '}') depth++;
+    else if (ch === '{') {
+      if (depth === 0) return text.slice(i);
+      depth--;
+    }
+  }
+  return '';
+}
+
 export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_URL) {
   const map = new Map();
   if (typeof html !== 'string' || !html) return map;
   const unescaped = html.replace(/\\"/g, '"');
+  const parts = unescaped.split('"model_display":{');
   const bestByKey = new Map();
-  for (const chunk of unescaped.split('"model_display":{').slice(1)) {
+  const bestByAlias = new Map();
+  for (let i = 1; i < parts.length; i++) {
+    const chunk = parts[i];
     const label = chunk.match(/"label":"([^"]+)"/)?.[1];
     const acc = chunk.match(/"metrics":\{"accuracy":([0-9.]+)/)?.[1];
     if (!label || !acc) continue;
@@ -205,11 +233,30 @@ export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_UR
     const rounded = Math.round(rawScore * 10) / 10;
     const existing = bestByKey.get(key);
     if (existing === undefined || rounded > existing) bestByKey.set(key, rounded);
+
+    const orgLabel = precedingObjectSlice(parts[i - 1]).match(/"model_org":\s*\{[^}]*"label":\s*"([^"]+)"/)?.[1];
+    const orgKey = orgLabel ? modelKey(orgLabel) : '';
+    if (orgKey && key.startsWith(`${orgKey}-`)) {
+      const aliasKey = key.slice(orgKey.length + 1);
+      if (aliasKey) {
+        const existingAlias = bestByAlias.get(aliasKey);
+        if (existingAlias === undefined || rounded > existingAlias) bestByAlias.set(aliasKey, rounded);
+      }
+    }
   }
   const reference = bestByKey.get(REFERENCE_FAMILY_KEY);
   if (!isPercent(reference)) return map;
   for (const [key, score] of bestByKey.entries()) {
     map.set(key, {
+      board: 'terminal-bench',
+      score,
+      reference,
+      url: sourceUrl
+    });
+  }
+  for (const [aliasKey, score] of bestByAlias.entries()) {
+    if (map.has(aliasKey)) continue;
+    map.set(aliasKey, {
       board: 'terminal-bench',
       score,
       reference,
