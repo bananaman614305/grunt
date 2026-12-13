@@ -4,8 +4,7 @@
     {
       "id": "hermes",
       "kind": "model",
-      "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.01,
       "modalities": [
         "text"
       ],
@@ -94,8 +93,7 @@
     {
       "id": "freebuff-cli",
       "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
+      "weight": 0.01,
       "modalities": [
         "text"
       ],

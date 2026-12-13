@@ -816,7 +816,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const source = new DeclarativeApi(exaoneLike.id, {
     directory,
     adapter: () => exaoneLike,
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaoneLike.model] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [exaoneLike.model], context: { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } }] }),
     fetcher,
     now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
@@ -855,7 +855,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const notifications: string[] = [];
   await setupDeclarativeApi(exaone, {
     directory,
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaone.model] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [exaone.model] }] }),
     squire: squire as never,
     notify: line => notifications.push(line),
     background: false,
@@ -963,7 +963,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   const source = new DeclarativeApi('runcrate', {
     directory,
     adapter: () => makeEntry(),
-    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [currentModel] }] }),
+    registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: [currentModel] }] }),
     loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
     fetcher,
     now: () => NOW
@@ -1584,17 +1584,17 @@ it('reuses cached preflight metadata while applying per-dispatch gate and model 
   });
   const req: ModelRequest = { model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false };
   try {
-    // First dispatch populates the preflight cache in vanilla mode (deepseek only).
-    const first = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    // First dispatch populates the preflight cache in automatic mode (positive-score deepseek only).
+    const first = await dispatchGate.run({ automatic: true }, () => source.complete(req, AbortSignal.timeout(2000)));
     expect(first.text).toBe('ok:deepseek-v4.1-flash-free');
-    // Second dispatch hits the preflight cache under experimental mode with reversed pickOrder: must pick big-pickle without re-fetching /models.
-    const second = await dispatchGate.run({ allowExperimental: true, pickOrder: models => [...models].reverse() }, () => source.complete(req, AbortSignal.timeout(2000)));
-    expect(second.text).toBe('ok:big-pickle');
-    // Third dispatch hits the preflight cache in vanilla mode again: must stay on deepseek-v4.1-flash-free.
-    const third = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    // Second dispatch outside dispatchGate (explicit) still reuses the preflight cache and ranks deepseek ahead of unscored big-pickle.
+    const second = await source.complete(req, AbortSignal.timeout(2000));
+    expect(second.text).toBe('ok:deepseek-v4.1-flash-free');
+    // Third dispatch hits the preflight cache in automatic mode again without re-fetching /models.
+    const third = await dispatchGate.run({ automatic: true }, () => source.complete(req, AbortSignal.timeout(2000)));
     expect(third.text).toBe('ok:deepseek-v4.1-flash-free');
     expect(modelsFetches).toBe(1);
-    expect(dispatchedModels).toEqual(['deepseek-v4.1-flash-free', 'big-pickle', 'deepseek-v4.1-flash-free']);
+    expect(dispatchedModels).toEqual(['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free']);
   } finally {
     await source.close();
   }
@@ -1854,13 +1854,25 @@ it('preserves Cloudflare plain text and image requests with function tools avail
     const isVision = Array.isArray(lastContent) && lastContent.some(part => (part as { type?: string }).type === 'image_url');
     return sseReply(isVision ? 'cloudflare-vision-ok' : 'cloudflare-plain-ok');
   });
+  const admittedRegistry = {
+    ...bundledRegistry,
+    modelScores: [
+      ...(bundledRegistry.modelScores ?? []),
+      {
+        family: 'Gemma 4 26B A4B',
+        score: 100,
+        aliases: [bundled.model!],
+        context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' }
+      }
+    ]
+  };
   const source = new DeclarativeApi('cloudflare', {
-    registry: () => bundledRegistry,
+    registry: () => admittedRegistry,
     directory,
     fetcher,
     now: () => NOW
   });
-  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
+  const sources = new Sources([source], { registry: () => admittedRegistry });
   const app = createLocalApp(sources);
   try {
     // Plain text chat without tools still succeeds on cloudflare.
@@ -2269,7 +2281,7 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
   }
 
   // 2. Post-output error_event on a streaming request: replay is blocked once visible text was emitted to the client.
-  const { modelFamilies: _openferenceFamilies, ...openference } = bundledDeclarativeEntry('openference')!;
+  const openference = bundledDeclarativeEntry('openference')!;
   const openferenceAdapter: DeclarativeAdapter = {
     ...openference,
     model: PROMO_MODEL,

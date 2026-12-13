@@ -263,7 +263,7 @@ export class Kilo implements Source {
     const configured = typeof models === 'function' ? models() : models;
     const registry = this.options.registry?.() ?? bundledRegistry;
     const route = registry.adapters.find(adapter => adapter.id === this.id);
-    const modelsKey = JSON.stringify([configured, route?.modelFamilies, route?.models, route?.model, registry.modelFamilies]);
+    const modelsKey = JSON.stringify([configured, route?.models, route?.model, registry.modelScores]);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
@@ -359,7 +359,6 @@ export class Kilo implements Source {
       const ordered = (current: KiloCatalog) => {
         const rawLive = wantsImage ? current.imageModels : current.models;
         const live = catalogModelOrder(this.id, rawLive, this.options.registry?.());
-        const pickOrder = dispatchGate.getStore()?.pickOrder;
         if (!live.length) throw noModelRefusal('No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
@@ -368,7 +367,7 @@ export class Kilo implements Source {
           })()
           : live;
         const preferred = this.preferred ?? pinned?.model ?? KILO_PARTICLE_MODEL;
-        const first = !(pickOrder && !pinned && candidates.length > 1) && candidates.includes(preferred) ? preferred : undefined;
+        const first = candidates.includes(preferred) ? preferred : undefined;
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;

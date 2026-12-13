@@ -1,9 +1,13 @@
 [
   {
     "family": "DeepSeek V4.1 Flash",
-    "benchmark": {
+    "score": 100,
+    "aliases": [
+      "deepseek-flash-starter"
+    ],
+    "source": {
       "board": "terminal-bench",
-      "score": 38.5,
+      "raw": 38.5,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -16,9 +20,10 @@
   },
   {
     "family": "Particle 1",
-    "benchmark": {
+    "score": 88.2,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 79.93,
+      "raw": 79.93,
       "reference": 90.6,
       "url": "https://particle.ai/blog/introducing-particle-1",
       "checkedAt": "2026-12-08"
@@ -31,9 +36,13 @@
   },
   {
     "family": "GLM 5.3 Flash",
-    "benchmark": {
+    "score": 96.1,
+    "aliases": [
+      "zai-glm-5-3-flash-vibe-free"
+    ],
+    "source": {
       "board": "terminal-bench",
-      "score": 37,
+      "raw": 37,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -46,9 +55,10 @@
   },
   {
     "family": "Qwen4 Max",
-    "benchmark": {
+    "score": 117.4,
+    "source": {
       "board": "terminal-bench",
-      "score": 45.2,
+      "raw": 45.2,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -61,9 +71,10 @@
   },
   {
     "family": "Step 3.7 Flash",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 59.6,
+      "raw": 59.6,
       "reference": 90.6,
       "url": "https://static.stepfun.com/blog/step-3.7-flash/",
       "checkedAt": "2026-12-08"
@@ -76,9 +87,10 @@
   },
   {
     "family": "GLM 5.3",
-    "benchmark": {
+    "score": 107,
+    "source": {
       "board": "terminal-bench",
-      "score": 41.2,
+      "raw": 41.2,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -91,9 +103,10 @@
   },
   {
     "family": "GLM 5.4",
-    "benchmark": {
+    "score": 114.8,
+    "source": {
       "board": "terminal-bench",
-      "score": 44.2,
+      "raw": 44.2,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -106,9 +119,10 @@
   },
   {
     "family": "Kimi K3.1 Pro",
-    "benchmark": {
+    "score": 155.1,
+    "source": {
       "board": "terminal-bench",
-      "score": 59.7,
+      "raw": 59.7,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -121,9 +135,10 @@
   },
   {
     "family": "DeepSeek V4 Pro 0813",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench",
-      "score": 6.7,
+      "raw": 6.7,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -136,9 +151,10 @@
   },
   {
     "family": "Nemotron 3.5 Super VL",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench",
-      "score": 0.3,
+      "raw": 0.3,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -151,9 +167,10 @@
   },
   {
     "family": "Solar Mini 4.5",
-    "benchmark": {
+    "score": 90.9,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 82.4,
+      "raw": 82.4,
       "reference": 90.6,
       "url": "https://www.upstage.ai/blog/en/solar-mini-4-5",
       "checkedAt": "2026-12-08"
@@ -166,24 +183,26 @@
   },
   {
     "family": "Hy4 Preview",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench",
-      "score": 19.1,
+      "raw": 19.1,
       "reference": 38.5,
       "url": "https://www.tbench.ai/?version=4.1",
       "checkedAt": "2026-12-07"
     },
     "context": {
-      "tokens": 1000000,
-      "url": "https://www.orcarouter.ai/providers/tencent/",
-      "checkedAt": "2026-12-07"
+      "tokens": 1048576,
+      "url": "https://models.dev/api.json",
+      "checkedAt": "2026-12-13"
     }
   },
   {
     "family": "Nemotron 3.5 Lightning",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 24.58,
+      "raw": 24.58,
       "reference": 90.6,
       "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
       "checkedAt": "2026-12-08"
@@ -196,9 +215,10 @@
   },
   {
     "family": "ERNIE 5.5 Flash Preview",
-    "benchmark": {
+    "score": 109.9,
+    "source": {
       "board": "terminal-bench-4.0",
-      "score": 46.5,
+      "raw": 46.5,
       "reference": 42.3,
       "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#evaluation",
       "checkedAt": "2026-12-08"
@@ -211,9 +231,10 @@
   },
   {
     "family": "Nemotron 3 Ultra 550B A55B",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 56.4,
+      "raw": 56.4,
       "reference": 90.6,
       "url": "https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Ultra-Technical-Report.pdf#page=38",
       "checkedAt": "2026-12-08"
@@ -226,9 +247,10 @@
   },
   {
     "family": "Bienenelfe 1.1",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench-2.1",
-      "score": 35.6,
+      "raw": 35.6,
       "reference": 90.6,
       "url": "https://aleph-alpha.com/en/blog/bienenelfe-1-1/",
       "checkedAt": "2026-12-08"
@@ -236,9 +258,9 @@
   },
   {
     "family": "K EXAONE",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "pass",
+    "score": 1,
+    "source": {
+      "board": "coding-v1",
       "checkedAt": "2026-12-12",
       "route": "exaone"
     },
@@ -250,9 +272,9 @@
   },
   {
     "family": "Qwen4 35B A3B",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "pass",
+    "score": 1,
+    "source": {
+      "board": "coding-v1",
       "checkedAt": "2026-12-13",
       "route": "cheapllm"
     },
@@ -264,11 +286,13 @@
   },
   {
     "family": "Ergo 1.0",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "fail",
-      "checkedAt": "2026-12-13",
-      "route": "numes"
+    "score": 88.1,
+    "source": {
+      "board": "terminal-bench",
+      "raw": 33.9,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/",
+      "checkedAt": "2026-12-13"
     },
     "context": {
       "tokens": 1048576,
@@ -278,9 +302,9 @@
   },
   {
     "family": "DeepSeek V4 Flash",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "fail",
+    "score": -1,
+    "source": {
+      "board": "coding-v1",
       "checkedAt": "2026-12-13",
       "route": "orcarouter"
     },
@@ -292,23 +316,24 @@
   },
   {
     "family": "Hy3",
-    "competency": {
-      "suite": "coding-v1",
-      "verdict": "fail",
+    "score": -1,
+    "source": {
+      "board": "coding-v1",
       "checkedAt": "2026-12-13",
       "route": "orcarouter"
     },
     "context": {
-      "tokens": 262144,
+      "tokens": 256000,
       "url": "https://models.dev/api.json",
       "checkedAt": "2026-12-13"
     }
   },
   {
     "family": "MiMo V2.6 Flash",
-    "benchmark": {
+    "score": -1,
+    "source": {
       "board": "terminal-bench",
-      "score": 16.1,
+      "raw": 16.1,
       "reference": 38.5,
       "url": "https://www.tbench.ai/",
       "checkedAt": "2026-12-13"

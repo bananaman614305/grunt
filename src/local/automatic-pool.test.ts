@@ -145,8 +145,8 @@ it('accepts and preserves a declarative:app provider arriving only through cache
   syncedApp.id = 'omi-synced';
   syncedApp.model = 'deepseek-v4.1-flash-free';
   synced.adapters.push(syncedApp);
-  const experimental = synced.adapters.filter(adapter => adapter.tier === 'experimental');
-  for (const adapter of experimental) adapter.weight = 0.2 / experimental.length;
+  const active = synced.adapters.filter(adapter => adapter.status !== 'inactive');
+  for (const adapter of active) adapter.weight = 1 / active.length;
 
   await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: synced, etag: '"synced-pool"' }), { mode: 0o600 });
   await writeAutomaticPool(path, configured, [...configured, 'omi-synced']);

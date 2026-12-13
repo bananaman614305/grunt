@@ -24,7 +24,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { benchmarkRejects, dispatchGate, MIN_SERVED_CONTEXT, modelKey, noteServedContext } from '../model-gate.js';
+import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -332,7 +332,6 @@ function declarativeFingerprint(adapter: DeclarativeAdapter) {
     install: adapter.install,
     model: adapter.model,
     models: adapter.models,
-    modelFamilies: adapter.modelFamilies,
     signup: adapter.signup,
     status: adapter.status,
     expires: adapter.expires,
@@ -622,9 +621,9 @@ export class DeclarativeApi implements Source {
     const { adapter, registry } = this.options;
     const candidate = adapter ? adapter() : registry ? resolveRegistryMigrations(registry()).adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
-    const families = registry?.().modelFamilies ?? bundledModels;
+    const scores = registry?.().modelScores ?? bundledModels;
     // Context is checked against the provider's own catalog when a model is selected.
-    if (candidate.model && benchmarkRejects(candidate.model, families)) return undefined;
+    if (candidate.model && effectiveModelScore(this.id, candidate.model, scores, MIN_SERVED_CONTEXT) < 0) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
@@ -724,7 +723,7 @@ export class DeclarativeApi implements Source {
     if (!Array.isArray(data)) return;
     const accountCovered = config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none'
       ? servedModelCheck(config) : undefined;
-    const verify = adapter.modelFamilies && !adapter.model ? undefined : servedModelCheck(config);
+    const verify = !adapter.model && !adapter.models ? undefined : servedModelCheck(config);
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (verify && !verify(row.id)) return false;
@@ -786,7 +785,7 @@ export class DeclarativeApi implements Source {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
     const legacyVerify = servedModelCheck(config);
-    const verify = adapter.modelFamilies && !adapter.model
+    const verify = !adapter.model && !adapter.models
       ? (value: unknown) => typeof value === 'string' && modelKey(value) === modelKey(model)
         || Boolean(legacyVerify?.(model) && legacyVerify?.(value))
       : legacyVerify;

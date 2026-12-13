@@ -65,8 +65,9 @@ it.each([
   { status: 'ok', models: ['unlisted:free'], retired: true },
   { status: 'ok', models: [], incomplete: true, retired: false },
   { status: 'failed', retired: false },
-  // A benchmark-admitted model outside a family-pinned route's pool cannot be served by it.
-  { status: 'ok', models: ['z-ai/glm-5.4'], retired: true, route: 'freepi' },
+  // Dynamically scored catalog routes accept any positive-score model (including freepi) and retire only when none qualify.
+  { status: 'ok', models: ['z-ai/glm-5.4'], retired: false, route: 'freepi' },
+  { status: 'ok', models: ['tencent/hy4-preview-free'], retired: true, route: 'freepi' },
   // A scored catalog route accepts any benchmark-admitted model and retires only when none qualify.
   { status: 'ok', models: ['z-ai/glm-5.4'], retired: false, route: 'runcrate' },
   { status: 'ok', models: ['tencent/hy4-preview-free'], retired: true, route: 'runcrate' },
@@ -447,8 +448,8 @@ describe('two-speed eviction and retired catalog re-entry', () => {
   it('reports confirmed billing walls without retiring a family-selected route on a paid alias', async () => {
     const registry = baseRegistry();
     const before = structuredClone(registry);
-    expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
-    expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
+    expect(registry.adapters.some(a => a.id === 'zro')).toBe(true);
+    expect(registry.adapters.some(a => a.id === 'beatapi')).toBe(true);
 
     const result = await scan(
       registry,
@@ -472,7 +473,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     );
 
     expect(result.retirements).toEqual(expect.arrayContaining([
-      expect.objectContaining({ route: 'zro', tier: 'stable', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' })
+      expect.objectContaining({ route: 'zro', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' })
     ]));
     expect(result.retirements.some(item => item.route === 'beatapi')).toBe(false);
     expect(registry).toEqual(before);
@@ -642,9 +643,13 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
     const zai = historicalAdapter('zai');
+    delete (zai as unknown as Record<string, unknown>).tier;
     registry.retired = registry.retired?.filter(id => id !== zai.id) ?? [];
     registry.adapters.push(zai);
-    registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
+    const active = registry.adapters.filter(a => a.status !== 'inactive');
+    const total = active.reduce((sum, a) => sum + a.weight, 0);
+    if (total > 1) for (const a of active) a.weight /= total;
+    registry.modelScores!.push({ family: 'Historical Z.ai', score: 0, aliases: [zai.model!] });
     zai.declarative = {
       ...zai.declarative!,
       baseUrl: 'https://v5.z.ai',

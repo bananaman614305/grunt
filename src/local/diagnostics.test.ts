@@ -694,7 +694,7 @@ it('persists only matching request attribution and does not leak it to unrelated
   expect(rows[2]).toMatchObject({ id: client.id, actor: 'client' }); expect(rows[2]).not.toHaveProperty('workerId');
 });
 
-it('returns the currently configured routing tiers to the audit after a registry refresh', async () => {
+it('returns the currently configured adapters to the audit after a registry refresh', async () => {
   const value = await store(), pool = new Sources([source('kilo')]);
   const adapter = { ...legacyKiloRegistry.adapters[0]!, id: 'live-only' };
   let registry = admitListed({ ...legacyKiloRegistry, adapters: [adapter] });
@@ -702,11 +702,11 @@ it('returns the currently configured routing tiers to the audit after a registry
   pool.setDiagnostics(value);
   const app = createLocalApp(pool);
   try {
-    for (const tier of ['experimental', 'stable'] as const) {
-      registry = { ...registry, adapters: [{ ...adapter, tier }] };
+    for (const id of ['live-only', 'live-next'] as const) {
+      registry = { ...registry, adapters: [{ ...adapter, id }] };
       const response = await app.request('http://127.0.0.1:8788/v1/diagnostics/metrics');
       expect(response.status).toBe(200);
-      expect((await response.json()).adapters).toEqual([expect.objectContaining({ id: 'live-only', tier })]);
+      expect((await response.json()).adapters).toEqual([expect.objectContaining({ id })]);
     }
   } finally { await pool.close(); }
 });

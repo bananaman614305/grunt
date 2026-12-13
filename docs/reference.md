@@ -1485,10 +1485,13 @@ daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
 The static compatibility projections omit API adapters that require the newer
 catalog or vault-host fields, including Opper.
-`validateRegistry` checks the entire document. Stable weights total (0.8) and
-experimental weights total (0.2) when both tiers are present. Clients with
-transport-aware validation skip entries with future `declarative:app`
-transport types and redistribute their tier weights. Unknown adapter
+`validateRegistry` checks the entire document. Each active adapter carries a
+positive `weight` summing to `1.0` across active adapters (no `tier` split or
+`modelFamilies` field in canonical `registry/adapters.json`). `--publish-v10`
+synthesizes legacy `tier` weights and `modelFamilies` alongside canonical
+`modelScores` and `adapterWeights` so released v10 clients remain compatible.
+Clients with transport-aware validation skip entries with future `declarative:app`
+transport types and redistribute remaining active weights. Unknown adapter
 identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.

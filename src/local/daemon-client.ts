@@ -223,9 +223,11 @@ export function parseStatus(value: unknown): PoolSnapshot {
     }
     if (source.admission !== undefined) {
       const admission = source.admission as Record<string, unknown> | null;
-      if (!admission || typeof admission !== 'object' || (admission.grade !== 'admitted' && admission.grade !== 'experimental')
+      const legacyScore = admission?.grade === 'admitted' ? 1 : admission?.grade === 'experimental' ? 0 : undefined;
+      const score = typeof admission?.score === 'number' && Number.isFinite(admission.score) ? admission.score : legacyScore;
+      if (!admission || typeof admission !== 'object' || score === undefined
         || typeof admission.reason !== 'string' || admission.reason.length > 512) throw new Error('Invalid local source status');
-      result.admission = { grade: admission.grade, reason: sanitizeTerminalText(admission.reason) };
+      result.admission = { score, reason: sanitizeTerminalText(admission.reason) };
     }
     if (source.accountBanned !== undefined) {
       if (typeof source.accountBanned !== 'boolean') throw new Error('Invalid local source status');

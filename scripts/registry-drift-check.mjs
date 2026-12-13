@@ -4,7 +4,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
-import { gradeModel } from '../src/model-gate.ts';
+import { effectiveModelScore } from '../src/model-gate.ts';
 import { catalogModelOrder } from '../src/local/model-catalog.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
@@ -423,8 +423,8 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  // Only models the gate admits on benchmark and served context are worth promoting.
-  if (gradeModel(row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow).grade !== 'admitted') return false;
+  // Only models with a positive effective score and qualifying served context are worth promoting.
+  if (effectiveModelScore(undefined, row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow) <= 0) return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
@@ -721,7 +721,7 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
   const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe, options);
   const completeCatalog = hasCompleteCatalog(catalogProbe);
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const promotions = adapter.modelFamilies && !adapter.model ? []
+  const promotions = !adapter.model && !adapter.models ? []
     : (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const { failures, deadDays, failureDays, signupDays, toolDays } = eviction.streaks;
   const http = eviction.billingHttp ?? liveProbe?.http ?? catalogProbe.http;
@@ -789,13 +789,13 @@ function effectiveAdapter(registry, adapter) {
   if (adapter.install !== `builtin:${adapter.id}`) return adapter;
   const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
   const catalogModel = migration?.catalog?.equals?.id;
-  if (adapter.modelFamilies || typeof catalogModel !== 'string') return adapter;
+  if ((!adapter.model && !adapter.models) || typeof catalogModel !== 'string') return adapter;
   const { models: _models, ...rest } = adapter;
   return { ...rest, model: catalogModel };
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
-  const families = registry.modelFamilies ?? bundledModels;
+  const scores = registry.modelScores ?? bundledModels;
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -835,14 +835,13 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     );
     // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
     const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
-    const acceptable = hasCompleteCatalog(result) ? result.models.filter(id => gradeModel(id, families, served(id)).grade !== 'rejected') : [];
+    const acceptable = hasCompleteCatalog(result) ? result.models.filter(id => effectiveModelScore(adapter.id, id, scores, served(id)) >= 0) : [];
     if (!report.retirement && hasCompleteCatalog(result) && !catalogModelOrder(adapter, acceptable, registry).length) {
       report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({
       route: adapter.id,
-      tier: adapter.tier,
       reason: report.retirement,
       speed: report.evictionSpeed,
       ...(report.http !== undefined ? { http: report.http } : {}),

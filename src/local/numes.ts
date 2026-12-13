@@ -159,14 +159,7 @@ export class Numes implements Source {
     });
     const resolvedRegistry = registry ?? bundledRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
-    const adapter = resolvedRegistry.adapters.find(entry => entry.id === this.id);
-    const prioritized = adapter?.modelFamilies === 'scored'
-      ? ordered
-      : [
-          ...ordered.filter(id => modelKey(id) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)),
-          ...ordered.filter(id => modelKey(id) !== modelKey(NUMES_DEEPSEEK_FLASH_MODEL))
-        ];
-    for (const candidate of prioritized) {
+    for (const candidate of ordered) {
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
         if (deepSeekKey(key) && await this.deepSeekAvailable(base, headers, candidate, signal)) {
           return { model: candidate, deepSeek: true };

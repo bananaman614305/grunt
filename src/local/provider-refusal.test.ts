@@ -20,7 +20,7 @@ it('keeps a confirmed account ban local and skips automatic, named and maintenan
     complete: vi.fn(async () => { throw new AccountBanError({ httpStatus: 403 }); })
   };
   const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => adapter.id === 'kilo') };
-  const original = new Sources([new RefusalSource(inner, directory)], { registry: () => registry, experimentalModels: true });
+  const original = new Sources([new RefusalSource(inner, directory)], { registry: () => registry });
   const feedback = vi.fn();
   original.setFeedback(feedback);
   try {
@@ -31,7 +31,7 @@ it('keeps a confirmed account ban local and skips automatic, named and maintenan
     await recordProviderRefusal(directory, 'kilo', new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 }), true);
   } finally { await original.close(); }
   const tomorrow = () => Date.now() + 24 * 60 * 60_000;
-  const restored = new Sources([new RefusalSource(inner, directory, tomorrow)], { registry: () => registry, experimentalModels: true, now: tomorrow });
+  const restored = new Sources([new RefusalSource(inner, directory, tomorrow)], { registry: () => registry, now: tomorrow });
   try {
     expect(restored.retired('kilo')).toBe(false);
     expect(restored.status().sources[0]).toMatchObject({ state: 'unavailable', routable: false, accountBanned: true, failureCause: 'banned' });
@@ -113,7 +113,7 @@ it('keeps a refusal seen only by an availability read advisory: automatic routin
     complete: vi.fn(async () => ({ text: 'served' }))
   };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }) });
   try {
     await expect(route.available()).rejects.toMatchObject({ code: 'refused' });
     expect(route.refusalRecorded()).toBe(true);
@@ -141,7 +141,7 @@ it('lets one automatic request test a route when a routed refusal expires, throu
   const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
   const route = new RefusalSource(inner, directory, now);
   const registry = { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
-  const sources = new Sources([route, other], { registry: () => registry, experimentalModels: true, now, random: () => 0 });
+  const sources = new Sources([route, other], { registry: () => registry, now, random: () => 0 });
   const ask = (content: string) => sources.complete({ ...request, model: 'grunt', messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
   try {
     await ask('refused').catch(() => {});
@@ -252,7 +252,7 @@ it.each([{ nested: true }, 42])('treats a marker with a malformed id (%j) as dam
     JSON.stringify({ id: badId, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
   const inner: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'served' })) };
   const route = new RefusalSource(inner, directory);
-  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }), experimentalModels: true });
+  const sources = new Sources([route], { registry: () => ({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }) });
   try {
     expect(route.accountRefused()).toBe(false);
     expect(route.refusalRecorded()).toBe(true);
