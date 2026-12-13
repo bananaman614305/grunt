@@ -1496,7 +1496,7 @@ hosts, with public resolved IP enforcement at connection time), catalog family
 selectors or fixed transport models, signup URLs and hints, required `expires` cutoffs, zero-price
 verification settings, and versioned data-sharing disclosures, so running
 daemons hot-add and route new ephemeral free API promos on the next sync
-without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
+without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping) and the [standard OpenAI-compatible provider recipe](providers/standard-openai-compatible.md)).
 The static compatibility projections omit API adapters that require the newer
 catalog or vault-host fields, including Opper.
 `validateRegistry` checks the entire document. Canonical `registry/adapters.json`
