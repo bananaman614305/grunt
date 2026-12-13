@@ -5,6 +5,7 @@ import type { SetupSquire } from './setup.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, findBundledOpenAiRoute, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { orderProviderCandidates } from './provider-selection.js';
 import { openCodeApp, verifyOpenCode } from './opencode-app.js';
 import { SourceError } from './source-contract.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
@@ -130,13 +131,12 @@ export async function setupFallbacks(options: {
   const reuseOnly = options.background === true && options.acquire !== true;
   const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
   const requested = [...new Set(options.adapters ?? ['opencode'])];
+  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   // A registry may list account-based providers first. Keep their shared
   // browser login from occupying every worker before anonymous routes start.
-  const anonymous = ['kilo', 'opencode'];
-  const execution = [...anonymous.filter(id => requested.includes(id)), ...requested.filter(id => !anonymous.includes(id))];
+  const execution = orderProviderCandidates(requested, currentRegistry, { allowAnonymousKilo: !options.kiloAccount });
   const unavailable = requested.filter(id => disabledAdapters.has(id));
   for (const id of unavailable) options.notify(`${id}: routing is disabled; other free services continue`);
-  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
   // Reuse a grant created by an earlier setup before probing the free model.
   const savedConfig = join(options.directory, 'opencode-free.json');

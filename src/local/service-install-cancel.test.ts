@@ -22,12 +22,15 @@ vi.mock('node:os', async original => {
 vi.mock('./squire-client-path.js', () => ({ saveSquireClientPath: vi.fn(async () => {}) }));
 vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 
+import { bundledRegistry } from '../registry.js';
 import { checkFallbackServices, checkService, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
-import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
+import { AUTOMATIC_POOL_FILE, automaticPoolSelection, writeAutomaticPool } from './automatic-pool.js';
 import { AntseedVikey } from './antseed-vikey.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { installedPort } from './dashboard.js';
 import { start } from './main.js';
+import { readKiloRoute } from './setup-session.js';
+import { serviceEnvironment } from './service-helpers.js';
 
 let directory: string;
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -356,4 +359,379 @@ it.each(['failed start', 'failed readiness', 'cancellation after stop'])('restor
   expect(await readFile(pool, 'utf8')).toBe(previousPool);
   expect(await readFile(join(config, 'installed-sources.json'), 'utf8')).toBe(previousSources);
   expect((await readdir(config)).some(name => name.startsWith('.install-'))).toBe(false);
+});
+
+it('derives service sources from the effective registry when installService runs without args and installed-sources.json is missing', async () => {
+  await rm(join(directory, 'grunt', 'installed-sources.json'));
+  const customRegistry = {
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'tokenharbor', 'nous'].includes(adapter.id))
+  };
+  await installService(undefined, { registry: customRegistry });
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  expect(unit).toContain('GRUNT_SOURCES=zro,tokenharbor');
+  expect(JSON.parse(await readFile(join(directory, 'grunt', 'installed-sources.json'), 'utf8'))).toEqual(['zro', 'tokenharbor']);
+});
+
+it('preserves a saved Kilo selection from automatic-pool.json in daemon status when installed-sources.json is missing on add', async () => {
+  const config = join(directory, 'grunt');
+  await installService(['opencode']);
+  await writeAutomaticPool(config, ['opencode'], ['opencode', 'kilo'], bundledRegistry);
+  await writeFile(join(config, 'kilo-route.json'), JSON.stringify({ route: 'anonymous' }), { mode: 0o600 });
+  await rm(join(config, 'installed-sources.json'));
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : `GRUNT_DAEMON=1 GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`,
+    stderr: ''
+  }));
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const base = 'http://127.0.0.1:18792';
+  let dispatch!: (request: Request) => Promise<Response>;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => String(input).startsWith(`${base}/`)
+    ? dispatch(new Request(input, init)) : Promise.resolve(new Response(null, { status: 304 })));
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const startDaemon = () => {
+    const running = start({ GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_DAEMON: '1', GRUNT_SOURCES: 'opencode', GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+    dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
+    return running;
+  };
+  const statusIds = async () => ((await (await dispatch(new Request(`${base}/v1/status`))).json()).sources as { id: string }[]).map(source => source.id);
+  const first = startDaemon();
+  try {
+    expect(await statusIds()).toContain('kilo');
+    await wizard('zro', {
+      preflight, installedSources, installService, resumeBackground, checkService,
+      checkFallbackServices: async () => {},
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => ({}),
+      approveDataSharing: async ({ providers }) => ({ approved: [...providers], skipped: [] })
+    });
+    expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual(['opencode', 'kilo', 'zro']);
+    expect(await readKiloRoute(config)).toBe('anonymous');
+    expect(await statusIds()).toEqual(expect.arrayContaining(['opencode', 'kilo', 'zro']));
+  } finally {
+    await first.close();
+  }
+  const restarted = startDaemon();
+  try {
+    expect(await statusIds()).toEqual(expect.arrayContaining(['opencode', 'kilo', 'zro']));
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it.each([
+  { label: 'mismatched receipt serviceSources', envFiles: '', unsetEnv: '', receiptAnchor: ['kilo'] },
+  { label: 'EnvironmentFiles override', envFiles: '/etc/grunt.env (ignore_errors=no)', unsetEnv: '', receiptAnchor: ['opencode'] },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES', envFiles: '', unsetEnv: 'GRUNT_SOURCES', receiptAnchor: ['opencode'] }
+])('does not revive providers from a stale automatic-pool receipt ($label)', async ({ envFiles, unsetEnv, receiptAnchor }) => {
+  const config = join(directory, 'grunt');
+  await installService(['opencode']);
+  await writeAutomaticPool(config, receiptAnchor, [...receiptAnchor, 'antseed-vikey'], bundledRegistry);
+  await rm(join(config, 'installed-sources.json'));
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') ? envFiles
+      : args.includes('UnsetEnvironment') ? unsetEnv
+      : `GRUNT_DAEMON=1 GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`,
+    stderr: ''
+  }));
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const base = 'http://127.0.0.1:18792';
+  let dispatch!: (request: Request) => Promise<Response>;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => String(input).startsWith(`${base}/`)
+    ? dispatch(new Request(input, init)) : Promise.resolve(new Response(null, { status: 304 })));
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const startDaemon = () => {
+    const env: NodeJS.ProcessEnv = { GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_DAEMON: '1', GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' };
+    if (!unsetEnv) env.GRUNT_SOURCES = envFiles ? 'zro' : 'opencode';
+    const running = start(env);
+    dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
+    return running;
+  };
+  const statusIds = async () => ((await (await dispatch(new Request(`${base}/v1/status`))).json()).sources as { id: string }[]).map(source => source.id);
+  const first = startDaemon();
+  try {
+    await wizard('zro', {
+      preflight, installedSources, installService, resumeBackground, checkService,
+      checkFallbackServices: async () => {},
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => ({}),
+      approveDataSharing: async ({ providers }) => ({ approved: [...providers], skipped: [] })
+    });
+    expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual(['zro']);
+    expect(await statusIds()).not.toContain('antseed-vikey');
+  } finally {
+    await first.close();
+  }
+  const restarted = startDaemon();
+  try {
+    const afterRestart = await statusIds();
+    expect(afterRestart).toContain('zro');
+    expect(afterRestart).not.toContain('antseed-vikey');
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it.each(['explicit', 'saved'] as const)('preserves an %s empty selection without creating an automatic-pool receipt', async mode => {
+  const config = join(directory, 'grunt');
+  if (mode === 'explicit') {
+    await rm(join(config, 'installed-sources.json'));
+    await installService([]);
+  } else {
+    await writeFile(join(config, 'installed-sources.json'), '[]', { mode: 0o600 });
+    await installService();
+  }
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  expect(unit).toContain('Environment="GRUNT_SOURCES="');
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual([]);
+
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const running = start({
+    ...parsedEnv,
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+  });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  try {
+    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status'));
+    const activeIds = ((await response.json()).sources as { id: string; state: string }[])
+      .filter(source => source.state !== 'disabled')
+      .map(source => source.id);
+    expect(activeIds).toEqual([]);
+  } finally {
+    await running.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it('keeps automatic discovery and later local opt-in adds working when no-arg installService starts with an empty registry', async () => {
+  const config = join(directory, 'grunt');
+  await rm(join(config, 'installed-sources.json'));
+  const beatapi = structuredClone(bundledRegistry.adapters.find(adapter => adapter.id === 'beatapi')!);
+  const initialRegistry = {
+    ...bundledRegistry,
+    published: new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString(),
+    adapters: [],
+    retired: [...new Set([...(bundledRegistry.retired ?? []), 'beatapi'])]
+  };
+  const restoredRegistry = {
+    ...bundledRegistry,
+    published: new Date(Date.parse(bundledRegistry.published) + 120_000).toISOString(),
+    adapters: [{ ...beatapi, status: 'active' as const }],
+    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'beatapi')
+  };
+  await writeFile(join(config, 'registry.json'), JSON.stringify({ registry: initialRegistry, etag: '"inactive-1"' }), { mode: 0o600 });
+  await installService(undefined, { registry: initialRegistry });
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  expect(unit).toContain('Environment="GRUNT_SOURCES="');
+  expect(JSON.parse(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8'))).toEqual({
+    version: 1, mode: 'automatic', serviceSources: [], selectedSources: []
+  });
+
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+  expect(parsedEnv.GRUNT_SOURCES).toBe('');
+
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
+  }));
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const base = 'http://127.0.0.1:18792';
+  const registryUrl = 'https://registry.test/v10/registry.json';
+  let serveRestored = false;
+  let dispatch!: (request: Request) => Promise<Response>;
+  vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+    if (String(input).startsWith(`${base}/`)) return dispatch(new Request(input, init));
+    if (String(input) === registryUrl) {
+      return Response.json(serveRestored ? restoredRegistry : initialRegistry, { headers: { etag: serveRestored ? '"restored-2"' : '"inactive-1"' } });
+    }
+    return new Response(null, { status: 304 });
+  });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const startDaemon = () => {
+    const running = start({
+      ...parsedEnv,
+      GRUNT_REGISTRY_URL: registryUrl,
+      GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+    });
+    dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
+    return running;
+  };
+  const statusIds = async (setupComplete = false) => {
+    const response = await dispatch(new Request(`${base}/v1/status`, setupComplete ? { headers: { 'X-Grunt-Setup-Complete': '1' } } : undefined));
+    return ((await response.json()).sources as { id: string }[]).map(source => source.id);
+  };
+  const first = startDaemon();
+  try {
+    expect(await statusIds()).not.toContain('beatapi');
+    serveRestored = true;
+    await writeFile(join(config, 'registry.json'), JSON.stringify({ registry: restoredRegistry, etag: '"restored-2"' }), { mode: 0o600 });
+    await vi.waitFor(async () => {
+      expect(await statusIds(true)).toContain('beatapi');
+    }, { timeout: 10_000 });
+
+    // Adding a local-only opt-in provider updates the persisted automatic-pool receipt
+    // and appears immediately in daemon status before restart.
+    await wizard('antseed-vikey', {
+      preflight, installedSources, installService, resumeBackground, checkService,
+      checkFallbackServices: async () => {},
+      loadRegistry: async () => ({ registry: restoredRegistry, origin: 'remote' as const }),
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => { await recordDataSharingConsent(config, ['antseed-vikey']); return {}; },
+      approveDataSharing: async ({ providers }) => ({ approved: [...providers], skipped: [] })
+    });
+    expect(await statusIds()).toEqual(expect.arrayContaining(['beatapi', 'antseed-vikey']));
+  } finally {
+    await first.close();
+  }
+  const restarted = startDaemon();
+  try {
+    expect(await statusIds()).toEqual(expect.arrayContaining(['beatapi', 'antseed-vikey']));
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it.each([
+  { label: 'nonempty serviceSources', serviceSources: ['opencode'] },
+  { label: 'empty serviceSources', serviceSources: [] as string[] }
+])('updates an existing automatic-pool receipt when installService([]) clears a previous opt-in ($label)', async ({ serviceSources }) => {
+  const config = join(directory, 'grunt');
+  const initialRegistry = serviceSources.length
+    ? bundledRegistry
+    : { ...bundledRegistry, adapters: [], retired: [...new Set([...(bundledRegistry.retired ?? []), 'beatapi'])] };
+  if (serviceSources.length) {
+    await installService(serviceSources);
+  } else {
+    await rm(join(config, 'installed-sources.json'));
+    await installService(undefined, { registry: initialRegistry });
+  }
+  await writeAutomaticPool(config, serviceSources, [...serviceSources, 'antseed-vikey'], bundledRegistry);
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
+  }));
+
+  await installService([]);
+  expect(JSON.parse(await readFile(join(config, 'installed-sources.json'), 'utf8'))).toEqual([]);
+  expect(JSON.parse(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8'))).toEqual({
+    version: 1, mode: 'automatic', serviceSources, selectedSources: []
+  });
+
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const restarted = start({
+    ...parsedEnv,
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+  });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  try {
+    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status'));
+    const ids = ((await response.json()).sources as { id: string }[]).map(source => source.id);
+    expect(ids).not.toContain('antseed-vikey');
+  } finally {
+    await restarted.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
+});
+
+it('keeps a manually empty service without an automatic-pool receipt empty on no-argument reinstall when manifest is missing', async () => {
+  const config = join(directory, 'grunt');
+  await rm(join(config, 'installed-sources.json'));
+  await installService([]);
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  const unitEnvLines = [...unit.matchAll(/^Environment="(.+)"$/gm)].map(match => match[1]!).join(' ');
+  const parsedEnv = serviceEnvironment(unitEnvLines);
+  await rm(join(config, 'installed-sources.json'));
+
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : unitEnvLines,
+    stderr: ''
+  }));
+
+  await installService();
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const running = start({
+    ...parsedEnv,
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
+  });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls.at(-1)![0].fetch;
+  try {
+    const response = await dispatch(new Request('http://127.0.0.1:18792/v1/status'));
+    const activeIds = ((await response.json()).sources as { id: string; state: string }[])
+      .filter(source => source.state !== 'disabled')
+      .map(source => source.id);
+    expect(activeIds).toEqual([]);
+  } finally {
+    await running.close();
+    for (const [index, signal] of signals.entries()) {
+      while (process.listenerCount(signal) > listeners[index]!) {
+        process.removeListener(signal, process.listeners(signal).at(-1) as () => void);
+      }
+    }
+  }
 });
