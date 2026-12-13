@@ -20,6 +20,7 @@ import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
 import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute, isQuotaLow } from './recovery.js';
+import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
@@ -58,12 +59,14 @@ export function start(env = process.env) {
     if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });
 
-  // The route the background pass is signing up shows as connecting in status.
-  let opening: string | undefined;
+  // Routes the background pass is signing up show as connecting in status.
+  let opening = new Set<string>();
   const reconcile = () => {
     sources.preparing.clear();
     for (const id of sources.pending) sources.preparing.add(id);
-    if (opening && sources.sources.some(source => source.id === opening)) sources.preparing.add(opening);
+    for (const id of opening) {
+      if (sources.sources.some(source => source.id === id)) sources.preparing.add(id);
+    }
   };
   // Foreground setup ends at its first working route and leaves the remaining
   // signups to the route pass, which cannot start while setup holds its session.
@@ -111,9 +114,14 @@ export function start(env = process.env) {
   };
   const live = async (source: Source) => await configuredAccess(source) === true && sources.openRoute(source.id);
   const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), RESERVE_CODING_ROUTES);
+  const rawBackgroundConcurrency = gruntEnv('BACKGROUND_SIGNUP_CONCURRENCY', env);
+  const backgroundSignupConcurrency = rawBackgroundConcurrency === undefined
+    ? undefined
+    : Math.min(positive(rawBackgroundConcurrency, BROWSER_CONCURRENCY), SETUP_CONCURRENCY);
   const adapterFor = (id: string) => registry.adapters.find(adapter => adapter.id === id);
   const firstSignals = refreshSignals();
   const recovery = new SourceRecovery({ directory, signupWeight: id => signals.signup(id), registry: () => registry, maxOpenRoutes,
+    ...(backgroundSignupConcurrency !== undefined ? { concurrency: backgroundSignupConcurrency } : {}),
     eligible: id => routable(id) && recommendedAdapters(registry).some(adapter => adapter.id === id),
     resignupEligible: id => listedAndSupported(id) && sources.sources.some(source => source.id === id && !source.refusalRecorded?.()),
     candidates: async () => {
@@ -134,7 +142,7 @@ export function start(env = process.env) {
       }));
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
-    opening: id => { opening = id; reconcile(); },
+    openingChange: active => { opening = new Set(active); reconcile(); },
     signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
     settled: (id, reason) => sources.setSetupFailure(id, reason),
     notify: console.error });
