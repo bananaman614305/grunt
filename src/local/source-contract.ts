@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import type { ValidateFunction } from 'ajv';
 import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+import { ToolSchemaCompiler } from './tool-schema.js';
 
 export type ErrorCode = 'not_installed' | 'logged_out' | 'quota' | 'timeout' | 'upstream' | 'refused' | 'cancelled';
 
@@ -1031,13 +1033,21 @@ export function truncatedCompletion(
     ...(outputTokens === undefined ? {} : { outputTokens }) }, completionEnding(finish, usage, false));
 }
 
+export function claimsToolCallFinish(finish: unknown): boolean {
+  return finish === 'tool_calls' || finish === 'function_call' || finish === 'tool_use' || finish === 'tool-calls';
+}
+
 // Arguments of a call the client will execute must be one JSON object. Blank arguments are the
 // conventional empty call and become "{}", as the Messages encoding has always done.
-function usableArguments(value: unknown): string | undefined {
+function parseUsableArguments(value: unknown): { text: string; parsed: Record<string, unknown> } | undefined {
   if (typeof value !== 'string') return undefined;
   const text = value.trim() === '' ? '{}' : value;
-  try { const parsed: unknown = JSON.parse(text); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? text : undefined; }
-  catch { return undefined; }
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? { text, parsed: parsed as Record<string, unknown> }
+      : undefined;
+  } catch { return undefined; }
 }
 
 export function validSetupCall(calls: unknown): boolean {
@@ -1049,14 +1059,15 @@ export function validSetupCall(calls: unknown): boolean {
   } catch { return false; }
 }
 
-// The one gate every source reply passes before routing or a client sees it. An unparseable call is
-// never returned as complete: the client would store it, and the unusable arguments then make every
-// later request of that conversation fail validation. A reply that hit its output budget keeps its
-// text as a length-limited completion, whatever finish_reason the provider claimed. Anything else is
-// an invalid sample, so routing records a short bench and the task continues on another source.
+// The one gate every source reply passes before routing or a client sees it. An unparseable,
+// undeclared, duplicate-ID, or schema-invalid call is never returned as complete: the client would
+// store it, and the broken call then poisons execution or makes later turns fail validation. A reply
+// with unparseable arguments that hit its output budget keeps its text as a length-limited completion,
+// whatever finish_reason the provider claimed. Anything else is an invalid sample, so routing records
+// a short bench and the task continues on another source.
 export function guardToolCalls(
   result: Completion,
-  request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'tools' | 'expectedFunctionCall' | 'model' | 'setupProbe'>>,
+  request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'messages' | 'tools' | 'expectedFunctionCall' | 'model' | 'setupProbe'>>,
   options?: { enforceExpectedToolCall?: boolean }
 ): Completion {
   // Keep automatic tool choice upstream, but reject even adapter text fallbacks before routing accepts a reply.
@@ -1073,34 +1084,75 @@ export function guardToolCalls(
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
     // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
     const ending = endingOf(result), finish = ending?.finish;
-    const claimed = finish === 'tool_calls' || finish === 'function_call'
-      || ending?.providerFinish === 'tool_use' || ending?.providerFinish === 'tool-calls';
+    const claimed = claimsToolCallFinish(finish) || claimsToolCallFinish(ending?.providerFinish);
     if (!claimed || result.finishReason === 'length') return result;
     const budget = request.maxTokens;
     if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
     throw new SourceError('upstream', 'Source ended in a tool call but returned none', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
   }
-  const fixed = result.calls.map(call => {
+  const parsedCalls = result.calls.map(call => {
     if (!call || typeof call.id !== 'string' || !call.id.trim() || call.type !== 'function'
       || typeof call.function?.name !== 'string' || !call.function.name.trim()) return undefined;
-    return usableArguments(call.function.arguments);
+    return parseUsableArguments(call.function.arguments);
   });
-  if (fixed.every(text => text !== undefined)) {
-    result.calls.forEach((call, index) => { call.function.arguments = fixed[index]!; });
-    if (enforceExpected && expected) {
-      if (expected.name && !result.calls.some(call => call.function.name === expected.name)) {
-        throw new SourceError('upstream', `Source ignored required tool choice "${expected.name}"`, undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+  if (parsedCalls.every(entry => entry !== undefined)) {
+    const seenIds = new Set<string>();
+    const historicalIds = new Set<string>();
+    for (const message of request.messages ?? []) {
+      if (typeof message?.tool_call_id === 'string' && message.tool_call_id) historicalIds.add(message.tool_call_id);
+      if (message?.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
+        throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
       }
-      if (request.tools?.length) {
-        const declared = new Set(request.tools
-          .map(tool => tool.type === 'function' ? (tool.function as { name?: unknown } | undefined)?.name
-            : tool.type === 'custom' && 'name' in tool ? tool.name : undefined)
-          .filter((name): name is string => typeof name === 'string' && name.length > 0));
-        if (declared.size > 0 && !result.calls.some(call => declared.has(call.function.name))) {
-          throw new SourceError('upstream', 'Source returned only undeclared tool calls for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      for (const old of message?.tool_calls ?? []) {
+        if (typeof old?.id === 'string' && old.id) historicalIds.add(old.id);
+      }
+    }
+    for (const call of result.calls) {
+      if (seenIds.has(call.id) || historicalIds.has(call.id)) {
+        throw new SourceError('upstream', 'Source returned a duplicate or reused tool call id', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      }
+      seenIds.add(call.id);
+    }
+    if (enforceExpected && expected?.name && !result.calls.some(call => call.function.name === expected.name)) {
+      throw new SourceError('upstream', `Source ignored required tool choice "${expected.name}"`, undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+    }
+    if (request.tools?.length) {
+      const declared = new Map<string, { kind: 'function'; parameters: unknown } | { kind: 'custom' }>();
+      for (const tool of request.tools) {
+        if (tool.type === 'function') {
+          const fn = (tool as { function?: { name?: unknown; parameters?: unknown } }).function;
+          if (typeof fn?.name === 'string' && fn.name.trim().length > 0) {
+            declared.set(fn.name, { kind: 'function', parameters: fn.parameters });
+          }
+        } else if (tool.type === 'custom' && 'name' in tool && typeof tool.name === 'string' && tool.name.trim().length > 0) {
+          declared.set(tool.name, { kind: 'custom' });
+        }
+      }
+      if (!result.calls.every(call => declared.has(call.function.name))) {
+        throw new SourceError('upstream', 'Source returned an undeclared tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      }
+      let compiler: ToolSchemaCompiler | undefined;
+      const validators = new Map<string, ValidateFunction | null>();
+      for (let index = 0; index < result.calls.length; index++) {
+        const call = result.calls[index]!;
+        const tool = declared.get(call.function.name);
+        if (tool?.kind !== 'function') continue;
+        let validate = validators.get(call.function.name);
+        if (validate === undefined) {
+          compiler ??= new ToolSchemaCompiler();
+          try {
+            validate = compiler.compile(tool.parameters === undefined ? {} : tool.parameters);
+          } catch {
+            validate = null;
+          }
+          validators.set(call.function.name, validate);
+        }
+        if (validate && !validate(parsedCalls[index]!.parsed)) {
+          throw new SourceError('upstream', 'Source returned tool call arguments violating the tool schema', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
         }
       }
     }
+    result.calls.forEach((call, index) => { call.function.arguments = parsedCalls[index]!.text; });
     return result;
   }
   const budget = request.maxTokens;

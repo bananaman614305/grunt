@@ -102,6 +102,7 @@ export class ToolSchemaCompiler {
   }
   // Throws when the schema is malformed or declares a dialect Grunt cannot validate.
   compile(schema: unknown): ValidateFunction {
+    if (typeof schema === 'boolean') return this.instance('07').compile(schema);
     if (!schema || typeof schema !== 'object' || Array.isArray(schema)) throw new Error('Tool schema must be an object');
     const declared = (schema as { $schema?: unknown }).$schema;
     if (declared !== undefined && typeof declared !== 'string') throw new Error('Invalid $schema');
