@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
 import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { providerLiveness } from './provider-liveness.js';
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
@@ -1042,6 +1043,107 @@ it('applies the remaining recovery deadline to the automatic unrouted fallback',
     expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
     expect(Date.now() - started).toBeLessThan(600);
     expect(unrouted.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); }
+});
+
+const busyWait = (ms: number) => { const until = Date.now() + ms; while (Date.now() < until) { /* block the event loop */ } };
+const unroutedRegistry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+
+it('does not dispatch a hedge whose selection ran past the recovery deadline', async () => {
+  let primaryStarted = false, blocked = false;
+  const primary: Source = { ...source('kilo'), complete: vi.fn((_input, signal) => { primaryStarted = true; return hang(signal); }) };
+  const backup: Source = { ...source('zro'), acceptsRequest: () => {
+    if (!primaryStarted) return false;
+    // Selecting the hedge takes past the 250ms deadline.
+    if (!blocked) { blocked = true; busyWait(300); }
+    return true;
+  } };
+  const pool = new Sources([primary, backup], { registry: () => recoveryRegistry(['kilo', 'zro']), random: () => 0, hedgeAfterMs: 100, failedAttemptBudgetMs: 250 });
+  try {
+    await pool.available(backup);
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(blocked).toBe(true);
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('applies the deadline again when the route that accepted fails, without waiting for its failure write', async () => {
+  let primaryStarted = false, written = false;
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    primaryStarted = true;
+    await delay(100);
+    providerLiveness()?.accept();
+    await delay(300);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  // The hedge never accepts and answers after the deadline.
+  const hedge: Source = { ...source('zro'), acceptsRequest: () => primaryStarted, complete: vi.fn(async () => { await delay(500); return { text: 'late hedge' }; }) };
+  const record = StickyRouter.prototype.recordFailure;
+  const spy = vi.spyOn(StickyRouter.prototype, 'recordFailure').mockImplementation(async function (this: StickyRouter, id, ...rest) {
+    if (id === 'kilo') { await delay(800); written = true; }
+    return record.call(this, id, ...rest);
+  });
+  const pool = new Sources([primary, hedge], { registry: () => recoveryRegistry(['kilo', 'zro']), random: () => 0, hedgeAfterMs: 50, failedAttemptBudgetMs: 250 });
+  try {
+    await pool.available(hedge);
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(700);
+    expect(hedge.complete).toHaveBeenCalledOnce();
+    expect(written).toBe(false);
+  } finally { await pool.close(); spy.mockRestore(); }
+});
+
+it('applies the deadline to the next unrouted provider after an accepted one fails', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  const accepting = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(350);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  const next = source('codex-next');
+  const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(next.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('never forwards unrouted stream text that arrives after the recovery deadline', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  const late = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(20);
+    busyWait(400);
+    emitStreamText('late chunk');
+    return { text: 'late chunk' };
+  }) };
+  const pool = new Sources([routed, late], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  const emitted: string[] = [];
+  try {
+    expectDeadline(await pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_source, text) => { emitted.push(text); return true; }).catch(e => e));
+    expect(emitted).toEqual([]);
+  } finally { await pool.close(); }
+});
+
+it('returns at the recovery deadline while unrouted native work cleans up, without allowing replay', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  let cleaned = false;
+  const native = { ...source('codex'), complete: vi.fn((_input: ModelRequest, signal: AbortSignal, _output?: () => void, beforeNativeWork?: () => void) => {
+    beforeNativeWork?.();
+    return new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => {
+      // Native cleanup takes longer than the remaining budget.
+      setTimeout(() => { cleaned = true; reject(signal.reason); }, 500);
+    }, { once: true }));
+  }) };
+  const pool = new Sources([routed, native], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    const error = await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'timeout', replay: 'unsafe', diagnostics: { failureReason: 'deadline' } });
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(cleaned).toBe(false);
+    await vi.waitFor(() => expect(cleaned).toBe(true), { timeout: 2000 });
   } finally { await pool.close(); }
 });
 

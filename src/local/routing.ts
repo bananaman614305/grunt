@@ -409,13 +409,16 @@ export class StickyRouter {
       let budgetExpired = false;
       let hedgeTimer: NodeJS.Timeout | undefined;
       let budgetTimer: NodeJS.Timeout | undefined;
-      // Set once a provider replies or wins: the recovery deadline no longer applies.
-      let budgetSettled = false;
+      // Routes that accepted the request before the deadline may finish past it.
+      // Acceptance belongs to that route only; if it fails, the deadline applies again.
+      const acceptedSources = new Set<Source>();
       // A final failure is being recorded while the recovery deadline stays live.
       let recording = false;
       // A late timer callback cannot extend the deadline: dispatch and commit check it too.
       const budgetEndsAt = activeBudget ? Date.now() + activeBudget.remainingMs : Infinity;
-      const overdue = () => !!activeBudget && !budgetSettled && !winner && !budgetExpired && Date.now() >= budgetEndsAt;
+      const lateFor = (source?: Source) => !!activeBudget && !winner && !budgetExpired
+        && !(source && acceptedSources.has(source)) && Date.now() >= budgetEndsAt;
+      const lateError = () => new SourceError('cancelled', 'Recovery deadline passed before this route accepted the request');
       const stop = (source: Source, reason?: unknown) => {
         const attempt = active.get(source);
         active.delete(source);
@@ -431,7 +434,7 @@ export class StickyRouter {
       };
       const abort = () => { finish(); reject(signal.reason); };
       const expireBudget = () => {
-        if (!activeBudget || winner || budgetSettled || budgetExpired || done && !recording) return;
+        if (!activeBudget || winner || acceptedSources.size || budgetExpired || done && !recording) return;
         budgetExpired = true;
         done = true;
         clearTimeout(hedgeTimer);
@@ -452,17 +455,31 @@ export class StickyRouter {
         for (const source of active.keys()) stop(source, budgetError);
         reject(replayBarrier ?? budgetError);
       };
+      // At the deadline only routes that already accepted keep running.
+      const onDeadline = () => {
+        if (!activeBudget || winner || budgetExpired) return;
+        if (!acceptedSources.size) { expireBudget(); return; }
+        clearTimeout(hedgeTimer);
+        for (const source of [...active.keys()]) if (!acceptedSources.has(source)) stop(source, lateError());
+      };
       const launch = async (source: Source, release: () => void) => {
         const controller = new AbortController();
         const entry = { controller, release, admittedAt: this.now() };
         active.set(source, entry);
-        const canCommit = () => !done && !budgetExpired && !overdue() && !controller.signal.aborted && active.has(source) && (!winner || winner === source);
+        const late = () => lateFor(source);
+        // A route that missed the deadline cannot start or win.
+        const dropLate = () => { if (acceptedSources.size) stop(source, lateError()); else expireBudget(); };
+        const dispatch = () => {
+          if (!late()) return;
+          dropLate();
+          throw lateError();
+        };
+        const canCommit = () => !done && !budgetExpired && !late() && !controller.signal.aborted && active.has(source) && (!winner || winner === source);
         const commit = () => {
-          if (overdue()) { expireBudget(); return false; }
+          if (late()) { dropLate(); return false; }
           if (!canCommit()) return false;
           if (!winner) {
             winner = source;
-            budgetSettled = true;
             clearTimeout(hedgeTimer);
             clearTimeout(budgetTimer);
             bind(source);
@@ -474,16 +491,16 @@ export class StickyRouter {
           clearTimeout(hedgeTimer);
         };
         const accepted = () => {
-          if (overdue()) { expireBudget(); return; }
+          if (late()) { dropLate(); return; }
           if (!canCommit()) return;
           progress();
           // Recovery time pays for finding a responsive route. Once a provider
           // replies, its own silence watchdog bounds the active attempt.
-          budgetSettled = true;
-          clearTimeout(budgetTimer);
+          acceptedSources.add(source);
         };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress, accepted }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
+          const result = await withRoutingAttemptProgress({ commit, progress, accepted, dispatch }, () => withStreamTextGate({ allow: canCommit, commit },
+            () => run(source, controller.signal, () => { dispatch(); entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || budgetExpired || controller.signal.aborted) return;
@@ -498,6 +515,8 @@ export class StickyRouter {
           // The deadline stays live while the failure is recorded, so a slow
           // health write cannot hold the request past it.
           if (terminal) { recording = true; finish(true); }
+          // An accepted route that fails after the deadline ends recovery now.
+          if (acceptedSources.delete(source) && lateFor()) expireBudget();
           try { await fail(source, failure, entry.admittedAt); }
           catch (storageError) {
             recording = false;
@@ -514,15 +533,17 @@ export class StickyRouter {
       signal.addEventListener('abort', abort, { once: true });
       if (hedge) {
         hedgeTimer = setTimeout(() => {
-          if (overdue()) { expireBudget(); return; }
+          if (lateFor()) { onDeadline(); return; }
           try {
             const source = backup();
+            // Selection can use up the deadline.
+            if (source && lateFor()) { onDeadline(); return; }
             if (source) void launch(source, this.reserve(source.id));
           } catch { /* An unavailable backup leaves the primary running. */ }
         }, this.options.hedgeAfterMs ?? HEDGE_AFTER_MS);
       }
       if (activeBudget) {
-        budgetTimer = setTimeout(expireBudget, activeBudget.remainingMs);
+        budgetTimer = setTimeout(onDeadline, activeBudget.remainingMs);
       }
       void launch(primary, releasePrimary);
     });
@@ -652,26 +673,57 @@ export class StickyRouter {
     };
     const recoveryExpired = () => recoveryBudgeted && recoveryLeft() <= 0;
     // The automatic unrouted fallback spends the same recovery deadline. A
-    // reply accepted before the deadline finishes, as in raceAttempts.
+    // reply accepted before the deadline finishes, as in raceAttempts; if that
+    // provider then fails, the deadline applies to the next one.
     const fallbackWithinRecovery = async (fallback: (reason: SourceError, signal: AbortSignal) => Promise<Completion>, failure: SourceError) => {
       const left = recoveryBudgeted ? recoveryLeft() : Infinity;
       if (!Number.isFinite(left)) return await fallback(failure, signal);
       if (left <= 0) throw recoveryError();
       const deadline = new AbortController();
-      let settled = false;
-      const expire = () => { if (!settled && !deadline.signal.aborted) deadline.abort(recoveryError()); };
-      const settle = () => {
-        if (recoveryLeft() <= 0) expire();
-        if (deadline.signal.aborted) return false;
-        settled = true;
+      let accepted = false, committed = false, sideEffects = false;
+      let timer: NodeJS.Timeout | undefined;
+      let rejectAtDeadline: (reason: unknown) => void = () => {};
+      const atDeadline = new Promise<never>((_resolve, reject) => { rejectAtDeadline = reject; });
+      atDeadline.catch(() => {});
+      const expire = () => {
+        if (accepted || committed || deadline.signal.aborted) return;
+        // Work that may have had side effects must not be replayed.
+        const error = recoveryError(undefined, sideEffects ? 'unsafe' : 'safe');
+        deadline.abort(error);
+        rejectAtDeadline(error);
+      };
+      const arm = () => { clearTimeout(timer); timer = setTimeout(expire, Math.max(0, recoveryLeft())); };
+      const open = () => {
+        if (!accepted && !committed && recoveryLeft() <= 0) expire();
+        return !deadline.signal.aborted;
+      };
+      const commit = () => {
+        if (!open()) return false;
+        committed = true;
         clearTimeout(timer);
         return true;
       };
-      const timer = setTimeout(expire, left);
+      const hooks = {
+        commit,
+        progress: () => {},
+        accepted: () => { if (open()) accepted = true; },
+        dispatch: () => { if (!open()) throw deadline.signal.reason; },
+        failed: () => {
+          if (committed || !accepted) return;
+          accepted = false;
+          if (recoveryLeft() <= 0) expire();
+          else arm();
+        },
+        nativeWork: () => { sideEffects = true; }
+      };
+      arm();
+      // Text is checked against the deadline before it reaches the client.
+      const work = withRoutingAttemptProgress(hooks, () => withStreamTextGate({ allow: open, commit },
+        () => fallback(failure, AbortSignal.any([signal, deadline.signal]))));
+      work.catch(() => {});
       try {
-        return await withRoutingAttemptProgress({ commit: settle, progress: () => {}, accepted: () => { settle(); } },
-          () => withStreamTextGate({ allow: () => !deadline.signal.aborted, commit: settle },
-            () => fallback(failure, AbortSignal.any([signal, deadline.signal]))));
+        // Return at the deadline; cleanup of started native work continues on its own.
+        return await Promise.race([work, atDeadline]);
       } catch (error) {
         signal.throwIfAborted();
         if (deadline.signal.aborted) throw deadline.signal.reason;

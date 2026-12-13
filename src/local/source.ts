@@ -51,7 +51,7 @@ import {
   withObservedEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
-import { routingAcceptance, withStreamTextObserver } from './attempt-context.js';
+import { routingAcceptance, routingAttemptHooks, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
@@ -216,6 +216,7 @@ export class Sources {
     // from dispatch. Streaming transports start the receipt window at the wire.
     arm();
     const accepted = routingAcceptance();
+    const hooks = routingAttemptHooks();
     const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
     const liveness = {
       caller,
@@ -237,12 +238,14 @@ export class Sources {
     };
     const work = (async () => {
       signal.throwIfAborted();
+      hooks?.dispatch?.();
       try {
         return await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
           if (!finished) output?.();
         }, () => {
           signal.throwIfAborted();
           nativeWork = true;
+          hooks?.nativeWork?.();
         }));
       } catch (error) {
         if (error instanceof SourceError && error.code === 'timeout' && source.inferenceOnly && error.replay === undefined) error.replay = 'safe';
@@ -251,7 +254,10 @@ export class Sources {
     })();
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
-    return Promise.race([work, cutoff]).finally(() => {
+    return Promise.race([work, cutoff]).then(undefined, error => {
+      hooks?.failed?.();
+      throw error;
+    }).finally(() => {
       finished = true;
       clearTimeout(timer);
       caller.removeEventListener('abort', cancel);
