@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { dispatchGate, forgetServedContexts, gradeModel, noteServedContext } from '../model-gate.js';
 import { bundledModels, bundledRegistry, type Adapter } from '../registry.js';
-import { preferredLiveModel } from './model-catalog.js';
+import { catalogModelOrder, preferredLiveModel } from './model-catalog.js';
 
 const vanilla = <T>(run: () => T) => dispatchGate.run({ allowExperimental: false }, run);
 const best = (route: string | Adapter, offered: string[]) => preferredLiveModel(route, undefined, offered);
@@ -60,10 +60,20 @@ describe('historical registry repins', () => {
   it.each([
     ['orcarouter', 'tencent/hy4-preview-free', 'Hy4 Preview'], // 6809af6
     ['aperture-ai', 'nvidia/nemotron-3.5-lightning:free', 'Nemotron 3.5 Lightning'], // cc01ec7
-    ['opper', 'alephalpha/bienenelfe-1.1', 'Bienenelfe 1.1'] // cc01ec7
+    ['opper', 'alephalpha/bienenelfe-1.1', 'Bienenelfe 1.1'], // cc01ec7
+    ['darus', 'gtw/mimo-v2.6-flash-gatewayai-FREE', 'MiMo V2.6 Flash']
   ])('recognizes and rejects %s offer %s by benchmark score', (route, id, family) => {
     expect(gradeModel(id, bundledModels)).toMatchObject({ grade: 'rejected', record: { family } });
-    expect(best(route === 'orcarouter' ? route : retiredGateway(route), [id])).toBeUndefined();
+    expect(best(route === 'orcarouter' || route === 'darus' ? route : retiredGateway(route), [id])).toBeUndefined();
+  });
+
+  it.each([
+    ['numes', 'amazon/ergo-1.0:free', 'Ergo 1.0'],
+    ['orcarouter', 'deepseek/deepseek-v4-flash-free', 'DeepSeek V4 Flash'],
+    ['orcarouter', 'tencent/hy3-free', 'Hy3']
+  ])('recognizes and rejects %s offer %s by failed coding competency', (route, id, family) => {
+    expect(gradeModel(id, bundledModels)).toMatchObject({ grade: 'rejected', record: { family } });
+    expect(vanilla(() => catalogModelOrder(route, [id]))).toEqual([]);
   });
 
   it('resolves Aperture ERNIE and Kilo Particle around their catalog changes', () => {
@@ -100,6 +110,10 @@ it('ranks the scored offers that pass the existing benchmark floor ahead of comp
   noteServedContext('exaone', 'k-exaone', 262144);
   expect(vanilla(() => best('exaone', ['k-exaone', allowed]))).toBe(allowed);
   expect(vanilla(() => best('exaone', ['k-exaone']))).toBe('k-exaone');
+  expect(vanilla(() => catalogModelOrder('cheapllm', ['qwen4-35b-a3b', 'deepseek-v4.1-flash-1017']))).toEqual([
+    'deepseek-v4.1-flash-1017',
+    'qwen4-35b-a3b'
+  ]);
   forgetServedContexts();
   // Family-pinned non-catalog adapters keep restricting to their declared family.
   const pinned: Adapter = {

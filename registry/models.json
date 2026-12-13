@@ -33,7 +33,7 @@
     "family": "GLM 5.3 Flash",
     "benchmark": {
       "board": "terminal-bench",
-      "score": 37.0,
+      "score": 37,
       "reference": 38.5,
       "url": "https://www.tbench.ai/leaderboard",
       "checkedAt": "2026-12-04"
@@ -144,9 +144,9 @@
       "checkedAt": "2026-12-04"
     },
     "context": {
-      "tokens": 1000000,
-      "url": "https://api.kilo.ai/api/openrouter/models",
-      "checkedAt": "2026-12-04"
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
     }
   },
   {
@@ -187,6 +187,11 @@
       "reference": 90.6,
       "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
       "checkedAt": "2026-12-08"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
     }
   },
   {
@@ -199,9 +204,9 @@
       "checkedAt": "2026-12-08"
     },
     "context": {
-      "tokens": 1048576,
-      "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#model-overview",
-      "checkedAt": "2026-12-08"
+      "tokens": 1024000,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
     }
   },
   {
@@ -212,6 +217,11 @@
       "reference": 90.6,
       "url": "https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Ultra-Technical-Report.pdf#page=38",
       "checkedAt": "2026-12-08"
+    },
+    "context": {
+      "tokens": 262144,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
     }
   },
   {
@@ -236,6 +246,77 @@
       "tokens": 1048576,
       "url": "https://docs.exaone.ai/en/docs/k-exaone",
       "checkedAt": "2026-12-12"
+    }
+  },
+  {
+    "family": "Qwen4 35B A3B",
+    "competency": {
+      "suite": "coding-v1",
+      "verdict": "pass",
+      "checkedAt": "2026-12-13",
+      "route": "cheapllm"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
+    }
+  },
+  {
+    "family": "Ergo 1.0",
+    "competency": {
+      "suite": "coding-v1",
+      "verdict": "fail",
+      "checkedAt": "2026-12-13",
+      "route": "numes"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
+    }
+  },
+  {
+    "family": "DeepSeek V4 Flash",
+    "competency": {
+      "suite": "coding-v1",
+      "verdict": "fail",
+      "checkedAt": "2026-12-13",
+      "route": "orcarouter"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
+    }
+  },
+  {
+    "family": "Hy3",
+    "competency": {
+      "suite": "coding-v1",
+      "verdict": "fail",
+      "checkedAt": "2026-12-13",
+      "route": "orcarouter"
+    },
+    "context": {
+      "tokens": 262144,
+      "url": "https://models.dev/api.json",
+      "checkedAt": "2026-12-13"
+    }
+  },
+  {
+    "family": "MiMo V2.6 Flash",
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 16.1,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/",
+      "checkedAt": "2026-12-13"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-13"
     }
   }
 ]

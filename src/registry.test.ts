@@ -996,6 +996,7 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
   expect(projected.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
   expect(projected.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(projected.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
   expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
@@ -1005,13 +1006,18 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   const { competencyModelFamilies: _ignoredComp, scoredCatalogAdapters: _ignoredScored, ...releasedView } = JSON.parse(JSON.stringify(projected));
   const releasedValidated = validateRegistry(releasedView);
   expect(releasedValidated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
+  expect(releasedValidated.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(releasedValidated.modelFamilies?.find(record => record.family === 'K EXAONE')?.context?.tokens).toBe(1048576);
 
   // Current clients decode competencyModelFamilies and restore modelFamilies: "scored".
   const decoded = validateRegistry(JSON.parse(JSON.stringify(projected)));
   expect(decoded.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(decoded.adapters.find(adapter => adapter.id === 'cheapllm')?.modelFamilies).toBe('scored');
   expect(decoded.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
+  });
+  expect(decoded.modelFamilies?.find(record => record.family === 'Qwen4 35B A3B')?.competency).toEqual({
+    suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-13', route: 'cheapllm'
   });
   expect(decoded).not.toHaveProperty('competencyModelFamilies');
   expect(decoded).not.toHaveProperty('scoredCatalogAdapters');

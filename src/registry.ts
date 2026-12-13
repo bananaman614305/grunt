@@ -1769,10 +1769,12 @@ export function publishedCatalogRegistry(registry: Registry): Registry {
 
 // Released v10 clients reject unknown ModelRecord fields such as `competency`
 // and require `record.benchmark` under `modelFamilies: "scored"`.
-// Keep `modelFamilies` stripped and preserve legacy family selectors on
-// competency-only scored routes for older v10 readers, while publishing full
-// records under `competencyModelFamilies` and restoring `"scored"` via
-// `scoredCatalogAdapters` for current readers.
+// Keep `modelFamilies` stripped and preserve legacy family selectors only on
+// routes that require them for older v10 readers (shipped migrated `runcrate`
+// and competency-only `exaone`), while leaving mixed scored routes like
+// `cheapllm` as `"scored"` so older clients keep routing their benchmarked
+// models. Current readers decode `competencyModelFamilies` and restore
+// `"scored"` via `scoredCatalogAdapters`.
 export function withCompetencyModelRecords(
   feed: Registry
 ): Registry & { competencyModelFamilies?: ModelFamily[]; scoredCatalogAdapters?: string[] } {
@@ -1780,16 +1782,9 @@ export function withCompetencyModelRecords(
   if (!competencyModelFamilies?.some(record => record.competency !== undefined)) return feed;
   const modelFamilies = competencyModelFamilies.map(({ competency: _competency, ...legacy }) => legacy);
   const legacyFamiliesByRoute = new Map<string, string[]>([
-    ['runcrate', ['DeepSeek V4.1 Flash']]
+    ['runcrate', ['DeepSeek V4.1 Flash']],
+    ['exaone', ['K EXAONE']]
   ]);
-  for (const record of competencyModelFamilies) {
-    if (!record.benchmark && record.competency?.verdict === 'pass' && record.competency.route) {
-      if (findBundledOpenAiRoute(record.competency.route)) continue;
-      const list = legacyFamiliesByRoute.get(record.competency.route) ?? [];
-      if (!list.includes(record.family)) list.push(record.family);
-      legacyFamiliesByRoute.set(record.competency.route, list);
-    }
-  }
   const scoredCatalogAdapters: string[] = [];
   const adapters = feed.adapters.map(adapter => {
     const legacyFamilies = legacyFamiliesByRoute.get(adapter.id);
