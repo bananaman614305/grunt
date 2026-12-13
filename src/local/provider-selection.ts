@@ -14,6 +14,8 @@ import type { Adapter, Registry } from '../registry.js';
 export interface CandidateOrderOptions {
   /** Include Kilo in the anonymous-first group (default true). Set false when Kilo must run as an account signup. */
   allowAnonymousKilo?: boolean;
+  /** Optional caller-specific precedence among non-anonymous candidates (preserving registry order for the rest). */
+  preferredOrder?: readonly string[];
 }
 
 /** True when a registry adapter is supported by this client and active (not disabled, retiring, or expired). */
@@ -49,8 +51,17 @@ export function supportedAddProviderIds(registry: Registry): string[] {
 }
 
 /** Keep non-empty, non-disabled, non-retired IDs from a saved provider list without reordering them. */
-export function filterActiveSavedProviderIds(ids: readonly string[], registry: Registry, now = Date.now()): string[] {
-  return [...new Set(ids)].filter(id => Boolean(id) && !disabledAdapters.has(id) && !isRegistryRetired(registry, id, now));
+export function filterActiveSavedProviderIds(
+  ids: readonly string[],
+  registry: Registry,
+  now = Date.now(),
+  options: { preserveIds?: ReadonlySet<string> } = {}
+): string[] {
+  return [...new Set(ids)].filter(id =>
+    Boolean(id)
+    && !disabledAdapters.has(id)
+    && (!isRegistryRetired(registry, id, now) || options.preserveIds?.has(id) === true)
+  );
 }
 
 function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnonymousKilo: boolean): boolean {
@@ -95,5 +106,10 @@ export function orderProviderCandidates(
     if (isAnonymousAdapter(id, byId?.get(id), allowAnonymousKilo)) anonymous.push(id);
     else account.push(id);
   }
-  return [...anonymous, ...account];
+  if (!options.preferredOrder?.length) return [...anonymous, ...account];
+  const accountSet = new Set(account);
+  const prioritized = [...new Set(options.preferredOrder)].filter(id => accountSet.has(id));
+  const prioritizedSet = new Set(prioritized);
+  const rest = account.filter(id => !prioritizedSet.has(id));
+  return [...anonymous, ...prioritized, ...rest];
 }

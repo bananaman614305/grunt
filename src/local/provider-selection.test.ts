@@ -138,6 +138,11 @@ it('shares eligibility and anonymous-first ordering rules across active, retired
     .toEqual(['anon-app', 'opencode', 'kilo', 'tokenharbor', 'unknown-id']);
   expect(orderProviderCandidates(['tokenharbor', 'kilo', 'opencode'], registry, { allowAnonymousKilo: false }))
     .toEqual(['opencode', 'tokenharbor', 'kilo']);
+  // Caller-specific fallback precedence applies only within non-anonymous candidates.
+  expect(orderProviderCandidates(['zro', 'tokenharbor', 'beatapi', 'opencode'], registry, {
+    allowAnonymousKilo: false,
+    preferredOrder: ['beatapi', 'zro']
+  })).toEqual(['opencode', 'beatapi', 'zro', 'tokenharbor']);
 });
 
 it('derives missing installed-sources.json from the effective registry without forcing unselected providers on explicit add', async () => {
@@ -434,6 +439,82 @@ it('reaches the first usable tool result without extra requests or latency regre
     // 1 setupFallbacks call (opencode), 1 verification text call + 1 routed tool smoke call.
     expect(setupAttempts).toEqual(['opencode']);
     expect(completeCalls).toEqual(['opencode:text', 'opencode:tool']);
+  } finally {
+    await live.close();
+  }
+});
+
+it('preserves foreground fallback precedence when OpenCode is unavailable so BeatAPI runs before a slow failing Zro signup', async () => {
+  // Bundled registry order lists zro, tokenharbor, runcrate ahead of beatapi.
+  const registry = registryWith(bundledRegistry, ['opencode', 'zro', 'tokenharbor', 'runcrate', 'beatapi']);
+  const slowFailedSignupMs = 300;
+  const fastBeatApiMs = 20;
+  const completeCalls: string[] = [];
+  let beatApiReady = false;
+
+  const sources = new Sources([
+    {
+      id: 'beatapi',
+      supportsFunctionTools: true,
+      available: async () => beatApiReady,
+      complete: async request => {
+        completeCalls.push(`beatapi:${request.tools.length ? 'tool' : 'text'}`);
+        await new Promise(resolve => setTimeout(resolve, fastBeatApiMs));
+        return request.tools.length ? { text: '', calls: [readyCall] } : { text: 'beatapi ready' };
+      }
+    } satisfies Source,
+    ...(['opencode', 'zro', 'tokenharbor', 'runcrate'] as const).map(id => ({
+      id,
+      supportsFunctionTools: true,
+      available: async () => false,
+      complete: async () => {
+        completeCalls.push(`${id}:unexpected`);
+        return { text: '', calls: [readyCall] };
+      }
+    } satisfies Source))
+  ]);
+
+  const live = await startLocalService(sources);
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    const stub = wizardStub(registry);
+    const setupAttempts: string[] = [];
+    stub.setupFallbacks.mockImplementation(async options => {
+      const id = options.adapters![0]!;
+      setupAttempts.push(id);
+      if (id === 'opencode') {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        await options.onSettled?.(id, false, 'opencode unavailable');
+        return { unavailable: [id] };
+      }
+      if (id === 'beatapi') {
+        await new Promise(resolve => setTimeout(resolve, fastBeatApiMs));
+        beatApiReady = true;
+        await options.onSettled?.(id, true);
+        return { unavailable: [] };
+      }
+      await new Promise(resolve => setTimeout(resolve, slowFailedSignupMs));
+      await options.onSettled?.(id, false, 'signup failed');
+      return { unavailable: [id] };
+    });
+
+    let firstToolResultMs = Infinity;
+    const startedAt = performance.now();
+    const timedSmokeTest: typeof smokeTest = async (port, signal) => {
+      await smokeTest(port, signal);
+      firstToolResultMs = performance.now() - startedAt;
+    };
+
+    await wizard(undefined, {
+      ...stub,
+      checkFallbackServices,
+      smokeTest: timedSmokeTest
+    });
+
+    // BeatAPI runs directly after failed OpenCode without inserting a slow failed Zro signup.
+    expect(setupAttempts).toEqual(['opencode', 'beatapi']);
+    expect(completeCalls).toEqual(['beatapi:text', 'beatapi:tool']);
+    expect(firstToolResultMs).toBeLessThan(slowFailedSignupMs);
   } finally {
     await live.close();
   }

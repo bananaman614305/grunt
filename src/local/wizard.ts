@@ -16,13 +16,13 @@ import { readEffectiveRegistry, RegistrySync } from './registry.js';
 import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
-import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
+import { AUTOMATIC_POOL_FILE, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
 import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
-import { beginSetupSession } from './setup-session.js';
+import { beginSetupSession, readKiloRoute } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
@@ -175,6 +175,7 @@ const isPublicContextSource = (source: string) => {
   const entry = resolveRegistryMigrations(readEffectiveRegistry(configRoot())).adapters.find(adapter => adapter.id === source);
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 };
+const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
 const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
 async function readSavedInstalledSources(directory = configRoot(), registry = readEffectiveRegistry(directory)): Promise<string[] | undefined> {
   try {
@@ -182,9 +183,9 @@ async function readSavedInstalledSources(directory = configRoot(), registry = re
     if (!Array.isArray(sources) || sources.some(id => typeof id !== 'string')) throw new Error('Invalid saved grunt sources');
     return [...new Set(sources)].filter(id => supportedSourceId(id, registry));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  return readAutomaticPoolSources(directory, registry);
 }
 export async function installedSources(directory = configRoot(), registry = readEffectiveRegistry(directory)) {
   const saved = await readSavedInstalledSources(directory, registry);
@@ -213,14 +214,23 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   if (!['linux', 'darwin', 'win32'].includes(process.platform)) throw new Error('grunt background service requires systemd, launchd, or Task Scheduler');
   const directory = resolve(configRoot()), runtime = join(directory, 'runtime');
   const effectiveRegistry = options.registry ?? readEffectiveRegistry(directory);
-  const selected = [...new Set(adapters ?? (await stage(() => installedSources(directory, effectiveRegistry))).split(','))].filter(id => id && !disabledAdapters.has(id));
+  const savedSources = adapters === undefined ? await stage(() => readSavedInstalledSources(directory, effectiveRegistry)) : undefined;
+  const missingFallback = adapters === undefined && savedSources === undefined;
+  const selected = [...new Set(adapters ?? savedSources ?? eligibleProviderIds(effectiveRegistry))].filter(id => id && !disabledAdapters.has(id));
   if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection. Run: npx usegrunt setup');
   // npx cache entries can disappear. Keep a backend runtime outside that cache.
   const dist = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../dist/' : '../', import.meta.url));
   const port = gruntEnv('PORT') || '8788';
   if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid grunt service port. Set GRUNT_PORT to 1-65535 (or unset it), then run: npx usegrunt setup');
   const entry = join(runtime, daemonFile);
-  const env: Record<string, string> = { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: port, GRUNT_SOURCES: selected.join(',') };
+  // Leave GRUNT_SOURCES unset when a no-argument install has no saved selection
+  // and no active registry entries yet, so automatic discovery stays enabled.
+  const env: Record<string, string> = {
+    GRUNT_DAEMON: '1',
+    GRUNT_CONFIG_DIR: directory,
+    GRUNT_PORT: port,
+    ...(selected.length || !missingFallback ? { GRUNT_SOURCES: selected.join(',') } : {})
+  };
   if (process.platform !== 'win32') env.PATH = process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
   else if (process.env.PATH) env.PATH = process.env.PATH;
   const opencodeConfig = join(directory, 'opencode-free.json');
@@ -323,7 +333,9 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     if (windows) { process.off('SIGINT', cancel); process.off('SIGTERM', cancel); }
     if (!keepBackup) await rm(temporary, { recursive: true, force: true });
   }
-  await stage(() => writeFile(join(directory, 'installed-sources.json'), JSON.stringify(selected), { mode: 0o600 }));
+  if (selected.length || !missingFallback) {
+    await stage(() => writeFile(join(directory, 'installed-sources.json'), JSON.stringify(selected), { mode: 0o600 }));
+  }
   const portStage = join(directory, `.installed-port-${randomUUID()}`);
   try {
     await stage(() => writeFile(portStage, JSON.stringify(Number(effectivePort)), { flag: 'wx', mode: 0o600 }));
@@ -733,7 +745,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const savedPrevious = actions.installedSources === installedSources
       ? await readSavedInstalledSources(configRoot(), registry) ?? []
       : ((await actions.installedSources?.(configRoot(), registry))?.split(',') ?? []);
-    const previous = filterActiveSavedProviderIds(savedPrevious, registry);
+    const preserveIds = savedPrevious.includes('kilo') && await readKiloRoute(configRoot()) === 'anonymous'
+      ? new Set(['kilo'])
+      : undefined;
+    const previous = filterActiveSavedProviderIds(savedPrevious, registry, Date.now(), preserveIds ? { preserveIds } : undefined);
     squire?.useRegistry?.(() => registry);
     const defaults = eligibleProviderIds(registry);
     const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
@@ -914,7 +929,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     else {
       // Anonymous routes first: they need no signup, so their rows show what the
       // free-model check already knows. In this loop Kilo is an account signup.
-      const remaining = orderProviderCandidates(ids, registry, { allowAnonymousKilo: false });
+      const remaining = orderProviderCandidates(ids, registry, {
+        allowAnonymousKilo: false,
+        preferredOrder: FOREGROUND_FALLBACK_ORDER
+      });
       if (ids.includes('kilo') && !skipAnonymous) {
         table.set('source', 'kilo', 'connecting');
         await onSettled('kilo', true, undefined, 'Checking free provider (kilo)');

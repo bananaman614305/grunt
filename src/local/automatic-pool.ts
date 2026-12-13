@@ -19,34 +19,48 @@ const serialized = (serviceSources: readonly string[], selectedSources: readonly
   return JSON.stringify({ version: 1, mode: 'automatic', serviceSources, selectedSources: [...selectedSources] } satisfies AutomaticPool);
 };
 
+function readValidatedAutomaticPool(directory: string): AutomaticPool | undefined {
+  let fd: number | undefined;
+  try {
+    const parent = lstatSync(directory);
+    if (!parent.isDirectory() || !owned(parent, 0o700)) return;
+    const path = join(directory, AUTOMATIC_POOL_FILE);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile() || !owned(info, 0o600) || info.size > 16384) return;
+    if (process.platform === 'win32') {
+      const current = lstatSync(path);
+      if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return;
+    }
+    const value = JSON.parse(readFileSync(fd, 'utf8')) as Partial<AutomaticPool>;
+    if (value.version !== 1 || value.mode !== 'automatic' || !ids(value.serviceSources)) return;
+    if (value.selectedSources !== undefined && (!Array.isArray(value.selectedSources)
+      || value.selectedSources.length > 0 && !ids(value.selectedSources))) return;
+    return value as AutomaticPool;
+  } catch { return; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+/** Read previously saved explicit sources from a validated automatic-pool receipt, if present. */
+export function readAutomaticPoolSources(directory: string, registry?: Registry): string[] | undefined {
+  const value = readValidatedAutomaticPool(directory);
+  if (!value) return;
+  const effective = registry ?? readEffectiveRegistry(directory);
+  return [...new Set([...value.serviceSources, ...(value.selectedSources ?? [])])].filter(id => supported(id, effective));
+}
+
 // This receipt changes source discovery only. It never grants provider access,
 // copies credentials or substitutes for a provider's current consent receipt.
 export function automaticPoolSelection(directory: string, configured: readonly string[], curated: readonly string[], managed: boolean, registry?: Registry): { sources: string[]; automatic: boolean; explicit?: string[] } {
   if (!managed) return { sources: [...configured], automatic: false };
-  let fd: number | undefined;
-  try {
-    const parent = lstatSync(directory);
-    if (!parent.isDirectory() || !owned(parent, 0o700)) return { sources: [...configured], automatic: false };
-    const path = join(directory, AUTOMATIC_POOL_FILE);
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = fstatSync(fd);
-    if (!info.isFile() || !owned(info, 0o600) || info.size > 16384) return { sources: [...configured], automatic: false };
-    if (process.platform === 'win32') {
-      const current = lstatSync(path);
-      if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return { sources: [...configured], automatic: false };
-    }
-    const value = JSON.parse(readFileSync(fd, 'utf8')) as Partial<AutomaticPool>;
-    if (value.version !== 1 || value.mode !== 'automatic' || !ids(value.serviceSources) || !same(value.serviceSources, configured)) return { sources: [...configured], automatic: false };
-    if (value.selectedSources !== undefined && (!Array.isArray(value.selectedSources)
-      || value.selectedSources.length > 0 && !ids(value.selectedSources))) return { sources: [...configured], automatic: false };
-    const effective = registry ?? readEffectiveRegistry(directory);
-    // The old selection can contain removed adapters and supported opt-ins.
-    // Keep the service's anchor intact and ignore unsupported saved additions.
-    const selectedSources = (value.selectedSources ?? []).filter(id => supported(id, effective) || curated.includes(id) || disabledAdapters.has(id));
-    const explicit = [...new Set([...configured, ...selectedSources])];
-    return { sources: [...new Set([...explicit, ...curated])], automatic: true, explicit };
-  } catch { return { sources: [...configured], automatic: false }; }
-  finally { if (fd !== undefined) closeSync(fd); }
+  const value = readValidatedAutomaticPool(directory);
+  if (!value || !same(value.serviceSources, configured)) return { sources: [...configured], automatic: false };
+  const effective = registry ?? readEffectiveRegistry(directory);
+  // The old selection can contain removed adapters and supported opt-ins.
+  // Keep the service's anchor intact and ignore unsupported saved additions.
+  const selectedSources = (value.selectedSources ?? []).filter(id => supported(id, effective) || curated.includes(id) || disabledAdapters.has(id));
+  const explicit = [...new Set([...configured, ...selectedSources])];
+  return { sources: [...new Set([...explicit, ...curated])], automatic: true, explicit };
 }
 
 export async function writeAutomaticPool(directory: string, serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry?: Registry) {
