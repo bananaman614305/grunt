@@ -1,5 +1,9 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { COMPETENCY_SUITE, parseRetryAfterMs, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
+import { COMPETENCY_SUITE, buildSandboxBwrapArgs, parseRetryAfterMs, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
 
 interface ProbeRequest {
   messages: { role: string; content: string; tool_call_id?: string }[];
@@ -676,6 +680,29 @@ describe('qualify-tool-route coding competency suite', () => {
       );
       expect(tamper.passed).toBe(false);
       expect(tamper.failures[0]).toContain('[[1,6]]');
+
+      // 6. Bubblewrap mount namespace hides host-only files and isolates the PID namespace even without --permission.
+      const markerDir = mkdtempSync(join(tmpdir(), 'grunt-bwrap-marker-'));
+      const markerFile = join(markerDir, 'host-only.txt');
+      writeFileSync(markerFile, 'host-only-marker');
+      try {
+        const { args: bwrapArgs, nodePath } = buildSandboxBwrapArgs();
+        expect(bwrapArgs).toContain('--unshare-pid');
+        expect(bwrapArgs.join(' ')).not.toContain('--ro-bind / /');
+        const probe = spawnSync('bwrap', [
+          ...bwrapArgs,
+          '--',
+          nodePath,
+          '--jitless',
+          '--v8-pool-size=1',
+          '-e',
+          `const fs=require('node:fs');console.log(JSON.stringify({pid:process.pid,marker:fs.existsSync(${JSON.stringify(markerFile)}),passwd:fs.existsSync('/etc/passwd'),cwd:fs.existsSync(${JSON.stringify(process.cwd())})}));`
+        ], { encoding: 'utf8', env: { UV_THREADPOOL_SIZE: '1' }, timeout: 2000 });
+        expect(probe.status).toBe(0);
+        expect(JSON.parse(probe.stdout.trim())).toEqual({ pid: 2, marker: false, passwd: false, cwd: false });
+      } finally {
+        rmSync(markerDir, { recursive: true, force: true });
+      }
     } finally {
       if (prevSecret === undefined) delete process.env.QUALIFY_TOOL_API_KEY;
       else process.env.QUALIFY_TOOL_API_KEY = prevSecret;

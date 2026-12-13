@@ -730,7 +730,9 @@ export class DeclarativeApi implements Source {
       if (verify && !verify(row.id)) return false;
       if (!servesEnoughContext(row, this.id)) return false;
       if (row.is_free === false || row.free === false) return false;
-      if (accountCovered?.(row.id)) return true;
+      if (accountCovered) {
+        return accountCovered(row.id) || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
+      }
       return adapter.declarative.zeroPriceCheck === 'none' && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
     });

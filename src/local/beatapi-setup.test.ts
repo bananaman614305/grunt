@@ -269,6 +269,44 @@ it('provisions and dispatches a newly offered zero-price GLM 5.4 model while ref
     await beatapi.close();
   }
 
+  // A key whose catalog lists zero-price GLM 5.4 alongside an explicitly free model below the 128k context floor
+  // is accepted by both setup and runtime dispatch (ignoring the below-floor free model).
+  const dirShortCtx = await mkdtemp(join(tmpdir(), 'grunt-beatapi-short-ctx-'));
+  try {
+    await recordDataSharingConsent(dirShortCtx, ['beatapi']);
+    const fShort = fixture();
+    const shortDispatched: string[] = [];
+    fShort.fetcher.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/usage')) return freeUsage();
+      if (url.endsWith('/v1/models')) {
+        return Response.json({
+          data: [
+            { id: 'glm-5.4-free', pricing: { prompt: '0', completion: '0' }, context_length: 200_000 },
+            { id: 'tiny-helper-free', pricing: { prompt: '0', completion: '0' }, context_length: 32_768 }
+          ]
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as { model: string };
+      shortDispatched.push(body.model);
+      return sseReply(body.model);
+    });
+    await setupBeatAPI({ directory: dirShortCtx, ...fShort });
+    const beatapiShort = new BeatAPI({ directory: dirShortCtx, fetcher: fShort.fetcher });
+    try {
+      expect(await beatapiShort.available()).toBe(true);
+      await expect(beatapiShort.complete(
+        { model: 'beatapi', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false, maxTokens: 64 },
+        AbortSignal.timeout(1000)
+      )).resolves.toMatchObject({ text: 'ok' });
+      expect(shortDispatched).toEqual(['glm-5.4-free']);
+    } finally {
+      await beatapiShort.close();
+    }
+  } finally {
+    await rm(dirShortCtx, { recursive: true, force: true });
+  }
+
   // A key that can also reach a non-free paid model is still rejected during setup.
   const dir2 = await mkdtemp(join(tmpdir(), 'grunt-beatapi-paid-'));
   try {

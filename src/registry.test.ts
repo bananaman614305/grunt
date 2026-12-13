@@ -995,7 +995,8 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   const projected = withCompetencyModelRecords(bundledRegistry);
   expect(projected.modelFamilies?.some(record => Object.hasOwn(record, 'competency'))).toBe(false);
   expect(projected.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
-  expect(projected.scoredCatalogAdapters).toEqual(['exaone']);
+  expect(projected.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(projected.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
   expect(projected.competencyModelFamilies?.find(record => record.family === 'K EXAONE')?.competency).toEqual({
     suite: 'coding-v1', verdict: 'pass', checkedAt: '2026-12-12', route: 'exaone'
   });
@@ -1036,10 +1037,12 @@ it('strips competency and preserves legacy EXAONE selector for released v10 clie
   };
   expect(raw.modelFamilies?.every(record => !Object.hasOwn(record, 'competency'))).toBe(true);
   expect(raw.adapters?.find(adapter => adapter.id === 'exaone')?.modelFamilies).toEqual(['K EXAONE']);
-  expect(raw.scoredCatalogAdapters).toEqual(['exaone']);
+  expect(raw.adapters?.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
+  expect(raw.scoredCatalogAdapters).toEqual(['runcrate', 'exaone']);
   expect(raw.competencyModelFamilies?.some(record => record.family === 'K EXAONE' && Object.hasOwn(record, 'competency'))).toBe(true);
   const validated = validateRegistry(raw);
   expect(validated.adapters.find(adapter => adapter.id === 'exaone')?.modelFamilies).toBe('scored');
+  expect(validated.adapters.find(adapter => adapter.id === 'runcrate')?.modelFamilies).toBe('scored');
   expect(validated.modelFamilies?.find(record => record.family === 'K EXAONE')?.competency?.verdict).toBe('pass');
 
   // Round-trip publication with a competency-only record on a promoted migrated adapter (runcrate)

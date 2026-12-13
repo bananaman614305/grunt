@@ -1779,11 +1779,14 @@ export function withCompetencyModelRecords(
   const competencyModelFamilies = feed.modelFamilies;
   if (!competencyModelFamilies?.some(record => record.competency !== undefined)) return feed;
   const modelFamilies = competencyModelFamilies.map(({ competency: _competency, ...legacy }) => legacy);
-  const legacyFamiliesByRoute = new Map<string, string[]>();
+  const legacyFamiliesByRoute = new Map<string, string[]>([
+    ['runcrate', ['DeepSeek V4.1 Flash']]
+  ]);
   for (const record of competencyModelFamilies) {
     if (!record.benchmark && record.competency?.verdict === 'pass' && record.competency.route) {
+      if (findBundledOpenAiRoute(record.competency.route)) continue;
       const list = legacyFamiliesByRoute.get(record.competency.route) ?? [];
-      list.push(record.family);
+      if (!list.includes(record.family)) list.push(record.family);
       legacyFamiliesByRoute.set(record.competency.route, list);
     }
   }

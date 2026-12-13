@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -600,6 +602,43 @@ process.stdin.on('end', () => {
 });
 `;
 
+const STANDARD_LIB_DIRS = ['/usr/lib', '/usr/lib64', '/usr/local/lib', '/usr/share/icu'];
+
+export function buildSandboxBwrapArgs(nodeExecPath = process.execPath) {
+  const realNode = realpathSync(nodeExecPath);
+  const args = [
+    '--tmpfs', '/',
+    '--dev', '/dev',
+    '--proc', '/proc',
+    '--tmpfs', '/tmp',
+    '--chdir', '/tmp',
+    '--unshare-net',
+    '--unshare-pid',
+    '--unshare-ipc',
+    '--unshare-uts',
+    '--die-with-parent'
+  ];
+  for (const dir of STANDARD_LIB_DIRS) {
+    if (existsSync(dir)) args.push('--ro-bind', dir, dir);
+  }
+  for (const link of ['/lib', '/lib64']) {
+    try {
+      const st = lstatSync(link);
+      if (st.isSymbolicLink()) args.push('--symlink', readlinkSync(link), link);
+      else if (st.isDirectory()) args.push('--ro-bind', link, link);
+    } catch { /* Not present on this host. */ }
+  }
+  if (existsSync('/etc/ld.so.cache')) {
+    args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache');
+  }
+  const nodeLib = resolve(dirname(realNode), '..', 'lib');
+  if (existsSync(nodeLib) && !STANDARD_LIB_DIRS.includes(nodeLib) && nodeLib !== '/lib' && nodeLib !== '/lib64') {
+    args.push('--ro-bind', nodeLib, nodeLib);
+  }
+  args.push('--ro-bind', realNode, realNode);
+  return { args, nodePath: realNode };
+}
+
 const isolationProbeCache = new Map();
 function verifyIsolationTools(bwrapBin = 'bwrap', prlimitBin = 'prlimit') {
   const cacheKey = `${bwrapBin}\0${prlimitBin}`;
@@ -608,20 +647,16 @@ function verifyIsolationTools(bwrapBin = 'bwrap', prlimitBin = 'prlimit') {
     isolationProbeCache.set(cacheKey, false);
     return false;
   }
+  const { args: bwrapArgs, nodePath } = buildSandboxBwrapArgs();
   const probe = spawnSync(
     prlimitBin,
     [
       '--data=100663296',
       '--',
       bwrapBin,
-      '--ro-bind', '/', '/',
-      '--dev', '/dev',
-      '--proc', '/proc',
-      '--tmpfs', '/tmp',
-      '--unshare-net',
-      '--die-with-parent',
+      ...bwrapArgs,
       '--',
-      process.execPath,
+      nodePath,
       '--jitless',
       '--v8-pool-size=1',
       '--permission',
@@ -656,18 +691,14 @@ export function runVirtualTestCode(files, testPath, testCode, bail = false, {
   // Process-wide RLIMIT_DATA (baseline Node RSS overhead + memoryMb) plus V8 heap cap.
   const dataLimitBytes = Math.max(80, memoryMb + 32) * 1024 * 1024;
   const heapMb = Math.max(16, Math.floor(memoryMb / 2));
+  const { args: bwrapArgs, nodePath } = buildSandboxBwrapArgs();
   const args = [
     `--data=${dataLimitBytes}`,
     '--',
     bwrapBin,
-    '--ro-bind', '/', '/',
-    '--dev', '/dev',
-    '--proc', '/proc',
-    '--tmpfs', '/tmp',
-    '--unshare-net',
-    '--die-with-parent',
+    ...bwrapArgs,
     '--',
-    process.execPath,
+    nodePath,
     '--jitless',
     '--v8-pool-size=1',
     '--permission',

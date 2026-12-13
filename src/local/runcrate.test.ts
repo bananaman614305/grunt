@@ -242,15 +242,17 @@ it('distinguishes account-covered list-priced DeepSeek from paid-only models in 
   const path = await directory();
   await writeRuncrateGrant(grant, path, { verification: verified(grant) });
   const dispatched: string[] = [];
-  let zeroPriceGlm = false;
+  let glmMode: 'paid' | 'unpriced' | 'free' = 'paid';
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).endsWith('/models')) {
       return Response.json({
         data: [
-          {
-            id: 'z-ai/glm-5.4',
-            pricing: zeroPriceGlm ? { prompt: '0', completion: '0' } : { prompt: '0.001', completion: '0.002' }
-          },
+          glmMode === 'unpriced'
+            ? { id: 'z-ai/glm-5.4', context_length: 200_000 }
+            : {
+                id: 'z-ai/glm-5.4',
+                pricing: glmMode === 'free' ? { prompt: '0', completion: '0' } : { prompt: '0.001', completion: '0.002' }
+              },
           { id: 'moonshotai/kimi-k3.1-pro', is_free: false },
           // Standard list prices on the account-covered free DeepSeek offer must still qualify.
           { id: RUNCRATE_DEEPSEEK, pricing: { prompt: '0.00014', completion: '0.00028' } }
@@ -259,7 +261,7 @@ it('distinguishes account-covered list-priced DeepSeek from paid-only models in 
     }
     const body = JSON.parse(String(init?.body)) as { model: string };
     dispatched.push(body.model);
-    if (!zeroPriceGlm && body.model !== RUNCRATE_DEEPSEEK) {
+    if (glmMode !== 'free' && body.model !== RUNCRATE_DEEPSEEK) {
       return Response.json({ error: { message: 'payment required' } }, { status: 402 });
     }
     return reply(body.model);
@@ -273,13 +275,24 @@ it('distinguishes account-covered list-priced DeepSeek from paid-only models in 
     await source.close();
   }
 
+  // Non-account-covered offers that omit pricing completely must also be rejected in favor of DeepSeek.
+  glmMode = 'unpriced';
+  const sourceUnpriced = new DeclarativeApi('runcrate', { directory: path, fetcher });
+  try {
+    expect(await sourceUnpriced.available()).toBe(true);
+    await expect(sourceUnpriced.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello from Runcrate' });
+    expect(dispatched).toEqual([RUNCRATE_DEEPSEEK, RUNCRATE_DEEPSEEK]);
+  } finally {
+    await sourceUnpriced.close();
+  }
+
   // When another scored model carries explicit zero pricing in the same catalog, it ranks ahead of DeepSeek.
-  zeroPriceGlm = true;
+  glmMode = 'free';
   const source2 = new DeclarativeApi('runcrate', { directory: path, fetcher });
   try {
     expect(await source2.available()).toBe(true);
     await expect(source2.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello from Runcrate' });
-    expect(dispatched).toEqual([RUNCRATE_DEEPSEEK, 'z-ai/glm-5.4']);
+    expect(dispatched).toEqual([RUNCRATE_DEEPSEEK, RUNCRATE_DEEPSEEK, 'z-ai/glm-5.4']);
   } finally {
     await source2.close();
   }
