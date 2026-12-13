@@ -9,6 +9,7 @@ import {
   CAPTCHA_BACKOFF_SCHEDULE_MS,
   classifyEviction,
   nextCaptchaBackoffMs,
+  parseCatalogProbe,
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
@@ -566,7 +567,8 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
 
-    // Even on Runcrate, an explicitly paid model NOT covered by its DeepSeek account entitlement is retired.
+    // Even on Runcrate, an explicitly paid model NOT covered by its DeepSeek account entitlement is retired,
+    // and an explicit is_free: false flag on DeepSeek itself is also retired while list-only pricing is preserved.
     const uncoveredRuncratePaid = await scan(
       registry,
       {},
@@ -578,6 +580,36 @@ describe('two-speed eviction and retired catalog re-entry', () => {
           : healthyAdapterCatalog(target)
     );
     expect(uncoveredRuncratePaid.retirements.map((r: { route: string }) => r.route)).toEqual(['runcrate']);
+
+    const listPricedProbe = parseCatalogProbe({
+      data: [{ id: runcrateModel, pricing: { prompt: '0.00014', completion: '0.00028' } }]
+    });
+    expect(listPricedProbe).toMatchObject({ paid: [runcrateModel], nonFree: [] });
+    const listPricedSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate' ? listPricedProbe : healthyAdapterCatalog(target)
+    );
+    expect(listPricedSweep.retirements).toEqual([]);
+
+    const explicitNonFreeProbe = parseCatalogProbe({
+      data: [{ id: runcrateModel, is_free: false, pricing: { prompt: '0.00014', completion: '0.00028' } }]
+    });
+    expect(explicitNonFreeProbe).toMatchObject({ paid: [runcrateModel], nonFree: [runcrateModel] });
+    const explicitNonFreeSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) =>
+        target.id === 'runcrate' ? explicitNonFreeProbe : healthyAdapterCatalog(target)
+    );
+    expect(explicitNonFreeSweep.retirements).toEqual([
+      expect.objectContaining({ route: 'runcrate', speed: 'immediate', reason: 'configured models became paid' })
+    ]);
 
     // Direct classifyEviction with declarative.zeroPriceCheck: "none" also skips allPaidOrGone,
     // yet still honors confirmed 402 billing walls, expiry, and previously listed model disappearance.
