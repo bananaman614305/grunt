@@ -706,6 +706,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         includeUsage = api === 'chat' && object(body.stream_options).include_usage === true;
       }
       catch (e) { return c.json({ ...(api === 'messages' ? { type: 'error' } : {}), error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } }, 400); }
+      if (api === 'chat' && request.model === 'grunt' && !request.stream && c.req.header('X-Grunt-Setup-Probe') === '1') {
+        request.setupProbe = { invalidReply: false };
+      }
       observeRequestInput(request);
       if (c.req.header('x-grunt-require-image') === '1') request.requireImage = true;
       const fromHeader = headerSessionId(c);
@@ -724,7 +727,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           if (request.cwdSource === 'scratch' && linked.scratchCwd) request.cwd = linked.scratchCwd;
         }
       }
-      const local = request.requireImage || request.expectedFunctionCall ? undefined : housekeeping(request);
+      const local = request.requireImage || request.expectedFunctionCall || request.setupProbe ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
       const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
@@ -980,6 +983,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         });
         return c.json(result);
       } catch (e) {
+        if (request.setupProbe?.invalidReply && !signal.aborted) {
+          return c.json({ error: { type: 'server_error', code: 'invalid_setup_call', message: 'Invalid setup tool reply' } }, 502);
+        }
         const { err, exhausted, body } = failure(e);
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
         const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();

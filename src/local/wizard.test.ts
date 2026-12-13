@@ -1,3 +1,5 @@
+import { admitListed } from './fixtures/admitted-models.js';
+import { withEnding } from './source-contract.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import * as childProcess from 'node:child_process';
@@ -13,7 +15,7 @@ import { SetupTable } from './setup-table.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
-import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, probeSetupOperator } from './wizard.js';
+import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
 import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
@@ -212,14 +214,73 @@ async function service(sources: Sources) {
   return { port, close: () => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }) };
 }
 const fake = (id: string, complete: Source['complete'] = async () => ({ text: `${id} ready` })): Source => ({ id, available: async () => true, complete });
+const toolSource = (id: string, complete: Source['complete']): Source => ({ ...fake(id, complete), supportsFunctionTools: true });
+const readyCall = { id: 'setup-call', type: 'function' as const, function: { name: 'setup_ready', arguments: '  { }  ' } };
+it.each([
+  { coding: false, first: 'text fallback' },
+  { coding: true, first: 'text fallback' },
+  { coding: true, first: 'unexpected arguments' }
+])('gates Ready on a routed tool call (first reply: $first, second provider supports tools: $coding)', async ({ coding, first }) => {
+  const ids = ['kilo', 'opencode', ...(coding ? ['zro'] : [])];
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const stub = stubActions([]);
+  const live = await service(new Sources([
+    toolSource('kilo', async request => request.tools.length && first === 'unexpected arguments'
+      ? { text: '', calls: [{ ...readyCall, function: { name: 'setup_ready', arguments: '{"x":1}' } }] }
+      : withEnding({ text: 'grunt is ready.' }, { toolChoiceFallback: true })),
+    { ...toolSource('opencode', async request => coding && request.tools.length && !request.expectedFunctionCall ? { text: '', calls: [readyCall] } : { text: 'grunt is ready.' }),
+      acceptsRequest: () => stub.setupFallbacks.mock.calls.length > 0 }
+  ]));
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    const running = wizard(undefined, { ...stub, checkFallbackServices, smokeTest,
+      loadRegistry: async () => ({ registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => ids.includes(a.id)) }, origin: 'remote' }),
+      chooseHarness: async () => undefined, installedSources: async () => '', resumeBackground: async () => {} });
+    if (coding) await running;
+    else await expect(running).rejects.toThrow('Chat available, coding unavailable. Run usegrunt status, then usegrunt setup to resume.');
+    expect(log.mock.calls.map(([line]) => line).includes('└  Ready! Use Grunt with any coding tool:')).toBe(coding);
+    expect(stub.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([['opencode']]);
+  } finally { await live.close(); }
+});
+it.each(['invalid tool reply', 'quota exhausted'])('reports %s when the routed setup pool is exhausted', async reason => {
+  const ids = ['opencode', 'kilo'];
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
+  const attempts: string[] = [];
+  const sources = new Sources(ids.map(id => toolSource(id, async () => {
+    attempts.push(id);
+    if (reason === 'quota exhausted') throw new SourceError('quota', 'synthetic quota');
+    return { text: 'grunt is ready.' };
+  })), { registry: () => registry, random: () => 0 });
+  const live = await service(sources);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    const running = wizard(undefined, { ...stubActions([]), smokeTest,
+      loadRegistry: async () => ({ registry: { ...registry, adapters: registry.adapters.filter(a => a.id === 'kilo') }, origin: 'remote' }),
+      chooseHarness: async () => undefined, installedSources: async () => '' });
+    await expect(running).rejects.toThrow('Chat available, coding unavailable');
+    expect(new Set(attempts)).toEqual(new Set(ids));
+    expect(log).toHaveBeenCalledWith(`│  · Smoke test failed (${reason}); retrying`);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic quota');
+  } finally { await live.close(); await sources.close(); }
+});
+it.each([
+  { reason: 'text only', calls: undefined },
+  { reason: 'wrong name', calls: [{ ...readyCall, function: { name: 'other', arguments: '{}' } }] },
+  { reason: 'unexpected arguments', calls: [{ ...readyCall, function: { name: 'setup_ready', arguments: '{"x":1}' } }] },
+  { reason: 'multiple calls', calls: [readyCall, readyCall] }
+])('rejects a misleading smoke reply ($reason)', async ({ calls }) => {
+  const reply = { content: 'grunt is ready.', tool_calls: calls };
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: reply }] }));
+  await expect(smokeTest(8788, new AbortController().signal)).rejects.toThrow('Grunt did not return the expected setup_ready tool call');
+});
 it('smoke-tests a real completion through model grunt and names a failure without copying it', async () => {
-  const { smokeTest } = await import('./wizard.js');
   const prompts: string[] = [];
-  const live = await service(new Sources([fake('kilo', async request => { prompts.push(String(request.messages.at(-1)?.content)); return { text: 'grunt is ready.' }; })]));
+  const live = await service(new Sources([toolSource('kilo', async request => { prompts.push(String(request.messages.at(-1)?.content)); return { text: '', calls: [readyCall] }; })]));
   try { await expect(smokeTest(live.port, new AbortController().signal)).resolves.toBeUndefined(); }
   finally { await live.close(); }
-  expect(prompts).toEqual([expect.stringMatching(/^Reply only: grunt is ready\./)]);
-  const failing = await service(new Sources([fake('kilo', async () => { throw new SourceError('quota', 'synthetic upstream detail'); })]));
+  expect(prompts).toEqual([expect.stringMatching(/^Call the setup_ready tool once with no arguments\./)]);
+  const failing = await service(new Sources([toolSource('kilo', async () => { throw new SourceError('quota', 'synthetic upstream detail'); })]));
   try {
     const { setupFailureReason } = await import('./setup-failure.js');
     const error = await smokeTest(failing.port, new AbortController().signal).then(() => undefined, (failure: unknown) => failure);
