@@ -28,7 +28,7 @@ const setupRegistry = withHistoricalKilo(legacyPollinationsRegistry);
 const actions = (ids = ['kilo', 'perch']) => ({
   preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => {}),
   setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-  loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: setupRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
+  loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: ids.map(id => setupRegistry.adapters.find(adapter => adapter.id === id)!) }, origin: 'remote' as const })),
   approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
   installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
   smokeTest: vi.fn(async (_port: number, _signal: AbortSignal) => {}), resumeBackground: vi.fn(async (_port: number) => {}),

@@ -11,6 +11,7 @@ import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelEvaluations, scoutRetired } from '../registry.js';
+import { eligibleRegistryAdapters } from './provider-selection.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { LocalLimit } from './source-status.js';
 import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
@@ -29,7 +30,7 @@ export { scoutRetired } from '../registry.js';
 // Recommend active routes ordered by observed fleet reliability prior when available,
 // falling back to registry order (never static weights).
 export function recommendedAdapters(registry: Registry, now = Date.now(), fleetPrior?: (id: string) => Prior | undefined) {
-  const active = registry.adapters.filter(adapter => !scoutRetired(adapter, now));
+  const active = eligibleRegistryAdapters(registry, now);
   if (!fleetPrior) return active;
   const reliability = (id: string) => {
     const prior = fleetPrior(id);

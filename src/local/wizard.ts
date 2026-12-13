@@ -10,11 +10,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { setupFallbacks } from './fallback-setup.js';
 import { parallelMap } from './parallel.js';
 import { withTerminal } from './terminal.js';
-import { BrowserSquire, PROVIDERS, setup } from './setup.js';
+import { BrowserSquire, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, isSupportedRuntimeAdapter, knownAdapters, resolveRegistryMigrations } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
@@ -175,20 +176,19 @@ const isPublicContextSource = (source: string) => {
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 };
 const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
-const supportedAddIds = (registry: Registry) => [
-  ...new Set([
-    'opencode',
-    ...Object.keys(PROVIDERS).filter(id => knownAdapters.has(id)),
-    ...registry.adapters.filter(adapter => isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter)).map(adapter => adapter.id)
-  ])
-];
-export async function installedSources(directory = configRoot(), registry = readEffectiveRegistry(directory)) {
+async function readSavedInstalledSources(directory = configRoot(), registry = readEffectiveRegistry(directory)): Promise<string[] | undefined> {
   try {
     const sources: unknown = JSON.parse(await readFile(join(directory, 'installed-sources.json'), 'utf8'));
     if (!Array.isArray(sources) || sources.some(id => typeof id !== 'string')) throw new Error('Invalid saved grunt sources');
-    return [...new Set(sources)].filter(id => supportedSourceId(id, registry)).join(',');
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  return 'opencode,kilo,zro';
+    return [...new Set(sources)].filter(id => supportedSourceId(id, registry));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+export async function installedSources(directory = configRoot(), registry = readEffectiveRegistry(directory)) {
+  const saved = await readSavedInstalledSources(directory, registry);
+  return (saved ?? eligibleProviderIds(registry)).join(',');
 }
 class ServiceRecoveryError extends Error {}
 
@@ -666,13 +666,13 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   // The table appears once, when multiple providers run, and stays in place until setup ends.
   const table = new SetupTable(process.stdout, { live: false, rail: true });
   let loadedRegistry: Registry | undefined;
-  const bundledAddIds = supportedAddIds(bundledRegistry);
+  const bundledAddIds = supportedAddProviderIds(bundledRegistry);
   if (add && !bundledAddIds.includes(add)) {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
       ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
       : readEffectiveRegistry(configRoot());
-    const effectiveAddIds = supportedAddIds(loadedRegistry);
+    const effectiveAddIds = supportedAddProviderIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
   let squireStage: string | undefined;
@@ -730,17 +730,17 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const directory = configRoot();
       if (!options.force && !accountParkedLocally(directory, add)) await assertProviderNotRefused(directory, add);
     }
-    const previous = ((await actions.installedSources?.(configRoot(), registry))?.split(',') ?? [])
-      .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));
+    const savedPrevious = actions.installedSources === installedSources
+      ? await readSavedInstalledSources(configRoot(), registry) ?? []
+      : ((await actions.installedSources?.(configRoot(), registry))?.split(',') ?? []);
+    const previous = filterActiveSavedProviderIds(savedPrevious, registry);
     squire?.useRegistry?.(() => registry);
-    const defaults = registry.adapters.filter(adapter =>
-      isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)
-    ).map(adapter => adapter.id);
+    const defaults = eligibleProviderIds(registry);
     const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
       if (!await readProviderRefusal(configRoot(), id)) return id;
       table.set('source', id, 'off (account refused)');
     }))).filter(id => id !== undefined);
-    const sources = add ? [...new Set([...(previous.length ? previous : defaults), add])] : requested;
+    const sources = add ? [...new Set([...previous, add])] : requested;
     const extraPolicies = registryDataSharingPolicies(registry);
     const consent = await table.wait('Checking data sharing settings', () => (actions.approveDataSharing ?? approveDataSharing)({
       directory: configRoot(), providers: [...new Set([...sources, 'opencode'])],
@@ -766,7 +766,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     if (add) {
       table.set('source', add, 'connecting');
-      if (!['opencode', 'nous', 'reflection-beam', 'antseed-vikey'].includes(add)) {
+      if (!['nous', 'antseed-vikey'].includes(add) && !isAnonymousProvider(add, registry, { allowAnonymousKilo: false })) {
         await connect(`Connecting Trusty Squire for ${add}`);
         console.log(ui.success('Signed in with Trusty Squire'));
       }
@@ -912,10 +912,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       await table.wait('Setting up free AI providers', () => provision(ids), { tty: true, log: false });
     }
     else {
-      // Anonymous OpenCode first: it needs no signup, so its row shows what the
+      // Anonymous routes first: they need no signup, so their rows show what the
       // free-model check already knows. In this loop Kilo is an account signup.
-      const ordered = ['opencode', 'kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate', ...ids];
-      const remaining = [...new Set(ordered)].filter(id => ids.includes(id));
+      const remaining = orderProviderCandidates(ids, registry, { allowAnonymousKilo: false });
       if (ids.includes('kilo') && !skipAnonymous) {
         table.set('source', 'kilo', 'connecting');
         await onSettled('kilo', true, undefined, 'Checking free provider (kilo)');

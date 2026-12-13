@@ -169,7 +169,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   await wizard(undefined, {
     preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => 'existing' as const),
     setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: setupRegistry.adapters.filter(adapter => ids.includes(adapter.id))
+    loadRegistry: vi.fn(async () => ({ registry: { ...setupRegistry, adapters: ids.map(id => setupRegistry.adapters.find(adapter => adapter.id === id)!)
       .map(adapter => ({ ...adapter, status: 'active' as const })) }, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),

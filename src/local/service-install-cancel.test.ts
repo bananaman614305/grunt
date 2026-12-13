@@ -22,6 +22,7 @@ vi.mock('node:os', async original => {
 vi.mock('./squire-client-path.js', () => ({ saveSquireClientPath: vi.fn(async () => {}) }));
 vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 
+import { bundledRegistry } from '../registry.js';
 import { checkFallbackServices, checkService, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import { AntseedVikey } from './antseed-vikey.js';
@@ -356,4 +357,16 @@ it.each(['failed start', 'failed readiness', 'cancellation after stop'])('restor
   expect(await readFile(pool, 'utf8')).toBe(previousPool);
   expect(await readFile(join(config, 'installed-sources.json'), 'utf8')).toBe(previousSources);
   expect((await readdir(config)).some(name => name.startsWith('.install-'))).toBe(false);
+});
+
+it('derives service sources from the effective registry when installService runs without args and installed-sources.json is missing', async () => {
+  await rm(join(directory, 'grunt', 'installed-sources.json'));
+  const customRegistry = {
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'tokenharbor', 'nous'].includes(adapter.id))
+  };
+  await installService(undefined, { registry: customRegistry });
+  const unit = await readFile(join(directory, 'xdg/systemd/user/grunt.service'), 'utf8');
+  expect(unit).toContain('GRUNT_SOURCES=zro,tokenharbor');
+  expect(JSON.parse(await readFile(join(directory, 'grunt', 'installed-sources.json'), 'utf8'))).toEqual(['zro', 'tokenharbor']);
 });

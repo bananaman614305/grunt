@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter } from '../registry.js';
-import { recommendedAdapters, scoutRetired } from './routing.js';
+import { isEligibleRegistryProvider } from './provider-selection.js';
+import { recommendedAdapters } from './routing.js';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename } from 'node:path';
@@ -102,10 +103,7 @@ export function start(env = process.env) {
   const port = positive(gruntEnv('PORT', env), 8788);
   if (port > 65535) throw new Error('GRUNT_PORT must be at most 65535. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup');
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
-  const listedAndSupported = (id: string) => {
-    const adapter = registry.adapters.find(adapter => adapter.id === id);
-    return !!adapter && isSupportedAdapter(adapter) && !scoutRetired(adapter) && !sources.retired(id);
-  };
+  const listedAndSupported = (id: string) => isEligibleRegistryProvider(registry, id) && !sources.retired(id);
   const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);
   const configuredAccess = async (source: Source) => {
     if (!routable(source.id)) return false;
@@ -122,7 +120,7 @@ export function start(env = process.env) {
   const firstSignals = refreshSignals();
   const recovery = new SourceRecovery({ directory, signupWeight: id => signals.signup(id), registry: () => registry, maxOpenRoutes,
     ...(backgroundSignupConcurrency !== undefined ? { concurrency: backgroundSignupConcurrency } : {}),
-    eligible: id => routable(id) && recommendedAdapters(registry).some(adapter => adapter.id === id),
+    eligible: id => routable(id),
     resignupEligible: id => listedAndSupported(id) && sources.sources.some(source => source.id === id && !source.refusalRecorded?.()),
     candidates: async () => {
       await firstSignals;
