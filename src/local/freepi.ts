@@ -16,7 +16,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { clampMaxTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -130,6 +130,7 @@ export class FreePi implements Source {
     noteLiveOffers(this.id, live);
     const selected = preferredLiveModel(this.id, undefined, live, this.options.registry?.());
     if (!selected) throw new SourceError('refused', 'Free-Pi verified free model offer is unavailable');
+    const limits = extractCatalogTokenLimits(models.find(model => model.id === selected));
     const account = await this.read('/me/stats', signal, token);
     const now = (this.options.now ?? Date.now)();
     try {
@@ -139,7 +140,7 @@ export class FreePi implements Source {
       if (error instanceof SourceError && error.code === 'quota') this.recordObservedQuota(account, now);
       throw error;
     }
-    return selected;
+    return { model: selected, limits };
   }
   async available() {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000)]);
@@ -162,13 +163,14 @@ export class FreePi implements Source {
     const release = await acquireFreePiAccountLease(subject, lockRoot);
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(180000)]);
     try {
-      const model = await this.guard(token, signal);
-      observeAttemptDispatch({ model, account: 'local_session', maxOutputTokens: request.maxTokens });
+      const { model, limits } = await this.guard(token, signal);
+      const maxTokens = clampMaxTokens({ messages: prepared.messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
+      observeAttemptDispatch({ model, account: 'local_session', maxOutputTokens: maxTokens });
       const toolChoice = upstreamToolChoice(request);
       const body = await this.read('/v1/chat/completions', signal, token, { model, messages: prepared.messages,
         ...(request.tools.length ? { tools: request.tools } : {}),
         ...(toolChoice ? { tool_choice: toolChoice } : {}),
-        stream: false, max_tokens: request.maxTokens });
+        stream: false, max_tokens: maxTokens });
       // Preserve provider-sponsored text exactly; never hide or rewrite ads.
       assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
       // Free-Pi writes v4.1 as v41 in its completion identity.

@@ -11,12 +11,12 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
+import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
 const KILO_PARTICLE_MODEL = 'particle-ai/particle-1:free';
@@ -28,6 +28,19 @@ export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+function kiloTokenLimits(row: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
+  if (!row) return undefined;
+  const modelLimits = extractCatalogTokenLimits(row);
+  const providerLimits = extractCatalogTokenLimits(object(row.top_provider));
+  const contextWindow = minPositive(modelLimits?.contextWindow, providerLimits?.contextWindow);
+  const maxOutputTokens = minPositive(modelLimits?.maxOutputTokens, providerLimits?.maxOutputTokens);
+  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
+  return {
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+  };
+}
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
   // No transport or HTTP status: these checks reject locally before dispatch.
   return new SourceError('refused', message, undefined, undefined, { failureReason });
@@ -101,6 +114,7 @@ export interface KiloCatalog {
   imageModels: string[];
   toolChoiceModels: string[];
   reasoningModels: string[];
+  modelLimits: Record<string, ModelTokenLimits>;
 }
 /** Nonbillable public metadata only. No account, API key, or paid fallback is used.
  * Returns the verified free models this route may use, in try order, together with
@@ -154,7 +168,12 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const parameters = rowById.get(id)!.supported_parameters;
       return Array.isArray(parameters) && parameters.includes('reasoning');
     });
-    return { models, imageModels, toolChoiceModels, reasoningModels };
+    const modelLimits: Record<string, ModelTokenLimits> = {};
+    for (const id of models) {
+      const limits = kiloTokenLimits(rowById.get(id));
+      if (limits) modelLimits[id] = limits;
+    }
+    return { models, imageModels, toolChoiceModels, reasoningModels, modelLimits };
   } catch (error) {
     if (options.signal?.aborted) throw new SourceError('cancelled', 'Kilo access check cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'Kilo access check timed out');
@@ -329,19 +348,19 @@ export class Kilo implements Source {
       const pinned = this.options.pinned;
       if (pinned && !pinned.modalities.includes('image') && wantsImage) throw requestFailure('This Kilo route supports text inputs', 'request_body');
       if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw requestFailure('Kilo requires a positive integer output-token budget', 'request_body');
-      const limit = request.maxTokens, { messages, validators } = conversation(request);
+      const { messages, validators } = conversation(request);
       if (!await this.approved()) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
       const maxBytes = wantsImage ? KILO_IMAGE_MAX_BYTES : KILO_TEXT_MAX_BYTES;
       const reasoningEffort = effectiveReasoningEffort(request);
-      const wire = (model: string, supportsChoice = false, supportsReasoning = false) => {
+      const wire = (model: string, supportsChoice = false, supportsReasoning = false, maxTokens = request.maxTokens) => {
         const expected = supportsChoice && request.expectedFunctionCall;
         const toolChoice = expected ? expected.name ? { type: 'function', function: { name: expected.name } } : 'required' : undefined;
         const reasoning = supportsReasoning && reasoningEffort !== undefined
           ? reasoningEffort === 'none' ? { enabled: false } : { effort: reasoningEffort }
           : undefined;
         const body = JSON.stringify({ model, messages, ...(request.tools.length ? { tools: request.tools } : {}),
-          tool_choice: toolChoice, ...(reasoning ? { reasoning } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: limit });
+          tool_choice: toolChoice, ...(reasoning ? { reasoning } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens });
         if (Buffer.byteLength(body) > maxBytes) throw requestFailure('Kilo prompt exceeds the supported input size', 'request_size');
         return { body, constrained: toolChoice !== undefined };
       };
@@ -388,8 +407,9 @@ export class Kilo implements Source {
           if (index + 1 === order.length) throw noModelRefusal('No remaining Kilo model is admitted');
           continue;
         }
+        const modelLimit = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, catalog.modelLimits[model]);
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model), modelLimit), endpoint, grant, request, messages, validators, modelLimit, signal, touchProgress);
           if (grant && hasDeadKeySync(this.directory, this.id)) await clearDeadKeys(this.directory, this.id).catch(() => {});
           this.preferred = model; return completion;
         } catch (error) {

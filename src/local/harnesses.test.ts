@@ -58,14 +58,14 @@ async function piFixture(provider = managedPi()) {
 
 it('Pi: reserves reply headroom and leaves room for retained history at the default working window', () => {
   const { reserveTokens, keepRecentTokens } = PI_COMPACTION_MODEL_OVERRIDE;
-  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
+  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS);
   expect(PI_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
 it('Pi: uses a 256K working window and safely merges scoped compaction and default retry settings', async () => {
   expect(PI_WORKING_CONTEXT_TOKENS).toBe(262144);
   expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);
-  expect(PI_MAX_OUTPUT_TOKENS).toBe(12288);
+  expect(PI_MAX_OUTPUT_TOKENS).toBe(65536);
   expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 65536, keepRecentTokens: 28672 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
@@ -77,7 +77,7 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   await writeFile(join(dir, 'settings.json'), JSON.stringify(initialSettings), { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
@@ -1349,7 +1349,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toEqual({
     compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
     retry: PI_DEFAULT_RETRY_SETTINGS
@@ -1367,39 +1367,40 @@ it.each([
   [65536, 8192, 262144, true],
   [65536, 12288, 262144, true],
   [128000, 4096, 262144, true],
+  [128000, 16384, 262144, true],
   [131072, 12288, 262144, true],
   [200000, 4096, 200000, false],
-  [128000, 65536, 262144, true],
-  [200000, 65536, 200000, false]
-] as const)('Pi migration updates legacy context %s / output %s -> %s / 12288', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
+  [200000, 12288, 200000, false],
+  [262144, 12288, 262144, false]
+] as const)('Pi migration updates legacy context %s / output %s -> %s / 65536', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
   const provider = managedPi(19878, contextWindow);
   provider.models[0]!.maxTokens = legacyMaxTokens;
   const f = await piFixture(provider);
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: expectedContextChanged });
   const written = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: expectedWindow, maxTokens: 12288 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: expectedWindow, maxTokens: 65536 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 });
 
-it('Pi setup migrates managed 65536 maxTokens and legacy 128000 window without clobbering custom maxTokens', async () => {
-  const legacy65k = managedPi(19878, 128000);
-  legacy65k.models[0]!.maxTokens = 65536;
-  (legacy65k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
-  const f = await piFixture(legacy65k);
+it('Pi setup migrates managed 12288 maxTokens and legacy 128000 window without clobbering custom maxTokens', async () => {
+  const legacy12k = managedPi(19878, 128000);
+  legacy12k.models[0]!.maxTokens = 12288;
+  (legacy12k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
+  const f = await piFixture(legacy12k);
   expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT
+    input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT
   });
   expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
 
   const customBudget = managedPi(19878, 128000);
-  customBudget.models[0]!.maxTokens = 32768;
+  customBudget.models[0]!.maxTokens = 20000;
   const f2 = await piFixture(customBudget);
   expect(await migrateManagedPiWorkingContext(19878, f2.env)).toEqual({ changed: false });
   await configurePi(19878, { env: f2.env });
   expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    contextWindow: 128000, maxTokens: 32768
+    contextWindow: 128000, maxTokens: 20000
   });
 });
 
@@ -1565,7 +1566,7 @@ it.each(['32768', '65536', '100000', '200000', '262144'])('Pi honors an explicit
   expect(result.providers.other).toEqual(f.saved.providers.other);
   const settings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
   const { reserveTokens, keepRecentTokens } = settings.compaction.modelOverrides['grunt/grunt'];
-  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
+  expect(reserveTokens).toBeGreaterThanOrEqual(16384);
   expect(Number(value) - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 

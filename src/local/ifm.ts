@@ -11,9 +11,9 @@ import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { claimsToolCallFinish, completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { claimsToolCallFinish, clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
-import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 
 export const IFM_MODEL = 'IFM/K2-Horizon-375B-A23B';
 export const IFM_HOST = 'api.ifm.ai';
@@ -127,7 +127,7 @@ export class Ifm implements Source {
   readonly inferenceOnly = true;
   readonly reportsOutput = true;
   readonly reportsProgress = true;
-  private verified: { key: string; at: number } | undefined;
+  private verified: { key: string; at: number; limits: ModelTokenLimits } | undefined;
   private shutdown = new AbortController();
   private memory = new ReasoningMemory();
   private window: { startedAt: number; resetAt: number } | undefined;
@@ -146,7 +146,7 @@ export class Ifm implements Source {
     const url = new URL(grant.base_url);
     if (grant.base_url !== `https://${IFM_HOST}` && (url.pathname.endsWith('/') || !isSquireEgressEndpoint(url))) return;
     const key = `${grant.base_url}\n${grant.token}`;
-    if (this.verified?.key === key && this.now >= this.verified.at && this.now - this.verified.at < IFM_PREFLIGHT_MS) return grant;
+    if (this.verified?.key === key && this.now >= this.verified.at && this.now - this.verified.at < IFM_PREFLIGHT_MS) return { grant, limits: this.verified.limits };
     this.verified = undefined;
     // IFM publishes no price or entitlement endpoint, so there is nothing here to prove the route is free. The
     // catalog check only confirms the exact model and its documented context before a request is sent.
@@ -156,8 +156,9 @@ export class Ifm implements Source {
     const body = await json(catalog, signal, 1024 * 1024);
     const offers = Array.isArray(body.data) ? body.data.map(object).filter(row => row.id === IFM_MODEL) : [];
     if (offers.length !== 1 || offers[0]!.context_length !== IFM_DOCUMENTED_CONTEXT || offers[0]!.owned_by !== 'MBZUAI') return;
-    this.verified = { key, at: this.now };
-    return grant;
+    const limits: ModelTokenLimits = { contextWindow: IFM_DOCUMENTED_CONTEXT, ...extractCatalogTokenLimits(offers[0]) };
+    this.verified = { key, at: this.now, limits };
+    return { grant, limits };
   }
   // At most IFM_GUARD_REQUESTS request starts per IFM_GUARD_WINDOW_MS, so a burst from parallel subagents queues
   // for a moment here instead of drawing a 429 from the guard. In-flight requests are not limited.
@@ -184,12 +185,13 @@ export class Ifm implements Source {
     if (!['ifm', 'grunt'].includes(request.model) || request.imageInput || request.tools.some(t => t.type !== 'function')) throw new SourceError('refused', 'IFM requires its exact K2 Horizon text route');
     try { validateToolConversation(request); } catch { throw requestRefusal('Invalid IFM function definitions or tool conversation'); }
     const validators = compileToolSchemas(request.tools, 'Invalid IFM function schema');
-    let grant: FreeApiGrant | undefined;
-    try { grant = await this.checked(caller); } catch (e) { caller.throwIfAborted(); if (e instanceof SourceError) throw e; }
+    let verified: { grant: FreeApiGrant; limits: ModelTokenLimits } | undefined;
+    try { verified = await this.checked(caller); } catch (e) { caller.throwIfAborted(); if (e instanceof SourceError) throw e; }
     caller.throwIfAborted();
-    if (!grant) throw new SourceError('refused', 'IFM route could not be verified; it needs current data-sharing approval and its vaulted key');
+    if (!verified) throw new SourceError('refused', 'IFM route could not be verified; it needs current data-sharing approval and its vaulted key');
+    const { grant, limits } = verified;
     const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(IFM_TOTAL_MS)])]);
-    // The caller's output budget is passed through unchanged. Without one IFM's own default (the remaining context) applies.
+    // Outgoing max_tokens is clamped to the documented context and catalog output limit. Without one IFM's own default (the remaining context) applies.
     // Only the OpenAI chat fields are sent. IFM's gateway answers HTTP 422 to any assistant turn that carries text and
     // no thinking field, so every assistant turn gets one. Use cached reasoning for clients that don't send their
     // own thinking history. Managed Pi sends the active chain itself. IFM accepts an empty string for other history.
@@ -199,20 +201,27 @@ export class Ifm implements Source {
         ...(role === 'assistant' ? { reasoning_content: message.reasoning_content ?? (request.piSession ? '' : this.memory.recall(message) ?? '') } : {}),
         ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}), ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}) };
     });
+    const tools = request.tools.length ? request.tools.map(ifmTool) : [];
+    // Include forwarded assistant reasoning_content when estimating input tokens while keeping the wire payload unchanged.
+    const clampMessages = messages.map(message =>
+      message.reasoning_content
+        ? { ...message, content: `${message.reasoning_content}${message.content}` }
+        : message
+    );
+    const maxTokens = clampMaxTokens({ messages: clampMessages, tools, maxTokens: request.maxTokens }, limits);
     // IFM recommends temperature 1.0 and top_p 0.95; reasoning effort "high" is the only level and the default.
-    const payload = JSON.stringify({ model: IFM_MODEL, messages, stream: true, stream_options: { include_usage: true }, ...(request.tools.length ? { tools: request.tools.map(ifmTool) } : {}), temperature: 1.0, top_p: 0.95, ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}) });
+    const payload = JSON.stringify({ model: IFM_MODEL, messages, stream: true, stream_options: { include_usage: true }, ...(tools.length ? { tools } : {}), temperature: 1.0, top_p: 0.95, ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}) });
     if (Buffer.byteLength(payload) > 32 * 1024 * 1024) throw new SourceError('refused', 'IFM request is larger than grunt will send');
     let streamFailure: SafeDiagnosticMetadata['failureReason'];
     let streamCause: SafeDiagnosticMetadata['streamCause'];
-    const maxTokens = request.maxTokens;
-    // Token counts must be whole numbers within the caller's budget, and a reported charge refuses the route.
+    // Token counts must be whole numbers within the effective output budget, and a reported charge refuses the route.
     const usable = (usage: Record<string, unknown>) => {
       if (['cost', 'total_cost', 'credits_charged'].some(k => k in usage && usage[k] !== 0)) throw new SourceError('refused', 'IFM reported a charge; grunt will not continue');
       return integer(usage.prompt_tokens) && integer(usage.completion_tokens) && (maxTokens === undefined || usage.completion_tokens <= maxTokens);
     };
     try {
       await this.admit(signal);
-      observeAttemptDispatch({ model: IFM_MODEL, account: 'vaulted', maxOutputTokens: request.maxTokens });
+      observeAttemptDispatch({ model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' }, body: payload });
       if (!response.ok) {

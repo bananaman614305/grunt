@@ -10,10 +10,14 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { writeVaultEntry } from './vault.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
+import { randomUUID } from 'node:crypto';
 import { DiagnosticsStore } from './diagnostics.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 import { createLocalApp } from './api.js';
 import { Sources, endingOf, guardToolCalls } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
 import type { SourceError } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
@@ -914,4 +918,44 @@ it('admits a model on the first catalog read that reaches the 128K floor', async
     clock.mockReturnValue(start + KILO_CATALOG_CACHE_MS + 1);
     expect(await f.source.available()).toBe(true);
   } finally { clock.mockRestore(); }
+});
+
+it('clamps outgoing max_tokens and attempt diagnostics against per-model live catalog limits', async () => {
+  const capped = fixture({
+    catalog: { ...model(), context_length: 128000, top_provider: { max_completion_tokens: 16384 } }
+  });
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+    capped.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000)));
+  expect(JSON.parse(String(capped.posts()[0]![1]!.body)).max_tokens).toBe(16384);
+  const dispatch = events.find(event => event.type === 'attempt.dispatch');
+  expect(dispatch?.maxOutputTokens).toBe(16384);
+
+  const longMessages = [{ role: 'user', content: 'x'.repeat(300_000) }];
+  const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 128000 })!;
+  expect(expectedClamped).toBeLessThan(65536);
+  const headroom = fixture({
+    catalog: { ...model(), context_length: 128000 },
+    infer: () => Response.json(result())
+  });
+  await headroom.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(headroom.posts()[0]![1]!.body)).max_tokens).toBe(65536);
+  await headroom.source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(headroom.posts()[1]![1]!.body)).max_tokens).toBe(expectedClamped);
+
+  const narrowerProvider = fixture({
+    catalog: { ...model(), context_length: 262144, top_provider: { context_length: 128000, max_completion_tokens: 65536 } },
+    infer: () => Response.json(result())
+  });
+  await narrowerProvider.source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(narrowerProvider.posts()[0]![1]!.body)).max_tokens).toBe(expectedClamped);
+
+  const overBudget = fixture({
+    catalog: { ...model(), context_length: 128000, top_provider: { max_completion_tokens: 16384 } },
+    infer: () => Response.json(result({ usage: { ...usage(), completion_tokens: 20000 } }))
+  });
+  await expect(overBudget.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'refused', diagnostics: { failureReason: 'completion_usage' }
+  });
 });

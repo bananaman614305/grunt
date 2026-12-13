@@ -4,7 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FreePi, assertFreePiAccount, FREEPI_MODEL } from './freepi.js';
+import { randomUUID } from 'node:crypto';
 import type { ModelRequest } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 vi.mock('./data-sharing.js', () => ({ dataSharingAccepted: vi.fn(() => true) }));
 import { dataSharingAccepted } from './data-sharing.js';
 const now = Date.parse('2026-11-20T12:00:00Z');
@@ -130,6 +134,39 @@ describe('Free-Pi guarded official API', () => {
     await fEmpty.source.complete({ ...request(), tools: [], expectedFunctionCall: { name: 'echo' } }, AbortSignal.timeout(1000));
     const emptyPost = fEmpty.fetcher.mock.calls.find(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')!;
     expect(JSON.parse(String(emptyPost[1]?.body))).not.toHaveProperty('tool_choice');
+  });
+
+  it('clamps outgoing max_tokens and attempt diagnostics when Free-Pi catalog lists token limits', async () => {
+    const capped = fixture({ catalog: { ...catalog(), models: [{ ...catalog().models[0], context_length: 131072, max_output_tokens: 16384 }] } });
+    const events: DiagnosticEvent[] = [];
+    const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+    try {
+      await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+        capped.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000)));
+      const post = capped.fetcher.mock.calls.find(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')!;
+      expect(JSON.parse(String(post[1]?.body)).max_tokens).toBe(16384);
+      const dispatch = events.find(event => event.type === 'attempt.dispatch');
+      expect(dispatch?.maxOutputTokens).toBe(16384);
+    } finally {
+      await capped.source.close();
+    }
+
+    const headroom = fixture({ catalog: { ...catalog(), models: [{ ...catalog().models[0], context_length: 131072 }] } });
+    await headroom.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000));
+    const shortPost = headroom.fetcher.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')[0]!;
+    expect(JSON.parse(String(shortPost[1]?.body)).max_tokens).toBe(65536);
+
+    const longMessages = [{ role: 'user', content: 'x'.repeat(300_000) }];
+    const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 131072 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+    await headroom.source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    const longPost = headroom.fetcher.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')[1]!;
+    expect(JSON.parse(String(longPost[1]?.body)).max_tokens).toBe(expectedClamped);
+
+    const plain = fixture();
+    await plain.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000));
+    const plainPost = plain.fetcher.mock.calls.find(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')!;
+    expect(JSON.parse(String(plainPost[1]?.body)).max_tokens).toBe(65536);
   });
 
 });
