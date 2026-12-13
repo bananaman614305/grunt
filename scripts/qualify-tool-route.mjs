@@ -390,7 +390,7 @@ process.stdin.on('end', () => {
     getDesc: Object.getOwnPropertyDescriptor,
     toString: Object.prototype.toString,
     mapEntries: Map.prototype.entries
-  })\`, untrustedCtx, { timeout: timeoutMs });
+  })\`, untrustedCtx);
 
   const untrustedCallInvoker = vm.runInContext(\`(function() {
     'use strict';
@@ -407,7 +407,7 @@ process.stdin.on('end', () => {
       enumerable: false
     });
     return function setCall(fn, thisArg, args) { pending = [fn, thisArg, args]; };
-  })()\`, untrustedCtx, { filename: 'untrusted-invoker.js', timeout: timeoutMs });
+  })()\`, untrustedCtx, { filename: 'untrusted-invoker.js' });
 
   const untrustedFilesJson = outerJsonStringify(files);
   const untrustedLoader = vm.runInContext(\`(function() {
@@ -460,7 +460,7 @@ process.stdin.on('end', () => {
       return mod.exports;
     };
     return loadModule;
-  })()\`, untrustedCtx, { filename: 'untrusted-loader.js', timeout: timeoutMs });
+  })()\`, untrustedCtx, { filename: 'untrusted-loader.js' });
 
   // Pure structural snapshot / clone using captured primordials (immune to untrusted toJSON or JSON.stringify).
   function cloneFromUntrusted(value, depth = 0) {
@@ -501,7 +501,7 @@ process.stdin.on('end', () => {
 
   function invokeInUntrusted(fn, thisArg, args) {
     untrustedCallInvoker(fn, thisArg, args);
-    return vm.runInContext('__grunt_run_call__()', untrustedCtx, { filename: 'untrusted-call.js', timeout: timeoutMs });
+    return vm.runInContext('__grunt_run_call__()', untrustedCtx, { filename: 'untrusted-call.js' });
   }
 
   function extractUntrustedErrorMessage(err) {
@@ -623,12 +623,13 @@ function verifyIsolationTools(bwrapBin = 'bwrap', prlimitBin = 'prlimit') {
       '--',
       process.execPath,
       '--jitless',
+      '--v8-pool-size=1',
       '--permission',
       '--max-old-space-size=32',
       '-e',
-      ''
+      'const vm=require("node:vm");vm.runInContext("1+1",vm.createContext(Object.create(null)));'
     ],
-    { env: {}, stdio: 'ignore', timeout: 2000 }
+    { env: { UV_THREADPOOL_SIZE: '1' }, stdio: 'ignore', timeout: 2000 }
   );
   const ok = probe.status === 0;
   isolationProbeCache.set(cacheKey, ok);
@@ -668,6 +669,7 @@ export function runVirtualTestCode(files, testPath, testCode, bail = false, {
     '--',
     process.execPath,
     '--jitless',
+    '--v8-pool-size=1',
     '--permission',
     `--max-old-space-size=${heapMb}`,
     '--disable-proto=throw',
@@ -677,7 +679,7 @@ export function runVirtualTestCode(files, testPath, testCode, bail = false, {
   const result = spawnSync(prlimitBin, args, {
     input,
     encoding: 'utf8',
-    env: {},
+    env: { UV_THREADPOOL_SIZE: '1' },
     cwd: '/tmp',
     timeout: wallTimeoutMs,
     killSignal: 'SIGKILL',
