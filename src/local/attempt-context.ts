@@ -24,8 +24,8 @@ interface RoutingAttemptHooks {
   accepted(): void;
   // Runs right before the provider is invoked; throws when the request's deadline has passed.
   dispatch?(): void;
-  // The provider attempt failed (after or before acceptance).
-  failed?(): void;
+  // The provider attempt failed (after or before acceptance), before any health write.
+  failed?(error: unknown): void;
   // The provider started work that may have side effects.
   nativeWork?(): void;
 }

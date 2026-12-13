@@ -1143,7 +1143,75 @@ it('returns at the recovery deadline while unrouted native work cleans up, witho
     expect(error).toMatchObject({ code: 'timeout', replay: 'unsafe', diagnostics: { failureReason: 'deadline' } });
     expect(Date.now() - started).toBeLessThan(450);
     expect(cleaned).toBe(false);
+    // The task stays reserved while the earlier native work cleans up.
+    await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toThrow('A request for this task is already running');
+    expect(native.complete).toHaveBeenCalledOnce();
     await vi.waitFor(() => expect(cleaned).toBe(true), { timeout: 2000 });
+  } finally { await pool.close(); }
+});
+
+it('does not invoke a backup when a selection diagnostic used up the recovery deadline', async () => {
+  let failed = false;
+  const first = failing('kilo', 0, async () => { failed = true; throw new SourceError('upstream', 'route failed'); });
+  const backup: Source = { ...source('zro'), acceptsRequest: () => failed };
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(['kilo', 'zro']),
+    random: () => 0,
+    hedgeAfterMs: 60_000,
+    failedAttemptBudgetMs: 250,
+    // Recording the backup's selection takes past the deadline.
+    observe: (id, reason) => { if (id === 'zro' && reason === 'fallback') busyWait(300); }
+  });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally { await router.close(); }
+});
+
+it('ends acceptance before the health write when an accepted route fails after the deadline', async () => {
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(300);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  const performance = (SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }).performance;
+  let written = false;
+  const spy = vi.spyOn(SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // A slow routing-history write for the failed attempt.
+      if (args[0] === 'kilo' && args[1] === false) { await delay(800); written = true; }
+      return performance.apply(this, args);
+    });
+  const pool = new Sources([primary], { registry: () => recoveryRegistry(['kilo']), random: () => 0, hedgeAfterMs: 60_000, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(700);
+    expect(written).toBe(false);
+  } finally { await pool.close(); spy.mockRestore(); }
+});
+
+it.each([
+  { name: 'an empty reply', end: async (): Promise<{ text: string }> => ({ text: '' }), expected: { code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } } },
+  { name: 'an unsafe-replay error', end: async (): Promise<{ text: string }> => {
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    throw failure;
+  }, expected: { code: 'upstream', replay: 'unsafe', message: 'side effects started' } }
+])('ends unrouted acceptance after the deadline on $name and gives no later provider a turn', async ({ end, expected }) => {
+  const routed = failing('zro', 0, failAfter(0));
+  const accepting = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(350);
+    return end();
+  }) };
+  const next = source('codex-next');
+  const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    expect(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e)).toMatchObject(expected);
+    expect(next.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });
 

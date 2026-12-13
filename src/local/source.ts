@@ -255,7 +255,7 @@ export class Sources {
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
     return Promise.race([work, cutoff]).then(undefined, error => {
-      hooks?.failed?.();
+      hooks?.failed?.(error);
       throw error;
     }).finally(() => {
       finished = true;
