@@ -45,6 +45,14 @@ jobs:
       - name: Start the daemon offline without node_modules
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node scripts/smoke-daemon.mjs
+      - name: Verify packed CLI and dist/local/harnesses.js extension assets
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: node scripts/smoke-packed-cli.mjs
+      - name: Verify native better-sqlite3 install for Squire
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          pnpm rebuild
+          node -e "import('node:module').then(m => { const req = m.createRequire(import.meta.resolve('@trusty-squire/mcp')); const Database = req('better-sqlite3'); const db = new Database(':memory:'); const row = db.prepare('select sqlite_version() as version').get(); db.close(); if (!row?.version) throw new Error('missing sqlite version'); console.log('Loaded better-sqlite3 SQLite', row.version); })"
   opencode-acceptance:
     if: github.event_name == 'workflow_dispatch' && inputs.opencode_acceptance && github.event.repository.private == false
     runs-on: ubuntu-latest

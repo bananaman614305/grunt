@@ -2,7 +2,7 @@ import { providerLiveness } from './provider-liveness.js';
 import { observeServedModel } from './diagnostic-types.js';
 import { classifyCompletionQuotaNotice, completionQuotaError, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
+import { claimsToolCallFinish, completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
 import { httpRetryDelay, quotaBodyDelay, upstreamBusyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
@@ -387,7 +387,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     const result = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
     if (!done || !finished || (requireModel && !seenModel)) throw invalid('stream_incomplete', 'Incomplete stream');
     if (!truncated && observe?.strictToolArgs !== false && !validCalls(result)) throw invalid('response_tools', 'Incomplete stream');
-    if (!truncated && !text && !result.length) throw invalid('stream_incomplete', 'Incomplete stream');
+    if (!truncated && !text && !result.length && !claimsToolCallFinish(finishReason)) throw invalid('stream_incomplete', 'Incomplete stream');
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);

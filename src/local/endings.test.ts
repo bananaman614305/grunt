@@ -5,8 +5,11 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DiagnosticsStore, sanitizeDiagnosticEvent, withDiagnosticContext } from './diagnostics.js';
 import { SourceStatus } from './source-status.js';
-import { SourceError, Sources, completionEnding, endingOf, guardToolCalls, withEnding } from './source.js';
+import { SourceError, Sources, completionEnding, endingOf, guardToolCalls, withEnding, withObservedEnding } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { FreeApi, FREE_API_PROVIDERS } from './free-api.js';
+import { RoutingHistory, generalHold, toolHold } from './routing-history.js';
+import { emitStreamText } from './attempt-context.js';
 import { createLocalApp } from './api.js';
 import { bundledRegistry } from '../registry.js';
 
@@ -163,4 +166,532 @@ it('keeps endings out of hourly metrics', async () => {
   const attempt1 = metrics[1]!.buckets.find(b => (b.dimensions as { type?: string }).type === 'attempt.finish');
   expect(attempt0).toMatchObject({ reasoningTokens: 0, unknownReasoning: 3 });
   expect(attempt1).toMatchObject({ reasoningTokens: 15, unknownReasoning: 0 });
+});
+
+it('rejects observed providerFinish tool_calls/function_call without calls and enforces declared names, schemas, and unique call IDs across auto and required turns', () => {
+  const responseToolsError = expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } });
+
+  // Observed endings (no normalized finish) still catch empty tool_calls / function_call replies.
+  for (const finish of ['tool_calls', 'function_call'] as const) {
+    const observed = withObservedEnding({ text: 'Calling now', inputTokens: 5, outputTokens: 9 }, finish, {}, false);
+    expect(() => guardToolCalls(observed, {})).toThrow(responseToolsError);
+  }
+
+  const readTool = {
+    type: 'function' as const,
+    function: {
+      name: 'read_file',
+      parameters: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        properties: { path: { type: 'string' }, limit: { type: 'integer' } },
+        required: ['path']
+      }
+    }
+  };
+  const omitParamsTool = { type: 'function' as const, function: { name: 'ping', parameters: undefined as unknown } };
+  const uncompilableTool = {
+    type: 'function' as const,
+    function: { name: 'exotic', parameters: { $schema: 'https://json-schema.org/draft/9999/schema', type: 'object' } }
+  };
+  const customTool = { type: 'custom' as const, name: 'apply_patch', format: { type: 'text' } };
+  const tools = [readTool, omitParamsTool, uncompilableTool, customTool];
+
+  // Undeclared tool name on auto and parallel mixed (valid + hallucinated) on auto and required.
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [{ id: 'c_hallucinated', type: 'function', function: { name: 'delete_everything', arguments: '{}' } }]
+  }, { tools })).toThrow(responseToolsError);
+
+  for (const expectedFunctionCall of [undefined, {}, { name: 'read_file' }] as const) {
+    expect(() => guardToolCalls({
+      text: '',
+      calls: [
+        { id: 'c_ok', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+        { id: 'c_bad', type: 'function', function: { name: 'not_declared', arguments: '{}' } }
+      ]
+    }, { tools, ...(expectedFunctionCall ? { expectedFunctionCall } : {}) })).toThrow(responseToolsError);
+  }
+
+  // Schema-invalid arguments (missing required field or wrong JSON type) rejected on auto and required.
+  for (const badArgs of ['{}', '{"path":123}', '{"path":"a.ts","limit":"ten"}', '']) {
+    expect(() => guardToolCalls({
+      text: '',
+      calls: [{ id: 'c_schema', type: 'function', function: { name: 'read_file', arguments: badArgs } }]
+    }, { tools })).toThrow(responseToolsError);
+  }
+
+  // Valid schema-conforming call, omitted parameters (treated as {}), custom tool, and uncompilable schema pass.
+  const validReply: Completion = {
+    text: '',
+    calls: [
+      { id: 'c_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md","limit":10}' } },
+      { id: 'c_2', type: 'function', function: { name: 'ping', arguments: '' } },
+      { id: 'c_3', type: 'function', function: { name: 'exotic', arguments: '{"anything":true}' } },
+      { id: 'c_4', type: 'function', function: { name: 'apply_patch', arguments: '{"input":"*** Begin Patch"}' }, customInput: '*** Begin Patch' }
+    ]
+  };
+  expect(guardToolCalls(validReply, { tools })).toBe(validReply);
+  expect(validReply.calls![1]!.function.arguments).toBe('{}');
+
+  // Uncompilable schema still rejects non-object JSON arguments and undeclared names.
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [{ id: 'c_arr', type: 'function', function: { name: 'exotic', arguments: '[1,2]' } }]
+  }, { tools })).toThrow(responseToolsError);
+
+  // Duplicate call.id within the same reply or colliding with prior request.messages history.
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [
+      { id: 'c_dup', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+      { id: 'c_dup', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } }
+    ]
+  }, { tools })).toThrow(responseToolsError);
+
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [{ id: 'c_old', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } }]
+  }, {
+    tools,
+    messages: [
+      { role: 'user', content: 'read a.ts' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'c_old', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+      { role: 'tool', tool_call_id: 'c_old', content: 'ok' }
+    ]
+  })).toThrow(responseToolsError);
+});
+
+it.each([
+  {
+    label: 'undeclared tool name',
+    messages: [{ role: 'user', content: 'read README.md' }],
+    badCalls: [{ id: 'call_bad_name', type: 'function', function: { name: 'hallucinated_tool', arguments: '{}' } }]
+  },
+  {
+    label: 'schema-invalid arguments',
+    messages: [{ role: 'user', content: 'read README.md' }],
+    badCalls: [{ id: 'call_bad_args', type: 'function', function: { name: 'read_file', arguments: '{"path":42}' } }]
+  },
+  {
+    label: 'duplicate call IDs in turn',
+    messages: [{ role: 'user', content: 'read both files' }],
+    badCalls: [
+      { id: 'call_same', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } },
+      { id: 'call_same', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } }
+    ]
+  },
+  {
+    label: 'reused call ID from conversation history',
+    messages: [
+      { role: 'user', content: 'read a.ts' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_prior', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+      { role: 'tool', tool_call_id: 'call_prior', content: 'contents of a.ts' },
+      { role: 'user', content: 'now read b.ts' }
+    ],
+    badCalls: [{ id: 'call_prior', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.ts"}' } }]
+  }
+])('Reproduction tool-val-1: fails over on auto turn with $label instead of crediting Thompson win or pinning broken FreeApi', async ({ messages, badCalls }) => {
+  const grant = { base_url: 'https://grant.test/live-val', token: 'synthetic-grant' };
+  const readTool = {
+    type: 'function' as const,
+    function: {
+      name: 'read_file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+    }
+  };
+  const brokenFetcher = vi.fn<typeof fetch>(async () => Response.json({
+    model: FREE_API_PROVIDERS.zro.model,
+    choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: badCalls } }],
+    usage: { prompt_tokens: 12, completion_tokens: 8 }
+  }));
+  const healthyFetcher = vi.fn<typeof fetch>(async () => Response.json({
+    model: FREE_API_PROVIDERS.numes.model,
+    choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'call_healthy_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }] } }],
+    usage: { prompt_tokens: 12, completion_tokens: 8 }
+  }));
+  const broken = new FreeApi('zro', { loadGrant: async () => grant, fetcher: brokenFetcher, allowStream: false });
+  const healthy = new FreeApi('numes', { loadGrant: async () => grant, fetcher: healthyFetcher, allowStream: false });
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const directory = await dir();
+  const journal = await DiagnosticsStore.open({ directory }); stores.push(journal);
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([broken, healthy], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-grunt-session-id': 'sess-tool-val-1' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages, tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    const body = await res.json() as { choices: [{ finish_reason: string; message: { tool_calls: { id: string; function: { name: string } }[] } }] };
+    expect(body.choices[0].message.tool_calls).toEqual([expect.objectContaining({ id: 'call_healthy_1', function: expect.objectContaining({ name: 'read_file' }) })]);
+
+    // Broken primary is benched for tools, records response_tools failure, and earns zero Thompson wins.
+    expect(pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ toolRoutable: false });
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'zro')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'response_tools', httpStatus: 200
+    });
+    const saved = await history.snapshot();
+    const zroPerf = saved.performance.filter(row => row.source === 'zro');
+    expect(zroPerf.length).toBeGreaterThan(0);
+    expect(zroPerf.every(row => row.value.bandit.wins === 0 && row.value.bandit.losses > 0)).toBe(true);
+
+    // Follow-up turn in the same session stays on the healthy peer rather than pinning to broken zro.
+    const followUp = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-grunt-session-id': 'sess-tool-val-1' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'read next' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(followUp.status).toBe(200);
+    expect(followUp.headers.get('X-Grunt-Source')).toBe('numes');
+    expect(brokenFetcher).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+    await history.close();
+  }
+});
+
+it('prevents double-streaming and records toolFault with no Thompson win when malformed tool call follows already-streamed visible text', async () => {
+  const readTool = {
+    type: 'function' as const,
+    function: {
+      name: 'read_file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+    }
+  };
+  const visiblePrefix = 'Inspecting the workspace files carefully before running a tool. '.repeat(6);
+  const primary: Source = {
+    id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+    complete: vi.fn(async () => {
+      emitStreamText(visiblePrefix);
+      return {
+        text: visiblePrefix,
+        calls: [{ id: 'c_bad_after_stream', type: 'function', function: { name: 'read_file', arguments: '{"path":123}' } }]
+      };
+    })
+  };
+  const backup: Source = {
+    id: 'numes', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+    complete: vi.fn(async () => ({
+      text: 'Should never stream after primary already committed',
+      calls: [{ id: 'c_backup', type: 'function', function: { name: 'read_file', arguments: '{"path":"ok.ts"}' } }]
+    }))
+  };
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const directory = await dir();
+  const journal = await DiagnosticsStore.open({ directory }); stores.push(journal);
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([primary, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', stream: true, messages: [{ role: 'user', content: 'read file' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('zro');
+    const wire = await res.text();
+    expect(wire).toContain('Inspecting the workspace files');
+    expect(wire).toContain('"error":');
+    expect(wire).not.toContain('c_bad_after_stream');
+    expect(backup.complete).not.toHaveBeenCalled();
+
+    expect(pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ toolRoutable: false });
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'zro')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'response_tools', httpStatus: 200
+    });
+    const zroPerf = (await history.snapshot()).performance.filter(row => row.source === 'zro');
+    expect(zroPerf.length).toBeGreaterThan(0);
+    expect(zroPerf.every(row => row.value.bandit.wins === 0 && row.value.bandit.losses > 0)).toBe(true);
+  } finally {
+    await pool.close();
+    await history.close();
+  }
+});
+
+it('normalizes FreeApi preserveFinish stop with valid tool_calls to tool_calls on tool_choice auto turns', async () => {
+  const grant = { base_url: 'https://grant.test/preserve-finish', token: 'synthetic-grant' };
+  const readTool = {
+    type: 'function' as const,
+    function: {
+      name: 'read_file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+    }
+  };
+  const validCall = { id: 'call_auto_stop', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const sseBody = [
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: validCall.id, type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  for (const mode of ['json', 'sse'] as const) {
+    const fetcher = vi.fn<typeof fetch>(async () => mode === 'sse'
+      ? new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      : Response.json({ model: FREE_API_PROVIDERS.zro.model, choices: [{ finish_reason: 'stop', message: { content: null, tool_calls: [validCall] } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+    const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher, preserveFinish: true });
+    const pool = new Sources([source]);
+    const app = createLocalApp(pool);
+    try {
+      const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'zro', cwd: '/tmp', messages: [{ role: 'user', content: 'read a.ts' }], tools: [readTool], tool_choice: 'auto' })
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { choices: [{ finish_reason: string; message: { tool_calls: unknown[] } }] };
+      expect(body.choices[0].finish_reason).toBe('tool_calls');
+      expect(body.choices[0].message.tool_calls).toHaveLength(1);
+    } finally {
+      await pool.close();
+    }
+  }
+});
+
+it('rejects malformed non-array historical tool_calls as HTTP 400 before dispatch without benching any provider', async () => {
+  const readTool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const zroComplete = vi.fn(async () => ({ text: '', calls: [{ id: 'c_ok', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] }));
+  const numesComplete = vi.fn(async () => ({ text: '', calls: [{ id: 'c_ok2', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] }));
+  const pool = new Sources([
+    { id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: async () => true, complete: zroComplete },
+    { id: 'numes', supportsFunctionTools: true, inferenceOnly: true, available: async () => true, complete: numesComplete }
+  ], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt',
+        cwd: '/tmp',
+        messages: [
+          { role: 'user', content: 'read a.ts' },
+          { role: 'assistant', content: '', tool_calls: 'not-an-array' },
+          { role: 'user', content: 'continue' }
+        ],
+        tools: [readTool],
+        tool_choice: 'auto'
+      })
+    });
+    expect(res.status).toBe(400);
+    expect(zroComplete).not.toHaveBeenCalled();
+    expect(numesComplete).not.toHaveBeenCalled();
+    expect(pool.status().sources.every(s => s.state !== 'error')).toBe(true);
+
+    // Direct programmatic Sources.complete with malformed history also fails as RequestError before dispatch.
+    await expect(pool.complete({
+      model: 'grunt',
+      cwd: '/tmp',
+      stream: false,
+      tools: [readTool],
+      messages: [
+        { role: 'assistant', content: '', tool_calls: 'not-an-array' as unknown as [] }
+      ]
+    }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_tools' } });
+    expect(zroComplete).not.toHaveBeenCalled();
+
+    // A subsequent valid request still succeeds on the primary source (provider health untouched).
+    const okRes = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'read a.ts' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('X-Grunt-Source')).toBe('zro');
+    expect(zroComplete).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+  }
+});
+
+it.each(['json', 'sse'] as const)('classifies empty tool_calls finish on FreeApi %s as response_tools (30s tool-only bench, not general cooldown)', async mode => {
+  const grant = { base_url: 'https://grant.test/empty-tool-finish', token: 'synthetic-grant' };
+  const readTool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const sseEmpty = [
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 4 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const brokenFetcher = vi.fn<typeof fetch>(async () => mode === 'sse'
+    ? new Response(sseEmpty, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    : Response.json({ model: FREE_API_PROVIDERS.zro.model, choices: [{ finish_reason: 'tool_calls', message: { content: null } }], usage: { prompt_tokens: 10, completion_tokens: 4 } }));
+  const healthyFetcher = vi.fn<typeof fetch>(async () => Response.json({
+    model: FREE_API_PROVIDERS.numes.model,
+    choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'c_healthy', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }],
+    usage: { prompt_tokens: 10, completion_tokens: 4 }
+  }));
+  const broken = new FreeApi('zro', { loadGrant: async () => grant, fetcher: brokenFetcher, allowStream: mode === 'sse' });
+  const healthy = new FreeApi('numes', { loadGrant: async () => grant, fetcher: healthyFetcher, allowStream: false });
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const directory = await dir();
+  const journal = await DiagnosticsStore.open({ directory }); stores.push(journal);
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([broken, healthy], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'read a.ts' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'zro')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'response_tools', httpStatus: 200
+    });
+    const backoff = (await history.snapshot()).backoff.find(b => b.source === 'zro')?.value;
+    expect(backoff).toBeDefined();
+    expect(generalHold(backoff)).toBeUndefined();
+    const hold = toolHold(backoff);
+    expect(hold).toBeDefined();
+    expect(hold!.until - hold!.at).toBe(30_000);
+  } finally {
+    await pool.close();
+    await history.close();
+  }
+});
+
+it('rejects empty-name tool declarations before dispatch and never lets undeclared calls pass when declared map is empty', async () => {
+  const responseToolsError = expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } });
+  // Direct guardToolCalls: tools present with only empty-name declaration still rejects any returned call.
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [{ id: 'c_1', type: 'function', function: { name: 'unrelated_tool', arguments: '{}' } }]
+  }, { tools: [{ type: 'function', function: { name: '', parameters: { type: 'object' } } }] })).toThrow(responseToolsError);
+
+  // Over HTTP: empty-name function tool declaration is rejected as HTTP 400 before dispatch.
+  const adapters = ['zro'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
+  const complete = vi.fn(async () => ({ text: '', calls: [{ id: 'c_1', type: 'function' as const, function: { name: 'unrelated_tool', arguments: '{}' } }] }));
+  const pool = new Sources([{ id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: async () => true, complete }],
+    { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt',
+        cwd: '/tmp',
+        messages: [{ role: 'user', content: 'do something' }],
+        tools: [{ type: 'function', function: { name: '', parameters: { type: 'object' } } }],
+        tool_choice: 'auto'
+      })
+    });
+    expect(res.status).toBe(400);
+    expect(complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+  }
+});
+
+it('enforces boolean false JSON Schema in guardToolCalls and over HTTP failover', async () => {
+  const responseToolsError = expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } });
+  const neverTool = { type: 'function' as const, function: { name: 'forbidden_args', parameters: false } };
+  const allowTool = { type: 'function' as const, function: { name: 'any_args', parameters: true } };
+
+  expect(() => guardToolCalls({
+    text: '',
+    calls: [{ id: 'c_false', type: 'function', function: { name: 'forbidden_args', arguments: '{}' } }]
+  }, { tools: [neverTool] })).toThrow(responseToolsError);
+
+  const okReply: Completion = { text: '', calls: [{ id: 'c_true', type: 'function', function: { name: 'any_args', arguments: '{"x":1}' } }] };
+  expect(guardToolCalls(okReply, { tools: [allowTool] })).toBe(okReply);
+
+  // Over HTTP: provider calling a tool with parameters: false triggers failover to healthy peer returning text.
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const grant = { base_url: 'https://grant.test/bool-schema', token: 'synthetic-grant' };
+  const broken = new FreeApi('zro', {
+    loadGrant: async () => grant, allowStream: false,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({
+      model: FREE_API_PROVIDERS.zro.model,
+      choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'c_false', type: 'function', function: { name: 'forbidden_args', arguments: '{}' } }] } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 }
+    }))
+  });
+  const healthy = new FreeApi('numes', {
+    loadGrant: async () => grant, allowStream: false,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({
+      model: FREE_API_PROVIDERS.numes.model,
+      choices: [{ finish_reason: 'stop', message: { content: 'Cannot call forbidden_args because its schema rejects all inputs.' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 12 }
+    }))
+  });
+  const pool = new Sources([broken, healthy], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'try tool' }], tools: [neverTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    expect(pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ toolRoutable: false });
+  } finally {
+    await pool.close();
+  }
+});
+
+it.each(['sse', 'json'] as const)('fails over without cooldown or Thompson loss when FreeApi (%s) hits max_tokens on an empty tool_calls finish', async mode => {
+  const grant = { base_url: 'https://grant.test/empty-tool-budget', token: 'synthetic-grant' };
+  const readTool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const sseAtBudget = [
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 10, completion_tokens: 16 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const primary = new FreeApi('zro', {
+    loadGrant: async () => grant,
+    allowStream: mode === 'sse',
+    fetcher: vi.fn<typeof fetch>(async () => mode === 'sse'
+      ? new Response(sseAtBudget, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      : Response.json({ model: FREE_API_PROVIDERS.zro.model, choices: [{ finish_reason: 'tool_calls', message: { content: null } }], usage: { prompt_tokens: 10, completion_tokens: 16 } }))
+  });
+  const backup = new FreeApi('numes', {
+    loadGrant: async () => grant,
+    allowStream: false,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({
+      model: FREE_API_PROVIDERS.numes.model,
+      choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'c_ok', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }],
+      usage: { prompt_tokens: 10, completion_tokens: 8 }
+    }))
+  });
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const directory = await dir();
+  const journal = await DiagnosticsStore.open({ directory }); stores.push(journal);
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([primary, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', max_tokens: 16, messages: [{ role: 'user', content: 'read a.ts' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'zro')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'length', httpStatus: 200
+    });
+    const saved = await history.snapshot();
+    expect(saved.backoff.some(b => b.source === 'zro')).toBe(false);
+    expect(saved.performance.some(p => p.source === 'zro')).toBe(false);
+  } finally {
+    await pool.close();
+    await history.close();
+  }
 });

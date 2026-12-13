@@ -693,6 +693,9 @@ export class Sources {
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal.throwIfAborted();
+    if (request.messages.some(message => message.tool_calls !== undefined && !Array.isArray(message.tool_calls))) {
+      throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
+    }
     const namedSource = this.sources.find(source => source.id === request.model);
     // Automatic selection translates function tools only. Naming a source keeps
     // that source's own behavior (OpenCode and Codex run their own tools).

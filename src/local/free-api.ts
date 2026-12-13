@@ -4,7 +4,7 @@ import { bundledRegistry, findBundledOpenAiRoute } from '../registry.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
+import { claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
@@ -226,7 +226,7 @@ export class FreeApi implements Source {
           if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
           const ended = endingOf(reply);
           const rawFinish = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
-          const finishReason = rawFinish === 'stop' && toolChoice !== undefined && reply.calls?.length ? 'tool_calls' : rawFinish;
+          const finishReason = rawFinish === 'stop' && reply.calls?.length ? 'tool_calls' : rawFinish;
           const result: Completion = {
             text: reply.text,
             ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
@@ -256,9 +256,11 @@ export class FreeApi implements Source {
         const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
         if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason, reasoning ? { reasoning } : undefined);
         const calls = message?.tool_calls;
-        if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
+        const claimedToolFinish = claimsToolCallFinish(choice?.finish_reason);
+        const validOrAbsentCalls = calls === undefined || calls === null || validCalls(calls);
         const hasCalls = validCalls(calls) && calls.length > 0;
-        const finishReason = rawFinish === 'stop' && toolChoice !== undefined && hasCalls ? 'tool_calls' : rawFinish;
+        if (!message || !validOrAbsentCalls || (!hasCalls && typeof message.content !== 'string' && !claimedToolFinish)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
+        const finishReason = rawFinish === 'stop' && hasCalls ? 'tool_calls' : rawFinish;
         const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
         const cachedInputTokens = extractCachedInputTokens(body.usage, inputTokens);
         return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(hasCalls ? { calls } : {}),

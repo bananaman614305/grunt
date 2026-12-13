@@ -431,3 +431,33 @@ it('admits a Zro health check that answers after six seconds and cancels an unfi
   expect(signals[1]!.aborted).toBe(true);
   await source.close();
 });
+
+it.each(['json', 'sse'] as const)('rejects empty tool_calls reply during Zro healthCheck (%s) and requires usable text', async mode => {
+  const path = await directory(); await writeZroGrant(grant, path);
+  const sseEmptyTool = [
+    `data: ${JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 5, completion_tokens: 1 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const emptyTool = new DeclarativeApi('zro', {
+    directory: path,
+    fetcher: vi.fn<typeof fetch>(async () => mode === 'sse'
+      ? new Response(sseEmptyTool, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      : Response.json({ model: ZRO_DEEPSEEK, choices: [{ finish_reason: 'tool_calls', message: { content: null } }], usage: { prompt_tokens: 5, completion_tokens: 1 } }))
+  });
+  expect(await emptyTool.healthCheck()).toBe(false);
+  await emptyTool.close();
+
+  const whitespace = new DeclarativeApi('zro', {
+    directory: path,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK, choices: [{ finish_reason: 'stop', message: { content: '   ' } }], usage: { prompt_tokens: 5, completion_tokens: 1 } }))
+  });
+  expect(await whitespace.healthCheck()).toBe(false);
+  await whitespace.close();
+
+  const usable = new DeclarativeApi('zro', {
+    directory: path,
+    fetcher: vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK, choices: [{ finish_reason: 'stop', message: { content: 'ready' } }], usage: { prompt_tokens: 5, completion_tokens: 1 } }))
+  });
+  expect(await usable.healthCheck()).toBe(true);
+  await usable.close();
+});
