@@ -322,7 +322,7 @@ it('selects and dispatches a qualifying zero-price GLM 5.4 offer under dynamic s
 
 it('clamps outgoing max_tokens and attempt diagnostics against live Numes catalog and DeepSeek endpoint limits', async () => {
   await recordDataSharingConsent(directory, ['numes', NUMES_DEEPSEEK_FLASH_CONSENT]);
-  const cappedOffer = { ...offer, context_length: 200_000, max_output_tokens: 16384 };
+  const cappedOffer = { ...offer, context_length: 200_000, maximum_output_length: 16384, top_provider: { max_completion_tokens: null } };
   const cappedFetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'ok' } }], usage: { cost: 0, prompt_tokens: 12, completion_tokens: 4 } }));
@@ -360,12 +360,12 @@ it('clamps outgoing max_tokens and attempt diagnostics against live Numes catalo
 
   const dsFetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
-    .mockResolvedValueOnce(exactEndpoint({ ...endpoint, context_length: 200_000, max_completion_tokens: 32768 } as typeof endpoint))
+    .mockResolvedValueOnce(exactEndpoint({ ...endpoint, context_length: 200_000, maximum_output_length: 16384, top_provider: { max_completion_tokens: null } } as typeof endpoint))
     .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'ds' } }], usage: { cost: 0 } }));
   const dsNumes = source(dsFetcher, true);
   try {
     await dsNumes.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
-    expect(JSON.parse(String(dsFetcher.mock.calls[2]?.[1]?.body)).max_tokens).toBe(32768);
+    expect(JSON.parse(String(dsFetcher.mock.calls[2]?.[1]?.body)).max_tokens).toBe(16384);
   } finally {
     await dsNumes.close();
   }

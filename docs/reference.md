@@ -720,8 +720,8 @@ What is established and what is not, as of November 25, 2026:
 
 Setup accepts IFM's current data-sharing policy by default. The setup opt-out
 keeps the route off. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the
-rest briefly; untested above two in flight), passes your
-output budget through without a cap of its own, stops on HTTP 402 or any reported charge, reads `Retry-After` and the
+rest briefly; untested above two in flight), clamps your
+output budget to the model's documented context and catalog output limits (passing omitted budgets through uncapped), stops on HTTP 402 or any reported charge, reads `Retry-After` and the
 documented daily counter on 429 (a bare 429 gets a 30-second local back-off, not an inferred reset), reports a reply cut off by its budget as length-limited, and
 replays each reply's reasoning verbatim on the matching assistant turn from process memory. History that another
 source produced has no remembered reasoning, and IFM's gateway answers HTTP 422 to an assistant turn that has text and
@@ -1215,7 +1215,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 131072, "maxTokens": 12288
+        "contextWindow": 262144, "maxTokens": 65536
       }]
     }
   }
@@ -1226,14 +1226,17 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 262,144-token working context and scoped
+The managed Pi profile uses a 262,144-token working context, a 65,536-token
+default output ceiling (clamped per route against each provider's live context
+and output limits), and scoped
 `settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 65536, keepRecentTokens: 28672 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history before
 exhausting route budgets while keeping headroom for multi-tool sessions. This
 local setting does not reduce a provider's native context capacity or change
 the provider qualification floor. Setup and update refresh the output budget
-and scoped settings on Grunt-managed profiles. Update matches the daemon's
+(migrating managed 4,096, 8,192, 12,288 and 16,384 budgets to 65,536 while
+preserving custom values) and scoped settings on Grunt-managed profiles. Update matches the daemon's
 loopback endpoint. The working-context migration targets the former 36,864,
 65,536, 128,000 and 131,072 settings and preserves other user-adjusted contexts. For an
 explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to

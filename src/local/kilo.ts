@@ -28,6 +28,19 @@ export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+function kiloTokenLimits(row: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
+  if (!row) return undefined;
+  const modelLimits = extractCatalogTokenLimits(row);
+  const providerLimits = extractCatalogTokenLimits(object(row.top_provider));
+  const contextWindow = minPositive(modelLimits?.contextWindow, providerLimits?.contextWindow);
+  const maxOutputTokens = minPositive(modelLimits?.maxOutputTokens, providerLimits?.maxOutputTokens);
+  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
+  return {
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+  };
+}
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
   // No transport or HTTP status: these checks reject locally before dispatch.
   return new SourceError('refused', message, undefined, undefined, { failureReason });
@@ -157,7 +170,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     });
     const modelLimits: Record<string, ModelTokenLimits> = {};
     for (const id of models) {
-      const limits = extractCatalogTokenLimits(rowById.get(id));
+      const limits = kiloTokenLimits(rowById.get(id));
       if (limits) modelLimits[id] = limits;
     }
     return { models, imageModels, toolChoiceModels, reasoningModels, modelLimits };

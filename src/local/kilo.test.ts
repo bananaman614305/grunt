@@ -944,6 +944,13 @@ it('clamps outgoing max_tokens and attempt diagnostics against per-model live ca
   await headroom.source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
   expect(JSON.parse(String(headroom.posts()[1]![1]!.body)).max_tokens).toBe(expectedClamped);
 
+  const narrowerProvider = fixture({
+    catalog: { ...model(), context_length: 262144, top_provider: { context_length: 128000, max_completion_tokens: 65536 } },
+    infer: () => Response.json(result())
+  });
+  await narrowerProvider.source.complete({ ...request(), messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(narrowerProvider.posts()[0]![1]!.body)).max_tokens).toBe(expectedClamped);
+
   const overBudget = fixture({
     catalog: { ...model(), context_length: 128000, top_provider: { max_completion_tokens: 16384 } },
     infer: () => Response.json(result({ usage: { ...usage(), completion_tokens: 20000 } }))

@@ -31,6 +31,29 @@ interface Key {
   billing_currency?: string; limit_reset?: string | null;
 }
 const deepSeekKey = (key: Key) => key.billing_currency === 'USD' && key.limit_reset === null;
+const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+function mergeTokenLimits(a?: ModelTokenLimits, b?: ModelTokenLimits): ModelTokenLimits | undefined {
+  const contextWindow = minPositive(a?.contextWindow, b?.contextWindow);
+  const maxOutputTokens = minPositive(a?.maxOutputTokens, b?.maxOutputTokens);
+  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
+  return {
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+  };
+}
+function numesCatalogLimits(row: Offer | undefined): ModelTokenLimits | undefined {
+  if (!row) return undefined;
+  const topProvider = row.top_provider && typeof row.top_provider === 'object' && !Array.isArray(row.top_provider)
+    ? row.top_provider as Record<string, unknown>
+    : undefined;
+  const rowLimits = extractCatalogTokenLimits(row);
+  const providerLimits = extractCatalogTokenLimits(topProvider);
+  const documentedOutput = extractCatalogTokenLimits({
+    max_output_tokens: row.maximum_output_length,
+    max_completion_tokens: topProvider?.maximum_output_length
+  });
+  return mergeTokenLimits(mergeTokenLimits(rowLimits, providerLimits), documentedOutput);
+}
 const freeOffer = (entry: Offer) => Number(entry.context_length) >= 200_000
   && entry.pricing?.prompt === '0' && entry.pricing.completion === '0'
   && Object.values(entry.pricing).every(rate => rate === '0')
@@ -151,7 +174,7 @@ export class Numes implements Source {
       if (!deepSeekKey(key) || catalogModelOrder(this.id, [NUMES_DEEPSEEK_FLASH_MODEL], registry).length === 0) return undefined;
       const endpoint = await this.deepSeekOffer(base, headers, NUMES_DEEPSEEK_FLASH_MODEL, signal);
       if (!endpoint) return undefined;
-      const limits = extractCatalogTokenLimits(endpoint);
+      const limits = numesCatalogLimits(endpoint);
       return { model: NUMES_DEEPSEEK_FLASH_MODEL, deepSeek: true, ...(limits ? { limits } : {}) };
     }
     const data = await this.offers(base, headers, signal);
@@ -167,12 +190,12 @@ export class Numes implements Source {
     const resolvedRegistry = registry ?? bundledRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
     for (const candidate of ordered) {
-      const rowLimits = extractCatalogTokenLimits(rowById.get(candidate));
+      const rowLimits = numesCatalogLimits(rowById.get(candidate));
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
         const endpoint = deepSeekKey(key) ? await this.deepSeekAvailable(base, headers, candidate, signal) : undefined;
         if (endpoint) {
-          const endpointLimits = extractCatalogTokenLimits(endpoint);
-          const limits = rowLimits || endpointLimits ? { ...rowLimits, ...endpointLimits } : undefined;
+          const endpointLimits = numesCatalogLimits(endpoint);
+          const limits = mergeTokenLimits(rowLimits, endpointLimits);
           return { model: candidate, deepSeek: true, ...(limits ? { limits } : {}) };
         }
         continue;

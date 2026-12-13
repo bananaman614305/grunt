@@ -202,7 +202,13 @@ export class Ifm implements Source {
         ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}), ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}) };
     });
     const tools = request.tools.length ? request.tools.map(ifmTool) : [];
-    const maxTokens = clampMaxTokens({ messages, tools, maxTokens: request.maxTokens }, limits);
+    // Include forwarded assistant reasoning_content when estimating input tokens while keeping the wire payload unchanged.
+    const clampMessages = messages.map(message =>
+      message.reasoning_content
+        ? { ...message, content: `${message.reasoning_content}${message.content}` }
+        : message
+    );
+    const maxTokens = clampMaxTokens({ messages: clampMessages, tools, maxTokens: request.maxTokens }, limits);
     // IFM recommends temperature 1.0 and top_p 0.95; reasoning effort "high" is the only level and the default.
     const payload = JSON.stringify({ model: IFM_MODEL, messages, stream: true, stream_options: { include_usage: true }, ...(tools.length ? { tools } : {}), temperature: 1.0, top_p: 0.95, ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}) });
     if (Buffer.byteLength(payload) > 32 * 1024 * 1024) throw new SourceError('refused', 'IFM request is larger than grunt will send');

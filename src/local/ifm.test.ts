@@ -505,6 +505,43 @@ it('clamps outgoing max_tokens against documented context and catalog output cap
   }
 });
 
+it('counts replayed assistant reasoning_content when clamping IFM tool continuations while preserving the wire payload', async () => {
+  await approved();
+  const longReasoning = 'r'.repeat(1_450_000);
+  const calls = [{ id: 'call-1', type: 'function' as const, function: { name: 'scout_probe', arguments: '{"value":7}' } }];
+  const ifmTools = [{ ...tool, function: { ...tool.function, parameters: ifmSchema(tool.function.parameters) } }];
+  let turn = 0;
+  const fetcher = api(() => turn++ === 0
+    ? Response.json(reply({ content: '\n', reasoning: longReasoning, tool_calls: calls }))
+    : Response.json(reply({ content: '\nDone.' })));
+  const client = source(fetcher);
+  try {
+    await client.complete(ask({ tools: [tool], maxTokens: 65536 }), AbortSignal.timeout(5000));
+    const continuation = [
+      { role: 'user', content: 'Synthetic hello.' },
+      { role: 'assistant', content: '', tool_calls: calls },
+      { role: 'tool', content: '{"ok":true}', tool_call_id: 'call-1' }
+    ];
+    const expectedClamped = clampMaxTokens({
+      messages: [
+        continuation[0]!,
+        { role: 'assistant', content: longReasoning, tool_calls: calls },
+        continuation[2]!
+      ],
+      tools: ifmTools,
+      maxTokens: 65536
+    }, { contextWindow: 524288 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+
+    await client.complete(ask({ messages: continuation, tools: [tool], maxTokens: 65536 }), AbortSignal.timeout(5000));
+    const wire = bodyOf(fetcher, 1);
+    expect(wire.max_tokens).toBe(expectedClamped);
+    expect(wire.messages[1]).toMatchObject({ role: 'assistant', content: '', reasoning_content: longReasoning, tool_calls: calls });
+  } finally {
+    await client.close();
+  }
+});
+
 it.each(['sse', 'json'] as const)('classifies empty tool_calls finish through IFM (%s) as response_tools with 30s tool-only bench', async mode => {
   await approved();
   const emptySse = [
