@@ -608,12 +608,20 @@ export async function smokeTest(port: number, signal: AbortSignal) {
     const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
       body: JSON.stringify({ model: 'grunt', cwd: directory, stream: false, max_tokens: 256,
-        messages: [{ role: 'user', content: `Reply only: grunt is ready. Do not use tools or change files. Check ${randomUUID()}.` }] })
+        messages: [{ role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }],
+        tools: [{ type: 'function', function: { name: 'setup_ready', parameters: { type: 'object', properties: {}, additionalProperties: false } } }],
+        tool_choice: 'auto' })
     });
     if (response.status === 429 || response.status === 402) throw new Error('quota exhausted');
     if (!response.ok) throw new Error(`grunt returned HTTP ${response.status}`);
-    const result = await response.json().catch(() => ({})) as { choices?: { message?: { content?: string } }[] };
-    if (!result.choices?.[0]?.message?.content?.trim()) throw new Error('grunt printed no answer');
+    type ToolCall = { type?: string; function?: { name?: string; arguments?: string } };
+    const result = await response.json().catch(() => ({})) as { choices?: { message?: { tool_calls?: ToolCall[] } }[] };
+    const calls = result?.choices?.[0]?.message?.tool_calls;
+    const call = Array.isArray(calls) && calls.length === 1 ? calls[0] : undefined;
+    if (call?.type !== 'function' || call.function?.name !== 'setup_ready' ||
+        typeof call.function.arguments !== 'string' || !/^\{\s*\}$/.test(call.function.arguments)) {
+      throw new Error('Grunt did not return the expected setup_ready tool call');
+    }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
 // Setup explicitly hands off the remaining signups after releasing its session.
@@ -942,7 +950,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     await Promise.all(settled.values());
     session.signal.throwIfAborted();
     if (!readyCount) throw new Error('No adapters passed verification. Run usegrunt setup to resume.');
-    if (revised && !smoked) throw new Error('Grunt did not answer a request through model grunt. Run usegrunt status, then usegrunt setup to resume.');
+    if (revised && !smoked) throw new Error('Chat available, coding unavailable. Run usegrunt status, then usegrunt setup to resume.');
     const version = installedRuntimeVersion();
     // Queued for the daemon to send, so setup never waits on the network.
     await queueSetupCompleted({ directory: configRoot(), sourcesConfigured: readyCount, ...(version ? { version } : {}) });
