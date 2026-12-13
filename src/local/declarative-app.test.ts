@@ -16,13 +16,14 @@ vi.mock('./freebuff-client.js', async original => ({
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
+import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
 import { canReplay, Sources } from './source.js';
 
@@ -1965,3 +1966,182 @@ setTimeout(() => {
     await quietReply.source.close();
   }
 }, 30000);
+
+it.skipIf(!realBwrap || !hasTmux)('Reproduction meter-gap-1: meters real upstream token usage on Hermes tool turns and plain text turns', async () => {
+  const directory = await makeTemp('grunt-hermes-meter-');
+  const diagDir = await makeTemp('grunt-hermes-diag-');
+  const store = await DiagnosticsStore.open({ directory: diagDir });
+  const installer = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+  const adapter: DeclarativeAppAdapter = {
+    id: 'hermes',
+    kind: 'model',
+    tier: 'experimental',
+    weight: 0.01,
+    modalities: ['text'],
+    model: 'upstage/solar-mini-4-5:free',
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer,
+      auth: { type: 'none' },
+      transport: {
+        type: 'pty-tui',
+        args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', 'upstage/solar-mini-4-5:free', '--toolsets', 'none'],
+        readyPattern: 'Hermes Agent',
+        promptPattern: '^❯\\s*$',
+        settleMs: 150,
+        submit: 'bracketed-paste',
+        output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+      },
+      seedFiles: { '.hermes/config.yaml': 'model:\n  provider: nous\n' },
+      disclosure: 'Offline Hermes metering fixture.',
+      policyUrl: 'https://portal.nousresearch.com/privacy',
+      policyVersion: '2026-12-03',
+      name: 'Hermes Agent CLI',
+      timeoutMs: 15000
+    }
+  };
+  await recordDataSharingConsent(directory, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  const paths = await prepareAppDirectories(adapter.id, directory);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeFile(join(paths.pkg, 'hermes'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+process.stdin.setRawMode(true);
+const apiBase = process.env.NOUS_INFERENCE_BASE_URL;
+const hasMcp = process.argv.at(-1) === 'mcp-grunt';
+let mcp;
+if (hasMcp && process.env.HERMES_HOME) {
+  const cfg = fs.readFileSync(path.join(process.env.HERMES_HOME, 'config.yaml'), 'utf8');
+  const match = /^mcp_servers:\\s*(\\{.*\\})$/m.exec(cfg);
+  if (match) mcp = JSON.parse(match[1]).grunt;
+}
+async function callNous(messages, tools) {
+  const res = await fetch(apiBase + '/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'upstage/solar-mini-4-5:free', stream: true, messages, ...(tools ? { tools } : {}) })
+  });
+  if (res.status !== 200) throw new Error('nous ' + res.status);
+  await res.text();
+}
+process.stdout.write('\\x1b[?2004hHermes Agent\\n❯ ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  const text = match[1].trim();
+  (async () => {
+    if (!apiBase) throw new Error('missing NOUS_INFERENCE_BASE_URL');
+    if (mcp) {
+      const wireTools = [{ type: 'function', function: { name: 'mcp__grunt__read_file', parameters: { type: 'object' } } }];
+      await callNous([{ role: 'user', content: text }], wireTools);
+      const rpc = await fetch(mcp.url, {
+        method: 'POST',
+        headers: { ...mcp.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mcp__grunt__read_file', arguments: { path: 'x.ts' } } })
+      });
+      const toolText = (await rpc.json()).result.content[0].text;
+      await callNous([{ role: 'user', content: text }, { role: 'tool', content: toolText }], wireTools);
+      process.stdout.write('\\nANSWER: tool=' + toolText + '\\n❯ ');
+    } else {
+      await callNous([{ role: 'user', content: text }]);
+      process.stdout.write('\\nANSWER: plain=' + text + '\\n❯ ');
+    }
+  })().catch(err => {
+    process.stdout.write('\\nERROR: ' + err.message + '\\n');
+    process.exit(1);
+  });
+});
+`, { mode: 0o755 });
+  await writeAppState(adapter.id, {
+    version: 1,
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'hermes',
+    installerFingerprint: installerFingerprint(installer)
+  }, directory);
+
+  const realFetch = globalThis.fetch;
+  let nousCall = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url !== 'https://inference-api.nousresearch.com/v1/chat/completions') return realFetch(input, init);
+    const body = JSON.parse(String(init?.body));
+    expect(body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+    nousCall++;
+    const usage = nousCall === 1
+      ? { prompt_tokens: 300, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 90 }, completion_tokens_details: { reasoning_tokens: 6 } }
+      : nousCall === 2
+        ? { prompt_tokens: 450, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 180 }, completion_tokens_details: { reasoning_tokens: 12 } }
+        : { prompt_tokens: 120, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 30 }, completion_tokens_details: { reasoning_tokens: 4 } };
+    return new Response(`data: {"choices":[],"usage":${JSON.stringify(usage)}}\n\ndata: [DONE]\n\n`, {
+      status: 200, headers: { 'content-type': 'text/event-stream' }
+    });
+  }));
+
+  const source = new DeclarativeApp(adapter.id, { directory, adapter: () => adapter, backend: realBwrap! });
+  const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool, { cwd: directory });
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+  try {
+    // 1. Tool-call turn + resumed final text turn.
+    const first = await send({ model: 'hermes', messages: [{ role: 'user', content: 'Check x.ts' }], tools });
+    expect(first.status).toBe(200);
+    const firstJson = await first.json();
+    expect(firstJson.usage).toEqual({
+      prompt_tokens: 300, completion_tokens: 30, total_tokens: 330,
+      prompt_tokens_details: { cached_tokens: 90 }, completion_tokens_details: { reasoning_tokens: 6 }
+    });
+    const [call] = firstJson.choices[0].message.tool_calls;
+
+    const second = await send({
+      model: 'hermes',
+      tools,
+      messages: [
+        { role: 'user', content: 'Check x.ts' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'ok-data' }
+      ]
+    });
+    expect(second.status).toBe(200);
+    const secondJson = await second.json();
+    expect(secondJson.choices[0].message.content).toBe('tool=ok-data');
+    expect(secondJson.usage).toEqual({
+      prompt_tokens: 450, completion_tokens: 50, total_tokens: 500,
+      prompt_tokens_details: { cached_tokens: 180 }, completion_tokens_details: { reasoning_tokens: 12 }
+    });
+
+    // 2. Non-tool plain text turn.
+    const plain = await send({ model: 'hermes', messages: [{ role: 'user', content: 'Say hi' }] });
+    expect(plain.status).toBe(200);
+    const plainJson = await plain.json();
+    expect(plainJson.choices[0].message.content).toBe('plain=Say hi');
+    expect(plainJson.usage).toEqual({
+      prompt_tokens: 120, completion_tokens: 20, total_tokens: 140,
+      prompt_tokens_details: { cached_tokens: 30 }, completion_tokens_details: { reasoning_tokens: 4 }
+    });
+
+    const summary = await (await app.request('http://127.0.0.1:8788/v1/diagnostics/summary')).json();
+    expect(summary.providers).toEqual([expect.objectContaining({
+      source: 'hermes',
+      total: 3,
+      succeeded: 3,
+      inputTokens: 870,
+      cachedInputTokens: 300,
+      outputTokens: 100,
+      reasoningTokens: 22,
+      unknownInput: 0,
+      unknownOutput: 0
+    })]);
+  } finally {
+    vi.unstubAllGlobals();
+    await pool.close();
+    await store.close();
+  }
+}, 25000);

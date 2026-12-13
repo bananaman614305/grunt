@@ -53,10 +53,30 @@ function servedModel({ finish, passedAttempts }) {
 export function diagnosticTotals(callers, since, until = Infinity) {
   const requests = new Map();
   const attempted = new Set();
+  const attemptUsage = new Map();
   const counts = new Map(callers.map(caller => [caller, {
     requests: 0, finished: 0, compositions: 0, requestComposition: {},
     attempts: 0, metered: 0, inputTokens: 0, outputTokens: 0,
   }]));
+  const applyUsage = (count, event) => {
+    const key = event.attemptId ?? event.id;
+    const prev = attemptUsage.get(key) ?? { inputTokens: undefined, outputTokens: undefined, metered: false };
+    if (Number.isSafeInteger(event.inputTokens)) {
+      const nextInput = prev.inputTokens === undefined ? event.inputTokens : Math.max(prev.inputTokens, event.inputTokens);
+      count.inputTokens += nextInput - (prev.inputTokens ?? 0);
+      prev.inputTokens = nextInput;
+    }
+    if (Number.isSafeInteger(event.outputTokens)) {
+      const nextOutput = prev.outputTokens === undefined ? event.outputTokens : Math.max(prev.outputTokens, event.outputTokens);
+      count.outputTokens += nextOutput - (prev.outputTokens ?? 0);
+      prev.outputTokens = nextOutput;
+    }
+    if (!prev.metered && prev.inputTokens !== undefined && prev.outputTokens !== undefined) {
+      prev.metered = true;
+      count.metered++;
+    }
+    attemptUsage.set(key, prev);
+  };
   return {
     read(event) {
       if (event.at < since || event.at > until) return;
@@ -85,9 +105,10 @@ export function diagnosticTotals(callers, since, until = Infinity) {
       if (event.type === 'attempt.finish') {
         if (event.outcome === 'passed') request.passedAttempts.push(event);
         if (!attempted.has(event.attemptId)) count.attempts++;
-        if (Number.isSafeInteger(event.inputTokens)) count.inputTokens += event.inputTokens;
-        if (Number.isSafeInteger(event.outputTokens)) count.outputTokens += event.outputTokens;
-        if (Number.isSafeInteger(event.inputTokens) && Number.isSafeInteger(event.outputTokens)) count.metered++;
+        applyUsage(count, event);
+      }
+      if (event.type === 'attempt.usage' && event.attemptId) {
+        applyUsage(count, event);
       }
     },
     get(caller) {

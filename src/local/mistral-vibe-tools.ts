@@ -64,6 +64,8 @@ export async function withVibeToolSession<T>(endpoint: NativeToolEndpoint, model
       upstreamBase: MISTRAL_VIBE_API, label: 'Mistral Vibe', model,
       toolNames: endpoint.tools.map(tool => tool.name), expectedTool: endpoint.expectedTool,
       ...(endpoint.liveness ? { liveness: endpoint.liveness } : {}),
+      ...(endpoint.recordUsage ? { onUsage: usage => endpoint.recordUsage?.(usage) } : {}),
+      ...(endpoint.beginUsage ? { beginUsage: () => endpoint.beginUsage!() } : {}),
       wireName: name => toolPrefix + name,
       conversation
     }, signal, apiBase => run(path, apiBase), fetcher);

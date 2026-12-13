@@ -5,8 +5,10 @@ import { chmod, lstat, mkdir, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, InValue, Transaction } from '@libsql/client';
-import { diagnosticMetricSchema, pruneDiagnosticMetrics, readDiagnosticLosses, readDiagnosticMetrics, recordDiagnosticMetrics } from './diagnostic-metrics.js';
+import { backfillDiagnosticMetricUsage, diagnosticMetricSchema, pruneDiagnosticMetrics, readDiagnosticLosses, readDiagnosticMetrics, recordDiagnosticMetrics } from './diagnostic-metrics.js';
+import type { DiagnosticUsageSnapshot } from './diagnostic-metrics.js';
 export type { DiagnosticMetrics, DiagnosticMetricBucket } from './diagnostic-metrics.js';
+import { addUsageCounts } from './source-contract.js';
 import {
   currentDiagnosticContext,
   detailTypes,
@@ -17,7 +19,7 @@ import {
   sanitizeDiagnosticEvent,
   traceDetailTypes
 } from './diagnostic-types.js';
-import type { DiagnosticEvent, DiagnosticHealth, StoredDiagnosticEvent } from './diagnostic-types.js';
+import type { AttemptUsageCounts, DiagnosticEvent, DiagnosticHealth, StoredDiagnosticEvent } from './diagnostic-types.js';
 export * from './diagnostic-types.js';
 
 const integer = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
@@ -133,6 +135,11 @@ export class DiagnosticsStore {
   private closed = false;
   private pending: DiagnosticEvent[] = [];
   private writing: DiagnosticEvent[] = [];
+  private pendingUsageUpdates: { requestId: string; attemptId: string; id: string; usage: AttemptUsageCounts }[] = [];
+  private writingUsageUpdates = 0;
+  private pendingAttemptUsage = new Map<string, { id: string; usage: AttemptUsageCounts }[]>();
+  private seenUsageIds = new Set<string>();
+  private consumedPreFinishUsage = new Set<string>();
   private pendingLoss = 0;
   private draining = false;
   // Only requests started by this process can be live. A shared journal can
@@ -211,7 +218,7 @@ export class DiagnosticsStore {
     } catch { db?.close(); return new DiagnosticsStore(undefined, limits); }
   }
   health(): DiagnosticHealth {
-    return { enabled: true, available: !!this.db && !this.error && !this.closed, queued: this.queued, droppedEvents: this.droppedEvents,
+    return { enabled: true, available: !!this.db && !this.error && !this.closed, queued: this.queued + this.pendingUsageUpdates.length + this.writingUsageUpdates, droppedEvents: this.droppedEvents,
       ...(this.lastWriteAt === undefined ? {} : { lastWriteAt: this.lastWriteAt }), ...(this.error ? { error: this.error } : {}) };
   }
   record(input: DiagnosticEvent) {
@@ -223,6 +230,18 @@ export class DiagnosticsStore {
     // Version identifies this trusted runtime, never a model-supplied event field.
     const event = sanitizeDiagnosticEvent({ ...input, ...actor, runtimeVersion: this.options.runtimeVersion });
     if (!event || this.closed) { this.recordDropped(); return; }
+    if (event.type === 'attempt.finish' && event.attemptId && event.outcome === 'passed') {
+      const key = `${event.requestId}:${event.attemptId}`;
+      const late = this.pendingAttemptUsage.get(key);
+      if (late?.length) {
+        this.pendingAttemptUsage.delete(key);
+        for (const item of late) {
+          this.addAttemptUsage(event, item.usage);
+          if (this.consumedPreFinishUsage.size >= 4096) this.consumedPreFinishUsage.delete(this.consumedPreFinishUsage.keys().next().value!);
+          this.consumedPreFinishUsage.add(`${key}:${item.id}`);
+        }
+      }
+    }
     if (event.type === 'request.start') this.active.set(event.requestId, { events: [], positions: new Map(), progress: new Map() });
     const active = this.active.get(event.requestId);
     if (active) {
@@ -240,6 +259,82 @@ export class DiagnosticsStore {
   }
   setAttemptProgress(requestId: string, attemptId: string, at: number) {
     this.active.get(requestId)?.progress.set(attemptId, at);
+  }
+  private addAttemptUsage(event: DiagnosticEvent, usage: AttemptUsageCounts): boolean {
+    if (event.type !== 'attempt.finish' || event.outcome !== 'passed') return false;
+    const existing = event.inputTokens !== undefined && event.outputTokens !== undefined
+      ? {
+        inputTokens: event.inputTokens,
+        outputTokens: event.outputTokens,
+        ...(event.cachedInputTokens !== undefined ? { cachedInputTokens: event.cachedInputTokens } : {}),
+        ...(event.reasoningTokens !== undefined ? { reasoningTokens: event.reasoningTokens } : {})
+      }
+      : undefined;
+    const merged = addUsageCounts(existing, usage);
+    event.inputTokens = merged.inputTokens;
+    event.outputTokens = merged.outputTokens;
+    if (merged.cachedInputTokens !== undefined && merged.cachedInputTokens <= merged.inputTokens) {
+      event.cachedInputTokens = merged.cachedInputTokens;
+    } else {
+      delete event.cachedInputTokens;
+    }
+    if (merged.reasoningTokens !== undefined) event.reasoningTokens = merged.reasoningTokens;
+    else delete event.reasoningTokens;
+    return true;
+  }
+  private syncAttemptUsage(updated: DiagnosticEvent) {
+    const match = (event: DiagnosticEvent) => event.type === 'attempt.finish' && event.requestId === updated.requestId && event.attemptId === updated.attemptId;
+    const copy = (target: DiagnosticEvent) => {
+      if (updated.inputTokens !== undefined) target.inputTokens = updated.inputTokens;
+      if (updated.outputTokens !== undefined) target.outputTokens = updated.outputTokens;
+      if (updated.cachedInputTokens !== undefined) target.cachedInputTokens = updated.cachedInputTokens;
+      else delete target.cachedInputTokens;
+      if (updated.reasoningTokens !== undefined) target.reasoningTokens = updated.reasoningTokens;
+      else delete target.reasoningTokens;
+    };
+    const activeEvents = this.active.get(updated.requestId)?.events;
+    if (activeEvents) for (const event of activeEvents) if (match(event)) copy(event);
+    const trace = this.inFlight.get(updated.requestId);
+    if (trace) for (const event of trace) if (match(event)) copy(event);
+  }
+  recordAttemptUsage(requestId: string, attemptId: string, usage: AttemptUsageCounts, contributionId?: string) {
+    if (this.closed || !integer(usage.inputTokens) || !integer(usage.outputTokens)) return;
+    const id = contributionId && contributionId.length <= 128 ? contributionId : randomUUID();
+    const key = `${requestId}:${attemptId}`;
+    const dedupKey = `${key}:${id}`;
+    if (this.seenUsageIds.has(dedupKey)) return;
+    if (this.seenUsageIds.size >= 4096) this.seenUsageIds.delete(this.seenUsageIds.keys().next().value!);
+    this.seenUsageIds.add(dedupKey);
+    const cached = usage.cachedInputTokens !== undefined && integer(usage.cachedInputTokens) && usage.cachedInputTokens <= usage.inputTokens
+      ? usage.cachedInputTokens : undefined;
+    const reasoning = usage.reasoningTokens !== undefined && integer(usage.reasoningTokens) ? usage.reasoningTokens : undefined;
+    const valid: AttemptUsageCounts = {
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(cached === undefined ? {} : { cachedInputTokens: cached }),
+      ...(reasoning === undefined ? {} : { reasoningTokens: reasoning })
+    };
+    const match = (event: DiagnosticEvent) => event.type === 'attempt.finish' && event.requestId === requestId && event.attemptId === attemptId;
+    const queued = this.pending.find(match);
+    if (queued) {
+      if (this.addAttemptUsage(queued, valid)) this.syncAttemptUsage(queued);
+      return;
+    }
+    const inWriting = this.writing.some(match);
+    if (!inWriting) {
+      const list = this.pendingAttemptUsage.get(key) ?? [];
+      if (!this.pendingAttemptUsage.has(key) && this.pendingAttemptUsage.size >= 256) {
+        this.pendingAttemptUsage.delete(this.pendingAttemptUsage.keys().next().value!);
+      }
+      if (list.length < 64) {
+        list.push({ id, usage: valid });
+        this.pendingAttemptUsage.set(key, list);
+      }
+    }
+    if (this.db && this.pendingUsageUpdates.length < 1000) {
+      this.pendingUsageUpdates.push({ requestId, attemptId, id, usage: valid });
+      this.schedule();
+    }
   }
   async observation(limit: number) {
     if (!integer(limit)) throw new Error('Invalid observation limit');
@@ -344,11 +439,14 @@ export class DiagnosticsStore {
   }
   private async drain() {
     try {
-      while (this.pending.length || this.pendingLoss) {
+      while (this.pending.length || this.pendingLoss || this.pendingUsageUpdates.length) {
         const batch = this.pending.splice(0, diagnosticBatchSize), loss = this.pendingLoss; this.pendingLoss = 0;
+        const usageUpdates = this.pendingUsageUpdates.splice(0, diagnosticBatchSize);
         this.writing = batch;
+        this.writingUsageUpdates = usageUpdates.length;
         try {
           const tx = await this.db!.transaction('write');
+          const updatedAttempts: DiagnosticEvent[] = [];
           try {
             if (loss) await tx.execute({ sql: "INSERT INTO diagnostic_metric_meta(key,value) VALUES('dropped_events',?) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+CAST(excluded.value AS INTEGER)", args: [String(loss)] });
             const accepted: DiagnosticEvent[] = [];
@@ -368,11 +466,64 @@ export class DiagnosticsStore {
               const inserted = await insertDiagnosticEvents(tx, accepted);
               const ids = new Set(inserted.rows.map(row => String(row.id)));
               fresh = accepted.filter(event => ids.delete(event.id));
-              await recordDiagnosticMetrics(tx, fresh.filter(event => !traceDetailTypes.has(event.type)), this.options.now());
+              await recordDiagnosticMetrics(tx, fresh.filter(event => !traceDetailTypes.has(event.type) && event.type !== 'attempt.usage'), this.options.now());
+            }
+            for (const update of usageUpdates) {
+              const key = `${update.requestId}:${update.attemptId}`;
+              if (this.consumedPreFinishUsage.delete(`${key}:${update.id}`)) continue;
+              const found = await tx.execute({
+                sql: "SELECT seq, data FROM diagnostic_events WHERE request_id=? AND type='attempt.finish' ORDER BY seq DESC LIMIT 16",
+                args: [update.requestId]
+              });
+              for (const row of found.rows) {
+                let parsed: DiagnosticEvent | null | undefined;
+                try { parsed = sanitizeDiagnosticEvent(JSON.parse(String(row.data))); } catch { continue; }
+                if (!parsed || parsed.attemptId !== update.attemptId) continue;
+                const before: DiagnosticUsageSnapshot = {
+                  ...(parsed.inputTokens !== undefined ? { inputTokens: parsed.inputTokens } : {}),
+                  ...(parsed.outputTokens !== undefined ? { outputTokens: parsed.outputTokens } : {}),
+                  ...(parsed.cachedInputTokens !== undefined ? { cachedInputTokens: parsed.cachedInputTokens } : {}),
+                  ...(parsed.reasoningTokens !== undefined ? { reasoningTokens: parsed.reasoningTokens } : {})
+                };
+                if (this.addAttemptUsage(parsed, update.usage)) {
+                  await tx.execute({ sql: 'UPDATE diagnostic_events SET data=? WHERE seq=?', args: [JSON.stringify(parsed), Number(row.seq)] });
+                  await backfillDiagnosticMetricUsage(tx, parsed, before, parsed);
+                  // Append a cursor-visible attempt.usage event carrying the attempt's cumulative totals.
+                  const correction = sanitizeDiagnosticEvent({
+                    version: 1,
+                    id: randomUUID(),
+                    at: parsed.at,
+                    type: 'attempt.usage',
+                    requestId: parsed.requestId,
+                    kind: parsed.kind,
+                    attemptId: parsed.attemptId,
+                    ...(parsed.actor ? { actor: parsed.actor } : {}),
+                    ...(parsed.workerId ? { workerId: parsed.workerId } : {}),
+                    ...(parsed.runtimeVersion ? { runtimeVersion: parsed.runtimeVersion } : {}),
+                    ...(parsed.source ? { source: parsed.source } : {}),
+                    ...(parsed.model ? { model: parsed.model } : {}),
+                    outcome: 'passed',
+                    ...(parsed.inputTokens !== undefined ? { inputTokens: parsed.inputTokens } : {}),
+                    ...(parsed.cachedInputTokens !== undefined ? { cachedInputTokens: parsed.cachedInputTokens } : {}),
+                    ...(parsed.outputTokens !== undefined ? { outputTokens: parsed.outputTokens } : {}),
+                    ...(parsed.reasoningTokens !== undefined ? { reasoningTokens: parsed.reasoningTokens } : {})
+                  });
+                  if (correction) await insertDiagnosticEvents(tx, [correction]);
+                  const pendingList = this.pendingAttemptUsage.get(key);
+                  if (pendingList) {
+                    const remaining = pendingList.filter(item => item.id !== update.id);
+                    if (remaining.length) this.pendingAttemptUsage.set(key, remaining);
+                    else this.pendingAttemptUsage.delete(key);
+                  }
+                  updatedAttempts.push(parsed);
+                }
+                break;
+              }
             }
             await pruneDiagnosticEvents(tx, cutoff, this.options.maxEvents);
             await pruneDiagnosticMetrics(tx, this.options.now());
             await tx.commit();
+            for (const updated of updatedAttempts) this.syncAttemptUsage(updated);
             this.rememberFlushedEvents(accepted, fresh);
             this.lastWriteAt = this.options.now(); this.error = undefined;
           } catch (error) { await tx.rollback(); throw error; }
@@ -384,12 +535,12 @@ export class DiagnosticsStore {
           this.droppedEvents += batch.length + discarded.length; this.pendingLoss += loss + batch.length + discarded.length;
           break; // Keep the loss count for the next successful write; never spin on a broken database.
         }
-        finally { this.queued -= batch.length; this.writing = []; }
+        finally { this.queued -= batch.length; this.writing = []; this.writingUsageUpdates = 0; }
       }
     } finally { this.draining = false; }
   }
   async flush() {
-    if (this.pendingLoss && !this.draining && this.db && !this.closed) this.schedule();
+    if ((this.pendingLoss || this.pendingUsageUpdates.length) && !this.draining && this.db && !this.closed) this.schedule();
     await this.queue; if (this.writerKey) await diagnosticWriters.get(this.writerKey);
   }
   private async rows(sql: string, args: InValue[]): Promise<StoredDiagnosticEvent[]> {

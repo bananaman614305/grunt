@@ -93,6 +93,70 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
   if (overflowEvents) await setMeta(tx, 'overflow_events', Number(await getMeta(tx, 'overflow_events') ?? 0) + overflowEvents);
   for (const bucket of grouped.values()) await tx.execute({ sql: aggregateUpsert, args: [bucket.hour, JSON.stringify(bucket.dimensions), JSON.stringify(bucket)] });
 }
+
+export type DiagnosticUsageSnapshot = Pick<DiagnosticEvent, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'reasoningTokens'>;
+
+export async function backfillDiagnosticMetricUsage(
+  tx: Transaction,
+  event: DiagnosticEvent,
+  before: DiagnosticUsageSnapshot,
+  after: DiagnosticUsageSnapshot
+): Promise<void> {
+  if (event.type !== 'attempt.finish') return;
+  const dimensions: DiagnosticMetricDimensions = { type: event.type };
+  for (const key of ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const) {
+    if (event[key] !== undefined) Object.assign(dimensions, { [key]: event[key] });
+  }
+  const atHour = hour(event.at);
+  const series = JSON.stringify(dimensions);
+  const existing = (await tx.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour=? AND series=?', args: [atHour, series] })).rows[0]?.data;
+  if (existing === undefined || existing === null) return;
+  let bucket: DiagnosticMetricBucket;
+  try { bucket = JSON.parse(String(existing)) as DiagnosticMetricBucket; } catch { return; }
+
+  if (before.inputTokens === undefined && after.inputTokens !== undefined) {
+    bucket.inputTokens = (bucket.inputTokens ?? 0) + after.inputTokens;
+    bucket.unknownInput = Math.max(0, (bucket.unknownInput ?? 0) - 1);
+  } else if (before.inputTokens !== undefined && after.inputTokens !== undefined) {
+    bucket.inputTokens = Math.max(0, (bucket.inputTokens ?? 0) + (after.inputTokens - before.inputTokens));
+  }
+
+  if (before.outputTokens === undefined && after.outputTokens !== undefined) {
+    bucket.outputTokens = (bucket.outputTokens ?? 0) + after.outputTokens;
+    bucket.unknownOutput = Math.max(0, (bucket.unknownOutput ?? 0) - 1);
+  } else if (before.outputTokens !== undefined && after.outputTokens !== undefined) {
+    bucket.outputTokens = Math.max(0, (bucket.outputTokens ?? 0) + (after.outputTokens - before.outputTokens));
+  }
+
+  const beforeHasCached = before.inputTokens !== undefined && before.cachedInputTokens !== undefined && before.cachedInputTokens <= before.inputTokens;
+  const afterHasCached = after.inputTokens !== undefined && after.cachedInputTokens !== undefined && after.cachedInputTokens <= after.inputTokens;
+  if (!beforeHasCached && afterHasCached) {
+    bucket.cachedInputTokens = (bucket.cachedInputTokens ?? 0) + after.cachedInputTokens!;
+    bucket.uncachedInputTokens = (bucket.uncachedInputTokens ?? 0) + (after.inputTokens! - after.cachedInputTokens!);
+    bucket.unknownCachedInput = Math.max(0, (bucket.unknownCachedInput ?? 0) - 1);
+  } else if (beforeHasCached && afterHasCached) {
+    bucket.cachedInputTokens = Math.max(0, (bucket.cachedInputTokens ?? 0) + (after.cachedInputTokens! - before.cachedInputTokens!));
+    const beforeUncached = before.inputTokens! - before.cachedInputTokens!;
+    const afterUncached = after.inputTokens! - after.cachedInputTokens!;
+    bucket.uncachedInputTokens = Math.max(0, (bucket.uncachedInputTokens ?? 0) + (afterUncached - beforeUncached));
+  } else if (beforeHasCached && !afterHasCached) {
+    bucket.cachedInputTokens = Math.max(0, (bucket.cachedInputTokens ?? 0) - before.cachedInputTokens!);
+    bucket.uncachedInputTokens = Math.max(0, (bucket.uncachedInputTokens ?? 0) - (before.inputTokens! - before.cachedInputTokens!));
+    bucket.unknownCachedInput = (bucket.unknownCachedInput ?? 0) + 1;
+  }
+
+  if (before.reasoningTokens === undefined && after.reasoningTokens !== undefined) {
+    bucket.reasoningTokens = (bucket.reasoningTokens ?? 0) + after.reasoningTokens;
+    bucket.unknownReasoning = Math.max(0, (bucket.unknownReasoning ?? 0) - 1);
+  } else if (before.reasoningTokens !== undefined && after.reasoningTokens !== undefined) {
+    bucket.reasoningTokens = Math.max(0, (bucket.reasoningTokens ?? 0) + (after.reasoningTokens - before.reasoningTokens));
+  } else if (before.reasoningTokens !== undefined && after.reasoningTokens === undefined) {
+    bucket.reasoningTokens = Math.max(0, (bucket.reasoningTokens ?? 0) - before.reasoningTokens);
+    bucket.unknownReasoning = (bucket.unknownReasoning ?? 0) + 1;
+  }
+
+  await tx.execute({ sql: 'UPDATE diagnostic_metric_hours SET data=? WHERE hour=? AND series=?', args: [JSON.stringify(bucket), atHour, series] });
+}
 const sums = ['count', 'durationCount', 'durationSumMs', 'inputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'outputTokens', 'reasoningTokens', 'unknownInput', 'unknownOutput'];
 const legacyUnknownAttemptExpr = "CASE WHEN json_extract(data,'$.dimensions.type')='attempt.finish' THEN coalesce(json_extract(data,'$.count'),0) ELSE 0 END";
 const updates = [

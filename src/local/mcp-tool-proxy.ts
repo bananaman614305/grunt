@@ -10,9 +10,11 @@ import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { currentDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticSink } from './diagnostic-types.js';
 import { safeRelFilePath } from '../registry.js';
-import { SourceError, messageText, requestRefusal } from './source-contract.js';
-import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
+import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
@@ -23,6 +25,15 @@ function deferred<T>() {
 }
 
 const mismatch = () => requestRefusal('Tool results do not match the paused CLI turn');
+export interface UsageTracker {
+  record(usage: UsageCounts): void;
+  end(): void;
+  active(): boolean;
+}
+export interface PriorToolUsage {
+  complete: boolean;
+  total?: UsageCounts;
+}
 export interface McpToolEndpoint {
   url: string;
   headers: { Authorization: string };
@@ -31,6 +42,11 @@ export interface McpToolEndpoint {
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
   liveness(): ProviderLiveness | undefined;
+  recordUsage(usage: UsageCounts): void;
+  beginUsage?(): UsageTracker;
+  currentUsage?(): UsageCounts | undefined;
+  hasPendingUsage?(): boolean;
+  priorToolUsage?(): PriorToolUsage;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -46,6 +62,11 @@ export interface NativeToolEndpoint {
   expectedTool(): { name?: string } | undefined;
   liveness?(): ProviderLiveness | undefined;
   callTool(name: string, args: unknown): Promise<string>;
+  recordUsage?(usage: UsageCounts): void;
+  beginUsage?(): UsageTracker;
+  currentUsage?(): UsageCounts | undefined;
+  hasPendingUsage?(): boolean;
+  priorToolUsage?(): PriorToolUsage;
 }
 type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 
@@ -156,6 +177,14 @@ class Session {
   private turnHadCalls = false;
   private readonly strictToolChoice: boolean;
   private readonly providerSelectsTools: boolean;
+  private turnGeneration = 0;
+  private turnUsage: UsageCounts | undefined;
+  private pendingByTurn = new Map<number, number>();
+  private waitingForUsage = false;
+  private usageWaiters: (() => void)[] = [];
+  private priorToolTurnsComplete = true;
+  private priorToolUsageTotal: UsageCounts | undefined;
+  private turnAttempts = new Map<number, { requestId: string; attemptId: string; sink: DiagnosticSink }>();
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
@@ -198,7 +227,15 @@ class Session {
       this.names.set(name, fn.name);
       return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
     });
+    this.captureTurnAttempt();
     void this.terminal.promise.catch(() => {});
+  }
+
+  private captureTurnAttempt() {
+    const ctx = currentDiagnosticContext();
+    if (ctx?.attemptId && ctx.sink?.recordAttemptUsage) {
+      this.turnAttempts.set(this.turnGeneration, { requestId: ctx.requestId, attemptId: ctx.attemptId, sink: ctx.sink });
+    }
   }
 
   private expectedTool() {
@@ -242,6 +279,98 @@ class Session {
     return result.promise;
   }
 
+  private pendingForCurrentTurn() {
+    return this.pendingByTurn.get(this.turnGeneration) ?? 0;
+  }
+
+  private recordUsage(usage: UsageCounts) {
+    const valid = extractUsageCounts(usage);
+    if (!valid) return;
+    this.turnUsage = addUsageCounts(this.turnUsage, valid);
+    this.notifyUsageWaiters();
+  }
+
+  private beginUsage(): UsageTracker {
+    const gen = this.turnGeneration;
+    const usageId = randomUUID();
+    this.pendingByTurn.set(gen, (this.pendingByTurn.get(gen) ?? 0) + 1);
+    let recorded = false;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      const remaining = (this.pendingByTurn.get(gen) ?? 1) - 1;
+      if (remaining <= 0) this.pendingByTurn.delete(gen);
+      else this.pendingByTurn.set(gen, remaining);
+      if (gen === this.turnGeneration && remaining <= 0) this.notifyUsageWaiters();
+    };
+    return {
+      record: usage => {
+        if (recorded) return;
+        const valid = extractUsageCounts(usage);
+        if (!valid) return;
+        if (gen === this.turnGeneration) {
+          recorded = true;
+          this.turnUsage = addUsageCounts(this.turnUsage, valid);
+          settle();
+          return;
+        }
+        // Preserve the originating attempt when fallback usage arrives after tool publication.
+        const origin = this.turnAttempts.get(gen);
+        if (origin) {
+          recorded = true;
+          if (this.priorToolUsageTotal && gen < this.turnGeneration) {
+            this.priorToolUsageTotal = addUsageCounts(this.priorToolUsageTotal, valid);
+          }
+          origin.sink.recordAttemptUsage?.(origin.requestId, origin.attemptId, valid, usageId);
+        }
+      },
+      end: () => settle(),
+      active: () => gen === this.turnGeneration
+    };
+  }
+
+  private notifyUsageWaiters() {
+    for (const wake of this.usageWaiters.splice(0)) wake();
+  }
+
+  private waitForTurnUsage(): Promise<void> {
+    if (this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise<void>(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        this.lifetime.signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const check = () => {
+        if (this.pendingForCurrentTurn() === 0 || this.lifetime.signal.aborted) {
+          done();
+          return;
+        }
+        this.usageWaiters.push(check);
+      };
+      this.lifetime.signal.addEventListener('abort', done, { once: true });
+      this.usageWaiters.push(check);
+    });
+  }
+
+  private consumeTurnUsage(): UsageCounts | undefined {
+    const usage = this.turnUsage;
+    this.turnUsage = undefined;
+    return usage;
+  }
+
+  private priorToolUsage(): PriorToolUsage {
+    return {
+      complete: this.priorToolTurnsComplete,
+      ...(this.priorToolUsageTotal ? { total: { ...this.priorToolUsageTotal } } : {})
+    };
+  }
+
   async startNative(launch: NativeLaunch) {
     const result = await launch({
       tools: this.tools,
@@ -249,9 +378,14 @@ class Session {
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
       liveness: () => this.liveness,
-      callTool: (name, args) => this.callTool(name, args)
+      callTool: (name, args) => this.callTool(name, args),
+      recordUsage: usage => this.recordUsage(usage),
+      beginUsage: () => this.beginUsage(),
+      currentUsage: () => this.turnUsage,
+      hasPendingUsage: () => this.pendingForCurrentTurn() > 0,
+      priorToolUsage: () => this.priorToolUsage()
     }, this.lifetime.signal);
-    this.finish(result);
+    await this.finish(result);
   }
 
   async start(launch: Launch) {
@@ -290,34 +424,64 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
-      liveness: () => this.liveness
+      liveness: () => this.liveness,
+      recordUsage: usage => this.recordUsage(usage),
+      beginUsage: () => this.beginUsage(),
+      currentUsage: () => this.turnUsage,
+      hasPendingUsage: () => this.pendingForCurrentTurn() > 0,
+      priorToolUsage: () => this.priorToolUsage()
     }, this.lifetime.signal);
-    this.finish(result);
+    await this.finish(result);
   }
 
-  private finish(result: Completion) {
+  private async finish(result: Completion) {
     if (this.strictToolChoice
       ? (this.expected && !this.turnHadCalls)
       : (this.expected && !this.completedToolTurns && result.finishReason !== 'length')) {
       throw new SourceError('upstream', 'CLI did not satisfy tool choice');
     }
-    this.terminal.resolve(result);
+    if (this.pendingForCurrentTurn() > 0) {
+      await this.waitForTurnUsage();
+    }
+    if (this.lifetime.signal.aborted) return;
+    const usage = this.consumeTurnUsage();
+    this.turnGeneration++;
+    this.terminal.resolve(withUsageCounts(result, usage, this.completedToolTurns > 0 && usage !== undefined));
+  }
+
+  private flushToolTurn() {
+    const calls = this.queued.splice(0);
+    const selected = this.strictToolChoice ? this.expected?.name : undefined;
+    if (selected && !calls.every(call => call.function.name === selected)) {
+      this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
+      return;
+    }
+    this.issued = calls;
+    this.turnHadCalls = true;
+    const usage = this.consumeTurnUsage();
+    this.turnGeneration++;
+    if (usage) this.priorToolUsageTotal = addUsageCounts(this.priorToolUsageTotal, usage);
+    else this.priorToolTurnsComplete = false;
+    this.turn.resolve(withUsageCounts({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true }, usage));
+    this.resetIdle();
   }
 
   private schedule() {
-    if (!this.queued.length || this.issued.length || this.batch) return;
+    if (!this.queued.length || this.issued.length || this.batch || this.waitingForUsage) return;
     this.batch = setTimeout(() => {
       this.batch = undefined;
-      const calls = this.queued.splice(0);
-      const selected = this.strictToolChoice ? this.expected?.name : undefined;
-      if (selected && !calls.every(call => call.function.name === selected)) {
-        this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
+      if (this.pendingForCurrentTurn() === 0) {
+        this.flushToolTurn();
         return;
       }
-      this.issued = calls;
-      this.turnHadCalls = true;
-      this.turn.resolve({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true });
-      this.resetIdle();
+      // Wait within the turn deadline for every contributing upstream response in this turn.
+      this.waitingForUsage = true;
+      void this.waitForTurnUsage().finally(() => {
+        this.waitingForUsage = false;
+        if (!this.lifetime.signal.aborted && this.queued.length && !this.issued.length) {
+          this.flushToolTurn();
+        }
+      });
     }, 10);
   }
 
@@ -356,6 +520,9 @@ class Session {
     this.history = this.historyFor(messages, true);
     this.turn = deferred<Completion>();
     this.issued = [];
+    this.turnGeneration++;
+    this.turnUsage = undefined;
+    this.captureTurnAttempt();
     this.completedToolTurns++;
     this.liveness = providerLiveness();
     this.liveness?.accept();
@@ -372,6 +539,9 @@ class Session {
     this.lifetime.abort(error);
     clearTimeout(this.batch);
     clearTimeout(this.idle);
+    this.waitingForUsage = false;
+    this.pendingByTurn.clear();
+    this.usageWaiters.length = 0;
     this.listener?.close();
     this.listener?.closeAllConnections();
     for (const call of this.pending.values()) call.reject(error);
