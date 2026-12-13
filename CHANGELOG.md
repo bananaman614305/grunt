@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## 0.10.86 — 2026-12-13
+
+- Capture upstream token usage for Hermes, Mistral Vibe, and OpenCode, exposing asynchronous usage backfills to the eval diagnostics cursor so previously unmetered CLI routes report input and output tokens (#539).
+- Remove legacy adapter weights and switch route selection to pure Thompson sampling with conservative speed defaults for zero-win fleet priors (#538).
+- Unify model scoring and remove separate route tiers and experimental routing (#537). Add a one-time coding competency filter, dynamic scored catalogs, and public metadata sync (#533, #534), match organization-prefixed `tbench.ai` model names while restoring the Ergo 1.0 benchmark (#535), and switch Darus to scored model families while classifying empty catalog refusals as ended offers (#530).
+- Run Freebuff as a patched local client for tool-calling requests so write, edit, patch, file-read, search, and shell actions bridge back to the caller's tools inside a neutral sandbox (#425).
+- Fix silent-stream acceptance hangs, post-acceptance retry budget accounting, and per-endpoint preflight timeout classification (#528).
+- Improve automated browser signup and key management: recover existing accounts through Trusty Squire (#529), require declarative key capture and handle native key-name prompts (#531), retain newly captured signup keys through temporary test failures (#532), and reuse standing Trusty Squire egress grants with `@trusty-squire/mcp` `1.4.1-rc.4` (#536).
+- Remove legacy Milo migration paths, environment variables, service units, and configuration directory fallback so Grunt resolves configuration solely under `$GRUNT_CONFIG_DIR` or `~/.config/grunt` and manages only `grunt.service` / `ai.grunt.service` (#540).
+
 ## 0.10.85 — 2026-12-12
 
 - Resolve free routes from providers' live model catalogs by matching benchmarked model families across vendor prefixes, build dates, and offer suffixes—updating Darus from its retired pin to its catalog-listed free DeepSeek V4.1 Flash offer—and publish catalog schema v10 while keeping v1–v9 feeds staged for older daemons (#511, #516).
