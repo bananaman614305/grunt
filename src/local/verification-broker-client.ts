@@ -4,7 +4,7 @@ import { open, readdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { captureVerificationState, ensureVerificationDirectory, idPattern as name, object, pathWithin as within, readVerificationJson, requestIdPattern as uuid, writeVerificationJson } from './verification.js';
 import { parseVerificationBrokerRequest } from './verification-broker.js';
-import { logRecoveredError } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import type { VerificationBroker, VerificationBrokerRequest, VerificationBrokerStatus } from './verification-broker.js';
 const privateDirectory = (path: string) => ensureVerificationDirectory(path, {
   notCanonical: () => new Error('Broker channels require canonical absolute private directories.'),

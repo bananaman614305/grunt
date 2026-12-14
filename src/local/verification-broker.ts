@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, hardenedGitArgs, hardenedGitEnv, hashPattern as hash, headPattern as head, idPattern as names, object, ownerOnly, passedReleaseReceipt, pathWithin as inside, readVerificationJson, readVerificationReceipt, requestIdPattern as ids, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
 import { isProcessLeaseAlive, readProcessStartTicks } from './lease-lock.js';
-import { logRecoveredError } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import type { VerificationPlan, VerificationReceipt, VerificationState } from './verification.js';
 import { measureWorkTiming, startWorkTiming } from './work-timing.js';
 import type { WorkTimingObserver } from './work-timing.js';
@@ -79,7 +79,9 @@ export class VerificationBroker {
     return { plan, check };
   }
   private path(id: string) { if (!ids.test(id)) throw safeError(); return join(this.authorityDirectory, 'requests', id); }
-  async status(id: string): Promise<VerificationBrokerStatus | undefined> {
+  status(id: string): Promise<VerificationBrokerStatus | undefined> { return this.readStatus(id, true); }
+  /** With `authenticate` false the caller must authenticate any returned receipt itself. */
+  private async readStatus(id: string, authenticate: boolean): Promise<VerificationBrokerStatus | undefined> {
     const path = this.path(id); await directory(join(this.authorityDirectory, 'requests'));
     try { const st = await lstat(path); if (!st.isDirectory() || st.isSymbolicLink()) throw safeError(); }
     catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
@@ -98,7 +100,7 @@ export class VerificationBroker {
       }
     }
     if (state.state === 'completed' || state.state === 'failed') {
-      try { const receipt = await readVerificationReceipt(path); if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); return { ...state, receipt }; }
+      try { const receipt = await readVerificationReceipt(path); if (authenticate && !authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); return { ...state, receipt }; }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
     return state;
@@ -172,9 +174,9 @@ export class VerificationBroker {
       await atomic(join(path, 'status.json'), result); return result;
     } finally { await rm(workspace, { recursive: true, force: true }); }
   }
-  /** A completed receipt this broker signed (checked by `status`) in the current trusted environment. */
-  private async completedReceipt(id: string) {
-    const status = await this.status(id), receipt = status?.receipt;
+  /** A completed receipt from the current trusted environment; authenticated unless the caller checks it. */
+  private async completedReceipt(id: string, authenticate = true) {
+    const status = await this.readStatus(id, authenticate), receipt = status?.receipt;
     if (!receipt || status.state !== 'completed' || receipt.environmentDigest !== this.options.environmentDigest) throw safeError();
     return receipt;
   }
@@ -202,9 +204,9 @@ export class VerificationBroker {
   }
   async verifyPlan(planId: string, receiptIds: readonly string[]) {
     const plan = this.plans.find(p => p.id === planId); if (!plan) throw safeError();
-    // verifyReleaseReceipts checks each receipt against the plan and captures
-    // each distinct artifact set once.
-    const receipts = await Promise.all(receiptIds.map(id => this.completedReceipt(id)));
+    // verifyReleaseReceipts authenticates each receipt, checks it against the
+    // plan, and captures each distinct artifact set once.
+    const receipts = await Promise.all(receiptIds.map(id => this.completedReceipt(id, false)));
     return verifyReleaseReceipts(receipts, plan, this.project, this.key, (this.options.now ?? Date.now)());
   }
 }

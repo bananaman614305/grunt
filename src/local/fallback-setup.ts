@@ -229,7 +229,7 @@ export async function setupFallbacks(options: {
               if (!(error instanceof SourceError) || error.code !== 'logged_out') throw error;
               await connect();
               context.signal.throwIfAborted();
-              const findCredential = async () => (await squire.credentials.list()).find(c => matchApiKeyCredential(c, 'opencode'));
+              const findCredential = async () => (await squire.credentials.list()).find(c => matchApiKeyCredential(c, 'opencode', field => /^(?:api_?key|token|key)$/i.test(field)));
               let credential = await findCredential();
               let signedUpNow = false;
               if (!credential) {

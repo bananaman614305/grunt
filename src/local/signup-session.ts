@@ -1,6 +1,6 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { configRoot } from '../brand.js';
+import { readPrivateJson } from './private-read.js';
 
 export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
 
@@ -8,7 +8,7 @@ export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
 // stored under either the current or the legacy field names.
 export async function readSquireJevProxy() {
   try {
-    const session: unknown = JSON.parse(await readFile(join(configRoot(), GRUNT_SIGNUP_SESSION_FILE), 'utf8'));
+    const session = await readPrivateJson(join(configRoot(), GRUNT_SIGNUP_SESSION_FILE), { mode: 0, mask: 0o077, maxBytes: 64 * 1024 });
     if (!session || typeof session !== 'object') return undefined;
     const fields = session as Record<string, unknown>;
     const token = typeof fields.agentSessionToken === 'string' ? fields.agentSessionToken : fields.agent_session_token;

@@ -96,14 +96,20 @@ export type SquireSetupClient = SetupSquire & {
   cancelSignup?(provider: string): Promise<void>;
 };
 
-/** The API key field of a saved Squire credential for `service`, if it holds one. */
+/**
+ * The API key field of a saved Squire credential for `service`, if it holds
+ * one. `acceptsField` narrows the field names a caller trusts; by default any
+ * `isApiKeyFieldName` field qualifies.
+ */
 export function matchApiKeyCredential(
   credential: { service?: string | null | undefined; auth_strategy?: string | null | undefined; field_names?: readonly unknown[] | undefined },
-  service: string
+  service: string,
+  acceptsField: (field: string) => boolean = field => isApiKeyFieldName(field, service)
 ): string | undefined {
   if (credential.service?.trim().toLowerCase() !== service.trim().toLowerCase()) return undefined;
   if (credential.auth_strategy != null && credential.auth_strategy !== 'api_key') return undefined;
-  return credential.field_names?.find((field): field is string => typeof field === 'string' && isApiKeyFieldName(field, service));
+  if (!Array.isArray(credential.field_names)) return undefined;
+  return credential.field_names.find((field): field is string => typeof field === 'string' && acceptsField(field));
 }
 
 export function sanitizeSquireReason(value: string): string {
@@ -138,11 +144,8 @@ export async function listSquireApiKeyCredentials(
     && (lookup.exactHost
       ? item.allowed_hosts.length === 1 && item.allowed_hosts[0] === lookup.host
       : item.allowed_hosts[0] === lookup.host)
-    && (item.auth_strategy == null || item.auth_strategy === 'api_key')
-    && Array.isArray(item.field_names)
-    && item.field_names.length === 1
-    && typeof item.field_names[0] === 'string'
-    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]);
+    && item.field_names?.length === 1
+    && matchApiKeyCredential(item, lookup.service, field => /^(value|api_?key|token|key)$/i.test(field)) !== undefined;
   const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
     item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
   );

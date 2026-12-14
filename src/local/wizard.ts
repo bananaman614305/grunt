@@ -922,7 +922,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       signal: AbortSignal,
       checkLabel?: string
     ): Promise<SignupAttemptVerifyResult> => {
-      let reason: string | undefined;
+      let quotaExhausted = false;
       let credentialVersion: string | undefined;
       const probeUnavailable: string[] = [];
       await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
@@ -940,7 +940,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
               signal,
               registry,
               retryPreparing: false,
-              onDeferred: deferred => { reason = deferred; },
+              onDeferred: deferred => { if (deferred === 'quota exhausted') quotaExhausted = true; },
               onVerifiedCredential: (verifiedId, version) => { if (verifiedId === id) credentialVersion = version; }
             }
           );
@@ -952,8 +952,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       return {
         ok: false,
-        reason: reason ?? 'key test failed',
-        preserveCredential: reason === 'quota exhausted'
+        reason: quotaExhausted ? 'quota exhausted' : 'key test failed',
+        preserveCredential: quotaExhausted
       };
     };
     const applyAttemptOutcome = (result: SignupAttemptResult): Promise<void> => {
