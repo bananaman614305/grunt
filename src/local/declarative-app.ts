@@ -1,7 +1,7 @@
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
@@ -16,21 +16,17 @@ import {
   safePublicHttpsOrigin,
   safePublicHttpsUrl
 } from '../registry.js';
-import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
+import type { Adapter, DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import { acpDiagnosticError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
-  SANDBOX_HOME,
   appSandboxPaths,
   collectHostRuntimeMounts,
-  createAppHomeTempDir,
   createOpenerPipe,
   installDeclarativeApp,
   installerFingerprint,
   prepareAppDirectories,
-  readAppHomeOutput,
-  resolveAppHomeOutputPath,
   readAppState,
   registerAppTransport,
   requireSandboxBackend,
@@ -43,80 +39,46 @@ import {
   withAppLock,
   writeAppState
 } from './app-sandbox.js';
-import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
+import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
-import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
-import type { CliConversation } from './cli-tool-choice.js';
-import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
+import {
+  PtyMcpAppTransport,
+  classifyCliError,
+  getByDotPath,
+  isPtyNativeToolRequest,
+  stripTerminalAnsi
+} from './declarative-app-pty.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
-import { McpToolProxy, withCopilotMcpConfig, withHermesProfileConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
-import { openSandboxPane, terminalPasteText } from './multiplexer.js';
-import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { openSandboxPane } from './multiplexer.js';
+import { PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, addUsageCounts, completionEnding, isHostedSearchToolType, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding, withUsageCounts } from './source-contract.js';
+import {
+  SourceError,
+  addUsageCounts,
+  completionEnding,
+  isHostedSearchToolType,
+  noModelRefusal,
+  preventReplay,
+  replayTimeout,
+  requestRefusal,
+  withEnding,
+  withUsageCounts
+} from './source-contract.js';
 import type { Completion, ModelRequest, Source, UsageCounts } from './source-contract.js';
-import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_TUI_TIMEOUT_MS = 30000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
-const HERMES_FREE_MODEL = 'upstage/solar-mini-4-5:free';
-const HERMES_NOUS_API = 'https://inference-api.nousresearch.com/v1';
-const HERMES_TOOL_PREFIX = 'mcp__grunt__';
-
-function usesHermesNousRoute(adapter: DeclarativeAppAdapter) {
-  const { installer, transport } = adapter.declarativeApp;
-  return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && installer.package === 'hermes-agent'
-    && transport.type === 'pty-tui' && transport.args.some((arg, index) => arg === '--provider' && transport.args[index + 1] === 'nous')
-    && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
-}
-
-// Freebuff's pinned npm release runs as a patched client whose local tools reach the caller.
-function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter) {
-  const { execution, installer, transport } = adapter.declarativeApp;
-  return adapter.id === 'freebuff-cli' && execution === 'inference' && installer.type === 'npm' && installer.package === 'freebuff'
-    && installer.version === FREEBUFF_CLIENT_VERSION && transport.type === 'pty-tui';
-}
-
-function withHermesInference<T>(requestCwd: string, visibleWork: string, signal: AbortSignal, run: (apiBase: string) => Promise<T>,
-  options?: { endpoint?: McpToolEndpoint; conversation?: CliConversation | undefined; onUsage?: (usage: UsageCounts) => void }) {
-  const { endpoint, conversation, onUsage } = options ?? {};
-  return withCliToolChoice({
-    upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
-    toolNames: endpoint?.tools ?? [], expectedTool: () => endpoint?.expectedTool(),
-    ...(endpoint ? {
-      liveness: endpoint.liveness,
-      onUsage: usage => endpoint.recordUsage(usage),
-      ...(endpoint.beginUsage ? { beginUsage: () => endpoint.beginUsage!() } : {})
-    } : onUsage ? { onUsage } : {}),
-    wireName: name => HERMES_TOOL_PREFIX + name,
-    conversation,
-    ...(requestCwd === visibleWork ? {} : { workingDirectory: { sandbox: visibleWork, request: requestCwd } })
-  }, signal, run);
-}
-
-async function withHermesProfile<T>(adapter: DeclarativeAppAdapter, paths: AppSandboxPaths, backend: SandboxBackend, signal: AbortSignal,
-  run: (env: Record<string, string>, signal: AbortSignal) => Promise<T>, endpoint?: McpToolEndpoint): Promise<T> {
-  const profile = await createAppHomeTempDir(paths.home, '.hermes/profiles/grunt-');
-  const visibleHome = backend.kind === 'bwrap' ? SANDBOX_HOME : paths.home;
-  const env = { HERMES_HOME: join(visibleHome, relative(paths.home, profile)) };
-  try {
-    return await withHermesProfileConfig(profile, adapter.declarativeApp.seedFiles?.['.hermes/config.yaml'] ?? '', signal,
-      runSignal => run(env, runSignal), endpoint);
-  } finally { await rm(profile, { recursive: true, force: true }); }
-}
 
 const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | undefined) =>
   app?.execution === 'inference' && (app.transport.type === 'local-http' || Boolean(app.mcpToolProxy));
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
 
 export function declarativeAppRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
   if (adapter.status === 'inactive' || adapter.status === 'expiring') return true;
@@ -132,175 +94,9 @@ export async function isDeclarativeAppBackedOff(id: string, directory = configRo
   return state?.signupBackoffUntil !== undefined && state.signupBackoffUntil > now;
 }
 
-function getByDotPath(root: unknown, path: string, allowArrays = false): unknown {
-  let cur: unknown = root;
-  for (const segment of path.split('.')) {
-    if (!cur || typeof cur !== 'object') return undefined;
-    if (Array.isArray(cur)) {
-      if (!allowArrays) return undefined;
-      if (segment === 'last') { cur = cur.at(-1); continue; }
-      if (!/^\d+$/.test(segment)) return undefined;
-    }
-    cur = Object.hasOwn(cur, segment) ? (cur as Record<string, unknown>)[segment] : undefined;
-  }
-  return cur;
-}
-
-async function runTui(
-  id: string, program: string, transport: Extract<DeclarativeAppTransport, { type: 'pty-tui' }>,
-  paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
-  prompt: string, signal: AbortSignal, dispatch: () => void,
-  fallbackTimeoutMs?: number
-): Promise<string> {
-  if (terminalPasteText(prompt) !== prompt) {
-    throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
-  }
-  const command = await sandboxInvocation(program, transport.args, {
-    ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
-  }, backend);
-  const stopped = new AbortController();
-  const active = AbortSignal.any([signal, stopped.signal]);
-  const pane = await openSandboxPane(command, active);
-  const stop = async () => {
-    stopped.abort(new SourceError('cancelled', `${id} sandbox was removed`));
-    await pane.close();
-  };
-  let unregister: (() => void) | undefined;
-  let screen = '';
-  let diagnostics = '';
-  const ready = transport.readyPattern && new RegExp(transport.readyPattern);
-  const promptPattern = transport.promptPattern && new RegExp(transport.promptPattern, 'm');
-  const settle = transport.settleMs ?? 700;
-  const out = transport.output;
-  const textPattern = out.type === 'screen-idle' ? new RegExp(out.textPattern, 'm') : undefined;
-  const replySpans = textPattern && new RegExp(textPattern.source, 'gm');
-  const needsPrompt = out.type === 'screen-idle' && out.completion !== 'exit';
-  // A wildcard output path is resolved at most every 250ms. Once the prompt is
-  // sent, the first file other than the one seen before it is kept.
-  let initialPath: string | undefined, outputPath: string | undefined, pinned = false, dispatched = false, resolvedAt = -Infinity;
-  const readOutput = async () => {
-    if (out.type !== 'persisted-json') return undefined;
-    if (!pinned && performance.now() - resolvedAt >= 250) {
-      outputPath = await resolveAppHomeOutputPath(paths.home, out.path);
-      resolvedAt = performance.now();
-      if (!dispatched) initialPath = outputPath;
-      else pinned = outputPath !== undefined && outputPath !== initialPath;
-    }
-    return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
-  };
-  const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors);
-  try {
-    unregister = registerAppTransport(paths, stop);
-    const startup = performance.now();
-    let idlePrompt: string | undefined;
-    while (true) {
-      screen = stripAnsi(await pane.screen());
-      diagnostics = screen;
-      const state = await pane.state();
-      if (state.exited) throw terminalError(screen);
-      const promptLine = promptPattern ? screen.split('\n').findLast(line => line.trim() && promptPattern.test(line)) : undefined;
-      const promptReady = needsPrompt ? promptLine !== undefined : !promptPattern || promptPattern.test(screen);
-      if (state.pasteReady && (!ready || ready.test(screen)) && promptReady) {
-        idlePrompt = needsPrompt ? promptLine?.trimEnd() : undefined;
-        break;
-      }
-      if (fallbackTimeoutMs !== undefined && performance.now() - startup > fallbackTimeoutMs) {
-        throw new SourceError('timeout', `${id} terminal did not become ready`);
-      }
-      await delay(50, undefined, { signal: active });
-    }
-    const baseline = screen;
-    const initialOutput = await readOutput();
-    active.throwIfAborted();
-    dispatched = true;
-    resolvedAt = -Infinity;
-    dispatch();
-    await pane.submit(prompt);
-    let previousFile = initialOutput;
-    let lastChange = performance.now();
-    const answers = (transport.answers ?? []).map(step => ({ pattern: new RegExp(step.match, 'm'), send: terminalPasteText(step.send, true), sent: false }));
-    while (true) {
-      const current = stripAnsi(await pane.screen());
-      for (const answer of answers) {
-        if (answer.sent || !answer.pattern.test(current)) continue;
-        answer.sent = true;
-        await pane.submit(answer.send);
-        lastChange = performance.now();
-      }
-      const file = await readOutput();
-      if (current !== screen || file !== previousFile) {
-        screen = current;
-        previousFile = file;
-        lastChange = performance.now();
-      }
-      const state = await pane.state();
-      const idle = performance.now() - Math.max(lastChange, state.activity);
-      diagnostics = stripAnsi(state.output);
-      const recentOutputLines = diagnostics.split('\n')
-        .map(line => line.replaceAll('\r', '').trimEnd())
-        .filter(Boolean)
-        .slice(-2);
-      // A prompt regex can match the echoed input. Require the same idle line
-      // observed before submission, freshly printed near the end (allowing a
-      // single bottom border/footer line in boxed TUIs) and visible again.
-      const freshPrompt = idlePrompt !== undefined && recentOutputLines.includes(idlePrompt)
-        && screen.split('\n').some(line => line.trimEnd() === idlePrompt);
-      const completed = state.exited ? state.succeeded : freshPrompt;
-      // A completion flag or an error report ends the reply even while the TUI keeps redrawing.
-      const marked = out.type === 'persisted-json' && (out.completePath !== undefined || out.errorPath !== undefined);
-      let reportedError: string | undefined;
-      if (marked || idle >= settle || state.exited) {
-        if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
-          try {
-            const parsed: unknown = JSON.parse(file);
-            const reported = out.errorPath === undefined ? undefined : getByDotPath(parsed, out.errorPath, true);
-            if (typeof reported === 'string' && reported.trim()) reportedError = reported;
-            const value = getByDotPath(parsed, out.textPath, true);
-            const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
-            // A saved error report takes precedence over any text in the same record.
-            if (reportedError === undefined && complete && typeof value === 'string' && value.trim()) return value;
-          } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
-        }
-      }
-      if (reportedError !== undefined) {
-        const classified = classifyCliError(id, reportedError, transport.errors);
-        throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
-      }
-      if (idle >= settle || state.exited) {
-        if (textPattern && screen !== baseline && completed) {
-          const response = screen.split('\n');
-          const before = baseline.split('\n');
-          let first = 0;
-          while (first < before.length && before[first] === response[first]) first++;
-          const changed = response.slice(first).join('\n');
-          const match = textPattern.exec(changed);
-          const text = (match?.[1] ?? match?.[0])?.trim();
-          if (text) return text;
-          const classified = terminalError(diagnostics);
-          if (classified.code !== 'upstream') throw classified;
-        }
-      }
-      if (state.exited) throw terminalError(diagnostics);
-      if (fallbackTimeoutMs !== undefined && idle > fallbackTimeoutMs) {
-        throw new SourceError('timeout', `${id} terminal stopped producing output`);
-      }
-      await delay(50, undefined, { signal: active });
-    }
-  } catch (error) {
-    if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
-      const classified = terminalError(diagnostics);
-      if (classified.code !== 'upstream') throw classified;
-    }
-    throw error;
-  } finally {
-    unregister?.();
-    await pane.close();
-  }
-}
-
 function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput): { text: string; sessionId?: string } {
   if (output.format === 'plain') {
-    const text = stripAnsi(stdout).trim();
+    const text = stripTerminalAnsi(stdout).trim();
     if (!text) throw new SourceError('upstream', 'Declarative app returned empty output');
     return { text };
   }
@@ -336,18 +132,6 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
   }
   if (!text.trim()) throw new SourceError('upstream', 'Declarative app JSONL contained no assistant text');
   return { text, ...(sessionId ? { sessionId } : {}) };
-}
-
-function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
-  const sample = stripAnsi(combined).slice(0, 16384);
-  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
-  if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
-  if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
-  // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
-  if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return preventReplay(new SourceError('refused', `${id} refused the request`), '');
-  if (/quota|rate.?limit|usage.?limit|too many requests|credits?.*exhaust/i.test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
-  if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|\b401\b/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
-  return new SourceError('upstream', `${id} CLI request failed`);
 }
 
 function substituteArgTemplate(args: readonly string[], vars: Record<string, string>): string[] {
@@ -387,7 +171,7 @@ async function checkAppAuth(
         ...(adapter.declarativeApp.env ? { env: adapter.declarativeApp.env } : {})
       }, { signal, timeoutMs: 15000, maxOutputBytes: 256 * 1024, backend: resolvedBackend });
       if (res.code !== 0) return false;
-      if (auth.statusMatch && !new RegExp(auth.statusMatch, 'i').test(stripAnsi(res.stdout + '\n' + res.stderr))) return false;
+      if (auth.statusMatch && !new RegExp(auth.statusMatch, 'i').test(stripTerminalAnsi(res.stdout + '\n' + res.stderr))) return false;
       return true;
     } catch { return false; }
     finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
@@ -418,31 +202,28 @@ export interface DeclarativeAppOptions {
 // a sign-in status check says nothing about whether the app can answer.
 export class DeclarativeApp implements Source {
   private readonly shutdown = new AbortController();
-  private readonly proxy: McpToolProxy;
   private readonly sessions = new Map<string, string>();
-  private readonly busySessions = new Set<string>();
+  private readonly busySessions = new Map<string, symbol>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly http = new LocalHttpApp();
+  private readonly pty: PtyMcpAppTransport;
 
   constructor(readonly id: string, private options: DeclarativeAppOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
-    this.proxy = new McpToolProxy(id === 'hermes' ? { identifierToolNames: true, strictToolChoice: true,
-      providerSelectsTools: true, maxToolNameLength: 64 - HERMES_TOOL_PREFIX.length } : undefined);
+    this.pty = new PtyMcpAppTransport(id);
   }
 
   private get directory(): string { return this.options.directory ?? configRoot(); }
   private get now(): number { return (this.options.now ?? Date.now)(); }
+  private get lockKey(): string { return `${resolve(this.directory)}:${this.id}`; }
 
   private entry(): DeclarativeAppAdapter | undefined {
     const candidate = this.options.adapter?.() ?? this.options.registry?.().adapters.find(a => a.id === this.id);
     if (!isDeclarativeAppAdapter(candidate) || candidate.id !== this.id) return undefined;
     const adapter = structuredClone(candidate);
-    // Keep the existing registry recipe readable by installed daemons. This
-    // runtime supplies the native MCP profile for its pinned Nous route.
-    if (usesHermesNousRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'hermes-profile' };
-    if (usesFreebuffClientRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'freebuff-client' };
+    this.pty.augmentAdapter(adapter);
     return adapter;
   }
 
@@ -492,7 +273,11 @@ export class DeclarativeApp implements Source {
       }
     };
     if (!state) await requireInstallOnDemand();
-    const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
+    let prepared = adapter;
+    if (this.options.prepare) {
+      prepared = structuredClone(await this.options.prepare(adapter, signal));
+      this.pty.augmentAdapter(prepared);
+    }
     if (needsInstall) {
       if (probing) {
         if (state && adapter.declarativeApp.auth.type !== 'none' && !await this.hasConfiguredAccess()) {
@@ -534,7 +319,78 @@ export class DeclarativeApp implements Source {
     finally { this.pending.delete(task); }
   }
 
-  private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void, locked = false, deadline?: AbortSignal): Promise<Completion> {
+  private async resolveReadyAdapter(
+    request: ModelRequest,
+    signal: AbortSignal,
+    options: { appLockHeld: boolean; requireNonEmptyPrompt: boolean }
+  ) {
+    const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: options.appLockHeld });
+    if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
+      throw noModelRefusal(`${this.id} has no admitted live model`);
+    }
+    if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
+    const prompt = cliPrompt(request) ?? '';
+    if (options.requireNonEmptyPrompt && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    return { adapter, binaryRelPath, prompt };
+  }
+
+  private async buildExecutionWorkspace(
+    request: ModelRequest,
+    resolved: { adapter: DeclarativeAppAdapter; binaryRelPath: string; prompt: string },
+    options: { includeRequestCwd: boolean }
+  ) {
+    const { adapter, binaryRelPath, prompt } = resolved;
+    const paths = await prepareAppDirectories(this.id, this.directory);
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
+    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
+    try {
+      const requestCwd = options.includeRequestCwd ? request.cwd : undefined;
+      const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
+        includeRequestCwd: requestCwd !== undefined,
+      });
+      const backend = this.options.backend ?? await requireSandboxBackend();
+      const visible = sandboxPathsFor(backend, paths.pkg, reqDir, requestCwd);
+      const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
+      const spec: SandboxMountSpec = {
+        mode: 'run',
+        pkgDir: paths.pkg,
+        homeDir: paths.home,
+        workDir: reqDir,
+        ...(requestCwd === undefined ? {} : { requestCwd }),
+        extraRuntimeMounts: mounts,
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
+          ?? adapter.declarativeApp.env ?? {},
+      };
+      observeAttemptDispatch({ account: 'local_session', ...(adapter.model ? { model: adapter.model } : {}) });
+      return {
+        adapter,
+        binaryRelPath,
+        program: join(visible.pkg, binaryRelPath),
+        prompt,
+        paths,
+        reqDir,
+        hasProjectInstructions,
+        backend,
+        visible,
+        nodeBin,
+        spec
+      };
+    } catch (error) {
+      await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+      throw error;
+    }
+  }
+
+  private async prepareExecutionWorkspace(
+    request: ModelRequest,
+    signal: AbortSignal,
+    options: { appLockHeld: boolean; includeRequestCwd: boolean; requireNonEmptyPrompt: boolean }
+  ) {
+    const resolved = await this.resolveReadyAdapter(request, signal, options);
+    return this.buildExecutionWorkspace(request, resolved, options);
+  }
+
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void): Promise<Completion> {
     const initial = this.entry();
     if (!initial || declarativeAppRetired(initial, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
@@ -561,198 +417,226 @@ export class DeclarativeApp implements Source {
     }
 
     const transportType = initial.declarativeApp.transport.type;
-    // A pty-tui MCP session takes the app lock itself for its whole lifetime.
-    // Tool results either resume a paused session or are refused, so they never start an unlocked run.
-    const nativeSession = typeof initial.declarativeApp.mcpToolProxy === 'object'
-      && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
-
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
     const watchedTransport = providerLiveness() && (transportType === 'acp' || transportType === 'local-http');
-    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, ...(watchedTransport ? [] : [AbortSignal.timeout(timeoutMs)])]);
-    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
-      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, beforeNativeWork, true, signal));
-    }
-    if (signal.aborted) {
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(watchedTransport ? [] : [AbortSignal.timeout(timeoutMs)])]);
+    const throwIfTimedOut = () => {
+      if (!signal.aborted) return;
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
       throw replayTimeout(`${this.id} request timed out`, true);
-    }
-    const native = initial.declarativeApp.mcpToolProxy;
-    if (native && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
-      const resumed = this.proxy.resume(request, signal, { replayHistory: usesHermesNousRoute(initial) });
+    };
+    throwIfTimedOut();
+
+    const tryResume = (activeSignal: AbortSignal) => {
+      if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
+        return this.pty.resume({ adapter: initial, request, signal: activeSignal });
+      }
+      return undefined;
+    };
+    if (transportType !== 'pty-tui' || isPtyNativeToolRequest(initial, request)) {
+      const resumed = tryResume(signal);
       if (resumed) return resumed;
     }
-    const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: locked });
-    if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
-      throw noModelRefusal(`${this.id} has no admitted live model`);
-    }
-    if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
-    const prompt = cliPrompt(request) ?? '';
-    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
-    const paths = await prepareAppDirectories(this.id, this.directory);
-    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
-    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
-    let sessionKey: string | undefined;
-    let priorSession: string | undefined;
-    const transport = adapter.declarativeApp.transport;
-    if (transport.type === 'oneshot-exec' && transport.resumeArgs) {
-      const turns = userTurns(request);
-      const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, request.sessionId, history])).digest('hex');
-      sessionKey = hash(turns);
-      const candidate = !request.handoffPrompt && turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
-      if (candidate && !this.busySessions.has(candidate)) {
-        priorSession = candidate;
-        this.busySessions.add(candidate);
-      }
-    }
-    const saveSession = (session: string | undefined) => {
-      if (sessionKey && (session || priorSession)) this.sessions.set(sessionKey, session ?? priorSession!);
-    };
 
-    let proxyOwnsDirectory = false;
     let dispatched = false;
     const dispatch = () => {
       if (execution === 'delegated') beforeNativeWork?.();
       dispatched = true;
     };
-    let retained = false;
+
     try {
-      // Local HTTP apps may reuse the server's startup workspace across requests.
-      // The patched Freebuff bundle loads AGENTS.md as project context, so it keeps the
-      // neutral sandbox; its client tools still run in the client's directory.
-      // Text-only requests launch stock Freebuff, which keeps the cwd note.
-      const freebuffClient = typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length > 0;
-      const requestCwd = execution === 'inference' && transportType !== 'local-http' && !freebuffClient ? request.cwd : undefined;
-      const hasProjectInstructions = await stageProjectInstructions(request, reqDir, {
-        includeRequestCwd: requestCwd !== undefined,
-      });
-      const backend = this.options.backend ?? await requireSandboxBackend();
-      const visible = sandboxPathsFor(backend, paths.pkg, reqDir, requestCwd);
-      const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
-      const spec: SandboxMountSpec = {
-        mode: 'run',
-        pkgDir: paths.pkg,
-        homeDir: paths.home,
-        workDir: reqDir,
-        ...(requestCwd === undefined ? {} : { requestCwd }),
-        extraRuntimeMounts: mounts,
-        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
-          ?? adapter.declarativeApp.env ?? {},
-      };
-      const binInSandbox = join(visible.pkg, binaryRelPath);
-
-      let rawText: string;
-      let newSessionId: string | undefined;
-      let observedUsage: UsageCounts | undefined;
-      observeAttemptDispatch({ account: 'local_session', ...(adapter.model ? { model: adapter.model } : {}) });
-
-      if (adapter.declarativeApp.transport.type === 'oneshot-exec') {
-        const transport = adapter.declarativeApp.transport;
-        const promptFileHost = join(reqDir, DECLARATIVE_APP_PROMPT_FILE);
-        const promptFileSandbox = join(visible.work, DECLARATIVE_APP_PROMPT_FILE);
-        if (transport.promptInput === 'file') {
-          await writeFile(promptFileHost, prompt, { mode: 0o600, flag: 'wx' });
-        }
-        const vars: Record<string, string> = {
-          prompt,
-          promptFile: promptFileSandbox,
-          ...(priorSession ? { sessionId: priorSession } : {}),
-          ...(adapter.model ? { model: adapter.model } : {})
-        };
-        const baseArgs = substituteArgTemplate(transport.args, vars);
-        const resume = priorSession && transport.resumeArgs ? substituteArgTemplate(transport.resumeArgs, vars) : [];
-        const finalArgs = [...baseArgs, ...resume];
-        const run = async (args: string[], runSignal: AbortSignal) => {
-          const res = await runSandboxedCommand(binInSandbox, args, spec, {
-            signal: runSignal,
-            // Native sessions have a fresh request deadline on each turn and an idle deadline between turns.
-            ...(native && request.tools.length ? {} : { timeoutMs }),
-            maxOutputBytes: 8 * 1024 * 1024,
-            ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
-            backend
-          });
-          if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
-          return extractOneshotReply(res.stdout, transport.output);
-        };
-        dispatch();
-        if (native && request.tools.length) {
-          proxyOwnsDirectory = true;
-          return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            async (extraArgs, runSignal) => {
-              const { text, sessionId } = await run([...finalArgs, ...extraArgs], runSignal);
-              saveSession(sessionId);
-              return text;
-            }, () => { if (priorSession) this.busySessions.delete(priorSession); });
-        }
-        const extracted = await run(finalArgs, signal);
-        rawText = extracted.text;
-        newSessionId = extracted.sessionId;
-      } else if (adapter.declarativeApp.transport.type === 'local-http') {
-        const transport = adapter.declarativeApp.transport;
-        const httpRequest = execution === 'delegated'
-          ? { ...request, messages: [{ role: 'user' as const, content: prompt }], tools: [] }
-          : { ...request, messages: request.messages
-            .slice(Math.max(0, request.messages.findLastIndex(message => message.role === 'user')))
-            .filter(message => message.role !== 'system' && message.role !== 'developer')
-            .map(message => message.role === 'user' ? { ...message, content: prompt } : message) };
-        if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
-        return await this.http.complete({
-          id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
-          paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal, hasProjectInstructions,
+      if (transportType === 'pty-tui') {
+        return await this.pty.start({
+          lockKey: this.lockKey,
+          initialAdapter: initial,
+          request,
+          signal,
           dispatch,
-          retainWorkspace: () => { retained = true; },
-          classify: sample => classifyCliError(this.id, sample, transport.errors)
-        });
-      } else if (adapter.declarativeApp.transport.type === 'pty-tui') {
-        const transport = adapter.declarativeApp.transport;
-        const hermes = usesHermesNousRoute(adapter);
-        // The PTY receives only a marker for text it cannot paste verbatim.
-        // The Nous request restores the original text before upstream inference.
-        const conversation = hermes ? cliConversation(request, prompt, terminalPasteText(prompt) !== prompt) : undefined;
-        // When timeoutMs is configured, the request deadline governs startup and reply waits.
-        const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
-          ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
-          : undefined;
-        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>, mcp = false) => runTui(this.id, binInSandbox,
-          mcp ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
-          paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
-          backend, conversation?.marker ?? prompt, runSignal, dispatch, fallbackTimeoutMs);
-        if (freebuffClient) {
-          proxyOwnsDirectory = true;
-          return await this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
-            try {
-              return await withAppLock(`${resolve(this.directory)}:${this.id}`, async () => {
-                const client = await prepareFreebuffClient({ home: paths.home, pkg: paths.pkg, visiblePkg: visible.pkg })
-                  .catch((error: unknown) => { throw new SourceError('not_installed', `${this.id}: ${error instanceof Error ? error.message : 'client tools are unavailable'}`); });
-                const text = await withFreebuffBridge(endpoint, visible.work, lifetime, bridgeEnv => runTui(this.id, binInSandbox,
-                  { ...transport, args: [client.bundle, ...transport.args] }, paths, { ...spec, env: { ...spec.env, ...bridgeEnv } },
-                  backend, prompt, lifetime, dispatch, fallbackTimeoutMs));
-                return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
+          onLockAcquired: activeSignal => tryResume(activeSignal),
+          resolveTarget: async ({ appLockHeld, signal: activeSignal }) => {
+            throwIfTimedOut();
+            const ready = await this.resolveReadyAdapter(request, activeSignal, {
+              appLockHeld,
+              requireNonEmptyPrompt: true
+            });
+            if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
+              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
+            }
+            return {
+              adapter: ready.adapter,
+              binaryRelPath: ready.binaryRelPath,
+              transport: ready.adapter.declarativeApp.transport,
+              prompt: ready.prompt,
+              timeoutMs,
+              terminalTimeoutMs: this.options.terminalTimeoutMs
+            };
+          },
+          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal, target }) => {
+            throwIfTimedOut();
+            const ready = target?.binaryRelPath !== undefined
+              ? { adapter: target.adapter, binaryRelPath: target.binaryRelPath, prompt: target.prompt }
+              : await this.resolveReadyAdapter(request, activeSignal, {
+                appLockHeld,
+                requireNonEmptyPrompt: true
               });
-            } finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
+            if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
+              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
+            }
+            const ws = await this.buildExecutionWorkspace(request, ready, { includeRequestCwd });
+            return {
+              adapter: ws.adapter,
+              binaryRelPath: ready.binaryRelPath,
+              transport: ready.adapter.declarativeApp.transport,
+              paths: ws.paths,
+              reqDir: ws.reqDir,
+              visibleWork: ws.visible.work,
+              visiblePkg: ws.visible.pkg,
+              backend: ws.backend,
+              spec: ws.spec,
+              program: ws.program,
+              prompt: ws.prompt,
+              timeoutMs,
+              terminalTimeoutMs: this.options.terminalTimeoutMs
+            };
+          }
+        });
+      }
+
+      if (transportType === 'local-http') {
+        return await withAppLock(this.lockKey, async () => {
+          throwIfTimedOut();
+          // Local HTTP apps may reuse the server's startup workspace across requests.
+          const ws = await this.prepareExecutionWorkspace(request, signal, {
+            appLockHeld: true,
+            includeRequestCwd: false,
+            requireNonEmptyPrompt: false
           });
+          let retained = false;
+          try {
+            if (ws.adapter.declarativeApp.transport.type !== 'local-http') {
+              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
+            }
+            const transport = ws.adapter.declarativeApp.transport;
+            const httpRequest = execution === 'delegated'
+              ? { ...request, messages: [{ role: 'user' as const, content: ws.prompt }], tools: [] }
+              : {
+                ...request,
+                messages: request.messages
+                  .slice(Math.max(0, request.messages.findLastIndex(message => message.role === 'user')))
+                  .filter(message => message.role !== 'system' && message.role !== 'developer')
+                  .map(message => message.role === 'user' ? { ...message, content: ws.prompt } : message)
+              };
+            if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
+            return await this.http.complete({
+              id: this.id,
+              key: JSON.stringify([ws.adapter.declarativeApp, ws.binaryRelPath, ws.adapter.model]),
+              program: ws.program,
+              paths: ws.paths,
+              spec: ws.spec,
+              backend: ws.backend,
+              sandboxNode: ws.nodeBin,
+              request: httpRequest,
+              transport,
+              model: ws.adapter.model ?? request.model,
+              signal,
+              hasProjectInstructions: ws.hasProjectInstructions,
+              dispatch,
+              retainWorkspace: () => { retained = true; },
+              classify: sample => classifyCliError(this.id, sample, transport.errors)
+            });
+          } finally {
+            if (!retained) await rm(ws.reqDir, { recursive: true, force: true }).catch(() => {});
+          }
+        });
+      }
+
+      const ws = await this.prepareExecutionWorkspace(request, signal, {
+        appLockHeld: false,
+        includeRequestCwd: execution === 'inference',
+        requireNonEmptyPrompt: true
+      });
+      const { adapter, reqDir, visible, backend, spec, program: binInSandbox, prompt } = ws;
+      const native = adapter.declarativeApp.mcpToolProxy;
+      let sessionKey: string | undefined;
+      let priorSession: string | undefined;
+      let releasePriorSession: (() => void) | undefined;
+      if (adapter.declarativeApp.transport.type === 'oneshot-exec' && adapter.declarativeApp.transport.resumeArgs) {
+        const turns = userTurns(request);
+        const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, request.sessionId, history])).digest('hex');
+        sessionKey = hash(turns);
+        const candidate = !request.handoffPrompt && turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
+        if (candidate && !this.busySessions.has(candidate)) {
+          const reservation = Symbol(candidate);
+          priorSession = candidate;
+          this.busySessions.set(candidate, reservation);
+          releasePriorSession = () => {
+            if (this.busySessions.get(candidate) === reservation) {
+              this.busySessions.delete(candidate);
+            }
+          };
         }
-        if (native && request.tools.length) {
-          proxyOwnsDirectory = true;
-          return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv, hermesEnv !== undefined), undefined, { paths, backend, conversation });
+      }
+      const saveSession = (session: string | undefined) => {
+        if (sessionKey && (session || priorSession)) this.sessions.set(sessionKey, session ?? priorSession!);
+      };
+
+      let transportOwnsDirectory = false;
+      try {
+        if (adapter.declarativeApp.transport.type === 'oneshot-exec') {
+          const transport = adapter.declarativeApp.transport;
+          const promptFileHost = join(reqDir, DECLARATIVE_APP_PROMPT_FILE);
+          const promptFileSandbox = join(visible.work, DECLARATIVE_APP_PROMPT_FILE);
+          if (transport.promptInput === 'file') {
+            await writeFile(promptFileHost, prompt, { mode: 0o600, flag: 'wx' });
+          }
+          const vars: Record<string, string> = {
+            prompt,
+            promptFile: promptFileSandbox,
+            ...(priorSession ? { sessionId: priorSession } : {}),
+            ...(adapter.model ? { model: adapter.model } : {})
+          };
+          const baseArgs = substituteArgTemplate(transport.args, vars);
+          const resume = priorSession && transport.resumeArgs ? substituteArgTemplate(transport.resumeArgs, vars) : [];
+          const finalArgs = [...baseArgs, ...resume];
+          const run = async (args: string[], runSignal: AbortSignal) => {
+            const res = await runSandboxedCommand(binInSandbox, args, spec, {
+              signal: runSignal,
+              // Native sessions have a fresh request deadline on each turn and an idle deadline between turns.
+              ...(native && request.tools.length ? {} : { timeoutMs }),
+              maxOutputBytes: 8 * 1024 * 1024,
+              ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
+              backend
+            });
+            if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
+            return extractOneshotReply(res.stdout, transport.output);
+          };
+          dispatch();
+          if (native && request.tools.length) {
+            transportOwnsDirectory = true;
+            return await this.pty.startOneshotMcp({
+              request,
+              signal,
+              timeoutMs,
+              adapter,
+              reqDir,
+              visibleWork: visible.work,
+              run: async (extraArgs, runSignal) => {
+                const { text, sessionId } = await run([...finalArgs, ...extraArgs], runSignal);
+                saveSession(sessionId);
+                return text;
+              },
+              onEnded: releasePriorSession
+            });
+          }
+          const extracted = await run(finalArgs, signal);
+          saveSession(extracted.sessionId);
+          return { text: extracted.text, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
         }
-        if (conversation) {
-          // Use the pinned request-local profile so installed preferences do
-          // not change the model that receives the restored prompt.
-          rawText = await withHermesProfile(adapter, paths, backend, signal, (env, runSignal) =>
-            withHermesInference(request.cwd, visible.work, runSignal, apiBase => tui(runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), {
-              conversation,
-              onUsage: usage => { observedUsage = addUsageCounts(observedUsage, usage); }
-            }));
-        } else {
-          rawText = hermes
-            ? await withHermesInference(request.cwd, visible.work, signal, apiBase => tui(signal, { NOUS_INFERENCE_BASE_URL: apiBase }), {
-              onUsage: usage => { observedUsage = addUsageCounts(observedUsage, usage); }
-            })
-            : await tui(signal);
+
+        if (adapter.declarativeApp.transport.type !== 'acp') {
+          throw new SourceError('upstream', `${this.id} transport changed during preparation`);
         }
-      } else {
         const transport = adapter.declarativeApp.transport;
         const run = async (runSignal: AbortSignal, endpoint?: McpToolEndpoint): Promise<Completion> => {
           const child = await spawnSandboxed(binInSandbox, transport.args, spec, {
@@ -818,7 +702,7 @@ export class DeclarativeApp implements Source {
             },
             spawnChild: () => child
           });
-          const unregister = registerAppTransport(paths, () => client.close());
+          const unregister = registerAppTransport(ws.paths, () => client.close());
           try {
             await client.request('initialize', {
               protocolVersion: 1,
@@ -865,14 +749,14 @@ export class DeclarativeApp implements Source {
             const hasUsage = () => Boolean(endpoint ? endpoint.currentUsage?.() : acpUsage);
             const hasPendingResponse = () => endpoint ? Boolean(endpoint.hasPendingUsage?.()) : pendingAcpIds.size > 0;
             if (hasPendingResponse()) {
-              await new Promise<void>(resolve => {
+              await new Promise<void>(resolveDone => {
                 let done = false;
                 const finish = () => {
                   if (done) return;
                   done = true;
                   onUsageWake = undefined;
                   runSignal.removeEventListener('abort', finish);
-                  resolve();
+                  resolveDone();
                 };
                 onUsageWake = () => { if (!hasPendingResponse()) finish(); };
                 runSignal.addEventListener('abort', finish, { once: true });
@@ -880,12 +764,12 @@ export class DeclarativeApp implements Source {
               });
             }
             if (!hasUsage() && !runSignal.aborted) {
-              await new Promise<void>(resolve => {
+              await new Promise<void>(resolveDone => {
                 const finish = () => {
                   clearTimeout(timer);
                   onUsageWake = undefined;
                   runSignal.removeEventListener('abort', finish);
-                  resolve();
+                  resolveDone();
                 };
                 const timer = setTimeout(finish, 25);
                 onUsageWake = finish;
@@ -905,18 +789,22 @@ export class DeclarativeApp implements Source {
           }
         };
         if (native === 'acp-http' && request.tools.length) {
-          const completion = this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
-            try { return await run(lifetime, endpoint); }
-            finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
+          transportOwnsDirectory = true;
+          return await this.pty.startAcpMcp({
+            request,
+            signal,
+            timeoutMs,
+            reqDir,
+            run
           });
-          proxyOwnsDirectory = true;
-          return await completion;
         }
         return await run(signal);
+      } finally {
+        if (!transportOwnsDirectory) {
+          releasePriorSession?.();
+          await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
-
-      saveSession(newSessionId);
-      return withUsageCounts({ text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true }, observedUsage);
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
@@ -926,49 +814,12 @@ export class DeclarativeApp implements Source {
       if (execution === 'delegated' && dispatched) throw preventReplay(error, `${this.id} failed after dispatch`);
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', `${this.id} request failed`);
-    } finally {
-      if (priorSession && !proxyOwnsDirectory) this.busySessions.delete(priorSession);
-      if (!retained && !proxyOwnsDirectory) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
     }
-  }
-
-  // Runs the CLI with an MCP server that hands its tool calls to the client and
-  // resumes the paused CLI when the client returns the results.
-  private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
-    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal, hermesEnv?: Record<string, string>) => Promise<string>,
-    ended = () => {}, terminal?: { paths: AppSandboxPaths; backend: SandboxBackend; conversation?: CliConversation | undefined }) {
-    const native = adapter.declarativeApp.mcpToolProxy!;
-    const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
-    return this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
-      try {
-        if (native === 'copilot-http') {
-          return reply(await withCopilotMcpConfig(reqDir, visibleWork, endpoint, lifetime, run));
-        }
-        if (typeof native !== 'object') throw new SourceError('upstream', 'MCP entry does not match its transport');
-        const session = async () => {
-          if (native.type === 'config-file') return withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
-          if (!terminal) throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
-          const { paths, backend } = terminal;
-          return withHermesProfile(adapter, paths, backend, lifetime, (env, runSignal) => {
-            if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
-            return withHermesInference(request.cwd, visibleWork, runSignal,
-              apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }), { endpoint, conversation: terminal.conversation });
-          }, endpoint);
-        };
-        // Request-local Hermes profiles keep sessions and MCP configuration separate.
-        // Other terminal adapters can share the same home state with plain runs.
-        return reply(adapter.declarativeApp.transport.type === 'pty-tui' && native.type !== 'hermes-profile'
-          ? await withAppLock(`${resolve(this.directory)}:${this.id}`, session) : await session());
-      } finally {
-        ended();
-        await rm(reqDir, { recursive: true, force: true }).catch(() => {});
-      }
-    });
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
-    await this.proxy.close();
+    await this.pty.close();
     await Promise.allSettled([...this.pending]);
     await this.http.close();
   }
@@ -980,7 +831,7 @@ export interface DeclarativeAppSignupSquire {
 }
 
 function validateAuthUrl(raw: string, auth: { allowedOrigins: string[]; urlPattern?: string }): URL | undefined {
-  const cleaned = stripAnsi(raw).trim().replace(/[),.;]+$/, '');
+  const cleaned = stripTerminalAnsi(raw).trim().replace(/[),.;]+$/, '');
   if (!safePublicHttpsUrl(cleaned)) return undefined;
   let parsed: URL;
   try { parsed = new URL(cleaned); } catch { return undefined; }
@@ -1192,7 +1043,7 @@ export async function setupDeclarativeApp(
           backend,
           onOpenerData: opener!.onFd3Data,
           onLine(line) {
-            const clean = stripAnsi(line);
+            const clean = stripTerminalAnsi(line);
             handleUrls(clean);
             if (auth.type === 'device-code' && !capturedCode) {
               const codeMatch = clean.match(new RegExp(auth.codePattern));

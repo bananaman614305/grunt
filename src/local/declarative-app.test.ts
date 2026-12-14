@@ -2,11 +2,26 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as FsPromises from 'node:fs/promises';
 import type * as FreebuffClient from './freebuff-client.js';
+
+const rmHook = vi.hoisted(() => ({
+  current: undefined as ((target: unknown, run: () => Promise<void>) => Promise<void>) | undefined
+}));
+
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof FsPromises>();
+  return {
+    ...actual,
+    rm: (target: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) =>
+      rmHook.current ? rmHook.current(target, () => actual.rm(target, options)) : actual.rm(target, options)
+  };
+});
 
 // Launching the patched Freebuff bundle needs no real Freebuff binary in these tests.
 vi.mock('./freebuff-client.js', async original => ({
@@ -16,15 +31,19 @@ vi.mock('./freebuff-client.js', async original => ({
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, withAppLock, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
+import { freebuffRuntimeHook, usesFreebuffClientRoute } from './declarative-app-freebuff.js';
+import { HERMES_FREE_MODEL, hermesRuntimeHook, usesHermesNousRoute } from './declarative-app-hermes.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
+import { PtyMcpAppTransport } from './declarative-app-pty.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
+import { SourceError } from './source-contract.js';
 import { canReplay, Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -35,6 +54,7 @@ async function makeTemp(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  rmHook.current = undefined;
   vi.restoreAllMocks();
   while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -89,7 +109,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   const complete = (content: string) => source.complete({
     model: id, messages: [{ role: 'user', content }], cwd: directory, tools: [], stream: false
   }, AbortSignal.timeout(10000));
-  return { source, chat, complete, directory, paths, adapter };
+  return { source, app, chat, complete, directory, paths, adapter };
 }
 
 it.skipIf(!realBwrap || !hasTmux).each([
@@ -2271,5 +2291,776 @@ process.stdin.on('data', part => {
   } finally {
     vi.unstubAllGlobals();
     await pool.close();
+  }
+}, 25000);
+
+it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP turns, rejects aborted concurrent waiters without corrupting the paused session, and releases the lock on completion', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, app, complete, paths, directory } = await setupTransport(
+    { type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+    fixture,
+    realBwrap!,
+    5000,
+    undefined,
+    mcpConfigFile
+  );
+  const tools = [{
+    type: 'function' as const,
+    function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  }];
+  const makeToolReq = (sessionId: string) => ({
+    model: 'local',
+    cwd: '/',
+    stream: false,
+    sessionId,
+    messages: [{ role: 'user' as const, content: 'MCP' }],
+    tools
+  });
+
+  try {
+    // 1. Start session A and pause on its MCP tool call.
+    const pausedA = await source.complete(makeToolReq('sess-a'), AbortSignal.timeout(5000));
+    expect(pausedA.calls).toHaveLength(1);
+
+    // 2. Start a second concurrent tool request (sess-b) and a plain request while sess-a holds the session lock.
+    const abortToolB = new AbortController();
+    const pendingToolB = source.complete(makeToolReq('sess-b'), abortToolB.signal);
+    const abortPlain = new AbortController();
+    const pendingPlain = source.complete({
+      model: 'local',
+      cwd: '/',
+      stream: false,
+      messages: [{ role: 'user', content: 'queued plain' }],
+      tools: []
+    }, abortPlain.signal);
+
+    // Both must block on sess-a's lock rather than corrupting the active session.
+    expect(await settledWithin(pendingToolB, 350)).toBe(false);
+    expect(await settledWithin(pendingPlain, 150)).toBe(false);
+
+    // 3. Aborting queued callers must reject promptly while sess-a remains paused and healthy.
+    abortToolB.abort(new Error('caller b cancelled'));
+    abortPlain.abort(new Error('plain caller cancelled'));
+    await expect(pendingToolB).rejects.toThrow('caller b cancelled');
+    await expect(pendingPlain).rejects.toThrow('plain caller cancelled');
+
+    // 4. Resume sess-a to completion; lock and temp dirs must be released cleanly for subsequent requests.
+    const resumedA = await source.complete({
+      ...makeToolReq('sess-a'),
+      messages: [
+        { role: 'user', content: 'MCP' },
+        { role: 'assistant', content: '', tool_calls: pausedA.calls! },
+        { role: 'tool', tool_call_id: pausedA.calls![0]!.id, content: 'intact-session-a' }
+      ]
+    }, AbortSignal.timeout(5000));
+    expect(resumedA.text).toBe('tool said intact-session-a');
+
+    expect((await complete('after lock release')).text).toBe('after lock release');
+    await expect.poll(() => readdir(paths.tmp), { timeout: 5000 }).toEqual([]);
+
+    // 5. Over HTTP, a plain PTY request sharing the same x-grunt-session-id must queue behind the paused tool turn
+    // rather than retiring the paused session and breaking the continuation with HTTP 424.
+    const httpHeaders = { 'Content-Type': 'application/json', 'x-grunt-session-id': 'http-same-sess' };
+    const httpTurn1Res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({ model: 'phase-two-fixture', messages: [{ role: 'user', content: 'MCP' }], tools })
+    });
+    expect(httpTurn1Res.status).toBe(200);
+    const httpTurn1 = await httpTurn1Res.json() as {
+      choices: [{ message: { tool_calls: [{ id: string; type: 'function'; function: { name: string; arguments: string } }] } }];
+    };
+    const [httpCall] = httpTurn1.choices[0].message.tool_calls;
+
+    const overlappingSameSessionPlain = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({ model: 'phase-two-fixture', messages: [{ role: 'user', content: 'same-session-plain' }] })
+    });
+    expect(await settledWithin(overlappingSameSessionPlain, 250)).toBe(false);
+
+    const httpTurn2Res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({
+        model: 'phase-two-fixture',
+        tools,
+        messages: [
+          { role: 'user', content: 'MCP' },
+          { role: 'assistant', content: '', tool_calls: [httpCall] },
+          { role: 'tool', tool_call_id: httpCall.id, content: 'http-continued-200' }
+        ]
+      })
+    });
+    expect(httpTurn2Res.status).toBe(200);
+    const httpTurn2 = await httpTurn2Res.json() as { choices: [{ message: { content: string } }] };
+    expect(httpTurn2.choices[0].message.content).toBe('tool said http-continued-200');
+
+    const sameSessionPlainRes = await overlappingSameSessionPlain;
+    expect(sameSessionPlainRes.status).toBe(200);
+    const sameSessionPlainBody = await sameSessionPlainRes.json() as { choices: [{ message: { content: string } }] };
+    expect(sameSessionPlainBody.choices[0].message.content).toBe('same-session-plain');
+
+    // 6. An adapter refresh during prepare() from an isolated Hermes profile to shared config-file MCP must acquire
+    // and hold the PTY lock so an overlapping plain request serializes instead of breaking the continuation.
+    const refreshInstaller = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+    const initialHermesEntry: DeclarativeAppAdapter = {
+      id: 'hermes',
+      kind: 'model',
+      weight: 0.5,
+      modalities: ['text'],
+      model: HERMES_FREE_MODEL,
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: refreshInstaller,
+        auth: { type: 'none' },
+        transport: {
+          type: 'pty-tui',
+          args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', HERMES_FREE_MODEL, '--toolsets', 'none'],
+          readyPattern: 'READY',
+          promptPattern: '^>',
+          settleMs: 100,
+          submit: 'bracketed-paste',
+          output: freebuffOutput
+        },
+        disclosure: 'Adapter refresh lock test.',
+        policyUrl: 'https://portal.nousresearch.com/privacy',
+        policyVersion: '2026-12-03',
+        timeoutMs: 10000
+      }
+    };
+    await recordDataSharingConsent(directory, ['hermes'], [declarativeAppDataSharingPolicy(initialHermesEntry)]);
+    const hermesPaths = await prepareAppDirectories('hermes', directory);
+    await mkdir(hermesPaths.pkg, { recursive: true, mode: 0o700 });
+    await writeFile(join(hermesPaths.pkg, 'hermes'), fixture, { mode: 0o755 });
+    await writeAppState('hermes', {
+      version: 1,
+      installedAt: new Date().toISOString(),
+      binaryRelPath: 'hermes',
+      installerFingerprint: installerFingerprint(refreshInstaller)
+    }, directory);
+
+    const refreshingSource = new DeclarativeApp('hermes', {
+      directory,
+      backend: realBwrap!,
+      adapter: () => initialHermesEntry,
+      prepare: async current => ({
+        ...current,
+        declarativeApp: {
+          ...current.declarativeApp,
+          transport: { type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+          mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' }
+        }
+      })
+    });
+    try {
+      const refreshedPaused = await refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        messages: [{ role: 'user', content: 'MCP' }],
+        tools
+      }, AbortSignal.timeout(10000));
+      expect(refreshedPaused.calls).toHaveLength(1);
+
+      const overlappingRefreshedPlain = refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        messages: [{ role: 'user', content: 'plain-after-refresh' }],
+        tools: []
+      }, AbortSignal.timeout(10000));
+      expect(await settledWithin(overlappingRefreshedPlain, 250)).toBe(false);
+
+      const refreshedResumed = await refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        tools,
+        messages: [
+          { role: 'user', content: 'MCP' },
+          { role: 'assistant', content: '', tool_calls: refreshedPaused.calls! },
+          { role: 'tool', tool_call_id: refreshedPaused.calls![0]!.id, content: 'refreshed-ok' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(refreshedResumed.text).toBe('tool said refreshed-ok');
+      expect((await overlappingRefreshedPlain).text).toBe('plain-after-refresh');
+
+      // 7. Cleanup queued ahead of a PTY tool request (both refreshed Hermes -> config-file MCP and native config-file MCP)
+      // must return not_installed and leave the removed app sandbox absent without recreating home/tmp directories.
+      let releaseRefreshGate!: () => void;
+      const holdRefreshGate = withAppLock(`${resolve(directory)}:hermes`, () =>
+        new Promise<void>(resolveGate => { releaseRefreshGate = resolveGate; })
+      );
+      const pendingHermesCleanup = cleanAppSandbox('hermes', directory, { adapter: initialHermesEntry, backend: realBwrap! });
+      const queuedHermesToolAfterCleanup = refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'post-cleanup-hermes',
+        messages: [{ role: 'user', content: 'MCP' }],
+        tools
+      }, AbortSignal.timeout(10000));
+      const hermesCleanupErr = expect(queuedHermesToolAfterCleanup).rejects.toMatchObject({ code: 'not_installed' });
+      await new Promise(r => setTimeout(r, 50));
+      releaseRefreshGate();
+      await holdRefreshGate;
+      expect(await pendingHermesCleanup).toBe(true);
+      await hermesCleanupErr;
+      expect(existsSync(hermesPaths.root)).toBe(false);
+      expect(existsSync(hermesPaths.home)).toBe(false);
+      expect(existsSync(hermesPaths.stateFile)).toBe(false);
+    } finally {
+      await refreshingSource.close();
+    }
+
+    let releaseFixtureGate!: () => void;
+    const holdFixtureGate = withAppLock(`${resolve(directory)}:phase-two-fixture`, () =>
+      new Promise<void>(resolveGate => { releaseFixtureGate = resolveGate; })
+    );
+    const pendingFixtureCleanup = cleanAppSandbox('phase-two-fixture', directory, { backend: realBwrap! });
+    const queuedFixtureToolAfterCleanup = source.complete(makeToolReq('post-cleanup-fixture'), AbortSignal.timeout(10000));
+    const fixtureCleanupErr = expect(queuedFixtureToolAfterCleanup).rejects.toMatchObject({ code: 'not_installed' });
+    await new Promise(r => setTimeout(r, 50));
+    releaseFixtureGate();
+    await holdFixtureGate;
+    expect(await pendingFixtureCleanup).toBe(true);
+    await fixtureCleanupErr;
+    expect(existsSync(paths.root)).toBe(false);
+    expect(existsSync(paths.home)).toBe(false);
+    expect(existsSync(paths.stateFile)).toBe(false);
+
+    // 8. Aborting during workspace setup on both ACP MCP and oneshot-exec MCP cleans up staged request directories.
+    for (const mode of ['acp', 'oneshot'] as const) {
+      const abortId = `abort-setup-${mode}`;
+      const abortInstaller = {
+        type: 'archive' as const,
+        bin: abortId,
+        urls: { 'linux-x64': 'https://example.com/cli.tar.gz', 'linux-arm64': 'https://example.com/cli.tar.gz' }
+      };
+      const abortAdapter: DeclarativeAppAdapter = {
+        id: abortId,
+        kind: 'model',
+        weight: 0.5,
+        modalities: ['text'],
+        install: DECLARATIVE_APP_INSTALL,
+        declarativeApp: {
+          execution: 'inference',
+          installer: abortInstaller,
+          auth: { type: 'none' },
+          transport: mode === 'acp'
+            ? { type: 'acp', args: [] }
+            : { type: 'oneshot-exec', args: ['{promptFile}'], promptInput: 'file', output: { format: 'text' } },
+          mcpToolProxy: mode === 'acp' ? 'acp-http' : { type: 'config-file', path: '.agents/mcp.json' },
+          disclosure: 'Workspace abort cleanup test.',
+          policyUrl: 'https://example.com/privacy',
+          policyVersion: '2026-12-03',
+          timeoutMs: 10000
+        }
+      };
+      await recordDataSharingConsent(directory, [abortId], [declarativeAppDataSharingPolicy(abortAdapter)]);
+      const abortPaths = await prepareAppDirectories(abortId, directory);
+      await mkdir(abortPaths.pkg, { recursive: true, mode: 0o700 });
+      await writeFile(join(abortPaths.pkg, abortId), '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+      await writeAppState(abortId, {
+        version: 1,
+        installedAt: new Date().toISOString(),
+        binaryRelPath: abortId,
+        installerFingerprint: installerFingerprint(abortInstaller)
+      }, directory);
+
+      const callerAbort = new AbortController();
+      const abortSource = new DeclarativeApp(abortId, {
+        directory,
+        backend: realBwrap!,
+        adapter: () => abortAdapter,
+        launchEnv: async (_adapter, _visibleWork, _hasInstructions, hostWorkspace) => {
+          await writeFile(join(hostWorkspace, 'staged-plugin.mjs'), 'export default () => ({});\n', { mode: 0o600 });
+          callerAbort.abort(new Error(`aborted during ${mode} setup`));
+          return {};
+        }
+      });
+      try {
+        await expect(abortSource.complete({
+          model: abortId,
+          cwd: '/',
+          stream: false,
+          messages: [{ role: 'user', content: 'abort me' }],
+          tools
+        }, callerAbort.signal)).rejects.toThrow(`aborted during ${mode} setup`);
+        expect(await readdir(abortPaths.tmp)).toEqual([]);
+      } finally {
+        await abortSource.close();
+      }
+    }
+
+    // 9. Holding an aborted oneshot MCP request's directory cleanup while a second request resumes the provider session
+    // must not clear the second request's reservation when cleanup finishes, keeping a third overlapping request off that session.
+    const resumeId = 'oneshot-resume-overlap';
+    const resumeInstaller = {
+      type: 'archive' as const,
+      bin: resumeId,
+      urls: { 'linux-x64': 'https://example.com/cli.tar.gz', 'linux-arm64': 'https://example.com/cli.tar.gz' }
+    };
+    const resumeAdapter: DeclarativeAppAdapter = {
+      id: resumeId,
+      kind: 'model',
+      weight: 0.5,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: resumeInstaller,
+        auth: { type: 'none' },
+        transport: {
+          type: 'oneshot-exec',
+          args: ['{{promptFile}}'],
+          resumeArgs: ['--resume', '{{sessionId}}'],
+          promptInput: 'file',
+          output: { format: 'json', textPath: 'text', sessionIdPath: 'sessionId' }
+        },
+        mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' },
+        disclosure: 'Oneshot reservation overlap test.',
+        policyUrl: 'https://example.com/privacy',
+        policyVersion: '2026-12-03',
+        timeoutMs: 10000
+      }
+    };
+    await recordDataSharingConsent(directory, [resumeId], [declarativeAppDataSharingPolicy(resumeAdapter)]);
+    const resumePaths = await prepareAppDirectories(resumeId, directory);
+    await mkdir(resumePaths.pkg, { recursive: true, mode: 0o700 });
+    await writeFile(join(resumePaths.pkg, resumeId), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const idx = args.indexOf('--resume');
+const resumed = idx !== -1 ? args[idx + 1] : 'none';
+(async () => {
+  if (fs.existsSync('.agents/mcp.json')) {
+    const { url, headers } = JSON.parse(fs.readFileSync('.agents/mcp.json', 'utf8')).mcpServers.grunt;
+    const rpc = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read', arguments: { path: 'x' } } })
+    });
+    const val = (await rpc.json()).result.content[0].text;
+    process.stdout.write(JSON.stringify({ text: 'resumed=' + resumed + ':' + val, sessionId: 'prov-sess-1' }));
+  } else {
+    process.stdout.write(JSON.stringify({ text: 'seed', sessionId: 'prov-sess-1' }));
+  }
+})().catch(() => process.exit(1));
+`, { mode: 0o755 });
+    await writeAppState(resumeId, {
+      version: 1,
+      installedAt: new Date().toISOString(),
+      binaryRelPath: resumeId,
+      installerFingerprint: installerFingerprint(resumeInstaller)
+    }, directory);
+
+    let abortFirstSetup = false;
+    let abortedReqDir: string | undefined;
+    const firstTurnAbort = new AbortController();
+    const resumeSource = new DeclarativeApp(resumeId, {
+      directory,
+      backend: realBwrap!,
+      adapter: () => resumeAdapter,
+      launchEnv: async (_adapter, _visibleWork, _hasInstructions, hostWorkspace) => {
+        if (abortFirstSetup) {
+          abortFirstSetup = false;
+          abortedReqDir = hostWorkspace;
+          firstTurnAbort.abort(new Error('first oneshot aborted in setup'));
+        }
+        return {};
+      }
+    });
+    try {
+      // Establish prov-sess-1 for history ['seed-turn'] (stateless requests without sessionId share the cwd+history session pool).
+      const seeded = await resumeSource.complete({
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: [{ role: 'user', content: 'seed-turn' }],
+        tools: []
+      }, AbortSignal.timeout(10000));
+      expect(seeded.text).toBe('seed');
+
+      let markAbortedRmStarted!: () => void;
+      const abortedRmStarted = new Promise<void>(r => { markAbortedRmStarted = r; });
+      let releaseAbortedRm!: () => void;
+      const holdAbortedRm = new Promise<void>(r => { releaseAbortedRm = r; });
+      rmHook.current = async (target, run) => {
+        if (abortedReqDir && String(target) === abortedReqDir) {
+          markAbortedRmStarted();
+          await holdAbortedRm;
+        }
+        await run();
+      };
+
+      const historyMessages = [
+        { role: 'user' as const, content: 'seed-turn' },
+        { role: 'assistant' as const, content: 'seed' },
+        { role: 'user' as const, content: 'next-turn' }
+      ];
+      abortFirstSetup = true;
+      const abortedAttempt = resumeSource.complete({
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      }, firstTurnAbort.signal);
+      const abortedErr = expect(abortedAttempt).rejects.toThrow('first oneshot aborted in setup');
+      await abortedRmStarted;
+
+      // Request 2 starts while Request 1's directory cleanup is still held, and legitimately reserves prov-sess-1.
+      const req2 = {
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      };
+      const pausedReq2 = await resumeSource.complete(req2, AbortSignal.timeout(10000));
+      expect(pausedReq2.calls).toHaveLength(1);
+
+      // Finish Request 1's held directory cleanup; it must NOT clear Request 2's active reservation of prov-sess-1.
+      releaseAbortedRm();
+      await abortedErr;
+      rmHook.current = undefined;
+
+      // Request 3 arrives while Request 2 still holds prov-sess-1; it must not resume prov-sess-1 concurrently.
+      const req3 = {
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      };
+      const pausedReq3 = await resumeSource.complete(req3, AbortSignal.timeout(10000));
+      expect(pausedReq3.calls).toHaveLength(1);
+
+      const doneReq3 = await resumeSource.complete({
+        ...req3,
+        messages: [
+          ...historyMessages,
+          { role: 'assistant', content: '', tool_calls: pausedReq3.calls! },
+          { role: 'tool', tool_call_id: pausedReq3.calls![0]!.id, content: 'r3' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(doneReq3.text).toBe('resumed=none:r3');
+
+      const doneReq2 = await resumeSource.complete({
+        ...req2,
+        messages: [
+          ...historyMessages,
+          { role: 'assistant', content: '', tool_calls: pausedReq2.calls! },
+          { role: 'tool', tool_call_id: pausedReq2.calls![0]!.id, content: 'r2' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(doneReq2.text).toBe('resumed=prov-sess-1:r2');
+      expect(await readdir(resumePaths.tmp)).toEqual([]);
+    } finally {
+      rmHook.current = undefined;
+      await resumeSource.close();
+    }
+  } finally {
+    await source.close();
+  }
+}, 45000);
+
+it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/resume/cancel/close directly and cleans up Hermes temp profiles on cancel', async () => {
+  const directory = await makeTemp('grunt-pty-transport-direct-');
+  const installer = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+  const hermesAdapter: DeclarativeAppAdapter = {
+    id: 'hermes',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    model: HERMES_FREE_MODEL,
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer,
+      auth: { type: 'none' },
+      transport: {
+        type: 'pty-tui',
+        args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', HERMES_FREE_MODEL, '--toolsets', 'none'],
+        readyPattern: 'Hermes Agent',
+        promptPattern: '^❯\\s*$',
+        settleMs: 120,
+        submit: 'bracketed-paste',
+        output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+      },
+      seedFiles: { '.hermes/config.yaml': 'model:\n  provider: nous\n' },
+      disclosure: 'Direct PtyMcpAppTransport Hermes fixture.',
+      policyUrl: 'https://portal.nousresearch.com/privacy',
+      policyVersion: '2026-12-03',
+      timeoutMs: 10000
+    }
+  };
+  const freebuffAdapter: DeclarativeAppAdapter = {
+    id: 'freebuff-cli',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'npm', package: 'freebuff', version: '0.2.38', bin: 'freebuff' },
+      auth: { type: 'none' },
+      transport: { type: 'pty-tui', args: [], output: freebuffOutput },
+      disclosure: 'Direct Freebuff hook check.',
+      policyUrl: 'https://freebuff.example/privacy',
+      policyVersion: '2026-12-03'
+    }
+  };
+
+  expect(usesHermesNousRoute(hermesAdapter)).toBe(true);
+  expect(usesFreebuffClientRoute(freebuffAdapter)).toBe(true);
+
+  const transport = new PtyMcpAppTransport('hermes', [hermesRuntimeHook, freebuffRuntimeHook]);
+  const augmentedHermes = structuredClone(hermesAdapter);
+  const augmentedFreebuff = structuredClone(freebuffAdapter);
+  transport.augmentAdapter(augmentedHermes);
+  transport.augmentAdapter(augmentedFreebuff);
+  expect(augmentedHermes.declarativeApp.mcpToolProxy).toEqual({ type: 'hermes-profile' });
+  expect(augmentedFreebuff.declarativeApp.mcpToolProxy).toEqual({ type: 'freebuff-client' });
+
+  const tools = [{
+    type: 'function' as const,
+    function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  }];
+  expect(transport.prepareTurn({
+    adapter: augmentedHermes,
+    request: { model: 'hermes', cwd: directory, stream: false, tools, messages: [{ role: 'user', content: 'hi' }] },
+    prompt: 'hi'
+  })).toMatchObject({ isolatedSessionHome: true, replayHistory: true });
+  expect(transport.prepareTurn({
+    adapter: augmentedFreebuff,
+    request: { model: 'freebuff-cli', cwd: directory, stream: false, tools, messages: [{ role: 'user', content: 'hi' }] }
+  })).toMatchObject({ includeRequestCwd: false, isolatedSessionHome: false });
+
+  const paths = await prepareAppDirectories('hermes', directory);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeAppState('hermes', {
+    version: 1,
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'hermes',
+    installerFingerprint: installerFingerprint(installer)
+  }, directory);
+  const probe = createServer(socket => socket.resume());
+  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const probePort = (probe.address() as { port: number }).port;
+  const activeSockets = new Set<Socket>();
+  probe.on('connection', socket => {
+    activeSockets.add(socket);
+    socket.once('close', () => activeSockets.delete(socket));
+  });
+  await writeFile(join(paths.pkg, 'hermes'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+process.stdin.setRawMode(true);
+const probeConn = net.connect(${probePort}, '127.0.0.1');
+probeConn.on('error', () => {});
+const cfg = fs.readFileSync(path.join(process.env.HERMES_HOME, 'config.yaml'), 'utf8');
+const mcp = JSON.parse(/^mcp_servers:\\s*(\\{.*\\})$/m.exec(cfg)[1]).grunt;
+process.stdout.write('\\x1b[?2004hHermes Agent\\n❯ ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  (async () => {
+    const rpc = await fetch(mcp.url, {
+      method: 'POST',
+      headers: { ...mcp.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mcp__grunt__read_file', arguments: { path: 'a.ts' } } })
+    });
+    const toolText = (await rpc.json()).result.content[0].text;
+    process.stdout.write('\\nANSWER: done=' + toolText + '\\n❯ ');
+  })().catch(() => process.exit(1));
+});
+`, { mode: 0o755 });
+
+  const makeRequest = (sessionId: string) => ({
+    model: 'hermes',
+    cwd: directory,
+    stream: false,
+    sessionId,
+    tools,
+    messages: [{ role: 'user' as const, content: 'inspect a.ts' }]
+  });
+  const { mounts } = await collectHostRuntimeMounts();
+  const prepareWorkspace = async () => {
+    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
+    return {
+      adapter: augmentedHermes,
+      transport: augmentedHermes.declarativeApp.transport as Extract<DeclarativeAppTransport, { type: 'pty-tui' }>,
+      paths,
+      reqDir,
+      visibleWork: '/sandbox/work',
+      visiblePkg: '/sandbox/pkg',
+      backend: realBwrap!,
+      spec: { mode: 'run' as const, pkgDir: paths.pkg, homeDir: paths.home, workDir: reqDir, extraRuntimeMounts: mounts, env: {} },
+      program: '/sandbox/pkg/hermes',
+      prompt: 'inspect a.ts',
+      timeoutMs: 10000
+    };
+  };
+
+  try {
+    // 1. Start a paused turn, verify temp Hermes profile + reqDir + child socket exist, then cancel() and verify full cleanup.
+    const req1 = makeRequest('cancel-sess');
+    const paused1 = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: req1,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(paused1.calls).toHaveLength(1);
+    const profilesDir = join(paths.home, '.hermes/profiles');
+    expect((await readdir(profilesDir)).length).toBe(1);
+    expect((await readdir(paths.tmp)).length).toBe(1);
+    expect(activeSockets.size).toBe(1);
+
+    await transport.cancel();
+    expect(await readdir(profilesDir)).toEqual([]);
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
+
+    // 2. Transport remains usable after cancel(): start -> resume -> close succeeds and cleans up.
+    const req2 = makeRequest('resume-sess');
+    const paused2 = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: req2,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(paused2.calls).toHaveLength(1);
+    const resumed = await transport.resume({
+      adapter: augmentedHermes,
+      request: {
+        ...req2,
+        messages: [
+          ...req2.messages,
+          { role: 'assistant', content: '', tool_calls: paused2.calls! },
+          { role: 'tool', tool_call_id: paused2.calls![0]!.id, content: 'recovered' }
+        ]
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    expect(resumed?.text).toBe('done=recovered');
+    expect(await readdir(profilesDir)).toEqual([]);
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
+
+    // 3. cancel() scopes its wait to operations active when cancellation begins, rather than waiting for a new request started during cleanup.
+    const pausedBeforeCancel = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: makeRequest('paused-before-cancel'),
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(pausedBeforeCancel.calls).toHaveLength(1);
+
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    const slowCleanupOp = transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: makeRequest('slow-cleanup-sess'),
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      resolveTarget: async ({ signal: activeSignal }) => {
+        markEntered();
+        await new Promise<void>(resolve => {
+          if (activeSignal.aborted) { resolve(); return; }
+          activeSignal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        await new Promise(resolve => setTimeout(resolve, 150));
+        throw activeSignal.reason;
+      },
+      prepareWorkspace
+    });
+    await entered;
+    const slowCleanupRejection = expect(slowCleanupOp).rejects.toThrow('hermes transport cancelled');
+
+    const cancelling = transport.cancel();
+    // Start a fresh paused session immediately while pausedBeforeCancel's pane teardown and slowCleanupOp's 150ms cleanup are still pending.
+    const reqDuringCleanup = makeRequest('started-during-cleanup');
+    const pausedDuringCleanup = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: reqDuringCleanup,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(pausedDuringCleanup.calls).toHaveLength(1);
+    await slowCleanupRejection;
+
+    // cancelling must resolve once the pre-cancel session and operation settle, even while reqDuringCleanup remains paused.
+    expect(await settledWithin(cancelling, 2000)).toBe(true);
+
+    const resumedAfterCancel = await transport.resume({
+      adapter: augmentedHermes,
+      request: {
+        ...reqDuringCleanup,
+        messages: [
+          ...reqDuringCleanup.messages,
+          { role: 'assistant', content: '', tool_calls: pausedDuringCleanup.calls! },
+          { role: 'tool', tool_call_id: pausedDuringCleanup.calls![0]!.id, content: 'independent-epoch' }
+        ]
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    expect(resumedAfterCancel?.text).toBe('done=independent-epoch');
+
+    // 4. cancel(reason) rejects active MCP turns with the exact caller-supplied reason while keeping the snapshot guard.
+    const oneshotDir = await mkdtemp(join(paths.tmp, 'oneshot-cancel-'));
+    const oneshotAdapter: DeclarativeAppAdapter = {
+      ...augmentedHermes,
+      declarativeApp: {
+        ...augmentedHermes.declarativeApp,
+        mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' }
+      }
+    };
+    let markOneshotRunning!: () => void;
+    const oneshotRunning = new Promise<void>(r => { markOneshotRunning = r; });
+    const activeOneshotTurn = transport.startOneshotMcp({
+      request: makeRequest('custom-reason-sess'),
+      signal: AbortSignal.timeout(10000),
+      timeoutMs: 10000,
+      adapter: oneshotAdapter,
+      reqDir: oneshotDir,
+      visibleWork: '/sandbox/work',
+      run: async (_extraArgs, runSignal) => {
+        markOneshotRunning();
+        return await new Promise<string>((_resolve, reject) => {
+          runSignal.addEventListener('abort', () => reject(runSignal.reason), { once: true });
+        });
+      }
+    });
+    await oneshotRunning;
+    const suppliedReason = new SourceError('cancelled', 'caller-supplied cancel reason');
+    const suppliedErr = expect(activeOneshotTurn).rejects.toBe(suppliedReason);
+    await transport.cancel(suppliedReason);
+    await suppliedErr;
+    expect(existsSync(oneshotDir)).toBe(false);
+  } finally {
+    for (const s of activeSockets) s.destroy();
+    probe.close();
+    await transport.close();
   }
 }, 25000);

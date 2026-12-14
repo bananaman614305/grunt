@@ -1,18 +1,30 @@
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { access, chmod, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
+import { ACP_NATIVE_TOOL_NAMES, parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
 import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { DiagnosticsStore } from './diagnostics.js';
+import { executable } from './multiplexer.js';
 import { openCodeApp, openCodeRuntimePlugin } from './opencode-app.js';
+import createOpenCodeRuntimePlugin, {
+  ACP_NATIVE_TOOL_NAMES as PLUGIN_NATIVE_TOOL_NAMES,
+  OPENCODE_RUNTIME_READY_FILE,
+  createJsonScanner,
+  extractEventTokens,
+  extractWireUsage,
+  formatAcpUsageLine,
+  isStreamOptionsRejection,
+  reportUsage
+} from './opencode-runtime-helpers.js';
 import { Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -958,3 +970,266 @@ process.stdout.write(JSON.stringify(calls));
     await store.close();
   }
 }, 20000);
+
+it('directly unit-tests extracted OpenCode plugin usage helpers, ACP_NATIVE_TOOL_NAMES sync, and native tool denial lifecycle', async () => {
+  expect(PLUGIN_NATIVE_TOOL_NAMES).toBe(ACP_NATIVE_TOOL_NAMES);
+
+  // Usage line bounds and schema validation.
+  expect(formatAcpUsageLine({ inputTokens: 120, outputTokens: 30, cachedInputTokens: 40, reasoningTokens: 6 }, 3))
+    .toBe('GRUNT_ACP_USAGE {"id":3,"inputTokens":120,"outputTokens":30,"cachedInputTokens":40,"reasoningTokens":6}');
+  // Cached count exceeding inputTokens is omitted; non-positive reqId is omitted.
+  expect(formatAcpUsageLine({ inputTokens: 10, outputTokens: 5, cachedInputTokens: 11 }, 0))
+    .toBe('GRUNT_ACP_USAGE {"inputTokens":10,"outputTokens":5}');
+  expect(formatAcpUsageLine({ inputTokens: -1, outputTokens: 5 }, 1)).toBeUndefined();
+  const capturedLines: string[] = [];
+  expect(reportUsage({ inputTokens: 15, outputTokens: 4 }, 2, line => capturedLines.push(line))).toBe(true);
+  expect(capturedLines).toEqual(['GRUNT_ACP_USAGE {"id":2,"inputTokens":15,"outputTokens":4}']);
+
+  // Gemini usageMetadata and Anthropic message wire usage extraction.
+  const geminiState = {};
+  extractWireUsage({
+    usageMetadata: { promptTokenCount: 250, candidatesTokenCount: 40, thoughtsTokenCount: 15, cachedContentTokenCount: 100 }
+  }, geminiState);
+  expect(geminiState).toEqual({
+    usage: { inputTokens: 250, outputTokens: 55, cachedInputTokens: 100, reasoningTokens: 15 }
+  });
+
+  const anthropicMsgState = {};
+  extractWireUsage({
+    type: 'message',
+    usage: { input_tokens: 50, cache_read_input_tokens: 25, cache_creation_input_tokens: 10, output_tokens: 12 }
+  }, anthropicMsgState);
+  expect(anthropicMsgState).toEqual({
+    usage: { inputTokens: 85, outputTokens: 12, cachedInputTokens: 25 }
+  });
+
+  expect(extractEventTokens({ input: 0, output: 0 })).toBeUndefined();
+  expect(extractEventTokens({ input: 40, output: 10, reasoning: 3, cache: { read: 20, write: 5 } }))
+    .toEqual({ inputTokens: 65, outputTokens: 13, cachedInputTokens: 20, reasoningTokens: 3 });
+
+  const scanner = createJsonScanner();
+  scanner.write('{"type":"response.completed","response":{"usageMetadata":{"promptTokenCount":44,');
+  scanner.write('"candidatesTokenCount":11}}}');
+  expect(scanner.result()).toEqual({
+    type: 'response.completed',
+    response: { usageMetadata: { promptTokenCount: 44, candidatesTokenCount: 11 } }
+  });
+
+  expect(isStreamOptionsRejection({
+    text: '{"error":{"param":"stream_options.include_usage","message":"not allowed"}}',
+    json: { error: { param: 'stream_options.include_usage', message: 'not allowed' } },
+    complete: true,
+    isJsonContentType: true
+  })).toBe(true);
+  expect(isStreamOptionsRejection({
+    text: '{"error":{"type":"PolicyError","param":"stream_options"}}',
+    json: { error: { type: 'PolicyError', param: 'stream_options' } },
+    complete: true,
+    isJsonContentType: true
+  })).toBe(false);
+
+  // Direct in-process plugin hooks: ready file, Grunt MCP allow, native tool denial, single continuation, diagnostics.
+  const dir = await makeTemp('grunt-opencode-direct-');
+  const reports: string[] = [];
+  let fetchCount = 0;
+  const plugin = await createOpenCodeRuntimePlugin({
+    directory: dir,
+    report: line => reports.push(line),
+    fetcher: (async () => {
+      fetchCount++;
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: 'ok-' + fetchCount } }],
+        usage: { prompt_tokens: 10 * fetchCount, completion_tokens: 2 * fetchCount }
+      }), {
+        status: fetchCount === 3 ? 429 : 200,
+        headers: { 'content-type': 'application/json', ...(fetchCount === 3 ? { 'retry-after': '17' } : {}) }
+      });
+    }) as typeof fetch
+  });
+
+  const config: { provider: { opencode: { options?: { fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } } } } = {
+    provider: { opencode: {} }
+  };
+  plugin.config(config);
+  expect(await readFile(join(dir, OPENCODE_RUNTIME_READY_FILE), 'utf8')).toBe('');
+  const wrappedFetch = config.provider.opencode.options!.fetch!;
+
+  // 1. Initial request allowed; unapproved retry without grunt_* tool or denial is blocked.
+  const res1 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  await res1.json();
+  await expect(wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('OpenCode retry stopped');
+
+  // 2. Grunt MCP tool execution passes and unlocks the next provider request.
+  expect(() => plugin['tool.execute.before']({ tool: 'grunt_lookup' })).not.toThrow();
+  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
+  const res2 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  await res2.json();
+
+  // 3. Native tool in ACP_NATIVE_TOOL_NAMES is denied, permits exactly one continuation, then emits GRUNT_ACP_NATIVE_ACTION on repeat.
+  expect(() => plugin['tool.execute.before']({ tool: 'bash' }))
+    .toThrow('The user rejected permission to use this specific tool call.');
+  expect(reports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([]);
+
+  const res3 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  expect(res3.status).toBe(429);
+  expect(() => plugin['tool.execute.before']({ tool: 'edit' }))
+    .toThrow('The user rejected permission to use this specific tool call.');
+  expect(() => plugin['tool.execute.before']({ tool: 'custom_unknown_tool' }))
+    .toThrow('The user rejected permission to use this specific tool call.');
+  expect(reports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([
+    'GRUNT_ACP_NATIVE_ACTION edit',
+    'GRUNT_ACP_NATIVE_ACTION'
+  ]);
+  await expect(wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('OpenCode retry stopped');
+
+  plugin.event({ event: { type: 'session.status', properties: { status: { type: 'retry' } } } });
+  plugin.event({ event: { type: 'session.error', properties: { error: { name: 'ContentFilterError' } } } });
+  plugin.event({ event: { type: 'session.error', properties: { error: { name: 'ProviderAuthError' } } } });
+  expect(reports).toEqual(expect.arrayContaining([
+    'GRUNT_ACP_USAGE_START 1',
+    'GRUNT_ACP_USAGE {"id":1,"inputTokens":10,"outputTokens":2}',
+    'GRUNT_ACP_USAGE_END 1',
+    'GRUNT_ACP_USAGE_START 2',
+    'GRUNT_ACP_USAGE {"id":2,"inputTokens":20,"outputTokens":4}',
+    'GRUNT_ACP_USAGE_END 2',
+    'GRUNT_ACP_HTTP_429 17',
+    'GRUNT_ACP_POLICY_REFUSAL',
+    'GRUNT_ACP_AUTH_REQUIRED'
+  ]));
+});
+
+it('copies and bundles the extracted OpenCode runtime plugin reliably in built dist/ and standalone daemon.mjs', async () => {
+  const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+  const srcPlugin = await readFile(join(repoRoot, 'src/local/opencode-runtime-plugin.mjs'), 'utf8');
+  expect(openCodeRuntimePlugin).toBe(srcPlugin);
+
+  const existingDir = await makeTemp('grunt-opencode-existing-out-');
+  const canaryFile = join(existingDir, 'keep.txt');
+  await writeFile(canaryFile, 'preserve-existing-dir', 'utf8');
+  const rejectedBuild = spawnSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--out-dir', existingDir], {
+    cwd: repoRoot,
+    encoding: 'utf8'
+  });
+  expect(rejectedBuild.status).not.toBe(0);
+  expect(rejectedBuild.stderr).toMatch(/EEXIST/);
+  expect(await readFile(canaryFile, 'utf8')).toBe('preserve-existing-dir');
+
+  const tempPkg = await makeTemp('grunt-opencode-dist-build-');
+  await Promise.all(['package.json', 'node_modules', 'registry'].map(entry =>
+    symlink(join(repoRoot, entry), join(tempPkg, entry))
+  ));
+  const builtOutDir = join(tempPkg, 'dist');
+  execFileSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--out-dir', builtOutDir], { cwd: repoRoot, stdio: 'pipe' });
+  const distPluginPath = join(builtOutDir, 'local/opencode-runtime-plugin.mjs');
+  expect(await readFile(distPluginPath, 'utf8')).toBe(srcPlugin);
+
+  // OpenCode's loader iterates every module export as a plugin factory, so the staged entry point must export only default.
+  const stagedMod = await import(pathToFileURL(distPluginPath).href) as Record<string, unknown>;
+  expect(Object.keys(stagedMod)).toEqual(['default']);
+  expect(typeof stagedMod.default).toBe('function');
+
+  const builtApp = await import(pathToFileURL(join(builtOutDir, 'local/opencode-app.js')).href) as {
+    openCodeRuntimePlugin: string;
+  };
+  expect(builtApp.openCodeRuntimePlugin).toBe(srcPlugin);
+
+  const opencodeBin = await executable('opencode').catch(() => undefined);
+  if (opencodeBin) {
+    const ocWorkspace = await makeTemp('grunt-opencode-real-loader-');
+    const stagedPluginFile = join(ocWorkspace, 'grunt-opencode-runtime.mjs');
+    await writeFile(stagedPluginFile, builtApp.openCodeRuntimePlugin, { mode: 0o600 });
+    const child = spawn(opencodeBin, ['acp'], {
+      cwd: ocWorkspace,
+      env: {
+        ...process.env,
+        HOME: ocWorkspace,
+        XDG_CONFIG_HOME: join(ocWorkspace, 'config'),
+        XDG_DATA_HOME: join(ocWorkspace, 'data'),
+        XDG_STATE_HOME: join(ocWorkspace, 'state'),
+        npm_config_offline: 'true',
+        OPENCODE_DB: ':memory:',
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
+        OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+        OPENCODE_DISABLE_CLAUDE_CODE: '1',
+        OPENCODE_DISABLE_AUTOCOMPACT: '1',
+        OPENCODE_AUTH_CONTENT: '{}',
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          model: 'opencode/big-pickle',
+          small_model: 'opencode/big-pickle',
+          enabled_providers: ['opencode'],
+          provider: { opencode: { whitelist: ['big-pickle'] } },
+          plugin: [stagedPluginFile],
+          permission: { '*': { '*': 'deny', './**': 'deny' }, 'grunt_*': 'allow' },
+          agent: { title: { disable: true } },
+          snapshot: false,
+          share: 'disabled'
+        })
+      },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timeout = setTimeout(() => rejectReady(new Error('Timed out waiting for OpenCode ACP session/new')), 15000);
+        let stdout = '';
+        let sentSessionNew = false;
+        child.on('error', err => {
+          clearTimeout(timeout);
+          rejectReady(err);
+        });
+        child.stdout.on('data', chunk => {
+          stdout += String(chunk);
+          for (const line of stdout.split('\n')) {
+            if (!line.trim()) continue;
+            try {
+              const msg = JSON.parse(line) as { id?: number; error?: unknown };
+              if (msg.id === 1 && !sentSessionNew) {
+                sentSessionNew = true;
+                child.stdin.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 2,
+                  method: 'session/new',
+                  params: { cwd: ocWorkspace, mcpServers: [] }
+                }) + '\n');
+              } else if (msg.id === 2) {
+                clearTimeout(timeout);
+                if (msg.error) rejectReady(new Error(JSON.stringify(msg.error)));
+                else resolveReady();
+                return;
+              }
+            } catch { /* wait for complete JSON-RPC line */ }
+          }
+        });
+        child.stdin.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: 1, clientCapabilities: {} }
+        }) + '\n');
+      });
+      await expect(access(join(ocWorkspace, OPENCODE_RUNTIME_READY_FILE))).resolves.toBeUndefined();
+      const logDir = join(ocWorkspace, 'data/opencode/log');
+      const logFiles = await readdir(logDir).catch(() => []);
+      for (const file of logFiles) {
+        const logText = await readFile(join(logDir, file), 'utf8');
+        expect(logText).not.toContain('Plugin export is not a function');
+        expect(logText).not.toMatch(/level=ERROR.*plugin/i);
+      }
+    } finally {
+      child.kill();
+    }
+  }
+
+  // Verify standalone daemon.mjs copied to an isolated folder with no sibling plugin file still embeds the plugin source.
+  const isolated = await makeTemp('grunt-opencode-daemon-isolated-');
+  const standaloneDaemon = join(isolated, 'daemon.mjs');
+  execFileSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--daemon-only', standaloneDaemon], {
+    cwd: repoRoot,
+    stdio: 'pipe'
+  });
+  const daemonSource = await readFile(standaloneDaemon, 'utf8');
+  expect(daemonSource).toContain('GRUNT_ACP_USAGE ');
+  expect(daemonSource).toContain(OPENCODE_RUNTIME_READY_FILE);
+}, 60000);
