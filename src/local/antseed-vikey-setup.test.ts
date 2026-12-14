@@ -1,6 +1,6 @@
 import type * as fsPromises from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, symlink, lstat, readlink } from 'node:fs/promises';
-import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -237,7 +237,9 @@ it('leaves a config and plugin link another operation put in place of its own, e
     // copies of the config and plugin link, and writes the receipt first.
     const identical = readFileSync(p.config);
     writeFileSync(`${p.config}.other`, identical, { mode: 0o600 }); renameSync(`${p.config}.other`, p.config);
-    unlinkSync(link); symlinkSync(join(p.runtime, 'node_modules'), link);
+    // Replaced atomically, as a rename over the path, so it is a distinct file;
+    // an unlinked inode number can be reused at once and cannot prove ownership.
+    symlinkSync(join(p.runtime, 'node_modules'), `${link}.other`); renameSync(`${link}.other`, link);
     writeFileSync(p.receipt, 'other operation receipt', { mode: 0o600 });
   };
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
