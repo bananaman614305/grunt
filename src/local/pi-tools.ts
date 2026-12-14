@@ -1,24 +1,20 @@
 import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { access, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { generateOutline } from './pi-outline.js';
+import { PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
 export const DEFAULT_READ_MAX_LINES = 2000;
 export const DEFAULT_READ_MAX_BYTES = 50 * 1024;
 export const MAX_DISPLAY_LINE_CHARS = 2000;
 
-const IMAGE_SNIFF_BYTES = 4100;
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
-const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const LINE_HASH_PREFIX_RE = /^\d+:[0-9a-f]{2,4}\|/i;
 const HASH_REF_RE = /^(\d+):([0-9a-f]{2,4})(?:\|.*)?$/i;
 const INLINE_CLIP_MARKER_RE = /\[\.\.\. line \d+ clipped at \d+\/\d+ chars\]/;
 const BANNER_LINE_RES = [
-  /^\[Showing lines \d+-\d+ of \d+(?: \([^)]*\))?\. Use offset=\d+ to continue\.\]$/,
-  /^\[\d+ more lines in file\. Use offset=\d+ to continue\.\]$/,
+  PI_READ_BANNER_LINE_RE,
   /^\[Outline of .+ \(\d+ lines\) — .*\]$/,
   /^\[\.\.\. \d+ more outline entries omitted; .*\]$/,
 ];
@@ -128,81 +124,18 @@ function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error('Operation aborted');
 }
 
-function normalizeInputPath(input: string): string {
-  let normalized = input.replace(UNICODE_SPACES_RE, ' ');
-  if (normalized.startsWith('@')) normalized = normalized.slice(1);
-  if (normalized === '~') return homedir();
-  if (normalized.startsWith('~/') || (process.platform === 'win32' && normalized.startsWith('~\\'))) {
-    return join(homedir(), normalized.slice(2));
-  }
-  if (/^file:\/\//.test(normalized)) return fileURLToPath(normalized);
-  return normalized;
-}
-
 function resolvePathToCwd(filePath: string, cwd: string): string {
-  const normalized = normalizeInputPath(filePath);
-  const normalizedBase = normalizeInputPath(cwd);
-  return isAbsolute(normalized) ? resolve(normalized) : resolve(normalizedBase, normalized);
-}
-
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path, constants.F_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  return resolveExistingPiPath(filePath, cwd);
 }
 
 async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
-  const resolved = resolvePathToCwd(filePath, cwd);
-  if (await fileExists(resolved)) return resolved;
-  const variants = [
-    resolved.replace(/ (AM|PM)\./gi, '\u202F$1.'),
-    resolved.normalize('NFD'),
-    resolved.replace(/'/g, '\u2019'),
-    resolved.normalize('NFD').replace(/'/g, '\u2019'),
-  ];
-  for (const variant of variants) {
-    if (variant !== resolved && (await fileExists(variant))) return variant;
-  }
-  return resolved;
-}
-
-function detectImageMime(buffer: Buffer): string | null {
-  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return buffer[3] === 0xf7 ? null : 'image/jpeg';
-  }
-  if (buffer.length >= 16 && PNG_SIGNATURE.every((b, idx) => buffer[idx] === b) && buffer.subarray(12, 16).toString('ascii') === 'IHDR') {
-    let offset = 8;
-    while (offset + 8 <= buffer.length) {
-      const len = buffer.readUInt32BE(offset);
-      const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
-      if (type === 'acTL') return null;
-      if (type === 'IDAT') return 'image/png';
-      const next = offset + 8 + len + 4;
-      if (next <= offset || next > buffer.length) return null;
-      offset = next;
-    }
-    return 'image/png';
-  }
-  const head6 = buffer.subarray(0, 6).toString('ascii');
-  if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif';
-  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp';
-  }
-  if (buffer.length >= 26 && buffer.subarray(0, 2).toString('ascii') === 'BM') {
-    return 'image/bmp';
-  }
-  return null;
+  return resolvePathToCwd(filePath, cwd);
 }
 
 async function sniffImageMimeFromFile(filePath: string): Promise<string | null> {
   const handle = await open(filePath, 'r');
   try {
-    const buf = Buffer.alloc(IMAGE_SNIFF_BYTES);
-    const { bytesRead } = await handle.read(buf, 0, IMAGE_SNIFF_BYTES, 0);
-    return detectImageMime(buf.subarray(0, bytesRead));
+    return await sniffPiImageMime(handle);
   } finally {
     await handle.close();
   }
@@ -338,7 +271,7 @@ function standardTruncateRead(allLines: string[], offset: number | undefined, li
     if (userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length) {
       const remaining = allLines.length - (startLine + userLimitedLines);
       const nextOffset = startLine + userLimitedLines + 1;
-      return textResult(`${selectedContent}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`);
+      return textResult(`${selectedContent}\n\n${PI_READ_MORE_BANNER(remaining, nextOffset)}`);
     }
     return textResult(selectedContent);
   }
@@ -348,25 +281,30 @@ function standardTruncateRead(allLines: string[], offset: number | undefined, li
     return textResult(`[Line ${startLineDisplay} is ${firstBytes}B, exceeds ${DEFAULT_READ_MAX_BYTES / 1024}KB limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_READ_MAX_BYTES}]`);
   }
 
-  const out: string[] = [];
-  let outBytes = 0;
-  let truncatedBy: 'lines' | 'bytes' = 'lines';
-  for (let i = 0; i < selectedLines.length && i < DEFAULT_READ_MAX_LINES; i++) {
-    const line = selectedLines[i]!;
-    const bytes = Buffer.byteLength(line, 'utf8') + (i > 0 ? 1 : 0);
-    if (outBytes + bytes > DEFAULT_READ_MAX_BYTES) {
-      truncatedBy = 'bytes';
-      break;
-    }
-    out.push(line);
-    outBytes += bytes;
-  }
+  const window = selectReadLines(selectedLines, DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES,
+    count => count < selectedLines.length);
+  const out = window.lines;
+  const truncatedBy = window.reason;
   const endLineDisplay = startLineDisplay + out.length - 1;
-  const nextOffset = endLineDisplay + 1;
-  const notice = truncatedBy === 'lines'
-    ? `[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`
-    : `[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${DEFAULT_READ_MAX_BYTES / 1024}KB limit). Use offset=${nextOffset} to continue.]`;
+  const notice = PI_READ_WINDOW_BANNER(startLineDisplay, endLineDisplay, totalFileLines,
+    truncatedBy === 'lines' ? '' : ` (${DEFAULT_READ_MAX_BYTES / 1024}KB limit)`);
   return textResult(`${out.join('\n')}\n\n${notice}`);
+}
+
+function selectReadLines(lines: Iterable<string>, maxLines: number, maxBytes: number, hasMore: (selected: number) => boolean) {
+  const selected: string[] = [];
+  let bytes = 0;
+  const iterator = lines[Symbol.iterator]();
+  for (;;) {
+    if (selected.length >= maxLines) return { lines: selected, reason: hasMore(selected.length) ? 'lines' as const : 'none' as const };
+    const next = iterator.next();
+    if (next.done) return { lines: selected, reason: 'none' as const };
+    const line = next.value;
+    const lineBytes = Buffer.byteLength(line, 'utf8') + (selected.length ? 1 : 0);
+    if (selected.length && bytes + lineBytes > maxBytes) return { lines: selected, reason: 'bytes' as const };
+    selected.push(line);
+    bytes += lineBytes;
+  }
 }
 
 function formatSizeShort(bytes: number): string {
@@ -724,7 +662,7 @@ function applyLegacyEdits(
 
 async function writeAtomicTarget(targetPath: string, content: string): Promise<void> {
   const info = await stat(targetPath);
-  const tmpPath = join(dirname(targetPath), `.grunt-edit-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+  const tmpPath = join(dirname(targetPath), `.grunt-edit-${process.pid}-${randomUUID()}.tmp`);
   try {
     await writeFile(tmpPath, content, { encoding: 'utf8', mode: info.mode & 0o777, flag: 'wx' });
     await rename(tmpPath, targetPath);
@@ -855,31 +793,25 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const sourceEnd = limit === undefined ? totalLines : Math.min(totalLines, startIdx + Math.trunc(limit));
       const requestedEnd = !full && limit === undefined ? Math.min(sourceEnd, startIdx + DEFAULT_READ_MAX_LINES) : sourceEnd;
 
-      const formatted: string[] = [];
-      let totalBytes = 0;
-      let hitByteLimit = false;
-      let clippedLine = false;
-      for (let i = startIdx; i < requestedEnd; i++) {
-        const rendered = formatHashLine(i + 1, doc.records[i]!.text);
-        const lineBytes = Buffer.byteLength(rendered, 'utf8') + (formatted.length > 0 ? 1 : 0);
-        // Never drop the first line in a range (#10775); honor full: true without ordinary byte/line cap.
-        if (!full && formatted.length > 0 && totalBytes + lineBytes > DEFAULT_READ_MAX_BYTES) {
-          hitByteLimit = true;
-          break;
-        }
-        formatted.push(rendered);
-        totalBytes += lineBytes;
-        if (doc.records[i]!.text.length > MAX_DISPLAY_LINE_CHARS) clippedLine = true;
-      }
+      const maxLines = limit === undefined && !full ? DEFAULT_READ_MAX_LINES : Infinity;
+      const maxBytes = full ? Infinity : DEFAULT_READ_MAX_BYTES;
+      const formattedLines = function* () {
+        for (let i = startIdx; i < requestedEnd; i++) yield formatHashLine(i + 1, doc.records[i]!.text);
+      }();
+      const window = selectReadLines(formattedLines, maxLines, maxBytes,
+        count => startIdx + count < sourceEnd);
+      const formatted = window.lines;
+      const hitByteLimit = window.reason === 'bytes';
+      const clippedLine = formatted.some((_line, index) => doc.records[startIdx + index]!.text.length > MAX_DISPLAY_LINE_CHARS);
 
       const lastDisplayed = startIdx + formatted.length;
       let body = formatted.join('\n');
-      if (hitByteLimit || (!full && limit === undefined && lastDisplayed < totalLines)) {
+      if (hitByteLimit || window.reason === 'lines' || (!full && limit === undefined && lastDisplayed < totalLines)) {
         const reason = hitByteLimit ? ` (${formatSizeShort(DEFAULT_READ_MAX_BYTES)} limit)` : '';
-        body += `\n\n[Showing lines ${startIdx + 1}-${lastDisplayed} of ${totalLines}${reason}. Use offset=${lastDisplayed + 1} to continue.]`;
+        body += `\n\n${PI_READ_WINDOW_BANNER(startIdx + 1, lastDisplayed, totalLines, reason)}`;
       } else if (limit !== undefined && lastDisplayed < totalLines) {
         const remaining = totalLines - lastDisplayed;
-        body += `\n\n[${remaining} more lines in file. Use offset=${lastDisplayed + 1} to continue.]`;
+        body += `\n\n${PI_READ_MORE_BANNER(remaining, lastDisplayed + 1)}`;
       }
       const truncated = clippedLine || lastDisplayed < sourceEnd;
       await options.captureReadSource?.(toolCallId, Buffer.byteLength(body), formatted.length, truncated, () => {

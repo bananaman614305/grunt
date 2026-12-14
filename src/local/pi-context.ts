@@ -4,10 +4,10 @@ import { constants, createWriteStream } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { appendFile, chmod, copyFile, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath } from 'node:url';
+import { PI_READ_CONTINUATION_RE, resolveExistingPiPath } from './pi-file-utils.js';
 
 // The reread-loop session had a median of 197 KB of tool results. Leave room
 // above that before masking and retain twice the 96 KiB recent preview allowance.
@@ -34,9 +34,6 @@ type Message = {
   stopReason?: string;
   timestamp?: number;
   content?: string | Part[];
-  summary?: string;
-  command?: string;
-  output?: string;
   excludeFromContext?: boolean;
   customType?: string;
   display?: boolean;
@@ -102,14 +99,8 @@ function replaceText<T extends Part>(parts: T[], text: string): (T | Text)[] {
 
 function pathFromInput(input: Record<string, unknown>, cwd: string) {
   if (typeof input.path !== 'string' || !input.path) return;
-  const path = input.path.replace(/^@/, '').replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, ' ');
-  if (path === '~') return homedir();
-  if (path.startsWith('~/')) return resolve(homedir(), path.slice(2));
-  if (path.startsWith('file://')) {
-    try { return fileURLToPath(path); }
-    catch { return; }
-  }
-  return resolve(cwd, path);
+  try { return resolveExistingPiPath(input.path, cwd); }
+  catch { return; }
 }
 
 function readRequest(input: Record<string, unknown>, cwd: string): ReadRequest | undefined {
@@ -203,8 +194,7 @@ function managedOutput(tool: string | undefined) {
 }
 
 function readBody(text: string) {
-  // Pi adds either of these footers to tell the caller how to continue a read.
-  return text.replace(/\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]*\))?\. |\d+ more lines in file\. )Use offset=\d+ to continue\.\]$/, '');
+  return text.replace(PI_READ_CONTINUATION_RE, '');
 }
 
 function lineCount(text: string) {
@@ -463,9 +453,13 @@ export function createPiContext() {
             // For a line Pi could not read, its recovery hint is the only usable result.
             if (oversizedFirstLine) return;
             const spillText = textRead && !nativeReadTruncated ? body : original;
-            return await saveOutput(await spillRoot(), spillText, nativePath && isAbsolute(nativePath) ? nativePath : undefined);
+            try {
+              return await saveOutput(await spillRoot(), spillText, nativePath && isAbsolute(nativePath) ? nativePath : undefined);
+            } catch (error) {
+              spillDirectory = undefined;
+              throw error;
+            }
           } catch {
-            spillDirectory = undefined;
             return undefined;
           }
         })();

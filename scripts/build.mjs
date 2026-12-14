@@ -63,14 +63,10 @@ await copyFile('src/local/opencode-runtime-plugin.mjs', join(outDir, 'local/open
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.
 if (posthogKey) await writeFile(join(outDir, 'local/telemetry-key.js'), `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
 await bundleDaemon(join(outDir, 'local/daemon.mjs'));
-const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await distImport('local/pi-audit-bundle.js');
-await writeFile(join(outDir, 'local', PI_AUDIT_MODULE_FILE), await bundlePiAudit());
-const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await distImport('local/pi-context-bundle.js');
-await writeFile(join(outDir, 'local', PI_CONTEXT_MODULE_FILE), await bundlePiContext());
-const { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } = await distImport('local/pi-receipts-bundle.js');
-await writeFile(join(outDir, 'local', PI_RECEIPTS_MODULE_FILE), await bundlePiReceipts());
-const { bundlePiTools, copyPiGrammars, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR } = await distImport('local/pi-tools-bundle.js');
-await writeFile(join(outDir, 'local', PI_TOOLS_MODULE_FILE), await bundlePiTools());
+const { PI_BUNDLES, bundlePiModule, copyPiGrammars, PI_GRAMMARS_DIR } = await distImport('local/pi-bundles.js');
+for (const bundle of Object.values(PI_BUNDLES)) {
+  await writeFile(join(outDir, 'local', bundle.file), await bundlePiModule(Object.keys(PI_BUNDLES).find(name => PI_BUNDLES[name].file === bundle.file)));
+}
 await copyPiGrammars(join(outDir, 'local', PI_GRAMMARS_DIR));
 
 await mkdir(join(outDir, 'registry'), { recursive: true });

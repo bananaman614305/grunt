@@ -1,8 +1,6 @@
-import { accessSync, constants } from 'node:fs';
-import { createRequire } from 'node:module';
-import { extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { extname } from 'node:path';
 import { Language, Parser, type Node as SyntaxNode } from 'web-tree-sitter';
+import { PI_GRAMMAR_SPECS, resolvePiGrammarAsset } from './pi-bundles.js';
 
 export type OutlineGrammarName = 'html' | 'javascript' | 'typescript' | 'tsx' | 'css' | 'python';
 
@@ -21,24 +19,6 @@ export interface OutlineOptions {
 
 const DEFAULT_MAX_OUTLINE_ENTRIES = 220;
 const DEFAULT_MAX_OUTLINE_BYTES = 12 * 1024;
-
-const GRAMMAR_FILENAMES: Record<OutlineGrammarName, string> = {
-  html: 'tree-sitter-html.wasm',
-  javascript: 'tree-sitter-javascript.wasm',
-  typescript: 'tree-sitter-typescript.wasm',
-  tsx: 'tree-sitter-tsx.wasm',
-  css: 'tree-sitter-css.wasm',
-  python: 'tree-sitter-python.wasm',
-};
-
-const GRAMMAR_PACKAGES: Record<OutlineGrammarName, string> = {
-  html: 'tree-sitter-html/tree-sitter-html.wasm',
-  javascript: 'tree-sitter-javascript/tree-sitter-javascript.wasm',
-  typescript: 'tree-sitter-typescript/tree-sitter-typescript.wasm',
-  tsx: 'tree-sitter-typescript/tree-sitter-tsx.wasm',
-  css: 'tree-sitter-css/tree-sitter-css.wasm',
-  python: 'tree-sitter-python/tree-sitter-python.wasm',
-};
 
 const HTML_LANDMARK_TAGS = new Set([
   'head',
@@ -62,17 +42,7 @@ const HTML_LANDMARK_TAGS = new Set([
 ]);
 
 let parserInitPromise: Promise<boolean> | undefined;
-let parserInitializedFrom: string | undefined;
 const languageCache = new Map<string, Promise<Language | null>>();
-
-function fileReadable(path: string): boolean {
-  try {
-    accessSync(path, constants.R_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export function detectOutlineLanguage(filePath: string): OutlineGrammarName | 'markdown' | 'generic' {
   const ext = extname(filePath).toLowerCase();
@@ -105,52 +75,21 @@ export function detectOutlineLanguage(filePath: string): OutlineGrammarName | 'm
   }
 }
 
-function resolveDefaultCoreWasm(explicitDir?: string): string | undefined {
-  if (explicitDir) {
-    const candidate = join(explicitDir, 'web-tree-sitter.wasm');
-    return fileReadable(candidate) ? candidate : undefined;
-  }
-  const sibling = fileURLToPath(new URL('./grunt-pi-grammars/web-tree-sitter.wasm', import.meta.url));
-  if (fileReadable(sibling)) return sibling;
-  const distSibling = fileURLToPath(new URL('../../dist/local/grunt-pi-grammars/web-tree-sitter.wasm', import.meta.url));
-  if (fileReadable(distSibling)) return distSibling;
-  try {
-    const req = createRequire(import.meta.url);
-    const resolved = req.resolve('web-tree-sitter/web-tree-sitter.wasm');
-    if (fileReadable(resolved)) return resolved;
-  } catch {
-    // Fall back to zero-dependency structural parser.
-  }
-  return undefined;
+function resolveGrammarWasm(name: OutlineGrammarName, explicitDir?: string): string | undefined {
+  const spec = PI_GRAMMAR_SPECS.find(item => item.specifier.endsWith(`/tree-sitter-${name}.wasm`));
+  return spec && resolvePiGrammarAsset(spec.fileName, import.meta.url, explicitDir);
 }
 
-function resolveGrammarWasm(name: OutlineGrammarName, explicitDir?: string): string | undefined {
-  const filename = GRAMMAR_FILENAMES[name];
-  if (explicitDir) {
-    const candidate = join(explicitDir, filename);
-    return fileReadable(candidate) ? candidate : undefined;
-  }
-  const sibling = fileURLToPath(new URL(`./grunt-pi-grammars/${filename}`, import.meta.url));
-  if (fileReadable(sibling)) return sibling;
-  const distSibling = fileURLToPath(new URL(`../../dist/local/grunt-pi-grammars/${filename}`, import.meta.url));
-  if (fileReadable(distSibling)) return distSibling;
-  try {
-    const req = createRequire(import.meta.url);
-    const resolved = req.resolve(GRAMMAR_PACKAGES[name]);
-    if (fileReadable(resolved)) return resolved;
-  } catch {
-    // Fall back to zero-dependency structural parser.
-  }
-  return undefined;
+function resolveDefaultCoreWasm(explicitDir?: string): string | undefined {
+  return resolvePiGrammarAsset(PI_GRAMMAR_SPECS[0].fileName, import.meta.url, explicitDir);
 }
 
 async function ensureParserReady(explicitDir?: string): Promise<boolean> {
   const coreWasmPath = resolveDefaultCoreWasm(explicitDir);
   if (!coreWasmPath) return false;
   if (!parserInitPromise) {
-    parserInitializedFrom = coreWasmPath;
     parserInitPromise = Parser.init({
-      locateFile: () => parserInitializedFrom ?? coreWasmPath,
+      locateFile: () => coreWasmPath,
     }).then(() => true).catch(() => {
       parserInitPromise = undefined;
       return false;
@@ -166,7 +105,10 @@ async function loadGrammar(name: OutlineGrammarName, explicitDir?: string): Prom
   if (!wasmPath) return null;
   const cached = languageCache.get(wasmPath);
   if (cached) return cached;
-  const promise = Language.load(wasmPath).catch(() => null);
+  const promise = Language.load(wasmPath).catch(() => {
+    languageCache.delete(wasmPath);
+    return null;
+  });
   languageCache.set(wasmPath, promise);
   return promise;
 }
@@ -260,35 +202,29 @@ function extractJsTsStatement(node: SyntaxNode, lineOffset: number, exportPrefix
   }
 }
 
+type ImportRun = { startLine: number | null; endLine: number | null; count: number };
+function flushImportRun(entries: OutlineEntry[], run: ImportRun) {
+  if (run.startLine === null || run.endLine === null) return;
+  entries.push({ label: run.count === 1 ? 'import' : `imports (${run.count})`, startLine: run.startLine, endLine: run.endLine });
+  run.startLine = null;
+  run.endLine = null;
+  run.count = 0;
+}
+
 function extractJsTsEntries(root: SyntaxNode, lineOffset = 0): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
-  let importStart: number | null = null;
-  let importEnd: number | null = null;
-  let importCount = 0;
-
-  const flushImports = () => {
-    if (importStart !== null && importEnd !== null) {
-      entries.push({
-        label: importCount === 1 ? 'import' : `imports (${importCount})`,
-        startLine: importStart,
-        endLine: importEnd,
-      });
-      importStart = null;
-      importEnd = null;
-      importCount = 0;
-    }
-  };
+  const imports: ImportRun = { startLine: null, endLine: null, count: 0 };
 
   for (const child of root.namedChildren) {
     if (child.type === 'import_statement') {
       const startLine = child.startPosition.row + 1 + lineOffset;
       const endLine = child.endPosition.row + 1 + lineOffset;
-      importStart ??= startLine;
-      importEnd = endLine;
-      importCount++;
+      imports.startLine ??= startLine;
+      imports.endLine = endLine;
+      imports.count++;
       continue;
     }
-    flushImports();
+    flushImportRun(entries, imports);
 
     if (child.type === 'export_statement') {
       const startLine = child.startPosition.row + 1 + lineOffset;
@@ -310,7 +246,7 @@ function extractJsTsEntries(root: SyntaxNode, lineOffset = 0): OutlineEntry[] {
     const entry = extractJsTsStatement(child, lineOffset);
     if (entry) entries.push(entry);
   }
-  flushImports();
+  flushImportRun(entries, imports);
   return entries;
 }
 
@@ -346,33 +282,18 @@ function extractCssEntries(root: SyntaxNode, lineOffset = 0): OutlineEntry[] {
 
 function extractPythonEntries(root: SyntaxNode, lineOffset = 0): OutlineEntry[] {
   const entries: OutlineEntry[] = [];
-  let importStart: number | null = null;
-  let importEnd: number | null = null;
-  let importCount = 0;
-
-  const flushImports = () => {
-    if (importStart !== null && importEnd !== null) {
-      entries.push({
-        label: importCount === 1 ? 'import' : `imports (${importCount})`,
-        startLine: importStart,
-        endLine: importEnd,
-      });
-      importStart = null;
-      importEnd = null;
-      importCount = 0;
-    }
-  };
+  const imports: ImportRun = { startLine: null, endLine: null, count: 0 };
 
   for (const child of root.namedChildren) {
     if (child.type === 'import_statement' || child.type === 'import_from_statement') {
       const startLine = child.startPosition.row + 1 + lineOffset;
       const endLine = child.endPosition.row + 1 + lineOffset;
-      importStart ??= startLine;
-      importEnd = endLine;
-      importCount++;
+      imports.startLine ??= startLine;
+      imports.endLine = endLine;
+      imports.count++;
       continue;
     }
-    flushImports();
+    flushImportRun(entries, imports);
 
     const startLine = child.startPosition.row + 1 + lineOffset;
     const endLine = child.endPosition.row + 1 + lineOffset;
@@ -408,7 +329,7 @@ function extractPythonEntries(root: SyntaxNode, lineOffset = 0): OutlineEntry[] 
       });
     }
   }
-  flushImports();
+  flushImportRun(entries, imports);
   return entries;
 }
 
@@ -562,6 +483,19 @@ async function extractHtmlEntries(root: SyntaxNode, explicitDir?: string): Promi
 
 // --- Zero-dependency deterministic fallback parsers ---
 
+type OutlineStackEntry = { label: string; startLine: number; children: OutlineEntry[] };
+function flushOutlineStackEntry<T extends OutlineStackEntry>(stack: T[], endLine: number, entries: OutlineEntry[]) {
+  const completed = stack.pop()!;
+  const entry: OutlineEntry = {
+    label: completed.label,
+    startLine: completed.startLine,
+    endLine,
+    ...(completed.children.length > 0 ? { children: completed.children } : {}),
+  };
+  if (stack.length > 0) stack.at(-1)!.children.push(entry);
+  else entries.push(entry);
+}
+
 function extractCssFallback(content: string, lineOffset = 0): OutlineEntry[] {
   const lines = content.split('\n');
   const entries: OutlineEntry[] = [];
@@ -588,19 +522,11 @@ function extractCssFallback(content: string, lineOffset = 0): OutlineEntry[] {
 
     braceDepth = Math.max(0, braceDepth + openBraces - closeBraces);
     while (stack.length > 0 && braceDepth <= stack.at(-1)!.depth) {
-      const completed = stack.pop()!;
-      const entry: OutlineEntry = {
-        label: completed.label,
-        startLine: completed.startLine,
-        endLine: lineNum,
-        ...(completed.children.length > 0 ? { children: completed.children } : {}),
-      };
-      if (stack.length > 0) {
-        stack.at(-1)!.children.push(entry);
-      } else {
-        entries.push(entry);
-      }
+      flushOutlineStackEntry(stack, lineNum, entries);
     }
+  }
+  while (stack.length > 0) {
+    flushOutlineStackEntry(stack, lines.length + lineOffset, entries);
   }
   return entries;
 }
@@ -645,30 +571,11 @@ function extractBraceLanguageFallback(content: string, lineOffset = 0): OutlineE
 
     braceDepth = Math.max(0, braceDepth + openBraces - closeBraces);
     while (stack.length > 0 && braceDepth <= stack.at(-1)!.depth) {
-      const completed = stack.pop()!;
-      const entry: OutlineEntry = {
-        label: completed.label,
-        startLine: completed.startLine,
-        endLine: lineNum,
-        ...(completed.children.length > 0 ? { children: completed.children } : {}),
-      };
-      if (stack.length > 0) {
-        stack.at(-1)!.children.push(entry);
-      } else {
-        entries.push(entry);
-      }
+      flushOutlineStackEntry(stack, lineNum, entries);
     }
   }
   while (stack.length > 0) {
-    const rem = stack.pop()!;
-    const entry: OutlineEntry = {
-      label: rem.label,
-      startLine: rem.startLine,
-      endLine: lines.length + lineOffset,
-      ...(rem.children.length > 0 ? { children: rem.children } : {}),
-    };
-    if (stack.length > 0) stack.at(-1)!.children.push(entry);
-    else entries.push(entry);
+    flushOutlineStackEntry(stack, lines.length + lineOffset, entries);
   }
   return entries;
 }
@@ -680,15 +587,7 @@ function extractPythonFallback(content: string, lineOffset = 0): OutlineEntry[] 
 
   const closeDeeperThan = (indent: number, endLine: number) => {
     while (stack.length > 0 && stack.at(-1)!.indent >= indent) {
-      const completed = stack.pop()!;
-      const entry: OutlineEntry = {
-        label: completed.label,
-        startLine: completed.startLine,
-        endLine,
-        ...(completed.children.length > 0 ? { children: completed.children } : {}),
-      };
-      if (stack.length > 0) stack.at(-1)!.children.push(entry);
-      else entries.push(entry);
+      flushOutlineStackEntry(stack, endLine, entries);
     }
   };
 
@@ -781,7 +680,7 @@ async function extractHtmlFallback(content: string, explicitDir?: string): Promi
     });
   }
 
-  // Also add top-level landmarks (<head>, <body>, <header>, <nav>, <main>, <section>, <footer>, id=...)
+  // Also add top-level landmarks and elements with an id.
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';

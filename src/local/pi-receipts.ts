@@ -7,7 +7,7 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 const execute = promisify(execFile);
 async function git(cwd: string, args: string[], timeout = 1500) {
   try {
-    return (await execute('git', args, { cwd, timeout, maxBuffer: 4 * 1024 * 1024 })).stdout;
+    return (await execute('git', ['-c', 'core.fsmonitor=false', '--no-pager', ...args], { cwd, timeout, maxBuffer: 4 * 1024 * 1024 })).stdout;
   } catch (error) {
     // A missing object is a completed lookup. Timeouts and I/O failures are inconclusive.
     if (args[0] === 'cat-file' && (error as { code?: unknown }).code === 128) return '';
@@ -176,7 +176,7 @@ export class PiReceipts {
     this.before.delete(event.toolCallId);
     const startEpoch = before?.epoch ?? this.editEpoch;
     if (before?.fingerprint && current?.fingerprint && before.fingerprint !== current.fingerprint) this.editEpoch++;
-    const output = event.content.map(part => part.text ?? '').join('\n');
+    const output = event.content.filter((part): part is Part & { type: 'text'; text: string } => part.type === 'text').map(part => part.text).join('\n');
     const code = output.match(/Command exited with code (\d+)\s*$/);
     const exit = event.structuredContent?.exit_code ?? event.details?.exitCode ?? (event.isError ? (code ? Number(code[1]) : null) : 0);
     const command = event.input.command ?? '';
@@ -194,7 +194,7 @@ export class PiReceipts {
     // Parse the native output and seal the preview that Pi will save.
     const preview = clip && await clip(Buffer.byteLength(receiptBanner({ ...fields, seal: '0'.repeat(64) })));
     const body = preview?.content ?? event.content;
-    const savedOutput = body.map(part => part.text ?? '').join('\n');
+    const savedOutput = body.filter((part): part is Part & { type: 'text'; text: string } => part.type === 'text').map(part => part.text).join('\n');
     const receipt = { ...fields, seal: this.seal(fields, command, savedOutput) };
     const banner = receiptBanner(receipt);
     const [first, ...rest] = body;
@@ -228,7 +228,7 @@ export class PiReceipts {
       content = result.message.content;
     }
     const { seal, ...fields } = stored;
-    const output = content.map(part => part.text ?? '').join('\n');
+    const output = content.filter((part): part is Part & { type: 'text'; text: string } => part.type === 'text').map(part => part.text).join('\n');
     const banner = receiptBanner(stored);
     if (output.startsWith(banner) && this.seal(fields, observation.command, output.slice(banner.length)) === seal) return latest;
   }

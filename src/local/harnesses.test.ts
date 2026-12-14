@@ -4,19 +4,16 @@ import { createServer } from 'node:http';
 import { cp, mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join, relative } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { delimiter, dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
-import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
-import { PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
-import { PI_RECEIPTS_MODULE_FILE } from './pi-receipts-bundle.js';
-import { PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
+import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, getPiSessionExtensionSource, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness, writeConfig } from './harnesses.js';
+import { bundlePiModule, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_GRAMMAR_SPECS, PI_RECEIPTS_MODULE_FILE, PI_SESSION_MODULE_FILE, PI_TOOLS_MODULE_FILE, stampPiModuleReferences } from './pi-bundles.js';
 import { formatHashLine, hashLine } from './pi-tools.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
@@ -58,6 +55,13 @@ vi.mock('node:fs/promises', async original => {
     }
   };
 });
+vi.mock('node:timers/promises', () => ({
+  setTimeout: (delay: number, value?: unknown, options?: { signal?: AbortSignal }) => new Promise((resolve, reject) => {
+    if (options?.signal?.aborted) { reject(options.signal.reason); return; }
+    const timer = globalThis.setTimeout(() => resolve(value), delay);
+    options?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal?.reason); }, { once: true });
+  })
+}));
 
 let dir: string;
 let auditTestRoot: string;
@@ -73,7 +77,12 @@ async function runtime(directory: string) {
   const script = await readFile(join(directory, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   const base = /const runtimeBase = '(\.\/grunt-pi-runtime\/[a-f0-9]{64}\/)'/.exec(script)?.[1];
   expect(base).toBeTruthy();
-  expect(script.replace(base!, './').replace(/\n\/\/ Pi activation boot: [a-f0-9]{64}/, '')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(script.replace(base!, './').replace(/\n\/\/ Pi activation boot: [a-f0-9]{64}/, '')
+    .replace(PI_SESSION_MODULE_FILE, '__PI_SESSION_MODULE_FILE__')
+    .replace(PI_AUDIT_MODULE_FILE, '__PI_AUDIT_MODULE_FILE__')
+    .replace(PI_CONTEXT_MODULE_FILE, '__PI_CONTEXT_MODULE_FILE__')
+    .replace(PI_RECEIPTS_MODULE_FILE, '__PI_RECEIPTS_MODULE_FILE__')
+    .replace(PI_TOOLS_MODULE_FILE, '__PI_TOOLS_MODULE_FILE__')).toBe(PI_SESSION_EXTENSION_SOURCE);
   return join(directory, 'extensions', base!);
 }
 async function mockPiAudit(directory: string, implementation: string) {
@@ -89,6 +98,18 @@ export async function auditPiTurn(input) {
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
 const managedPi = (port = 19878, contextWindow = 36864) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
+const PI_SESSION_EXTENSION_SOURCE = await getPiSessionExtensionSource();
+const PI_SESSION_BUNDLE = await bundlePiModule('session');
+const PI_SUPPORT_BUNDLES = Promise.all((['audit', 'context', 'receipts', 'tools'] as const).map(async name =>
+  [name, await bundlePiModule(name)] as const));
+async function installPiExtension(path: string, supportBundles: readonly ('audit' | 'context' | 'receipts' | 'tools')[] = ['audit', 'context', 'receipts', 'tools']) {
+  const source = stampPiModuleReferences(PI_SESSION_EXTENSION_SOURCE);
+  await writeFile(path, source, { mode: 0o600 });
+  await writeFile(join(dirname(path), PI_SESSION_MODULE_FILE), stampPiModuleReferences(PI_SESSION_BUNDLE), { mode: 0o600 });
+  const bundles = new Map(await PI_SUPPORT_BUNDLES);
+  await Promise.all(supportBundles.map(name =>
+    writeFile(join(dirname(path), `grunt-pi-${name}.mjs`), bundles.get(name)!, { mode: 0o600 })));
+}
 async function piFixture(provider = managedPi()) {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-test-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
@@ -124,7 +145,7 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   const generation = await runtime(dir);
   expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
   expect(await readFile(join(generation, PI_RECEIPTS_MODULE_FILE), 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
-  expect(extension).toContain("pi.on('tool_call'");
+  expect(extension).toContain('grunt-pi-session.mjs');
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
   const contextPath = join(generation, PI_CONTEXT_MODULE_FILE);
@@ -160,23 +181,27 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
 });
 
 it('Pi managed extension defaults only bash timeouts and works without the context bundle', async () => {
+  vi.stubEnv('GRUNT_PI_CONTEXT_PRUNER', '0');
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-timeout-test-'));
   const extPath = join(dir, 'grunt-session.mjs');
-  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(extPath, ['audit', 'receipts', 'tools']);
   const mod = await import(pathToFileURL(extPath).href) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
-  mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
+  await mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
 
   const handleToolCall = handlers.get('tool_call')!;
   const bash = { command: 'sleep 300' };
   const explicit = { command: 'sleep 300', timeout: 600 };
   const read = { path: 'notes.txt' };
-  handleToolCall({ toolName: 'bash', input: bash });
+  handleToolCall({ toolName: 'bash', input: bash }, { model: { provider: 'anthropic' } });
   handleToolCall({ toolName: 'bash', input: explicit });
   handleToolCall({ toolName: 'read', input: read });
 
-  expect(bash).toEqual({ command: 'sleep 300', timeout: 120 });
+  expect(bash).toEqual({ command: 'sleep 300' });
   expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
+  const gruntBash = { command: 'sleep 300' };
+  handleToolCall({ toolName: 'bash', input: gruntBash }, { model: { provider: 'grunt' } });
+  expect(gruntBash).toEqual({ command: 'sleep 300', timeout: 120 });
   expect(read).toEqual({ path: 'notes.txt' });
   const grunt = { cwd: dir, model: { provider: 'grunt' } };
   await expect(handleToolCall({ toolName: 'read', input: read }, grunt)).resolves.toBeUndefined();
@@ -192,7 +217,7 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-other-context-'));
   const extPath = join(dir, 'grunt-session.mjs');
   const contextPath = join(dir, PI_CONTEXT_MODULE_FILE);
-  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE);
+  await installPiExtension(extPath);
   await writeFile(contextPath, `
     export let loaded = false;
     export function createPiContext() {
@@ -202,7 +227,7 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   `);
   const mod = await import(pathToFileURL(extPath).href);
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
-  mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
+  await mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
   const other = { cwd: dir, model: { provider: 'anthropic' } };
   const call = { toolName: 'read', input: { path: 'notes.txt' } };
   expect(await handlers.get('tool_call')!(call, other)).toBeUndefined();
@@ -210,6 +235,50 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   expect(await handlers.get('context')!({ messages: [] }, other)).toBeUndefined();
   const context = await import(pathToFileURL(contextPath).href);
   expect(context.loaded).toBe(false);
+});
+
+it('Pi reuses successful companion imports across session resets and retries failed evaluations', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-companion-retry-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await installPiExtension(extPath);
+  const contextPath = join(dir, PI_CONTEXT_MODULE_FILE);
+  const receiptsPath = join(dir, PI_RECEIPTS_MODULE_FILE);
+  await writeFile(contextPath, 'export const = ;');
+  await writeFile(receiptsPath, 'export const = ;');
+  const mod = await import(pathToFileURL(extPath).href);
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  await mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' } };
+  const event = { toolName: 'read', content: [], isError: false };
+  await handlers.get('tool_result')!(event, ctx);
+
+  await writeFile(contextPath, `
+    const state = globalThis;
+    state.__gruntPiContextModuleLoads = (state.__gruntPiContextModuleLoads || 0) + 1;
+    export function createPiContext() {
+      return { toolCall: async () => {}, toolResult: async () => ({ marker: 'context-ready' }), context: async input => ({ messages: input.messages }), withoutThinking: value => value };
+    }
+  `);
+  await writeFile(receiptsPath, `
+    const state = globalThis;
+    state.__gruntPiReceiptModuleLoads = (state.__gruntPiReceiptModuleLoads || 0) + 1;
+    export class PiReceipts {
+      async toolCall() {}
+      async toolResult() {}
+      async beginPrompt() {}
+      async state() { return ''; }
+    }
+    export async function evaluatePiCompletionGate() {}
+  `);
+  await handlers.get('session_start')!({}, ctx);
+  await expect(handlers.get('tool_result')!(event, ctx)).resolves.toEqual({ marker: 'context-ready' });
+  await handlers.get('session_start')!({}, ctx);
+  await handlers.get('tool_result')!(event, ctx);
+  const globalState = globalThis as typeof globalThis & { __gruntPiContextModuleLoads?: number; __gruntPiReceiptModuleLoads?: number };
+  expect(globalState.__gruntPiContextModuleLoads).toBe(1);
+  expect(globalState.__gruntPiReceiptModuleLoads).toBe(1);
+  delete globalState.__gruntPiContextModuleLoads;
+  delete globalState.__gruntPiReceiptModuleLoads;
 });
 
 it('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
@@ -324,16 +393,17 @@ it('Pi keeps disjoint pages visible and retains spill references in parallel too
 }, 30_000);
 
 it('Pi adds the latest same-directory final report only to a fresh session', async () => {
+  vi.stubEnv('GRUNT_PI_CARRYOVER', '1');
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE);
+  await installPiExtension(path);
   const mod = await import(pathToFileURL(path).href);
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   const sendMessage = vi.fn();
-  mod.default({ sendMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler) });
+  await mod.default({ sendMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler) });
   const start = handlers.get('session_start')!;
   const current = join(dir, 'current.jsonl');
-  const ctx = { cwd: dir, sessionManager: { getSessionDir: () => dir, getSessionFile: () => current, getEntries: () => [] } };
+  const ctx = { cwd: dir, model: { provider: 'grunt' }, sessionManager: { getSessionDir: () => dir, getSessionFile: () => current, getEntries: () => [] } };
   const startup = { reason: 'startup' };
   await start(startup, ctx);
   expect(sendMessage).not.toHaveBeenCalled();
@@ -599,7 +669,7 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   const sendUserMessage = vi.fn();
   const appendEntry = vi.fn();
   const sendMessage = vi.fn();
-  mod.default({ sendUserMessage, sendMessage, appendEntry, on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  await mod.default({ sendUserMessage, sendMessage, appendEntry, on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
   const ctx = { cwd: dir, model: { provider: 'grunt' }, sessionManager: { getSessionId: () => 'fixture' } };
   const other = { ...ctx, model: { provider: 'anthropic' } };
   const bash = { toolName: 'bash', input: { command: 'pytest' }, toolCallId: 'run', content: [{ type: 'text', text: '2 passed in 0.2s' }] };
@@ -668,7 +738,7 @@ it('Pi keeps Grunt notes ahead of the instruction and tool chain after the worki
   const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
   const mod = await import(pathToFileURL(extension).href);
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
-  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  await mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
   const ctx = { cwd: dir, model: { provider: 'grunt' } };
   const summary = { role: 'compactionSummary', summary: 'The task is to read and report the code.', timestamp: 1 };
   const user = { role: 'user', content: 'Read the code from notes.txt and report it.', timestamp: 2 };
@@ -758,11 +828,11 @@ it('Pi retries the user instruction after auto-compaction without appending a re
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(path);
   const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler) });
+  await mod.default({ sendUserMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler) });
 
   const claim = 'All review blockers are fixed, committed and pushed.';
   const revisionMessage = 'No push receipt backs this claim. Revise or retract it before finishing.';
@@ -798,11 +868,11 @@ it.each([
   vi.useFakeTimers();
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-follow-up-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(path);
   const mod = await import(`${pathToFileURL(path).href}?q=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  await mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
   const routable = () => Response.json({ ready: true });
   const fetcher = vi.fn(async () => routable());
   vi.stubGlobal('fetch', fetcher);
@@ -836,7 +906,7 @@ it.each([
   expect(fetcher).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:8788/v1/retry-status', expect.any(Object));
   expect(audit.calls).toEqual([]);
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
-});
+}, 15_000);
 
 it.each([
   'Grunt pool globally exhausted: No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets.',
@@ -845,11 +915,11 @@ it.each([
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-retry-delay-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(path);
   const mod = await import(`${pathToFileURL(path).href}?retry-delay`) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  await mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
   const early = { id: 'early', retryAt: Date.now() + 91_000 };
   const fetcher = vi.fn(async () => Response.json({ ready: Date.now() >= early.retryAt, retryAt: early.retryAt }));
   vi.stubGlobal('fetch', fetcher);
@@ -880,11 +950,11 @@ it.each([
   vi.useFakeTimers();
   dir = await mkdtemp(join(tmpdir(), 'grunt-flat-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE);
+  await installPiExtension(path);
   const mod = await import(pathToFileURL(path).href);
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (name: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(name, handler) });
+  await mod.default({ sendUserMessage, on: (name: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(name, handler) });
   const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async () => ({ text: 'done' }) }]);
   const baseUrl = 'http://127.0.0.1:8788/v1';
   const session = 'flattened';
@@ -925,11 +995,11 @@ it('Pi rechecks for a scored route while another route still has a long cooldown
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-early-recovery-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(path);
   const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  await mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
   const midnight = Date.now() + 20 * 60 * 60 * 1000;
   const availableAt = Date.now() + 45_000;
   const fetcher = vi.fn(async () => Response.json({ sources: [
@@ -961,11 +1031,11 @@ it('Pi keeps retrying past ten minutes, respecting route readiness and resetting
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-backoff-'));
   const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(path);
   const mod = await import(`${pathToFileURL(path).href}?b=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const sendUserMessage = vi.fn();
-  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler) });
+  await mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler) });
 
   const end = handlers.get('agent_end')! as (event: unknown, ctx: unknown) => Promise<void>;
   const toolCall = handlers.get('tool_call')! as (event: unknown) => void;
@@ -1195,11 +1265,11 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
   }
 
   const extPath = join(dir, 'grunt-session.mjs');
-  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(extPath);
   const mod = await import(`${pathToFileURL(extPath).href}?s=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const sendUserMessage = vi.fn();
-  mod.default({
+  await mod.default({
     sendUserMessage,
     getAllTools: () => [bigSchemaTool],
     getActiveTools: () => [bigSchemaTool.name],
@@ -1500,7 +1570,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   (existing.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(existing);
   await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
-  await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE));
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: true });
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144 });
@@ -1559,7 +1629,7 @@ it('Pi migration can explicitly change an authorized owner window while preservi
   (provider.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(provider);
   await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
-  await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE));
   await writeFile(join(dir, 'settings.json'), JSON.stringify({
     compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
     retry: PI_DEFAULT_RETRY_SETTINGS
@@ -1815,9 +1885,12 @@ it('launch lines name each harness once, with only the command and the real conf
 });
 it('lists only harnesses that are installed and whose Grunt-owned file exists', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-configured-test-'));
+  vi.stubEnv('PI_CODING_AGENT_DIR', join(dir, 'pi'));
   const bin = join(dir, 'bin');
   await mkdir(bin);
   for (const name of ['claude', 'codex', 'pi']) { await writeFile(join(bin, name), '#!/bin/sh\n'); await chmod(join(bin, name), 0o755); }
+  await mkdir(join(dir, 'pi'), { recursive: true });
+  await writeFile(join(dir, 'pi', 'models.json'), JSON.stringify({ providers: { unrelated: { models: [{ id: 'other' }] } } }), { mode: 0o600 });
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
   vi.stubEnv('CODEX_HOME', join(dir, 'codex'));
   vi.stubEnv('XDG_CONFIG_HOME', join(dir, 'xdg'));
@@ -1825,9 +1898,45 @@ it('lists only harnesses that are installed and whose Grunt-owned file exists', 
   await configureClaude(19878);
   await configureCodex(19878);
   await configureOpenCode(19878); // Written, but opencode is not on PATH.
-  // Pi has no Grunt-owned file, so it is never claimed as configured.
+  // A readable profile counts only when it contains the Grunt model.
   expect((await configuredHarnesses(HARNESSES, bin)).map(h => h.id)).toEqual(['codex', 'claude']);
+  await configurePi(19878);
+  expect((await configuredHarnesses(HARNESSES, bin)).map(h => h.id)).toEqual(['pi', 'codex', 'claude']);
   expect((await configuredHarnesses(HARNESSES, join(dir, 'empty'))).map(h => h.id)).toEqual([]);
+});
+
+it('backs up original config bytes to distinct names during concurrent writes', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-config-backup-race-'));
+  const path = join(dir, 'profile.json');
+  const original = Buffer.from([0xff, 0xfe, 0x00, 0x61]);
+  await writeFile(path, original);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(123456789);
+  try {
+    const results = await Promise.all([writeConfig(path, 'first'), writeConfig(path, 'second')]);
+    expect(results.every(result => result.changed)).toBe(true);
+    const names = await backups(dir);
+    expect(names).toHaveLength(2);
+    for (const name of names) expect(await readFile(join(dir, name))).toEqual(original);
+  } finally { clock.mockRestore(); }
+});
+
+it('upgrades an installed Pi profile, prunes its managed assets, and preserves an unverified same-name companion', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-target-profile-upgrade-'));
+  // Captured by configurePi from target commit 07ab526f1e5fc0ba9a83d30a09d7f4bde527f0bb.
+  execFileSync('tar', ['-xzf', fileURLToPath(new URL('./fixtures/pi-target-profile.tar.gz', import.meta.url)), '--no-same-owner', '-C', dir]);
+  const env = { PI_CODING_AGENT_DIR: dir };
+  const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
+  const installedScript = await readFile(extension, 'utf8');
+  const targetGenerationId = /const runtimeBase = '\.\/grunt-pi-runtime\/([a-f0-9]{64})\/'/.exec(installedScript)?.[1];
+  expect(targetGenerationId).toBe('e22b3d4f4e5f11eeeada0ff73123ab7d4c59c50d7dc1079ebd41c005351ff4d4');
+  const legacy = join(dir, 'extensions', 'grunt-pi-runtime', targetGenerationId!);
+  const files = [PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_TOOLS_MODULE_FILE,
+    ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
+  const companion = join(legacy, PI_SESSION_MODULE_FILE);
+  await writeFile(companion, 'unverified session companion', { mode: 0o600 });
+  await configurePi(19878, { env });
+  for (const name of files) await expect(stat(join(legacy, name))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(companion, 'utf8')).toBe('unverified session companion');
 });
 it('Claude Code: the profile blanks an exported ANTHROPIC_API_KEY and the check run never forwards one', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-claude-key-test-'));
@@ -1860,13 +1969,51 @@ it('detects harnesses on PATH and checks one with a real non-interactive run', a
   await expect(runHarness('claude', [])).rejects.toThrow('claude exited with code 3');
 });
 
+it('preserves literal POSIX PATH entries and lets explicit Windows PATH overrides win', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-path-literal-'));
+  if (process.platform !== 'win32') {
+    const spaced = join(dir, 'bin ');
+    await mkdir(spaced);
+    await writeFile(join(spaced, 'spaced-command'), '');
+    await chmod(join(spaced, 'spaced-command'), 0o755);
+    expect(await onPath('spaced-command', spaced, 'linux')).toBe(true);
+
+    const originalCwd = process.cwd();
+    const relativeRoot = join(dir, 'workspace:notes');
+    const leading = join(relativeRoot, ' bin');
+    await mkdir(leading, { recursive: true });
+    await writeFile(join(leading, 'leading-command'), '');
+    await chmod(join(leading, 'leading-command'), 0o755);
+    const relative = join(relativeRoot, 'bin');
+    await mkdir(relative);
+    await writeFile(join(relative, 'colon-command'), '');
+    await chmod(join(relative, 'colon-command'), 0o755);
+    try {
+      process.chdir(relativeRoot);
+      expect(await onPath('leading-command', ' bin', 'linux')).toBe(true);
+      expect(await onPath('colon-command', 'bin', 'linux')).toBe(true);
+    } finally { process.chdir(originalCwd); }
+  }
+
+  const inherited = join(dir, 'inherited');
+  const explicit = join(dir, 'explicit');
+  await mkdir(inherited);
+  await mkdir(explicit);
+  await writeFile(join(inherited, 'inherited-command.exe'), '');
+  await writeFile(join(explicit, 'explicit-command.exe'), '');
+  vi.stubEnv('Path', inherited);
+  expect(await onPath('explicit-command', explicit, 'win32')).toBe(true);
+  expect(await onPath('inherited-command', explicit, 'win32')).toBe(false);
+});
+
 it('stops a harness at once when OpenCode logs its free usage limit', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-free-limit-'));
   const opencode = join(dir, 'opencode');
   await writeFile(opencode, `#!${process.execPath}\nconsole.error('level=ERROR message="stream error" error.error="AI_APICallError: Free usage limit reached"');\nsetTimeout(() => {}, 60000);\n`);
   await chmod(opencode, 0o755);
+  vi.stubEnv('PATH', dir);
   const started = Date.now();
-  await expect(runHarness(opencode, [], {}, 30000)).rejects.toThrow(/quota exhausted/);
+  await expect(runHarness('opencode', [], {}, 30000)).rejects.toThrow(/quota exhausted/);
   expect(Date.now() - started).toBeLessThan(5000);
 });
 
@@ -1891,9 +2038,10 @@ it('hands off when OpenCode logs a failed main-model request instead of waiting 
   const opencode = join(dir, 'opencode');
   await writeFile(opencode, `#!${process.execPath}\nconsole.error('level=ERROR message="stream error" providerID=opencode small=true agent=title error.error="title failed"');\nsetTimeout(() => console.error('level=ERROR message="stream error" providerID=opencode small=false agent=build error.error.code=504'), 50);\nsetTimeout(() => {}, 60000);\n`);
   await chmod(opencode, 0o755);
+  vi.stubEnv('PATH', dir);
   const started = Date.now();
   const { setupFailureReason } = await import('./setup-failure.js');
-  const failure = await runHarness(opencode, [], {}, 30000).catch((error: unknown) => error);
+  const failure = await runHarness('opencode', [], {}, 30000).catch((error: unknown) => error);
   expect(setupFailureReason(failure)).toBe('provider request failed');
   expect(Date.now() - started).toBeLessThan(5000);
 });
@@ -2027,20 +2175,23 @@ it('Pi setup and migration upgrade older managed grunt-session extensions to the
 it('Pi managed extension registers look, enforces Grunt-only visibility, validates files, and degrades cleanly without vision routes', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-unit-'));
   const extPath = join(dir, 'grunt-session.mjs');
-  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(extPath);
   const mod = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`) as { default: (pi: Record<string, unknown>) => void };
 
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const tools: Array<Record<string, unknown>> = [];
   let activeTools = ['read', 'bash', 'look', 'web_search', 'web_fetch'];
-  mod.default({
-    on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); },
+  await mod.default({
+    on: (event: string, handler: (...args: unknown[]) => unknown) => {
+      const previous = handlers.get(event);
+      handlers.set(event, previous ? (...args) => Promise.all([previous(...args), handler(...args)]) : handler);
+    },
     registerTool: (tool: Record<string, unknown>) => { tools.push(tool); },
     getActiveTools: () => [...activeTools],
     setActiveTools: (next: string[]) => { activeTools = [...next]; }
   });
 
-  expect(tools.map(tool => tool.name)).toEqual(['look', 'web_search', 'web_fetch']);
+  expect(tools.map(tool => tool.name)).toEqual(['look', 'web_search', 'web_fetch', 'read', 'edit']);
   const look = tools.find(tool => tool.name === 'look') as {
     name: string;
     description: string;
@@ -2068,6 +2219,17 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
 
   const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
   await writeFile(join(dir, 'shot.png'), pngBytes);
+  const atPathBytes = Buffer.from(pngBytes);
+  atPathBytes[atPathBytes.length - 1] ^= 1;
+  await writeFile(join(dir, '@photo.png'), atPathBytes);
+  const decomposedSpacePath = join(dir, 're\u0301sume\u0301 today.png');
+  await writeFile(decomposedSpacePath, atPathBytes);
+  const narrowSpacePng = Buffer.from(pngBytes);
+  narrowSpacePng[narrowSpacePng.length - 1] ^= 1;
+  const regularSpacePath = join(dir, 'report 9 AM.png');
+  const narrowSpacePath = join(dir, 'report 9\u202fAM.png');
+  await writeFile(regularSpacePath, pngBytes);
+  await writeFile(narrowSpacePath, narrowSpacePng);
   await writeFile(join(dir, 'notes.txt'), 'not an image');
   await mkdir(join(dir, 'subdir'));
 
@@ -2112,6 +2274,25 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
         ]
       }]
     });
+
+    await look.execute('call_exact', { image_path: 'report 9 AM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[1]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${pngBytes.toString('base64')}`);
+    await look.execute('call_narrow_exact', { image_path: 'report 9\u202fAM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[2]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${narrowSpacePng.toString('base64')}`);
+    await rm(regularSpacePath);
+    await look.execute('call_fallback', { image_path: 'report 9 AM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[3]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${narrowSpacePng.toString('base64')}`);
+    await look.execute('call_literal_at', { image_path: '@photo.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[4]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${atPathBytes.toString('base64')}`);
+    await look.execute('call_combined_fallback', { image_path: 'résumé\u202ftoday.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[5]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${atPathBytes.toString('base64')}`);
+    expect((await look.execute('call_bad_url', { image_path: 'file://%', question: 'inspect' }, undefined, undefined, gruntCtx))
+      .content[0]!.text).toMatch(/file could not be read/i);
 
     // HTTP 400 / 402 / 429 / 503 and empty text all degrade cleanly to the plain message.
     for (const status of [400, 402, 429, 503]) {
@@ -2382,7 +2563,7 @@ it('Pi managed extension registers keyless web_search and web_fetch with Firecra
 
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-web-unit-'));
   const extPath = join(dir, 'grunt-session.mjs');
-  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(extPath);
   const mod = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`) as { default: (pi: Record<string, unknown>) => void };
 
   type ToolDef = {
@@ -2393,7 +2574,7 @@ it('Pi managed extension registers keyless web_search and web_fetch with Firecra
     execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
   };
   const tools = new Map<string, ToolDef>();
-  mod.default({
+  await mod.default({
     on: () => {},
     registerTool: (tool: ToolDef) => { tools.set(tool.name, tool); },
     getActiveTools: () => [],
@@ -2943,7 +3124,8 @@ it.each(['versioned', 'legacy'])('keeps the first lazy audit and grammars availa
       for (const name of [PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR]) {
         await cp(join(old, name), join(extensions, name), { recursive: true });
       }
-      await writeFile(join(extensions, PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE);
+      await installPiExtension(join(extensions, PI_SESSION_EXTENSION_FILE));
+      if (staging.audit) await writeFile(join(extensions, PI_AUDIT_MODULE_FILE), staging.audit, { mode: 0o600 });
       await rm(old, { recursive: true });
     }
     const stdout = await new Promise<string>((resolve, reject) => {
@@ -3046,15 +3228,16 @@ it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs 
   expect(PI_SESSION_EXTENSION_SOURCE.startsWith('// Managed by Grunt:')).toBe(true);
   expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('\r');
   expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('Failed-attempt recovery budget');
-  for (const moduleFile of [PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_TOOLS_MODULE_FILE]) {
-    expect(PI_SESSION_EXTENSION_SOURCE).toContain(`import(runtimeBase + '${moduleFile}')`);
+  expect(PI_SESSION_EXTENSION_SOURCE).toContain("runtimeBase + '__PI_SESSION_MODULE_FILE__'");
+  for (const marker of ['__PI_CONTEXT_MODULE_FILE__', '__PI_RECEIPTS_MODULE_FILE__', '__PI_AUDIT_MODULE_FILE__', '__PI_TOOLS_MODULE_FILE__']) {
+    expect(PI_SESSION_BUNDLE).toContain(marker);
   }
   expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
 
   // Missing grunt-pi-tools.mjs next to grunt-session.js fails open silently even with registerTool.
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tools-failopen-'));
   const standalonePath = join(dir, 'grunt-session.mjs');
-  await writeFile(standalonePath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await installPiExtension(standalonePath, ['audit', 'context', 'receipts']);
   const mod = await import(`${pathToFileURL(standalonePath).href}?failopen=${Date.now()}`) as {
     default: (pi: Record<string, unknown>) => unknown;
   };
@@ -3107,6 +3290,8 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
     '</html>',
   ];
   await writeFile(join(dir, 'index.html'), htmlLines.join('\n') + '\n', 'utf8');
+  const unicodePath = join(dir, 're\u0301sume\u0301 today.txt');
+  await writeFile(unicodePath, 'Unicode filename fallback succeeded.', 'utf8');
   const fnLine = htmlLines.findIndex(l => l.includes('function computeGreeting')) + 1;
   const retLine = fnLine + 1;
   const retHash = hashLine('      return "hello " + name;');
@@ -3151,6 +3336,10 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
           }],
         };
       }
+      if (requests.length === 4) return {
+        text: '', finishReason: 'tool_calls',
+        calls: [{ type: 'function', id: 'call_unicode', function: { name: 'read', arguments: JSON.stringify({ path: 'résumé\u202ftoday.txt' }) } }],
+      };
       return { text: 'Updated computeGreeting.' };
     },
   }]);
@@ -3170,7 +3359,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
       const child = execFile('pi', [
         '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
         '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
-        '-p', 'Inspect index.html and update computeGreeting.',
+        '-p', 'Inspect index.html, update computeGreeting, and read résumé today.txt.',
       ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
         if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
         else resolve({ stdout: out, stderr: err });
@@ -3179,7 +3368,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
     });
 
     expect(stdout, stderr).toContain('Updated computeGreeting.');
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(5);
     const toolText = (reqIdx: number, callId: string) =>
       requests[reqIdx]!.messages.find(m => m.role === 'tool' && m.tool_call_id === callId)?.content;
     if (outlineHashline) {
@@ -3193,6 +3382,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
       expect(JSON.stringify(requests[0]!.tools)).not.toContain('startRef');
     }
     expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('return "hi " + name;');
+    expect(toolText(4, 'call_unicode')).toContain('Unicode filename fallback succeeded.');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
@@ -3265,9 +3455,18 @@ it('Pi restores native read and edit tools, guidelines, and diff details for non
     expect(capturedBodies).toHaveLength(3);
     const firstMessages = JSON.stringify(capturedBodies[0]!.messages);
     const firstTools = JSON.stringify(capturedBodies[0]!.tools);
-    expect(firstMessages).not.toContain('startRef');
-    expect(firstMessages).not.toContain('LINE:HASH');
+    expect(firstMessages).not.toContain('grunt_state');
+    expect(firstMessages).not.toMatch(/hashline|LINE:HASH|startRef/);
+    expect(firstTools).not.toContain('web_search');
+    expect(firstTools).not.toContain('web_fetch');
     expect(firstTools).not.toContain('startRef');
+    const toolDefinitions = capturedBodies[0]!.tools as Array<{ function?: { name?: string; parameters?: { properties?: Record<string, unknown> } } }>;
+    const nativeReadSchema = toolDefinitions.find(tool => tool.function?.name === 'read')?.function?.parameters?.properties;
+    const nativeEditSchema = toolDefinitions.find(tool => tool.function?.name === 'edit')?.function?.parameters?.properties as
+      { edits?: { items?: { properties?: Record<string, unknown> } } } | undefined;
+    expect(nativeReadSchema).toHaveProperty('path');
+    expect(nativeEditSchema?.edits?.items?.properties)
+      .toEqual(expect.objectContaining({ oldText: expect.any(Object), newText: expect.any(Object) }));
 
     const secondMsgs = capturedBodies[1]!.messages as Array<{ role: string; tool_call_id?: string; content?: string }>;
     const readToolMsg = secondMsgs.find(m => m.role === 'tool' && m.tool_call_id === 'c_read')?.content;
@@ -3280,6 +3479,7 @@ it('Pi restores native read and edit tools, guidelines, and diff details for non
     expect(editResult?.details?.diff).toContain('<p>Row 5</p>');
     expect(editResult?.details?.diff).toContain('<p>Row FIVE</p>');
     expect(editResult?.details?.patch).toContain('@@');
+
     expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('<p>Row FIVE</p>');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));

@@ -1,9 +1,19 @@
 import { expect, it } from 'vitest';
 import { decode } from './api.js';
-import { cliPrompt, projectInstructions } from './harness.js';
+import { cliPrompt, housekeeping, projectInstructions } from './harness.js';
 import fixture from './fixtures/project-instructions.json' with { type: 'json' };
 
 const codexRules = '  Root rule.  \n\n\n\n\n  Keep café spacing.  \r\n';
+
+it.each(['Write a concise summary of the migration plan and list risks.', 'Generate a topic outline for a workshop.'])(
+  'does not consume a user instruction that starts with %j', instruction => {
+    const request = decode({ messages: [
+      { role: 'system', content: instruction },
+      { role: 'user', content: 'Please follow the system instruction.' }
+    ] }, 'chat');
+    expect(housekeeping(request)).toBeUndefined();
+  }
+);
 
 it('extracts the Codex AGENTS.md payload exactly and keeps it out of the prompt', () => {
   const request = decode({ input: [
