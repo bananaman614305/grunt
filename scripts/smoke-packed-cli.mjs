@@ -167,6 +167,9 @@ async function verifyInstalledProfile() {
   const sessionSource = await readFile(sessionPath, 'utf8');
   assert.match(sessionSource, /^\\/\\/ Managed by Grunt:/);
 
+  const generation = /^const runtimeBase = '[.]\\/grunt-pi-runtime\\/([a-f0-9]{64})\\/';$/m.exec(sessionSource);
+  assert.ok(generation, 'missing managed runtime generation in the installed session extension');
+  const runtimeDir = join(extensionsDir, 'grunt-pi-runtime', generation[1]);
   const standaloneModules = [
     [PI_AUDIT_MODULE_FILE, ['auditPiTurn']],
     [PI_CONTEXT_MODULE_FILE, ['createPiContext']],
@@ -175,7 +178,7 @@ async function verifyInstalledProfile() {
   ];
 
   for (const [fileName, expectedExports] of standaloneModules) {
-    const filePath = join(extensionsDir, fileName);
+    const filePath = join(runtimeDir, fileName);
     const text = await readFile(filePath, 'utf8');
     assert.match(text, /^\\/\\/ Managed by Grunt:/, fileName);
     const loaded = await import(pathToFileURL(filePath).href);
@@ -186,10 +189,10 @@ async function verifyInstalledProfile() {
 
   const wasmMagic = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
   for (const spec of PI_GRAMMAR_SPECS) {
-    const bytes = await readFile(join(extensionsDir, PI_GRAMMARS_DIR, spec.fileName));
+    const bytes = await readFile(join(runtimeDir, PI_GRAMMARS_DIR, spec.fileName));
     assert.ok(bytes.length > 4 && bytes.subarray(0, 4).equals(wasmMagic), \`invalid wasm: \${spec.fileName}\`);
   }
-  const licenses = await readFile(join(extensionsDir, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE), 'utf8');
+  const licenses = await readFile(join(runtimeDir, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE), 'utf8');
   assert.ok(licenses.includes('web-tree-sitter'), 'missing grammar license notice');
 
   // Load the generated session extension and assert it wires up managed read and edit tools.
@@ -230,7 +233,7 @@ assert.equal(change.changed, true);
 if (mode === 'expect-fail-broken-session-import') {
   const sessionPath = join(profileDir, 'extensions', PI_SESSION_EXTENSION_FILE);
   const original = await readFile(sessionPath, 'utf8');
-  const mutated = original.replace('./' + PI_TOOLS_MODULE_FILE, './missing-pi-tools.mjs');
+  const mutated = original.replace(PI_TOOLS_MODULE_FILE, 'missing-pi-tools.mjs');
   assert.notEqual(mutated, original, 'failed to mutate tools import in generated session extension');
   await writeFile(sessionPath, mutated, 'utf8');
   await assert.rejects(

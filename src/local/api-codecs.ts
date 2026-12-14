@@ -44,7 +44,7 @@ interface WireCodec {
   events(value: Obj, options: { includeUsage?: boolean }): Frame[];
   openLiveStream(model: string, namespaces: Namespaces | undefined, includeUsage: boolean): LiveStream;
   invalidRequestBody(error: unknown): Obj;
-  errorBody(error: SourceError, request: ModelRequest): Obj;
+  errorBody(error: SourceError, request: ModelRequest): { error: ReturnType<typeof sourceError> };
   invalidSetupBody?: Obj;
 }
 
@@ -226,12 +226,26 @@ function completionReasoningTokens(result: Completion): number | undefined {
 function invalidRequestBody(e: unknown) {
   return { error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } };
 }
-function sourceError(err: SourceError, fallback = 'server_error') {
+export function retryDisposition(err: SourceError, request: ModelRequest) {
+  const pool = err instanceof PoolExhaustedError;
+  const reason = err.retryReason ?? (pool && err.terminal ? 'pool_exhausted' : err.code);
+  const retryable = !(err instanceof RequestError) && err.replay !== 'unsafe'
+    && (pool || reason === 'quota' || reason === 'recovery_timeout');
+  return {
+    retryable, reason,
+    ...(err.retryAfter !== undefined ? { retry_after_ms: Math.ceil(err.retryAfter * 1000) } : {}),
+    ...(err.requestRefusedRoutes?.length ? { request_refused_routes: err.requestRefusedRoutes } : {}),
+    ...(pool || retryable ? { request_bytes: estimatedRequestBytes(request) } : {})
+  };
+}
+
+function sourceError(err: SourceError, request: ModelRequest, fallback = 'server_error') {
   const exhausted = err instanceof PoolExhaustedError && err.terminal;
   return {
     type: err instanceof RequestError ? 'invalid_request_error' : exhausted ? 'pool_exhausted' : fallback,
     code: exhausted ? 'globally_exhausted' : err.code,
-    message: err.message
+    message: err.message,
+    retry: retryDisposition(err, request)
   };
 }
 
@@ -441,12 +455,12 @@ const chatCodec: WireCodec = {
   invalidRequestBody,
   invalidSetupBody: { error: { type: 'server_error', code: 'invalid_setup_call', message: 'Invalid setup tool reply' } },
   errorBody(err, request) {
-    const requestRefusedRoutes = err instanceof PoolExhaustedError ? err.requestRefusedRoutes : [];
-    const requestBytes = err instanceof PoolExhaustedError ? estimatedRequestBytes(request) : undefined;
+    const error = sourceError(err, request);
+    const { request_refused_routes, request_bytes } = error.retry;
     return { error: {
-      ...sourceError(err),
-      ...(requestRefusedRoutes.length ? { request_refused_routes: requestRefusedRoutes } : {}),
-      ...(requestBytes !== undefined ? { request_bytes: requestBytes } : {})
+      ...error,
+      ...(request_refused_routes ? { request_refused_routes } : {}),
+      ...(err instanceof PoolExhaustedError ? { request_bytes } : {})
     } };
   }
 };
@@ -545,7 +559,7 @@ const messagesCodec: WireCodec = {
     };
   },
   invalidRequestBody: err => ({ type: 'error', ...invalidRequestBody(err) }),
-  errorBody: err => ({ type: 'error', error: sourceError(err, 'api_error') })
+  errorBody: (err, request) => ({ type: 'error', error: sourceError(err, request, 'api_error') })
 };
 
 // Responses
@@ -735,7 +749,7 @@ const responsesCodec: WireCodec = {
     };
   },
   invalidRequestBody,
-  errorBody: err => ({ error: sourceError(err) })
+  errorBody: (err, request) => ({ error: sourceError(err, request) })
 };
 
 export function wireCodec(api: string): WireCodec {

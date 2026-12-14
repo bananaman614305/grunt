@@ -385,7 +385,15 @@ export class Sources {
     });
   }
   setMaintenance(reader: () => Record<string, MaintenanceEntry>) { this.maintenance = reader; }
-  status(clearRecovered = true): PoolSnapshot {
+  private admitsPiRoute(id: string) {
+    const router = this.registeredRouter;
+    return !router || (router.listed(id) && router.gateEligibleForDispatch(id));
+  }
+  usesTextOnlyInput(id: string) {
+    const router = this.registeredRouter;
+    return router !== undefined && !router.supportsInput(id, true);
+  }
+  status(clearRecovered = true, piRetry?: Pick<ModelRequest, 'publicContext' | 'imageInput' | 'requireImage'>): PoolSnapshot {
     const router = this.registeredRouter;
     const snapshot = this.observation.snapshot({ ids: this.sources.map(source => source.id), disabled: this.disabledModels,
       retired: id => this.retired(id), pending: this.pending, verifying: this.verifying, preparing: this.preparing,
@@ -402,6 +410,9 @@ export class Sources {
     });
     const maintenance = this.maintenance?.();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
+    const retryRequest: ModelRequest | undefined = piRetry && { ...privateRequest, ...piRetry, piSession: true };
+    const textRequest = retryRequest && { ...retryRequest };
+    if (textRequest) delete textRequest.imageInput;
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
       const adapter = router?.adapter(row.id);
@@ -434,8 +445,15 @@ export class Sources {
       const admission = router && router.registered(row.id) ? router.routeAdmission(row.id) : undefined;
       if (admission) row.admission = admission;
       const gateMissUntil = router && router.registered(row.id) ? router.gateMissUntil(row.id) : 0;
-      const gateBlocked = Boolean(router && router.registered(row.id) && (!router.gateAdmitted(row.id) || gateMissUntil > 0));
-      if (gateBlocked) {
+      const gateBlocked = retryRequest
+        ? !this.admitsPiRoute(row.id) || gateMissUntil > 0 || router?.trialBusy(row.id)
+        : router && router.registered(row.id) && (!router.gateAdmitted(row.id) || gateMissUntil > 0);
+      const textOnly = retryRequest && (retryRequest.imageInput || retryRequest.requireImage) && this.usesTextOnlyInput(row.id);
+      const payload = textOnly ? textRequest : retryRequest;
+      const contextAllowed = payload
+        ? !(textOnly && payload.requireImage) && source?.acceptsRequest?.(payload) !== false
+        : row.acceptsPrivateContext !== false;
+      if (gateBlocked || (retryRequest && !contextAllowed)) {
         row.routable = false;
         row.probeFresh = false;
       }
@@ -447,7 +465,7 @@ export class Sources {
         && row.routable === true
         && !gateBlocked
         && !toolRouteBlockReason(source)
-        && row.acceptsPrivateContext !== false
+        && contextAllowed
         && activeToolHoldUntil <= snapshot.updatedAt
       );
       const policy = quotaPolicyFor(row.id, this.routing?.registry());
@@ -810,7 +828,6 @@ export class Sources {
     if (automatic && request.model !== 'grunt') console.error('grunt model mapping: unrecognized model -> grunt');
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
-    const piLimited = automatic && request.piSession === true && router !== undefined;
     const textRequest = router ? textOnlyImageHistory(request) : request;
     const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
@@ -824,10 +841,10 @@ export class Sources {
     for (const source of candidates) {
       signal.throwIfAborted();
       // In the absence of a registry each source decides which input it accepts.
-      const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
+      const imageUnsupported = textRequest !== request && this.usesTextOnlyInput(source.id);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       const chain = router?.registered(source.id) ? router : undefined;
-      if (piLimited && (!chain || !chain.gateEligibleForDispatch(source.id))) {
+      if (automatic && request.piSession && !this.admitsPiRoute(source.id)) {
         this.observeRoute(source.id, 'request_refused', true);
         skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
         if (!attempted && !routedFailure) last = new SourceError('refused', 'no scored model admitted for this Pi request');

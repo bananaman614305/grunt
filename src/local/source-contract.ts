@@ -24,6 +24,8 @@ export const providerFailureCauses = new Set<ProviderFailureCause>([
 ]);
 
 export class SourceError extends Error {
+  retryReason?: 'recovery_timeout';
+  requestRefusedRoutes?: readonly string[];
   replay?: 'safe' | 'unsafe';
   failureCause?: ProviderFailureCause;
   // The provider reported a rate limit, possibly inside a successful HTTP response.
