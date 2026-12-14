@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
+  scoutRetired,
   ID_PATTERN,
   SQUIRE_EGRESS_HOST,
   admittedModels,
@@ -35,6 +36,7 @@ import { isPublicResolvedAddress, readBoundedJson } from './http-transport.js';
 import { buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
+  ProviderGrantError,
   declarativeGrantAllowed,
   firstWorkingGrant,
   accountIdentifier,
@@ -196,9 +198,9 @@ export function isZeroPriceValue(value: unknown): boolean {
 }
 
 export function declarativeRetired(adapter: Pick<Adapter, 'status' | 'expires'> & { id?: string }, now = Date.now()): boolean {
-  return adapter.status === 'inactive' || adapter.status === 'expiring'
+  return scoutRetired(adapter, now)
     || (adapter.expires === undefined ? !adapter.id || !migratedAdapters.has(adapter.id)
-      : !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires)) || now >= Date.parse(adapter.expires) + DAY_MS);
+      : !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires)));
 }
 
 // Recursively reject any nonzero monetary field in catalog offers, completions,
@@ -358,17 +360,12 @@ export function matchesDeclarativeModel(returned: unknown, expected: string, hea
   if (returned === expected) return true;
   // Gateways like OrcaRouter echo the upstream vendor's bare model ID in JSON
   // while attesting the exact routed free model with zero fallback via header.
-  const routeHeader = headers?.get('x-orca-route');
-  if (routeHeader) {
-    const parts = routeHeader.split(';').map(part => part.trim());
-    const routed = parts.find(part => part.startsWith('model='))?.slice('model='.length);
-    const fallback = parts.find(part => part.startsWith('fallback='))?.slice('fallback='.length);
-    if (routed === expected && fallback === '0') {
-      const bare = expected.replace(/^[^/]+\//, '').replace(/(?::free|-free)$/i, '');
-      if (bare && returned === bare) return true;
-    }
-  }
-  return false;
+  const route = headers?.get('x-orca-route');
+  if (!route) return false;
+  const fields = route.split(';').map(part => part.trim());
+  const field = (name: string) => fields.find(part => part.startsWith(name + '='))?.slice(name.length + 1);
+  return field('model') === expected && field('fallback') === '0'
+    && returned === expected.replace(/^[^/]+\//, '').replace(/(?::free|-free)$/i, '');
 }
 
 // Exact extra Squire vault allowed_hosts verified during live provider trials
@@ -511,6 +508,9 @@ export class DeclarativeApi implements Source {
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
 
+  // MillionSeek queues for 16–18 s even on tiny requests. Large prompts need
+  // time to clear the queue and prefill before the HTTP stream is accepted.
+  get acceptanceTimeoutMs() { return this.id === 'millionseek' ? 120_000 : undefined; }
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative adapter id: ${id}`);
@@ -736,7 +736,7 @@ export class DeclarativeApi implements Source {
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
       const unverified = error instanceof Error && (
         (error as NodeJS.ErrnoException).code === 'ENOENT'
-        || /free account verification|Invalid account identifier/.test(error.message)
+        || error instanceof ProviderGrantError
       );
       if (unverified) {
         const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);

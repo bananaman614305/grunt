@@ -12,11 +12,15 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-export function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+export function abortable<T>(operation: Promise<T> | (() => Promise<T>), signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener('abort', onAbort, { once: true });
+    const promise = typeof operation === 'function' ? Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }) : operation;
     promise.then(
       value => { signal.removeEventListener('abort', onAbort); resolve(value); },
       error => { signal.removeEventListener('abort', onAbort); reject(error); }
@@ -34,16 +38,18 @@ export interface ActivityTimeout {
  * Activity-aware request deadline: bounds initial connect/headers (or buffered JSON reads)
  * at `timeoutMs`, and resets on every meaningful stream progress event via `touch()` so
  * healthy long-running streams are never killed by a flat wall-clock cutoff.
+ * Fixed deadlines stay active under router liveness and ignore progress.
  */
 export function createActivityTimeout(
   caller: AbortSignal,
   shutdown: AbortSignal,
-  timeoutMs?: number
+  timeoutMs?: number,
+  mode: 'activity' | 'fixed' = 'activity'
 ): ActivityTimeout {
   if (caller.aborted || shutdown.aborted) {
     return { signal: caller.aborted ? caller : shutdown, touch() {}, clear() {} };
   }
-  if (timeoutMs === undefined || providerLiveness()) {
+  if (timeoutMs === undefined || (mode === 'activity' && providerLiveness())) {
     return { signal: AbortSignal.any([caller, shutdown]), touch() {}, clear() {} };
   }
   const controller = new AbortController();
@@ -66,7 +72,7 @@ export function createActivityTimeout(
   };
 
   const touch = () => {
-    if (cleared || controller.signal.aborted) return;
+    if (mode === 'fixed' || cleared || controller.signal.aborted) return;
     detachInitial();
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(fireTimeout, limit);
@@ -102,13 +108,19 @@ export function createActivityTimeout(
 }
 
 export async function readBoundedText(response: Response, signal: AbortSignal, maxBytes: number): Promise<string> {
+  return (await readBoundedBytes(response, signal, maxBytes)).toString('utf8');
+}
+
+export class ResponseTooLarge extends Error {}
+
+export async function readBoundedBytes(response: Response, signal: AbortSignal, maxBytes: number, mode: 'full' | 'prefix' = 'full'): Promise<Buffer> {
   const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error('Response body too large');
+  if (mode === 'full' && Number.isFinite(contentLength) && contentLength > maxBytes) {
+    void response.body?.cancel().catch(() => {});
+    throw new ResponseTooLarge('Response body too large');
   }
   const reader = response.body?.getReader();
-  if (!reader) return '';
+  if (!reader) return Buffer.alloc(0);
   const chunks: Uint8Array[] = [];
   let size = 0;
   let cancelOnce: Promise<void> | undefined;
@@ -122,19 +134,24 @@ export async function readBoundedText(response: Response, signal: AbortSignal, m
       signal.throwIfAborted();
       if (part.done) break;
       if (part.value.byteLength) providerLiveness()?.activity();
+      if (mode === 'prefix' && size + part.value.byteLength >= maxBytes) {
+        chunks.push(part.value.subarray(0, maxBytes - size));
+        break;
+      }
       size += part.value.byteLength;
-      if (size > maxBytes) throw new Error('Response body too large');
+      if (size > maxBytes) throw new ResponseTooLarge('Response body too large');
       chunks.push(part.value);
     }
-    return Buffer.concat(chunks).toString('utf8');
+    return Buffer.concat(chunks);
   } finally {
     signal.removeEventListener('abort', onAbort);
-    await cancelReader();
+    void cancelReader();
     try { reader.releaseLock(); } catch { /* Reader already released. */ }
   }
 }
 
-export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<Record<string, unknown>> {
+export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number, empty: 'object' | 'reject' = 'object'): Promise<Record<string, unknown>> {
   const text = await readBoundedText(response, signal, maxBytes);
-  return text.trim() ? asRecord(JSON.parse(text)) : {};
+  if (empty === 'object' && !text.trim()) return {};
+  return asRecord(JSON.parse(text.replace(/^\uFEFF/u, '')));
 }

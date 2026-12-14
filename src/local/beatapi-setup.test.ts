@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setupBeatAPI } from './beatapi-setup.js';
-import { SignupCaptchaRequired } from './setup-failure.js';
+import { SetupOwnerAction, SignupCaptchaRequired } from './setup-failure.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { BeatAPI } from './beatapi.js';
 import { RefusalSource, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
@@ -319,4 +319,13 @@ it('provisions and dispatches a newly offered zero-price GLM 5.4 model while ref
   } finally {
     await rm(dir2, { recursive: true, force: true });
   }
+});
+
+it('returns the owner action from grant resolution without retrying signup', async () => {
+  const f = fixture();
+  f.squire.call.mockResolvedValue({ credentials: [credential] });
+  const action = new SetupOwnerAction('Squire sign-in required');
+  f.squire.credentials.grant.mockRejectedValue(action);
+  await expect(setupBeatAPI({ directory, ...f })).rejects.toBe(action);
+  expect(f.squire.signup).not.toHaveBeenCalled();
 });

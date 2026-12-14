@@ -1,5 +1,4 @@
 import { configRoot } from '../brand.js';
-import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
@@ -7,7 +6,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { attachCredentialFingerprint } from './dead-key.js';
-import { validateProviderGrant } from './provider-grant.js';
+import { validatePinnedProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
@@ -75,13 +74,11 @@ export class CrowLLM implements Source {
   private async verifyFreeGrant(signal?: AbortSignal): Promise<FreeApiGrant> {
     if (!dataSharingAccepted(this.id)) throw unconfiguredRefusal();
     let grant: FreeApiGrant;
-    try { grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory))); }
+    try { grant = validatePinnedProviderGrant('crowllm', await (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory))); }
     catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') throw unconfiguredRefusal();
       throw new SourceError('refused', REFUSED);
     }
-    const origin = new URL(grant.base_url).origin;
-    if (grant.base_url !== 'https://crowllm.com' && origin !== SQUIRE_EGRESS_ORIGIN) throw new SourceError('refused', REFUSED);
     const key = await this.fetchPreflightJson<{ code?: unknown; data?: { object?: unknown; expires_at?: unknown } }>(
       `${grant.base_url}/api/usage/token/`, grant, 'account', signal
     );

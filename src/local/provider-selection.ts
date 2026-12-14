@@ -70,12 +70,7 @@ export function isAnonymousProvider(
   registry?: Registry,
   options: CandidateOrderOptions = {}
 ): boolean {
-  const allowAnonymousKilo = options.allowAnonymousKilo !== false;
-  if (id === 'kilo') return allowAnonymousKilo;
-  if (id === 'opencode') return true;
-  if (!registry) return false;
-  const adapter = registry.adapters.find(entry => entry.id === id);
-  return isAnonymousAdapter(id, adapter, allowAnonymousKilo);
+  return isAnonymousAdapter(id, registry?.adapters.find(entry => entry.id === id), options.allowAnonymousKilo !== false);
 }
 
 /**

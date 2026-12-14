@@ -8,7 +8,24 @@ const { version } = JSON.parse(await readFile(new URL('../package.json', import.
 // The write-only PostHog project key for release builds (docs/router.md#4-usage-telemetry).
 const posthogKey = process.env.POSTHOG_PROJECT_KEY?.trim() ?? '';
 if (posthogKey && !/^phc_[A-Za-z0-9_-]+$/.test(posthogKey)) throw new Error('POSTHOG_PROJECT_KEY must be a PostHog project key (phc_...)');
-async function bundleDaemon(outfile) {
+async function bundleOpenCodeRuntimePlugin() {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { default } from './opencode-runtime-plugin.js';",
+      resolveDir: fileURLToPath(new URL('../src/local', import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    minify: false,
+  });
+  return outputFiles[0].text;
+}
+
+async function bundleDaemon(outfile, openCodePluginSource) {
+  const pluginSource = openCodePluginSource ?? await bundleOpenCodeRuntimePlugin();
   await build({
     entryPoints: [fileURLToPath(new URL('../src/local/main.ts', import.meta.url))],
     outfile,
@@ -28,7 +45,7 @@ async function bundleDaemon(outfile) {
       GRUNT_DAEMON_BUNDLE: 'true',
       GRUNT_BUNDLED_VERSION: JSON.stringify(version),
       GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey),
-      GRUNT_OPENCODE_RUNTIME_PLUGIN: JSON.stringify(await readFile(new URL('../src/local/opencode-runtime-plugin.mjs', import.meta.url), 'utf8'))
+      GRUNT_OPENCODE_RUNTIME_PLUGIN: JSON.stringify(pluginSource)
     },
     banner: { js: "import { createRequire as gruntCreateRequire } from 'node:module'; const require = gruntCreateRequire(import.meta.url);" },
   });
@@ -59,10 +76,11 @@ execFileSync(process.execPath, [
   ...(outDir === 'dist' ? [] : ['--outDir', outDir])
 ], { stdio: 'inherit' });
 await copyFile('src/local/grunt-session.js', join(outDir, 'local/grunt-session.js'));
-await copyFile('src/local/opencode-runtime-plugin.mjs', join(outDir, 'local/opencode-runtime-plugin.mjs'));
+const openCodePluginSource = await bundleOpenCodeRuntimePlugin();
+await writeFile(join(outDir, 'local/opencode-runtime-plugin.mjs'), openCodePluginSource);
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.
 if (posthogKey) await writeFile(join(outDir, 'local/telemetry-key.js'), `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
-await bundleDaemon(join(outDir, 'local/daemon.mjs'));
+await bundleDaemon(join(outDir, 'local/daemon.mjs'), openCodePluginSource);
 const { PI_BUNDLES, bundlePiModule, copyPiGrammars, PI_GRAMMARS_DIR } = await distImport('local/pi-bundles.js');
 for (const bundle of Object.values(PI_BUNDLES)) {
   await writeFile(join(outDir, 'local', bundle.file), await bundlePiModule(Object.keys(PI_BUNDLES).find(name => PI_BUNDLES[name].file === bundle.file)));

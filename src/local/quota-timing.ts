@@ -14,6 +14,14 @@ export function quotaRetryAfter(value: string | null, now = Date.now()): number 
   return /^\d+(?:\.\d+)?$/.test(value) ? quotaSeconds(value) : quotaSeconds(Math.max(0, (Date.parse(value) - now) / 1000));
 }
 
+export function quotaDuration(value: string | null) {
+  if (value === null) return;
+  if (!/^(?:\d+(?:\.\d+)?(?:ms|[dhms]))+$/.test(value)) return;
+  const units = { d: 86400, h: 3600, m: 60, s: 1, ms: 0.001 } as const;
+  return quotaSeconds([...value.matchAll(/(\d+(?:\.\d+)?)(ms|[dhms])/g)]
+    .reduce((seconds, part) => seconds + Number(part[1]) * units[part[2] as keyof typeof units], 0));
+}
+
 // Retry-After is authoritative. A gateway's reset header can describe a
 // different bucket when there is still capacity in that bucket.
 export function httpRetryDelay(headers: Headers, status: number, now = Date.now()): number | undefined {
@@ -28,10 +36,7 @@ export function httpRetryDelay(headers: Headers, status: number, now = Date.now(
       const amount = Number(value);
       return amount >= 1e9 ? resetAtDelay(amount, now) : quotaSeconds(amount);
     }
-    if (!/^(?:\d+(?:\.\d+)?(?:ms|[dhms]))+$/.test(value)) return;
-    const units = { d: 86400, h: 3600, m: 60, s: 1, ms: 0.001 } as const;
-    return quotaSeconds([...value.matchAll(/(\d+(?:\.\d+)?)(ms|[dhms])/g)]
-      .reduce((seconds, part) => seconds + Number(part[1]) * units[part[2] as keyof typeof units], 0));
+    return quotaDuration(value);
   };
   const buckets = [
     ['ratelimit-reset', 'ratelimit-remaining'],
@@ -98,10 +103,4 @@ export function quotaBodyDelay(body: Record<string, unknown>, now = Date.now()):
 export function upstreamBusyDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
   const error = [quotaObject(body.error), body].find(scope => scope.code === 'upstream_busy');
   if (error) return httpRetryDelay(headers, 503, now) ?? quotaSeconds(error.retry_after_s) ?? quotaSeconds(body.retry_after_s);
-}
-
-export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
-  return Math.max(quotaRetryAfter(headers.get('Retry-After'), now) ?? 0,
-    quotaSeconds(headers.get('x-ratelimit-reset-requests-1h')) ?? 0, quotaSeconds(headers.get('x-ratelimit-reset-requests')) ?? 0,
-    quotaBodyDelay(body, now) ?? 0) || undefined;
 }

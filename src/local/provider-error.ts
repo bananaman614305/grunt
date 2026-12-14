@@ -3,9 +3,10 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { SourceError, providerFailureCauses } from './source-contract.js';
 import type { AccountParkingReason, ErrorCode, ProviderFailureCause } from './source-contract.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
 
 export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-export { providerFailureCauses };
+export { hasPromptPolicySignal, providerFailureCauses };
 export type { ProviderFailureCause };
 
 export class PromptPolicyRefusal extends SourceError {
@@ -82,15 +83,6 @@ export function hasAccountNoCreditSignal(value: unknown, status: number): boolea
     || [message, detail].some(field => typeof field === 'string'
       && (/\b(?:the|this|your) account (?:has (?:no (?:available )?credit balance|no active plan|insufficient credits)|requires an active plan)\b/i.test(field)
         || /^free(?: and pay-as-you-go)? models (?:require|need) (?:a )?(?:minimum )?credit balance\b/i.test(field.trim()))));
-}
-
-export function hasPromptPolicySignal(value: unknown) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
-    || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
-    || /^content_policy$/i.test(text.trim())
-    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text)
-    || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
 }
 
 const quotaNoticeHeadings = ['add credits to continue', 'insufficient credits', 'payment required', 'quota exceeded'];

@@ -1,3 +1,4 @@
+import { activeProviderCredential } from './provider-grant.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,12 +35,14 @@ it('requires a verified free key and routes Gemini image input and function hist
     await recordDataSharingConsent(directory, [id]);
     await writeVaultEntry(id, { api_key: grant.token, origin, source: 'local' }, directory);
     expect(await sources.sources[0]!.available()).toBe(false);
+    expect(await activeProviderCredential(id, directory)).toBeUndefined();
     const signup = vi.fn(async (_goal: string) => grant);
     const signupUrl = historicalRegistry().adapters.find(adapter => adapter.id === id)!.signup!;
     await setupGemini(signupUrl, { directory, notify() {}, signup, fetcher });
     expect(signup.mock.calls[0]![0]).toContain('has no active billing or payment method');
     expect(await readFile(join(directory, `${id}-free.json`), 'utf8')).not.toContain(grant.token);
     expect(await sources.sources[0]!.available()).toBe(true);
+    expect(await activeProviderCredential(id, directory)).toMatchObject({ grant, source: 'vault' });
 
     const app = createLocalApp(sources);
     const request = (messages: unknown[]) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -67,6 +70,7 @@ it('requires a verified free key and routes Gemini image input and function hist
 
     await writeVaultEntry(id, { api_key: 'other-key', origin, source: 'squire' }, directory);
     expect(await sources.sources[0]!.available()).toBe(false);
+    expect(await activeProviderCredential(id, directory)).toBeUndefined();
   } finally {
     await sources.close();
     await rm(directory, { recursive: true, force: true });
