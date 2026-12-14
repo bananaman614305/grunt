@@ -9,7 +9,8 @@ import { BrowserSquire } from './setup.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
-import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
+import type { ErrorCode, ModelRequest, Source } from './source-contract.js';
+import type { ProviderFailureCause } from './diagnostic-types.js';
 import { isQuotaLow } from './quota-policy.js';
 import { isHybridAnonymousProvider } from './provider-selection.js';
 import type { Adapter, Registry } from '../registry.js';
@@ -72,7 +73,6 @@ export interface RecoveryOptions {
   candidates: () => Promise<readonly string[]>;
   // How many healthy, unexhausted coding routes are open.
   open: () => Promise<number>;
-  // Optional override for RESERVE_CODING_ROUTES.
   maxOpenRoutes?: number;
   // Maximum concurrent background signups per pass (defaults to BROWSER_CONCURRENCY, capped at SETUP_CONCURRENCY).
   concurrency?: number;

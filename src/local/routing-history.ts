@@ -1,4 +1,5 @@
-import { ID_PATTERN } from '../registry.js';
+import { ID_PATTERN, MAX_DATE_MS } from '../validation-constants.js';
+import { asRecord } from './plain-object.js';
 import { evidence, update, validEvidence, type Evidence, type Speed } from './bandit.js';
 import { ensurePrivateDirectory, ensurePrivateSqliteFile, isSqliteBusy } from './private-file.js';
 import { randomUUID } from 'node:crypto';
@@ -63,10 +64,10 @@ export function routingWorkload(request: ModelRequest, background = false): Rout
   return `${background ? 'background' : 'interactive'}-${request.tools.some(tool => tool.type === 'function') ? 'tools' : 'text'}`;
 }
 export const currentRoutingWorkload = (request: ModelRequest) => workloads.getStore() ?? routingWorkload(request);
-const validTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8640000000000000;
+const validTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_DATE_MS;
 const profiles = new Set<string>(['all', ...routingWorkloads]);
 const backoffCodes = new Set<ErrorCode>(['quota', 'upstream', 'timeout', 'refused']);
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 const CONTENTION_RETRY_MS = 2000;
 const unsafeMessage = 'Routing history requires bounded private local state';
 const unsafe = () => new Error(unsafeMessage);

@@ -39,7 +39,7 @@ export class SignupCaptchaRequired extends SetupOwnerAction {
   constructor() { super(SIGNUP_CAPTCHA_REQUIRED, SIGNUP_CAPTCHA_REQUIRED); }
 }
 
-export const OWNER_ACTION_REASONS: ReadonlySet<string> = new Set([
+const ownerActionReasons = [
   SIGNUP_CAPTCHA_REQUIRED,
   'Squire sign-in required',
   'human verification required',
@@ -49,17 +49,23 @@ export const OWNER_ACTION_REASONS: ReadonlySet<string> = new Set([
   'payment required',
   'needs Nous login',
   'approval required'
-]);
+] as const;
+export type OwnerActionReason = typeof ownerActionReasons[number];
+export const OWNER_ACTION_REASONS: ReadonlySet<OwnerActionReason> = new Set(ownerActionReasons);
+
+export function isOwnerActionReason(reason: string | undefined): reason is OwnerActionReason {
+  return reason !== undefined && OWNER_ACTION_REASONS.has(reason as OwnerActionReason);
+}
 
 /**
  * Classifies known browser/Squire owner-action stop messages into fixed,
  * sanitized reasons so they surface as `owner_action` rather than generic failures.
  * Idempotent on canonical owner-action reasons.
  */
-export function classifyOwnerActionStop(message: string): string | undefined {
+export function classifyOwnerActionStop(message: string): OwnerActionReason | undefined {
   const trimmed = message.trim();
   if (!trimmed) return undefined;
-  if (OWNER_ACTION_REASONS.has(trimmed)) return trimmed;
+  if (isOwnerActionReason(trimmed)) return trimmed;
   if (/\bcaptcha\b/i.test(trimmed)) return SIGNUP_CAPTCHA_REQUIRED;
   if (/(?:Squire login|Google sign-in) needs human verification|Squire Google sign-in could not be verified|requires a complete SignupSession/i.test(trimmed)) return 'Squire sign-in required';
   if (/Provider human-verification did not pass|waiting for browser verification/i.test(trimmed)) return 'human verification required';
@@ -96,8 +102,7 @@ export function setupFailureReason(error: unknown): string {
   if (/needs? uv or Python/i.test(error.message)) return 'requires uv or a newer Python';
   if (/\b(?:not signed in|logged out|authentication|unauthorized|sign-in required)\b/i.test(error.message)) return 'sign-in required';
   if (/\b(?:timed out|timeout|did not answer)\b/i.test(error.message)) return 'timed out';
-  if (isSquireUpgradeOrProfileError(error) || /Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony|unshowable/i.test(error.message)) return 'Squire unavailable';
-  if (/no verified Kilo credential/i.test(error.message)) return 'no verified Kilo credential';
+  if (isSquireUpgradeOrProfileError(error) || /Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony/i.test(error.message)) return 'Squire unavailable';
   if (/release checksum|package integrity/i.test(error.message)) return 'download failed integrity check';
   if (/release download|package download/i.test(error.message)) return 'download failed';
   if (/native .*pairing|native login/i.test(error.message)) return 'native CLI pairing incomplete';
@@ -105,10 +110,4 @@ export function setupFailureReason(error: unknown): string {
   if (/Could not run/i.test(error.message)) return 'CLI unavailable';
   if (/exited with code/i.test(error.message)) return 'CLI request failed';
   return 'setup failed';
-}
-
-// A signup driver whose model reports one of these errors cannot run; the next
-// candidate drives. A hang or timeout is not one of them: the signup continues in the same session.
-export function signupOperatorUnavailable(reason: string) {
-  return ['quota exhausted', 'model pool unavailable', 'provider request failed', 'CLI unavailable', 'sign-in required'].includes(reason);
 }

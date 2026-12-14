@@ -2093,17 +2093,14 @@ it('hands off when OpenCode logs a failed main-model request instead of waiting 
 });
 
 it.each([
-  ['402 Payment Required', 'quota exhausted', true], ['Error: rate limited, retry later', 'quota exhausted', true],
-  ['ModelNotFoundError', 'model pool unavailable', true], ['ProviderModelNotFoundError', 'model pool unavailable', true],
-  ['model_not_found', 'model pool unavailable', true],
-  ['503 Service Unavailable', 'provider request failed', true], ['TypeError: cannot read properties', 'CLI request failed', false]
-])('names the model error a failed CLI exit reports: %s', async (text, reason, switches) => {
-  const { setupFailureReason, signupOperatorUnavailable } = await import('./setup-failure.js');
+  ['402 Payment Required', 'quota exhausted'], ['Error: rate limited, retry later', 'quota exhausted'],
+  ['ModelNotFoundError', 'model pool unavailable'], ['ProviderModelNotFoundError', 'model pool unavailable'],
+  ['model_not_found', 'model pool unavailable'],
+  ['503 Service Unavailable', 'provider request failed'], ['TypeError: cannot read properties', 'CLI request failed']
+])('names the model error a failed CLI exit reports: %s', async (text, reason) => {
+  const { setupFailureReason } = await import('./setup-failure.js');
   const failure = await runHarness(process.execPath, ['-e', `console.error(${JSON.stringify(text)}); process.exit(1)`], {}, 10000).catch((error: unknown) => error);
   expect(setupFailureReason(failure)).toBe(reason);
-  // Only an error the model reports switches drivers; a crash or a timeout does not.
-  expect(signupOperatorUnavailable(setupFailureReason(failure))).toBe(switches);
-  expect(signupOperatorUnavailable('timed out')).toBe(false);
 });
 
 it('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {

@@ -4,8 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 
-export const workStages = diagnosticStages;
-export type WorkStage = typeof workStages[number];
+export type WorkStage = typeof diagnosticStages[number];
 export type WorkOutcome = typeof diagnosticOutcomes[number];
 export type WorkDisposition = typeof diagnosticWorkDispositions[number];
 export interface WorkTimingSpan {
@@ -35,7 +34,7 @@ export function createWorkTimingObserver(options: {
       try { started = monotonic(); } catch { /* A clock failure cannot fail work. */ }
       const record = (type: 'work.start' | 'work.finish', outcome?: WorkOutcome) => {
         try {
-          if (!isDiagnosticMember(workStages, stage) || outcome !== undefined && !isDiagnosticMember(diagnosticOutcomes, outcome)) return;
+          if (!isDiagnosticMember(diagnosticStages, stage) || outcome !== undefined && !isDiagnosticMember(diagnosticOutcomes, outcome)) return;
           const at = now(), elapsed = Math.max(0, monotonic() - started);
           if (!Number.isSafeInteger(at) || at < 0 || !Number.isFinite(elapsed)) return;
           options.sink.record({ version: 1, id: randomUUID(), at, requestId: id, type, kind: 'user', actor: 'worker',

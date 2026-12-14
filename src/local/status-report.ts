@@ -1,3 +1,4 @@
+import { MAX_DATE_MS } from '../validation-constants.js';
 import { fetchBoundedJson, fetchStatusObservation, isSnapshotStale, resolvePoolState } from './daemon-client.js';
 import { isDiagnosticModel } from './diagnostic-types.js';
 import { aggregateDiagnosticMetrics, parseDiagnosticMetrics } from './diagnostic-metrics.js';
@@ -12,7 +13,7 @@ const servingStates = new Set(['waiting_for_output', 'receiving_output']);
 const nonServingStates = new Set(['receiving_request', 'routing', 'queued', 'returning_response']);
 
 function time(at: unknown) {
-  return typeof at === 'number' && at >= 0 && at <= 8640000000000000 ? new Date(at).toISOString() : 'unknown';
+  return typeof at === 'number' && at >= 0 && at <= MAX_DATE_MS ? new Date(at).toISOString() : 'unknown';
 }
 
 function servingNow(snapshot: PoolSnapshot, observation: Observation | null) {

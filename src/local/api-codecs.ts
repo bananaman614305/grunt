@@ -8,9 +8,10 @@ import {
 import type { RequestComposition } from './diagnostic-types.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, SourceError, Tool, ToolCall } from './source-contract.js';
 import { rememberImageLabel } from './image-input.js';
+import { asRecord } from './plain-object.js';
 
 type Obj = Record<string, unknown>;
-export const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
+export const object = (value: unknown): Obj => asRecord(value) ?? {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 
 export type InferenceEndpoint = 'chat' | 'messages' | 'responses';
@@ -32,6 +33,7 @@ type EncodedValue = ReturnType<typeof chatValue | typeof responseValue>
 interface WireCodec {
   api: InferenceEndpoint;
   allowsSetupProbe?: boolean;
+  capturesVerifiedCredentials?: boolean;
   allowsPiSession?: boolean;
   allowsCodexCwdMarker?: boolean;
   previousResponseId?(body: Obj): unknown;
@@ -422,6 +424,7 @@ function chatFrames(value: Obj, includeUsage: boolean) {
 const chatCodec: WireCodec = {
   api: 'chat',
   allowsSetupProbe: true,
+  capturesVerifiedCredentials: true,
   allowsPiSession: true,
   includeUsage: body => object(body.stream_options).include_usage === true,
   ...imageFields('messages'),
@@ -655,9 +658,12 @@ function responseValue(result: Completion, model: string, namespaces?: Namespace
   };
 }
 
-function responseFrames(numbered = true) {
+function numberedResponseFrame(): typeof frame {
   let sequence = 0;
-  const emit = (event: string, data: Obj) => frame(event, numbered ? { ...data, sequence_number: sequence++ } : data);
+  return (event, data) => frame(event, { ...data, sequence_number: sequence++ });
+}
+
+function responseFrames(emit = numberedResponseFrame()) {
   const start = (value: Obj) => ['response.created', 'response.in_progress'].map(event =>
     emit(event, { response: { ...value, status: 'in_progress', incomplete_details: null, output: [], usage: null } }));
   function itemFrames(item: Obj, output_index: number) {
@@ -692,8 +698,7 @@ function responseFrames(numbered = true) {
   return { start, itemFrames, finish, emit };
 }
 
-function responseEvents(value: Obj, numbered: boolean) {
-  const frames = responseFrames(numbered);
+function responseEvents(value: Obj, frames = responseFrames()) {
   return [...frames.start(value), ...frames.finish(value)];
 }
 
@@ -729,7 +734,7 @@ const responsesCodec: WireCodec = {
     const value = responseValue(result, model, namespaces);
     return { value, responseId: value.id };
   },
-  events: value => responseEvents(value, true),
+  events: value => responseEvents(value),
   openLiveStream(model, namespaces) {
     const id = randomUUID(), created = Math.floor(Date.now() / 1000);
     const value = (result: Completion) => responseValue(result, model, namespaces, id, created, true);
@@ -761,5 +766,5 @@ export function encode(result: Completion, model: string, api: string, namespace
 export function events(value: Obj, api: string, options: { includeUsage?: boolean } = {}): Frame[] {
   const codec = wireCodec(api);
   // Historically only events uses unnumbered Responses framing for unknown protocols.
-  return codec.api === api ? codec.events(value, options) : responseEvents(value, false);
+  return codec.api === api ? codec.events(value, options) : responseEvents(value, responseFrames(frame));
 }

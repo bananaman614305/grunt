@@ -4,6 +4,8 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { AnySchema, Options, ValidateFunction } from 'ajv';
 import { requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Message, ModelRequest, Tool, ToolCall } from './source-contract.js';
+import { isRecord } from './plain-object.js';
+import { claimToolCallId, historicalToolCallIds, isFunctionToolCall, parseToolArguments } from './tool-calls.js';
 
 /**
  * Coalesce adjacent assistant messages that carry only parallel function tool_calls
@@ -24,16 +26,14 @@ export function coalesceParallelToolCalls(messages: readonly Message[]): Message
   return coalesced;
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-
 export function validateToolConversation(request: ModelRequest): void {
   const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
   const refuse = () => requestRefusal('Invalid tool definition or tool conversation', 'request_tools');
   const names = new Set<string>();
   for (const tool of request.tools) {
     const fn = tool.function;
-    if (tool.type !== 'function' || !isObject(fn) || typeof fn.name !== 'string'
-      || !/^[a-zA-Z0-9_-]{1,128}$/.test(fn.name) || names.has(fn.name) || !isObject(fn.parameters)) throw refuse();
+    if (tool.type !== 'function' || !isRecord(fn) || typeof fn.name !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,128}$/.test(fn.name) || names.has(fn.name) || !isRecord(fn.parameters)) throw refuse();
     names.add(fn.name);
   }
 
@@ -53,7 +53,7 @@ export function validateToolConversation(request: ModelRequest): void {
         // Historical tools may no longer be available, but their arguments must be JSON objects.
         let args: unknown;
         try { args = JSON.parse(call.function.arguments); } catch { throw refuse(); }
-        if (!isObject(args)) throw refuse();
+        if (!isRecord(args)) throw refuse();
         pending.add(call.id);
       }
     }
@@ -125,6 +125,10 @@ export interface ValidateReturnedToolCallsOptions {
   onInvalidCalls: () => never;
 }
 
+export function toolArgumentsMatch(validate: ValidateFunction | null | undefined, parsed: Record<string, unknown>, allowMissing = false): boolean {
+  return validate ? Boolean(validate(parsed)) : allowMissing;
+}
+
 export function validateReturnedToolCalls(
   rawCalls: unknown,
   validators: ReadonlyMap<string, ValidateFunction>,
@@ -134,31 +138,21 @@ export function validateReturnedToolCalls(
   const maxCalls = options.maxCalls ?? 16;
   const maxIdLength = options.maxIdLength ?? 256;
   if (!Array.isArray(rawCalls) || rawCalls.length > maxCalls) options.onInvalidCalls();
-  const seen = new Set<string>();
-  const historical = new Set<string>();
-  for (const list of options.historyMessages ?? []) {
-    for (const message of list) {
-      for (const old of message.tool_calls ?? []) historical.add(old.id);
-    }
-  }
+  const ids = historicalToolCallIds(options.historyMessages ?? []);
   const calls: ToolCall[] = [];
-  for (const value of rawCalls) {
-    const call = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-    const fn = call.function !== null && typeof call.function === 'object' && !Array.isArray(call.function) ? call.function as Record<string, unknown> : {};
-    if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > maxIdLength
-      || seen.has(call.id) || historical.has(call.id)
-      || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') {
+  for (const call of rawCalls) {
+    if (!isFunctionToolCall(call) || !call.id || call.id.length > maxIdLength || !claimToolCallId(ids, call.id)) {
       options.onInvalidCalls();
     }
-    let parsed: unknown;
-    try { parsed = JSON.parse(fn.arguments); } catch {
+    const fn = call.function;
+    let args: ReturnType<typeof parseToolArguments>;
+    try { args = parseToolArguments(fn.arguments); } catch {
       if (options.onInvalidArguments) options.onInvalidArguments();
       options.onInvalidCalls();
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !validators.get(fn.name)?.(parsed)) {
+    if (!args || !toolArgumentsMatch(validators.get(fn.name), args.parsed)) {
       options.onInvalidCalls();
     }
-    seen.add(call.id);
     calls.push({ id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
   }
   return calls;

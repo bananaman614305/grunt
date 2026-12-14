@@ -1,14 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { classifyHttpStatus } from './diagnostic-types.js';
-import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-import { SourceError, providerFailureCauses } from './source-contract.js';
-import type { AccountParkingReason, ProviderFailureCause } from './source-contract.js';
+import type { ProviderFailureCause, SafeDiagnosticMetadata } from './diagnostic-types.js';
+import { SourceError } from './source-contract.js';
+import type { AccountParkingReason } from './source-contract.js';
 import { hasPromptPolicySignal } from './wire-inspection.js';
 
-export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-export { classifyHttpStatus, hasPromptPolicySignal, providerFailureCauses };
-export type { ProviderFailureCause };
+export { hasPromptPolicySignal } from './wire-inspection.js';
 
 export class PromptPolicyRefusal extends SourceError {
   constructor(message: string, diagnostics?: SafeDiagnosticMetadata, retryAfter?: number) {
@@ -152,15 +149,13 @@ export function classifySourceError(error: unknown): ProviderFailureCause {
   if (error instanceof SourceError) {
     if (error.failureCause) return error.failureCause;
     const status = error.diagnostics?.httpStatus;
-    if (status === 401) return 'auth_invalid';
-    if (status === 403) return 'banned';
-    if (status === 402) return error.code === 'refused' ? 'banned' : 'exhausted';
+    if (status === 401 || status === 402 || status === 403) {
+      return classifyHttpStatus(status, { paymentAsRefusal: error.code === 'refused' }).cause;
+    }
     if (error.code === 'not_installed') return 'unconfigured';
     if (error.code === 'logged_out') return 'auth_invalid';
     if (error.code === 'quota') {
-      return error.retryAfter !== undefined && Number.isFinite(error.retryAfter) && error.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS
-        ? 'transient'
-        : 'exhausted';
+      return classifyHttpStatus(429, error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }).cause;
     }
     if (error.code === 'refused') {
       if (/\b(?:expired|retired|promotion ended|offer ended|no longer lists|no (?:admitted|allowlisted)|no remaining\b.*\badmitted)\b/i.test(error.message)) return 'offer_ended';

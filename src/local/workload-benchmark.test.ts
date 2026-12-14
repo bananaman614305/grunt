@@ -156,13 +156,13 @@ it('runs the compiled harness in a source-free installed package without Git or 
     await mkdir(join(root, '.config'));
     await writeFile(join(root, '.config', 'secret.json'), 'must never enter fingerprints');
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'usegrunt', version: '0.0.0-fixture', type: 'module' }));
-    for (const name of ['workload-benchmark', 'fallback-replay', 'provider-liveness', 'diagnostic-types', 'quota-timing', 'git']) {
-      const source = await readFile(new URL(`./${name}.ts`, import.meta.url), 'utf8');
-      await writeFile(join(root, 'dist/local', `${name}.js`), transpileModule(source, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText);
+    const localModules = ['workload-benchmark', 'fallback-replay', 'provider-liveness', 'diagnostic-types', 'quota-timing', 'git', 'plain-object'];
+    for (const name of ['validation-constants', ...localModules.map(name => `local/${name}`)]) {
+      const source = await readFile(new URL(`../${name}.ts`, import.meta.url), 'utf8');
+      await writeFile(join(root, 'dist', `${name}.js`), transpileModule(source, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText);
     }
     // This fixed local runtime makes packaging behavior testable without compiling
     // the whole project or loading any provider modules in a child process.
-    await writeFile(join(root, 'dist/registry.js'), 'export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;');
     await writeFile(join(root, 'dist/local/source.js'), `export class SourceError extends Error { constructor(code, message) { super(message); this.code = code; } }
 export class Sources {
   constructor(sources) { this.sources = sources; }
