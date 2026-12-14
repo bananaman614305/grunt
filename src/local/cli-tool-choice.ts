@@ -21,11 +21,8 @@ export interface CliConversation {
 }
 
 // The CLI starts a new native turn. Replace its bootstrap user message at the
-// provider boundary so earlier tool results stay paired with their calls.
+// provider boundary when replaying prior history or preserving verbatim text.
 export function cliConversation(request: ModelRequest, prompt: string, exactPrompt = false): CliConversation | undefined {
-  if (request.messages.at(-1)?.role !== 'tool') {
-    return exactPrompt ? { marker: randomUUID(), messages: [{ role: 'user', content: prompt }] } : undefined;
-  }
   const messages: Message[] = [];
   const ids = new Map<string, string>();
   let nextId = 0;
@@ -46,6 +43,9 @@ export function cliConversation(request: ModelRequest, prompt: string, exactProm
       const id = message.tool_call_id!;
       messages.push({ role, content: messageText(message.content), tool_call_id: ids.get(id) ?? id });
     }
+  }
+  if (!messages.length || (messages.length === 1 && messages[0]!.role === 'user')) {
+    return exactPrompt ? { marker: randomUUID(), messages: [{ role: 'user', content: prompt }] } : undefined;
   }
   return { marker: randomUUID(), messages };
 }
