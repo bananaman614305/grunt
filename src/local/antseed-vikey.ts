@@ -7,8 +7,9 @@ import type { SellerQuota } from './quota-policy.js';
 import { quotaRetryAfter, quotaSeconds, readQuotaError } from './quota-timing.js';
 import { clampMaxTokens, endingOf, extractCatalogTokenLimits, SourceError, stripReasoningHistory, upstreamToolSelection, withEnding } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
-import { object as record } from './selected-chat.js';
+import { asRecord } from './plain-object.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+const record = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 
 export const ANTSEED_BUYER_PEER = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
 export const ANTSEED_BUYER_PORT = '8381';

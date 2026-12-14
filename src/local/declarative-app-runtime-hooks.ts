@@ -1,4 +1,5 @@
-import type { DeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppInstaller } from '../registry.js';
+import type { CustomAppInstaller } from './app-sandbox.js';
 import { freebuffRuntimeHook } from './declarative-app-freebuff.js';
 import { hermesRuntimeHook } from './declarative-app-hermes.js';
 import type { ProviderRuntimeHook } from './declarative-app-hook.js';
@@ -24,4 +25,12 @@ export function augmentAdapter(adapter: DeclarativeAppAdapter, hooks: readonly P
 
 export function replaysHistory(adapter: DeclarativeAppAdapter, hooks: readonly ProviderRuntimeHook[] = DEFAULT_PROVIDER_RUNTIME_HOOKS): boolean {
   return hooks.some(hook => hook.replaysHistory?.(adapter) === true);
+}
+
+export function runtimeCustomInstaller(installer: DeclarativeAppInstaller, hooks: readonly ProviderRuntimeHook[] = DEFAULT_PROVIDER_RUNTIME_HOOKS): CustomAppInstaller | undefined {
+  for (const hook of hooks) {
+    const custom = hook.customInstaller?.(installer);
+    if (custom) return custom;
+  }
+  return undefined;
 }

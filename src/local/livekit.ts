@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
 import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, readPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
-import { stripTerminalAnsi } from './declarative-app-session.js';
+import { stripTerminalAnsi } from './process-utils.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';

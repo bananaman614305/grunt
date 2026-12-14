@@ -13,7 +13,7 @@ import { readPrivateProviderGrant, validateProviderGrant } from './provider-gran
 import { abortable, createActivityTimeout, readBoundedJson, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import type { ActivityTimeout } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
-import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { requestRefusal, noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import { hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { AccountBanError, AccountParkingError, hasAccountBanSignal, observeAvailabilityFailure, PromptPolicyRefusal, ProviderConsentRequiredError } from './provider-error.js';
 import { currentDiagnosticContext, diagnosticFetch, recordAttemptFailure } from './diagnostic-types.js';
@@ -30,10 +30,6 @@ export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
-  // No transport or HTTP status: these checks reject locally before dispatch.
-  return new SourceError('refused', message, undefined, undefined, { failureReason });
-}
 function responseFailure(status: number, endpointLabel: 'models' | 'chat.completions', code: 'upstream' | 'refused',
   message: string, failureReason: NonNullable<SafeDiagnosticMetadata['failureReason']>) {
   return new SourceError(code, message, undefined, undefined, { transport: 'http', endpointLabel, httpStatus: status, failureReason });
@@ -205,7 +201,7 @@ function hasImageParts(messages: readonly ModelRequest['messages'][number][]): b
 function conversation(request: ModelRequest) {
   for (const message of request.messages) {
     if (typeof message.content !== 'string' && (!Array.isArray(message.content) || !message.content.length || !message.content.every(validContentPart))) {
-      throw requestFailure('Kilo rejected invalid message content', 'request_body');
+      throw requestRefusal('Kilo rejected invalid message content', 'request_body');
     }
   }
   let messages: ModelRequest['messages'];
@@ -231,7 +227,7 @@ function conversation(request: ModelRequest) {
       }
     }
     validateToolConversation({ ...request, messages: messages.map(message => ({ ...message, content: messageText(message.content) })) });
-  } catch { throw requestFailure('Kilo rejected invalid function tools or an uncorrelated tool conversation', 'request_tools'); }
+  } catch { throw requestRefusal('Kilo rejected invalid function tools or an uncorrelated tool conversation', 'request_tools'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Kilo rejected a function tool schema') };
 }
 export class Kilo implements Source {
@@ -311,8 +307,8 @@ export class Kilo implements Source {
       signal.throwIfAborted();
       const wantsImage = request.imageInput === true || hasImageParts(request.messages);
       const pinned = this.options.pinned;
-      if (pinned && !pinned.modalities.includes('image') && wantsImage) throw requestFailure('This Kilo route supports text inputs', 'request_body');
-      if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw requestFailure('Kilo requires a positive integer output-token budget', 'request_body');
+      if (pinned && !pinned.modalities.includes('image') && wantsImage) throw requestRefusal('This Kilo route supports text inputs', 'request_body');
+      if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw requestRefusal('Kilo requires a positive integer output-token budget', 'request_body');
       const { messages, validators } = conversation(request);
       if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
@@ -326,7 +322,7 @@ export class Kilo implements Source {
           : undefined;
         const body = JSON.stringify({ model, messages, ...(request.tools.length ? { tools: request.tools } : {}),
           tool_choice: toolChoice, ...(reasoning ? { reasoning } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens });
-        if (Buffer.byteLength(body) > maxBytes) throw requestFailure('Kilo prompt exceeds the supported input size', 'request_size');
+        if (Buffer.byteLength(body) > maxBytes) throw requestRefusal('Kilo prompt exceeds the supported input size', 'request_size');
         return { body, constrained: toolChoice !== undefined };
       };
       wire(''); // Refuse an oversized prompt before any network call.
@@ -334,7 +330,7 @@ export class Kilo implements Source {
       signal.throwIfAborted();
       const models = wantsImage ? catalog.imageModels : catalog.models;
       if (wantsImage && !models.length) {
-        throw requestFailure('No Kilo :free model currently supports image input with at least 128K context', 'request_body');
+        throw requestRefusal('No Kilo :free model currently supports image input with at least 128K context', 'request_body');
       }
       let grant = pinned || this.options.anonymous?.() ? undefined : await this.grant();
       // Kilo already rejected this saved token; use the anonymous free route while background signup replaces it.

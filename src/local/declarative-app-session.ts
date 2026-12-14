@@ -2,13 +2,13 @@ import { rm } from 'node:fs/promises';
 import type { DeclarativeAppAdapter, DeclarativeAppErrorPatterns } from '../registry.js';
 import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
-import { stripAnsi as stripAnsiCodes } from './process-utils.js';
-import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { stripTerminalAnsi } from './process-utils.js';
+import { PromptPolicyRefusal } from './provider-error.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
 import type { ProviderRuntimeHook } from './declarative-app-hook.js';
 import { SourceError, preventReplay } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
-export const stripTerminalAnsi = (value: string): string => stripAnsiCodes(value).replaceAll('\r', '');
 
 export function getByDotPath(root: unknown, path: string, allowArrays = false): unknown {
   let cur: unknown = root;

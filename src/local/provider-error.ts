@@ -5,8 +5,6 @@ import { SourceError } from './source-contract.js';
 import type { AccountParkingReason } from './source-contract.js';
 import { hasPromptPolicySignal } from './wire-inspection.js';
 
-export { hasPromptPolicySignal } from './wire-inspection.js';
-
 export class PromptPolicyRefusal extends SourceError {
   constructor(message: string, diagnostics?: SafeDiagnosticMetadata, retryAfter?: number) {
     super('refused', message, retryAfter, undefined, diagnostics);

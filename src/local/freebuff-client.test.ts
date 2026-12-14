@@ -215,6 +215,19 @@ describe('Freebuff patched client', () => {
     expect(await readdir(join(options.pkg, '.grunt-freebuff-client'))).toEqual([]);
   });
 
+  it('closes its loopback server when cancelled before it starts listening', async () => {
+    const servers = () => process.getActiveResourcesInfo().filter(kind => kind === 'TCPServerWrap').length;
+    const before = servers();
+    const endpoint = { tools: [], expectedTool: () => undefined, callTool: async () => '' } as never;
+    const cancel = new AbortController();
+    cancel.abort(new Error('cancelled before listening'));
+    let ran = false;
+    await expect(withFreebuffBridge(endpoint, '/sandbox/work', cancel.signal, async () => { ran = true; })).rejects.toThrow();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(ran).toBe(false);
+    expect(servers()).toBe(before);
+  });
+
   it('turns Freebuff tool calls into Pi tool calls and returns the results to the waiting calls', async () => {
     const proxy = new McpToolProxy();
     const request: ModelRequest = { cwd: '/repo', model: 'freebuff-cli', stream: false, sessionId: 's1', messages: [{ role: 'user', content: 'Fix the count' }], tools: piTools };

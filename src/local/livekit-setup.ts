@@ -1,5 +1,5 @@
 import { ensurePrivateDirectory, hasOwnerMode, removePrivateFile } from './private-file.js';
-import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
+import { killProcessGroup, shellQuote, stripTerminalAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { abortable, readBoundedBytes } from './http-transport.js';
 import { SetupOwnerAction } from './setup-failure.js';
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
@@ -12,7 +12,6 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createLiveKitToken, isGruntLiveKitProject, liveKitFreeBuildReceipt, validateLiveKitNativeConfig, LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
 import { privateDirFixCommand, privateFileFixCommand, tarInstallCommand, withRunHint } from './dependency-hints.js';
-import { stripTerminalAnsi } from './declarative-app-session.js';
 
 const exec = promisify(execFile);
 // Official v2.19.4 checksums.txt, pinned with the release rather than fetched as

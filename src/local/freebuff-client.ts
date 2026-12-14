@@ -9,6 +9,7 @@ import { join, posix } from 'node:path';
 import { FREEBUFF_PINNED_VERSION } from '../registry.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { shellQuote } from './process-utils.js';
+import { asRecord } from './plain-object.js';
 
 // Freebuff ships as a Bun-compiled binary. Grunt pins and verifies the binary
 // inside the read-only package folder at install time, reads the JavaScript
@@ -289,7 +290,7 @@ type Part = { type: 'json'; value: Record<string, unknown> };
 type ClientCall = { name: string; args: Record<string, unknown> };
 export interface FreebuffToolPlan { calls: ClientCall[]; finish(results: string[]): unknown }
 
-const record = (value: unknown): Schema => value && typeof value === 'object' && !Array.isArray(value) ? value as Schema : {};
+const record = (value: unknown): Schema => asRecord(value) ?? {};
 const props = (schema: Schema): Schema => record(schema.properties);
 const requiredOf = (schema: Schema) => new Set(Array.isArray(schema.required) ? schema.required.filter((key): key is string => typeof key === 'string') : []);
 const typeOf = (schema: unknown) => record(schema).type;
@@ -863,11 +864,12 @@ export async function withFreebuffBridge<T>(endpoint: NativeToolEndpoint, projec
   // Client tools can run for minutes; the session's own idle limit applies.
   server.requestTimeout = 0;
   server.headersTimeout = 60_000;
-  server.listen({ port: 0, host: '127.0.0.1' });
-  await once(server, 'listening', { signal });
   const close = () => { server.close(); server.closeAllConnections(); };
   signal.addEventListener('abort', close, { once: true });
   try {
+    // Listen inside the try so a cancel before 'listening' still closes the bound socket.
+    server.listen({ port: 0, host: '127.0.0.1' });
+    await once(server, 'listening', { signal });
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Freebuff bridge unavailable');
     return await run({ GRUNT_FREEBUFF_BRIDGE_URL: `http://127.0.0.1:${address.port}/`, GRUNT_FREEBUFF_BRIDGE_TOKEN: token, BUN_BE_BUN: '1' });

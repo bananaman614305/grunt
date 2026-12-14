@@ -53,7 +53,7 @@ export function httpRetryDelay(headers: Headers, status: number, now = Date.now(
   return Math.max(0, ...buckets.map(([deadline, remaining]) => Number(headers.get(remaining)) > 0 ? 0 : reset(headers.get(deadline)) ?? 0)) || undefined;
 }
 
-export function quotaObject(value: unknown): Record<string, unknown> {
+function quotaObject(value: unknown): Record<string, unknown> {
   return asRecord(value) ?? {};
 }
 

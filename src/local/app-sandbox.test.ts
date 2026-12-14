@@ -38,6 +38,8 @@ import { appsCommand } from './apps-cli.js';
 import { DECLARATIVE_APP_INSTALL } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
 import { FREEBUFF_ARCHIVE_ENTRIES, FREEBUFF_BINARY, resolveFreebuffTargetKey } from './freebuff-client.js';
+import { freebuffPinnedInstaller } from './declarative-app-freebuff.js';
+import { runtimeCustomInstaller } from './declarative-app-runtime-hooks.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -671,7 +673,8 @@ describe('app-sandbox', () => {
     });
     const installer = { type: 'npm' as const, package: 'freebuff', bin: 'freebuff', version: '0.2.39' };
     // Fingerprint must differ from legacy launcher-based npm installs so existing installs reinstall.
-    expect(installerFingerprint(installer)).not.toBe(JSON.stringify(installer));
+    expect(runtimeCustomInstaller(installer)).toBe(freebuffPinnedInstaller);
+    expect(installerFingerprint(installer, freebuffPinnedInstaller)).not.toBe(JSON.stringify(installer));
 
     const fetchedUrls: string[] = [];
     const makeFetcher = (checksums: Record<string, string>, archiveBytes: Buffer): typeof fetch => async input => {
@@ -693,6 +696,7 @@ describe('app-sandbox', () => {
       directory: configDir,
       signal: AbortSignal.timeout(30000),
       backend,
+      customInstaller: freebuffPinnedInstaller,
       fetcher: makeFetcher({ [targetKey]: good.sha256 }, good.bytes)
     });
 
@@ -723,6 +727,7 @@ describe('app-sandbox', () => {
       directory: badShaDir,
       signal: AbortSignal.timeout(30000),
       backend,
+      customInstaller: freebuffPinnedInstaller,
       fetcher: makeFetcher({ [targetKey]: '0'.repeat(64) }, good.bytes)
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/SHA-256 mismatch/i) });
 
@@ -732,6 +737,7 @@ describe('app-sandbox', () => {
       directory: missingShaDir,
       signal: AbortSignal.timeout(30000),
       backend,
+      customInstaller: freebuffPinnedInstaller,
       fetcher: makeFetcher({}, good.bytes)
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/no valid SHA-256 checksum/i) });
 
@@ -742,6 +748,7 @@ describe('app-sandbox', () => {
       directory: disallowedDir,
       signal: AbortSignal.timeout(30000),
       backend,
+      customInstaller: freebuffPinnedInstaller,
       fetcher: makeFetcher({ [targetKey]: disallowed.sha256 }, disallowed.bytes)
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/disallowed entry/i) });
 
@@ -751,6 +758,7 @@ describe('app-sandbox', () => {
       directory: unpinnedDir,
       signal: AbortSignal.timeout(30000),
       backend,
+      customInstaller: freebuffPinnedInstaller,
       fetcher: makeFetcher({ [targetKey]: good.sha256 }, good.bytes)
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/pinned Freebuff release version/i) });
   });
