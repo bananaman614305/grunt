@@ -268,6 +268,7 @@ export const DEFAULT_PROVIDER_RUNTIME_HOOKS: readonly ProviderRuntimeHook[] = [
 
 export interface ResolvedPtyTurnTarget {
   adapter: DeclarativeAppAdapter;
+  binaryRelPath?: string | undefined;
   transport: PtyTransportConfig;
   prompt: string;
   timeoutMs: number;
@@ -372,14 +373,13 @@ export class PtyMcpAppTransport {
     const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     turnSignal.throwIfAborted();
 
-    // Plain PTY turns queue on the app lock before retiring any paused session.
-    // Tool-bearing turns defer locking until the prepared adapter plan is known.
     const nativeToolRequest = isPtyNativeToolRequest(options.initialAdapter, options.request);
 
     return this.trackOperation(epoch, async () => {
-      let releaseLock = !nativeToolRequest
-        ? await acquireHeldAppLock(options.lockKey, turnSignal)
-        : undefined;
+      // Acquire the app lock before readiness checks and workspace staging so queued cleanup
+      // cannot remove the app between readiness and directory creation. Isolated-profile turns
+      // release the lock right after workspace preparation; shared-home turns keep it.
+      let releaseLock: (() => Promise<void>) | undefined = await acquireHeldAppLock(options.lockKey, turnSignal);
       let prepared: PreparedPtyWorkspace | undefined;
       let sessionTookOwnership = false;
       let cleanupPromise: Promise<void> | undefined;
@@ -395,13 +395,13 @@ export class PtyMcpAppTransport {
 
       try {
         turnSignal.throwIfAborted();
-        if (releaseLock) {
+        if (!nativeToolRequest) {
           const resumed = options.onLockAcquired?.(turnSignal);
           if (resumed) return await resumed;
         }
 
         const target = options.resolveTarget
-          ? await options.resolveTarget({ appLockHeld: releaseLock !== undefined, signal: turnSignal })
+          ? await options.resolveTarget({ appLockHeld: true, signal: turnSignal })
           : undefined;
         let plan = this.prepareTurn(target
           ? { adapter: target.adapter, request: options.request, prompt: target.prompt }
@@ -412,17 +412,12 @@ export class PtyMcpAppTransport {
           if (resumed) return await resumed;
         }
 
-        let needsLock = plan.isolatedSessionHome !== true;
-        if (needsLock && !releaseLock) {
-          releaseLock = await acquireHeldAppLock(options.lockKey, turnSignal);
-        }
-
         const planAdapter = target?.adapter ?? options.initialAdapter;
         const includeRequestCwd = plan.includeRequestCwd
           ?? (planAdapter.declarativeApp.execution === 'inference');
         turnSignal.throwIfAborted();
         prepared = await options.prepareWorkspace({
-          appLockHeld: releaseLock !== undefined,
+          appLockHeld: true,
           includeRequestCwd,
           signal: turnSignal,
           target
@@ -430,12 +425,8 @@ export class PtyMcpAppTransport {
         const ws = prepared;
         if (!target || ws.adapter !== target.adapter || ws.prompt !== target.prompt) {
           plan = this.prepareTurn({ adapter: ws.adapter, request: options.request, prompt: ws.prompt });
-          needsLock = plan.isolatedSessionHome !== true;
-          if (needsLock && !releaseLock) {
-            releaseLock = await acquireHeldAppLock(options.lockKey, turnSignal);
-          }
         }
-        if (!needsLock && releaseLock) {
+        if (plan.isolatedSessionHome === true && releaseLock) {
           const releaseEarly = releaseLock;
           releaseLock = undefined;
           await releaseEarly();
@@ -528,6 +519,7 @@ export class PtyMcpAppTransport {
     reqDir: string;
     visibleWork: string;
     run(extraArgs: string[], signal: AbortSignal): Promise<string>;
+    onAccepted?: (() => void) | undefined;
     onEnded?: (() => void) | undefined;
   }): Promise<Completion> {
     const epoch = this.epoch;
@@ -556,7 +548,7 @@ export class PtyMcpAppTransport {
         return reply(await withMcpConfigFile(options.reqDir, mcp.path, endpoint, lifetime, runSignal => options.run([], runSignal)));
       }
       throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
-    }, cleanupOnce);
+    }, cleanupOnce, options.onAccepted);
   }
 
   startAcpMcp(options: {
@@ -565,6 +557,7 @@ export class PtyMcpAppTransport {
     timeoutMs: number;
     reqDir: string;
     run(signal: AbortSignal, endpoint: McpToolEndpoint): Promise<Completion>;
+    onAccepted?: (() => void) | undefined;
   }): Promise<Completion> {
     const epoch = this.epoch;
     const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
@@ -577,15 +570,16 @@ export class PtyMcpAppTransport {
       turnSignal,
       options.timeoutMs,
       (endpoint, lifetime) => options.run(lifetime, endpoint),
-      cleanupOnce
+      cleanupOnce,
+      options.onAccepted
     );
   }
 
   async cancel(reason: unknown = new SourceError('cancelled', `${this.id} transport cancelled`)): Promise<void> {
     const cancelledEpoch = this.epoch;
     this.epoch = { controller: new AbortController(), operations: new Set() };
-    cancelledEpoch.controller.abort(reason);
     const proxyClosing = this.proxy.close();
+    cancelledEpoch.controller.abort(reason);
     const drain = (async () => {
       await Promise.allSettled([proxyClosing]);
       while (cancelledEpoch.operations.size > 0) {
@@ -630,7 +624,10 @@ export class PtyMcpAppTransport {
     cleanupOnce: () => Promise<void>,
     onSessionRegistered?: () => void
   ): Promise<Completion> {
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      const reason = signal.reason ?? new SourceError('cancelled', `${this.id} transport cancelled`);
+      return cleanupOnce().then(() => Promise.reject(reason));
+    }
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
     const sessionCleanup = new Promise<void>(resolve => { resolveSessionCleanup = resolve; });
@@ -673,7 +670,10 @@ export class PtyMcpAppTransport {
     cleanupOnce: () => Promise<void>,
     onSessionRegistered?: () => void
   ): Promise<Completion> {
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      const reason = signal.reason ?? new SourceError('cancelled', `${this.id} transport cancelled`);
+      return cleanupOnce().then(() => Promise.reject(reason));
+    }
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
     const sessionCleanup = new Promise<void>(resolve => { resolveSessionCleanup = resolve; });

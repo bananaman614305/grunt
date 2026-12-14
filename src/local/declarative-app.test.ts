@@ -2,9 +2,10 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type * as FreebuffClient from './freebuff-client.js';
 
@@ -16,7 +17,7 @@ vi.mock('./freebuff-client.js', async original => ({
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, withAppLock, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
@@ -2472,13 +2473,118 @@ it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP 
       }, AbortSignal.timeout(10000));
       expect(refreshedResumed.text).toBe('tool said refreshed-ok');
       expect((await overlappingRefreshedPlain).text).toBe('plain-after-refresh');
+
+      // 7. Cleanup queued ahead of a PTY tool request (both refreshed Hermes -> config-file MCP and native config-file MCP)
+      // must return not_installed and leave the removed app sandbox absent without recreating home/tmp directories.
+      let releaseRefreshGate!: () => void;
+      const holdRefreshGate = withAppLock(`${resolve(directory)}:hermes`, () =>
+        new Promise<void>(resolveGate => { releaseRefreshGate = resolveGate; })
+      );
+      const pendingHermesCleanup = cleanAppSandbox('hermes', directory, { adapter: initialHermesEntry, backend: realBwrap! });
+      const queuedHermesToolAfterCleanup = refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'post-cleanup-hermes',
+        messages: [{ role: 'user', content: 'MCP' }],
+        tools
+      }, AbortSignal.timeout(10000));
+      const hermesCleanupErr = expect(queuedHermesToolAfterCleanup).rejects.toMatchObject({ code: 'not_installed' });
+      await new Promise(r => setTimeout(r, 50));
+      releaseRefreshGate();
+      await holdRefreshGate;
+      expect(await pendingHermesCleanup).toBe(true);
+      await hermesCleanupErr;
+      expect(existsSync(hermesPaths.root)).toBe(false);
+      expect(existsSync(hermesPaths.home)).toBe(false);
+      expect(existsSync(hermesPaths.stateFile)).toBe(false);
     } finally {
       await refreshingSource.close();
+    }
+
+    let releaseFixtureGate!: () => void;
+    const holdFixtureGate = withAppLock(`${resolve(directory)}:phase-two-fixture`, () =>
+      new Promise<void>(resolveGate => { releaseFixtureGate = resolveGate; })
+    );
+    const pendingFixtureCleanup = cleanAppSandbox('phase-two-fixture', directory, { backend: realBwrap! });
+    const queuedFixtureToolAfterCleanup = source.complete(makeToolReq('post-cleanup-fixture'), AbortSignal.timeout(10000));
+    const fixtureCleanupErr = expect(queuedFixtureToolAfterCleanup).rejects.toMatchObject({ code: 'not_installed' });
+    await new Promise(r => setTimeout(r, 50));
+    releaseFixtureGate();
+    await holdFixtureGate;
+    expect(await pendingFixtureCleanup).toBe(true);
+    await fixtureCleanupErr;
+    expect(existsSync(paths.root)).toBe(false);
+    expect(existsSync(paths.home)).toBe(false);
+    expect(existsSync(paths.stateFile)).toBe(false);
+
+    // 8. Aborting during workspace setup on both ACP MCP and oneshot-exec MCP cleans up staged request directories.
+    for (const mode of ['acp', 'oneshot'] as const) {
+      const abortId = `abort-setup-${mode}`;
+      const abortInstaller = {
+        type: 'archive' as const,
+        bin: abortId,
+        urls: { 'linux-x64': 'https://example.com/cli.tar.gz', 'linux-arm64': 'https://example.com/cli.tar.gz' }
+      };
+      const abortAdapter: DeclarativeAppAdapter = {
+        id: abortId,
+        kind: 'model',
+        weight: 0.5,
+        modalities: ['text'],
+        install: DECLARATIVE_APP_INSTALL,
+        declarativeApp: {
+          execution: 'inference',
+          installer: abortInstaller,
+          auth: { type: 'none' },
+          transport: mode === 'acp'
+            ? { type: 'acp', args: [] }
+            : { type: 'oneshot-exec', args: ['{promptFile}'], promptInput: 'file', output: { format: 'text' } },
+          mcpToolProxy: mode === 'acp' ? 'acp-http' : { type: 'config-file', path: '.agents/mcp.json' },
+          disclosure: 'Workspace abort cleanup test.',
+          policyUrl: 'https://example.com/privacy',
+          policyVersion: '2026-12-03',
+          timeoutMs: 10000
+        }
+      };
+      await recordDataSharingConsent(directory, [abortId], [declarativeAppDataSharingPolicy(abortAdapter)]);
+      const abortPaths = await prepareAppDirectories(abortId, directory);
+      await mkdir(abortPaths.pkg, { recursive: true, mode: 0o700 });
+      await writeFile(join(abortPaths.pkg, abortId), '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+      await writeAppState(abortId, {
+        version: 1,
+        installedAt: new Date().toISOString(),
+        binaryRelPath: abortId,
+        installerFingerprint: installerFingerprint(abortInstaller)
+      }, directory);
+
+      const callerAbort = new AbortController();
+      const abortSource = new DeclarativeApp(abortId, {
+        directory,
+        backend: realBwrap!,
+        adapter: () => abortAdapter,
+        launchEnv: async (_adapter, _visibleWork, _hasInstructions, hostWorkspace) => {
+          await writeFile(join(hostWorkspace, 'staged-plugin.mjs'), 'export default () => ({});\n', { mode: 0o600 });
+          callerAbort.abort(new Error(`aborted during ${mode} setup`));
+          return {};
+        }
+      });
+      try {
+        await expect(abortSource.complete({
+          model: abortId,
+          cwd: '/',
+          stream: false,
+          messages: [{ role: 'user', content: 'abort me' }],
+          tools
+        }, callerAbort.signal)).rejects.toThrow(`aborted during ${mode} setup`);
+        expect(await readdir(abortPaths.tmp)).toEqual([]);
+      } finally {
+        await abortSource.close();
+      }
     }
   } finally {
     await source.close();
   }
-}, 40000);
+}, 45000);
 
 it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/resume/cancel/close directly and cleans up Hermes temp profiles on cancel', async () => {
   const directory = await makeTemp('grunt-pty-transport-direct-');

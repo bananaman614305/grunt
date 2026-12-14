@@ -447,7 +447,6 @@ export class DeclarativeApp implements Source {
 
     try {
       if (transportType === 'pty-tui') {
-        let resolvedReady: { adapter: DeclarativeAppAdapter; binaryRelPath: string; prompt: string } | undefined;
         return await this.pty.start({
           lockKey: this.lockKey,
           initialAdapter: initial,
@@ -457,33 +456,37 @@ export class DeclarativeApp implements Source {
           onLockAcquired: activeSignal => tryResume(activeSignal),
           resolveTarget: async ({ appLockHeld, signal: activeSignal }) => {
             throwIfTimedOut();
-            resolvedReady = await this.resolveReadyAdapter(request, activeSignal, {
-              appLockHeld,
-              requireNonEmptyPrompt: true
-            });
-            if (resolvedReady.adapter.declarativeApp.transport.type !== 'pty-tui') {
-              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
-            }
-            return {
-              adapter: resolvedReady.adapter,
-              transport: resolvedReady.adapter.declarativeApp.transport,
-              prompt: resolvedReady.prompt,
-              timeoutMs,
-              terminalTimeoutMs: this.options.terminalTimeoutMs
-            };
-          },
-          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal }) => {
-            throwIfTimedOut();
-            const ready = resolvedReady ?? await this.resolveReadyAdapter(request, activeSignal, {
+            const ready = await this.resolveReadyAdapter(request, activeSignal, {
               appLockHeld,
               requireNonEmptyPrompt: true
             });
             if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
               throw new SourceError('upstream', `${this.id} transport changed during preparation`);
             }
+            return {
+              adapter: ready.adapter,
+              binaryRelPath: ready.binaryRelPath,
+              transport: ready.adapter.declarativeApp.transport,
+              prompt: ready.prompt,
+              timeoutMs,
+              terminalTimeoutMs: this.options.terminalTimeoutMs
+            };
+          },
+          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal, target }) => {
+            throwIfTimedOut();
+            const ready = target?.binaryRelPath !== undefined
+              ? { adapter: target.adapter, binaryRelPath: target.binaryRelPath, prompt: target.prompt }
+              : await this.resolveReadyAdapter(request, activeSignal, {
+                appLockHeld,
+                requireNonEmptyPrompt: true
+              });
+            if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
+              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
+            }
             const ws = await this.buildExecutionWorkspace(request, ready, { includeRequestCwd });
             return {
               adapter: ws.adapter,
+              binaryRelPath: ready.binaryRelPath,
               transport: ready.adapter.declarativeApp.transport,
               paths: ws.paths,
               reqDir: ws.reqDir,
@@ -603,7 +606,6 @@ export class DeclarativeApp implements Source {
           };
           dispatch();
           if (native && request.tools.length) {
-            transportOwnsDirectory = true;
             return await this.pty.startOneshotMcp({
               request,
               signal,
@@ -616,6 +618,7 @@ export class DeclarativeApp implements Source {
                 saveSession(sessionId);
                 return text;
               },
+              onAccepted: () => { transportOwnsDirectory = true; },
               onEnded: () => { if (priorSession) this.busySessions.delete(priorSession); }
             });
           }
@@ -779,8 +782,14 @@ export class DeclarativeApp implements Source {
           }
         };
         if (native === 'acp-http' && request.tools.length) {
-          transportOwnsDirectory = true;
-          return await this.pty.startAcpMcp({ request, signal, timeoutMs, reqDir, run });
+          return await this.pty.startAcpMcp({
+            request,
+            signal,
+            timeoutMs,
+            reqDir,
+            run,
+            onAccepted: () => { transportOwnsDirectory = true; }
+          });
         }
         return await run(signal);
       } finally {
