@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
+import { ensurePrivateDirectory, readPrivateJson } from './private-file.js';
 import { isSquireUpgradeOrProfileError } from './setup-failure.js';
 import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveSquireCandidates, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
@@ -627,25 +628,22 @@ function isolatedBrokerSocketPath(
   return isolatedFallbackBrokerSocket(profileDir, discoveryMod, rawEnv);
 }
 
-function isolatedResolveBrokerSocket(
+async function isolatedResolveBrokerSocket(
   profileDir: string,
   explicitEnvSocket: string | undefined,
   discoveryMod: SquireDiscoveryModule,
   markerMod: SquireManagedMarkerModule,
   rawEnv: NodeJS.ProcessEnv
-): string {
+): Promise<string> {
   const path = isolatedBrokerSocketPath(profileDir, explicitEnvSocket, discoveryMod, markerMod, rawEnv);
   const defaultSock = discoveryMod.defaultBrokerSocket(profileDir);
   if (path !== defaultSock) return path;
-  const parent = dirname(path);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
-    const st = lstatSync(parent);
-    const uid = process.getuid?.();
-    if (!st.isDirectory() || (st.mode & 0o077) !== 0 || (uid !== undefined && st.uid !== uid)) {
-      throw new Error('Broker socket directory must be owned by this user with mode 0700');
-    }
-  }
+  await ensurePrivateDirectory(dirname(path), {
+    create: true,
+    mode: 0,
+    mask: 0o077,
+    message: 'Broker socket directory must be owned by this user with mode 0700',
+  });
   return path;
 }
 
@@ -891,17 +889,27 @@ function createAccountFallbackGuard(account: ClientSdk.OpenClientSessionOptions[
   };
 }
 
+/** The account a named profile is bound to; undefined only when the profile has no binding file. */
 async function readNamedProfileBoundAccount(profilesRootDir: string, slug: string): Promise<string | undefined> {
-  try {
-    const raw = JSON.parse(await readFile(join(profilesRootDir, slug, 'trusty-squire-broker-account.json'), 'utf8')) as {
-      version?: unknown;
-      accountId?: unknown;
-    };
-    if (raw && typeof raw === 'object' && raw.version === 1 && typeof raw.accountId === 'string' && raw.accountId.length > 0) {
-      return raw.accountId;
-    }
-  } catch { /* no readable binding */ }
-  return undefined;
+  const invalid = () => new Error(`Profile "${slug}" has an invalid Trusty Squire account binding`);
+  const unsafe = `Profile "${slug}" has an unsafe Trusty Squire account binding`;
+  const missing = Symbol('missing');
+  const raw = await readPrivateJson(join(profilesRootDir, slug, 'trusty-squire-broker-account.json'), {
+    mode: 0,
+    mask: 0o077,
+    maxBytes: 4096,
+    message: unsafe,
+    rawOpenErrors: true,
+  }).catch(error => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return missing;
+    if (error instanceof SyntaxError) throw invalid();
+    throw code === undefined ? error : new Error(unsafe, { cause: error });
+  });
+  if (raw === missing) return undefined;
+  const binding = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as { version?: unknown; accountId?: unknown } : {};
+  if (binding.version !== 1 || typeof binding.accountId !== 'string' || !binding.accountId) throw invalid();
+  return binding.accountId;
 }
 
 function createProfileAwareOpenSession(
@@ -1085,7 +1093,7 @@ function createProfileAwareOpenSession(
     let effectiveTransport = session.transport;
     if (effectiveTransport === undefined) {
       const initialSocket = session.socketPath
-        ?? isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
+        ?? await isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
       class IsolatedOperatorForwarder extends forwarderMod.OperatorForwarder {
         override connect(wireProfile?: string) {
           if (this.connection === undefined) {
@@ -1097,7 +1105,7 @@ function createProfileAwareOpenSession(
                 : undefined;
               profileMod.ensureProfileDeviceAnchor(rootChromeProfileDir);
               const candidateSocket = session.socketPath
-                ?? isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
+                ?? await isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
               const { socket } = await resolveValidatedBrokerTarget(
                 rootChromeProfileDir,
                 candidateSocket,

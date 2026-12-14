@@ -118,7 +118,6 @@ export interface UiSnapshot {
 }
 
 export type UiSnapshotData = Omit<UiSnapshot, 'cacheSummary' | 'cooldownSummary' | 'poolSummary'>;
-/** Adds the derived summaries; call again after changing snapshot fields. */
 export function withSummaries(snapshot: UiSnapshotData): UiSnapshot {
   return {
     ...snapshot,
@@ -128,7 +127,6 @@ export function withSummaries(snapshot: UiSnapshotData): UiSnapshot {
   };
 }
 
-// The daemon's provider names, with a title-cased label for providers it does not name.
 function displayName(id: string): string {
   const name = providerDisplayName(id);
   return name !== id ? name : id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);

@@ -9,15 +9,29 @@ const ANSI_TOKEN = /\x1b\[[0-9;?]*[ -/]*[@-~]|./gu;
 
 export type StyleOutput = { isTTY?: boolean };
 
-export function supportsColor(output: StyleOutput = process.stdout, env: NodeJS.ProcessEnv = process.env): boolean {
+/**
+ * Setup follows FORCE_COLOR and ignores an empty NO_COLOR. The status
+ * dashboard's policy ignores FORCE_COLOR and treats any NO_COLOR as off.
+ */
+export interface ColorPolicy { forceColor: boolean; emptyNoColorDisables: boolean }
+export const SETUP_COLOR_POLICY: ColorPolicy = { forceColor: true, emptyNoColorDisables: false };
+export const DASHBOARD_COLOR_POLICY: ColorPolicy = { forceColor: false, emptyNoColorDisables: true };
+
+export function supportsColor(output: StyleOutput = process.stdout, env: NodeJS.ProcessEnv = process.env, policy: ColorPolicy = SETUP_COLOR_POLICY): boolean {
   if (!output.isTTY) return false;
-  if (env.NO_COLOR !== undefined && env.NO_COLOR !== '') return false;
-  if (env.FORCE_COLOR !== undefined) return env.FORCE_COLOR !== '0';
+  if (env.NO_COLOR !== undefined && (policy.emptyNoColorDisables || env.NO_COLOR !== '')) return false;
+  if (policy.forceColor && env.FORCE_COLOR !== undefined) return env.FORCE_COLOR !== '0';
   return env.TERM !== 'dumb';
 }
 
+export function cellWidth(c: string): number {
+  const cp = c.codePointAt(0)!;
+  if (/\p{Mark}/u.test(c) || cp === 0x200d || cp === 0xfe0f) return 0;
+  return cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) || cp >= 0x20000) ? 2 : 1;
+}
+
 export function visibleLength(text: string): number {
-  return [...stripVTControlCharacters(text)].length;
+  return [...stripVTControlCharacters(text)].reduce((sum, c) => sum + cellWidth(c), 0);
 }
 
 export function fitAnsi(text: string, width: number): string {
@@ -32,9 +46,10 @@ export function fitAnsi(text: string, width: number): string {
       out += token;
       hasAnsi = true;
     } else {
-      if (visible >= limit) break;
+      const size = cellWidth(token);
+      if (visible + size > limit) break;
       out += token;
-      visible++;
+      visible += size;
     }
   }
   return `${out}…${hasAnsi ? '\x1b[0m' : ''}`;

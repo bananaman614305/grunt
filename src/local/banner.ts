@@ -49,7 +49,6 @@ function draw(scene: Scene) {
   lines.push(chalk.dim('free AI quota'.padEnd(WIDTH - 'one local agent'.length) + 'one local agent'));
   return lines;
 }
-// Grunt carries two token blocks from the free-quota pile to his own pile.
 export function bannerFrames() {
   const start = PILE, end = WIDTH - PILE - SPRITE;
   const scene: Scene = { x: start, facing: 1, step: 0, carrying: undefined, left: TOKENS.slice(0, 6), right: [TOKENS[1]!] };
@@ -78,8 +77,6 @@ type Input = Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'resume' | 'pause'
 export function shouldAnimate(output: Output, env: NodeJS.ProcessEnv = process.env) {
   return Boolean(output.isTTY) && !env.CI && env.TERM !== 'dumb' && (output.columns ?? 0) >= WIDTH + 4;
 }
-// Plays about three seconds of animation, or prints only the title when the
-// terminal cannot show it. Any key skips; Ctrl+C still interrupts setup.
 export async function banner(options: { output?: Output; input?: Input; env?: NodeJS.ProcessEnv; frameMs?: number } = {}) {
   const output = options.output ?? process.stdout, input = options.input ?? process.stdin;
   if (!shouldAnimate(output, options.env)) { output.write(BANNER_TITLE + '\n'); return false; }

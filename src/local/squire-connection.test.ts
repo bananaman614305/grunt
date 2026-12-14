@@ -100,6 +100,38 @@ it('uses a connected machine broker without opening a Grunt browser profile', as
 });
 
 it.each([
+  { label: 'missing', write: undefined, opens: true },
+  { label: 'bound to the pinned account', write: { content: JSON.stringify({ version: 1, accountId: 'acc_pinned' }), mode: 0o600 }, opens: true },
+  { label: 'bound to another account', write: { content: JSON.stringify({ version: 1, accountId: 'acc_other' }), mode: 0o600 }, error: /bound to account acc_other/ },
+  { label: 'group-readable', write: { content: JSON.stringify({ version: 1, accountId: 'acc_pinned' }), mode: 0o640 }, error: /unsafe Trusty Squire account binding/, unixOnly: true },
+  { label: 'non-directory profile path', profileFile: true, error: /unsafe Trusty Squire account binding/ },
+  { label: 'malformed', write: { content: '{', mode: 0o600 }, error: /invalid Trusty Squire account binding/ },
+  { label: 'missing its account', write: { content: JSON.stringify({ version: 1 }), mode: 0o600 }, error: /invalid Trusty Squire account binding/ },
+])('checks a $label named profile binding before opening a pinned compatibility session', async ({ write, opens, error, unixOnly, profileFile }) => {
+  // Windows protects these files with ACLs, not mode bits.
+  if (unixOnly && process.platform === 'win32') return;
+  const profilesDir = join(directory, 'profiles');
+  if (profileFile) {
+    await mkdir(profilesDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(profilesDir, 'grunt'), 'not a directory', { mode: 0o600 });
+  } else {
+    await mkdir(join(profilesDir, 'grunt'), { recursive: true, mode: 0o700 });
+  }
+  if (write) {
+    const path = join(profilesDir, 'grunt', 'trusty-squire-broker-account.json');
+    await writeFile(path, write.content, { mode: 0o600 });
+    await chmod(path, write.mode);
+  }
+  await report({ state: 'connected', terminal: true, account: { providers: ['google'] } });
+  const base = options();
+  const connection = await connectSignupBrowser({ ...base, options: { ...base.options, env: { ...process.env, TRUSTY_SQUIRE_PROFILES_DIR: profilesDir } }, noHuman: true });
+  const account = { accountId: 'acc_pinned', agentSessionToken: 'tok', apiBaseUrl: 'https://api.example.test' };
+  const opened = connection.openSession({ url: 'https://example.com', account });
+  if (opens) await expect(opened).resolves.toMatchObject({ profile: DEFAULT_SQUIRE_PROFILE, account });
+  else await expect(opened).rejects.toThrow(error);
+});
+
+it.each([
   { label: 'default grunt profile', configured: undefined, expectedEnv: 'grunt', expectedSessionProfile: 'grunt', expectedAccountId: undefined },
   { label: 'custom TRUSTY_SQUIRE_PROFILE override', configured: '  testing  ', expectedEnv: 'testing', expectedSessionProfile: 'testing', expectedAccountId: undefined },
   { label: 'explicit default profile opt-in', configured: 'default', expectedEnv: 'default', expectedSessionProfile: undefined, expectedAccountId: 'acc_personal' },

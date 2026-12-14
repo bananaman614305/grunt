@@ -7,14 +7,18 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readBoundedText } from './http-transport.js';
+import { killProcessGroup } from './process-utils.js';
 import { object } from './selected-chat.js';
 import { logSetupDebug } from './setup-debug.js';
+import { resolveNpmCommand } from './squire-client-path.js';
 import { withNamedLock } from './vault.js';
 
 export interface SignupOffer {
   model: string;
   endpoint: string;
   headers: Record<string, string>;
+  /** Least time between requests to this offer's endpoint. */
+  minIntervalMs?: number;
 }
 
 const seeds = [
@@ -22,6 +26,7 @@ const seeds = [
   { seller: 'Super Seeder', model: 'google-gemma-4-31b-it' },
 ];
 const buyerEntry = 'buyer.mjs';
+const NATIVE_BUYER_MODULES = ['better-sqlite3', 'node-datachannel'];
 const buyerScript = `
 import { AntseedNode } from '@antseed/node';
 import { OFFICIAL_BOOTSTRAP_NODES } from '@antseed/node/discovery';
@@ -85,12 +90,16 @@ export class SignupAntseed {
         const userConfig = join(temporary, 'user.npmrc');
         const globalConfig = join(temporary, 'global.npmrc');
         await Promise.all([writeFile(userConfig, '', { mode: 0o600 }), writeFile(globalConfig, '', { mode: 0o600 })]);
-        await run('npm', ['install', '--prefix', temporary, '--no-audit', '--no-fund', '--save-exact',
-          '--registry=https://registry.npmjs.org', '--userconfig', userConfig, '--globalconfig', globalConfig,
-          '@antseed/cli@0.1.279', '@antseed/router-local@0.1.54'], {
-          cwd: temporary, timeout: 120000, maxBuffer: 65536, signal: this.shutdown.signal,
-          env: { PATH: `${dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}` },
-        });
+        const env = { PATH: `${dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+        const npm = async (args: string[]) => {
+          const command = await resolveNpmCommand([...args, '--prefix', temporary, '--registry=https://registry.npmjs.org',
+            '--userconfig', userConfig, '--globalconfig', globalConfig], { env });
+          await run(command.binary, command.args, { cwd: temporary, timeout: 120000, maxBuffer: 65536, signal: this.shutdown.signal, env });
+        };
+        await npm(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact',
+          '@antseed/cli@0.1.279', '@antseed/router-local@0.1.54']);
+        // The buyer loads these native modules; only their install scripts fetch the binaries.
+        await npm(['rebuild', ...NATIVE_BUYER_MODULES]);
         await writeFile(join(temporary, buyerEntry), buyerScript, { mode: 0o600 });
         await rename(temporary, directory);
         return directory;
@@ -174,8 +183,7 @@ export class SignupAntseed {
     if (!buyer) return;
     if (buyer.process.exitCode === null && buyer.process.pid) {
       const exit = once(buyer.process, 'exit');
-      try { process.kill(process.platform === 'win32' ? buyer.process.pid : -buyer.process.pid, 'SIGTERM'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+      killProcessGroup(buyer.process.pid, 'SIGTERM');
       await Promise.race([exit, delay(5000, undefined, { ref: false })]);
     }
   }

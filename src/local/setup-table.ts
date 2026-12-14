@@ -68,9 +68,6 @@ export class SetupTable {
     this.background = sources.length;
     if (this.output.isTTY && this.tableVisible()) this.redraw();
   }
-  rowsWith(prefix: string) {
-    return [...this.rows.values()].filter(row => row.status.startsWith(prefix)).map(row => row.name);
-  }
   rowCount() {
     return this.rows.size;
   }

@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import type * as crypto from 'node:crypto';
 import { constants } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { VerificationBroker, parseVerificationBrokerRequest } from './verification-broker.js';
@@ -17,6 +18,11 @@ import type { DiagnosticEvent } from './diagnostics.js';
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
   return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
+});
+
+vi.mock('node:crypto', async importOriginal => {
+  const actual = await importOriginal<typeof crypto>();
+  return { ...actual, createHmac: vi.fn(actual.createHmac) };
 });
 
 const exec = promisify(execFile);
@@ -144,14 +150,14 @@ it.each([
     Object.defineProperty(error, 'name', { get: () => { throw new Error('synthetic-runner-secret-getter'); } });
     return error;
   }, printed: 'Error' }
-])('keeps a synthetic secret in the runner error $label out of setup debug output', async ({ error, printed }) => {
+])('keeps a synthetic secret in the runner error $label out of verification debug output', async ({ error, printed }) => {
   vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
   const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     const f = await fixture(async () => { throw error(); });
     expect((await f.broker.run(f.request)).state).toBe('failed');
     const output = stderr.mock.calls.map(call => call.join(' ')).join('\n');
-    expect(output).toContain(`verification ${f.request.id}`);
+    expect(output).toContain(`grunt verification: ${f.request.id}`);
     expect(output).toContain(`: ${printed}`);
     expect(output.toLowerCase()).not.toContain('synthetic');
     expect(output).not.toContain('runner failed');
@@ -225,6 +231,16 @@ it('reconciles a dead host owner without rerunning its check or deleting its par
   const snapshot = join(authority, 'snapshots', f.request.id); await mkdir(snapshot); await writeFile(join(snapshot, 'partial'), 'preserve');
   const result = await f.broker.run(f.request); expect(result.state).toBe('failed'); expect(result.code).toBe('interrupted'); expect(f.run).not.toHaveBeenCalled();
   expect(await readFile(join(snapshot, 'partial'), 'utf8')).toBe('preserve');
+});
+it.each(['published', 'recovered'])('authenticates each receipt once when verifying a plan from %s status', async source => {
+  const f = await fixture(); await f.broker.run(f.request);
+  if (source === 'recovered') {
+    await writeFile(join(authority, 'requests', f.request.id, 'status.json'), JSON.stringify({ version: 1, id: f.request.id, planId: 'publish', checkId: 'unit', state: 'running', ownerPid: 2147483647, ownerStartTicks: '1' }), { mode: 0o600 });
+  }
+  vi.mocked(createHmac).mockClear();
+  expect((await f.broker.verifyPlan('publish', [f.request.id])).checkIds).toEqual(['unit']);
+  expect(createHmac).toHaveBeenCalledTimes(1);
+  expect(await f.broker.status(f.request.id)).toMatchObject({ state: 'completed' });
 });
 it('treats a host owner with an unreadable start time as gone when one was recorded', async () => {
   const f = await fixture(), path = join(authority, 'requests', f.request.id);

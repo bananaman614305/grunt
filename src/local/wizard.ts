@@ -1,8 +1,8 @@
-import { hasOwnerMode, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { hasOwnerMode, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
-import { mkdir, readFile, writeFile, mkdtemp, rm, access, lstat, rename } from 'node:fs/promises';
+import { mkdir, readFile, mkdtemp, rm, access, lstat, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -218,12 +218,10 @@ async function readVerifiedServiceSources(directory: string): Promise<string[] |
   } catch { return; }
 }
 async function readSavedInstalledSources(directory = configRoot(), registry = readEffectiveRegistry(directory)): Promise<string[] | undefined> {
-  try {
-    const sources: unknown = JSON.parse(await readFile(join(directory, 'installed-sources.json'), 'utf8'));
+  const sources = await readPrivateJson(join(directory, 'installed-sources.json'), { maxBytes: 16384 });
+  if (sources !== undefined) {
     if (!Array.isArray(sources) || sources.some(id => typeof id !== 'string')) throw new Error('Invalid saved grunt sources');
-    return [...new Set(sources)].filter(id => supportedSourceId(id, registry));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return [...new Set(sources as string[])].filter(id => supportedSourceId(id, registry));
   }
   const verified = await readVerifiedServiceSources(directory);
   return verified === undefined ? undefined : readAutomaticPoolSources(directory, verified, registry);
@@ -483,13 +481,13 @@ export async function installBackgroundService(entry: string, env: Record<string
   }
   await stage(() => mkdir(dirname(file), { recursive: true }));
   if (linux) {
-    await stage(() => writeFile(file, `[Unit]\nDescription=grunt model service\nAfter=network-online.target\n\n[Service]\nExecStart=${systemdQuote(process.execPath)} ${systemdQuote(entry)}\n${systemdEnvironment(env)}\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 }));
+    await stage(() => writeAtomicPrivateFileUnlocked(file, `[Unit]\nDescription=grunt model service\nAfter=network-online.target\n\n[Service]\nExecStart=${systemdQuote(process.execPath)} ${systemdQuote(entry)}\n${systemdEnvironment(env)}\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`, { createDirectory: false }));
     await run('systemctl', ['--user', 'daemon-reload']);
     await run('systemctl', ['--user', 'enable', `${name}.service`]);
     await stage(() => enableLinger(options.signal));
     await run('systemctl', ['--user', 'restart', `${name}.service`]);
   } else {
-    await stage(() => writeFile(file, launchAgent(name, process.execPath, entry, env), { mode: 0o600 }));
+    await stage(() => writeAtomicPrivateFileUnlocked(file, launchAgent(name, process.execPath, entry, env), { createDirectory: false }));
     await run('launchctl', ['bootout', `${domain}/ai.${name}.service`]).catch(() => {});
     await run('launchctl', ['bootstrap', domain, file]);
   }
@@ -514,7 +512,6 @@ export async function checkService(port = 8788, totalMs = 90000, signal?: AbortS
 }
 type Systemctl = (args: string[]) => Promise<string>;
 const systemctl: Systemctl = async args => (await promisify(execFile)('systemctl', ['--user', ...args], { timeout: 10000 })).stdout;
-// Read the effective source setting and its origin.
 export async function serviceSources(run: Systemctl = systemctl): Promise<{ sources: string[]; origin: string; variable: string } | undefined> {
   if (run === systemctl && process.platform !== 'linux') return;
   let environment: string, dropIns: string;
@@ -687,7 +684,6 @@ export async function smokeTest(port: number, signal: AbortSignal) {
     if (!validSetupCall(result?.choices?.[0]?.message?.tool_calls)) throw invalidSetupReply();
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
-// Setup explicitly hands off the remaining signups after releasing its session.
 export async function resumeBackground(port: number) {
   await fetchStatus({ port, setupComplete: true }).catch(() => {});
 }
@@ -926,7 +922,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       signal: AbortSignal,
       checkLabel?: string
     ): Promise<SignupAttemptVerifyResult> => {
-      let reason: string | undefined;
+      let quotaExhausted = false;
       let credentialVersion: string | undefined;
       const probeUnavailable: string[] = [];
       await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
@@ -936,7 +932,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           await actions.checkFallbackServices(
             probeUnavailable,
             port,
-            line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; },
+            () => {},
             [id],
             {
               limit: 180000,
@@ -944,6 +940,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
               signal,
               registry,
               retryPreparing: false,
+              onDeferred: deferred => { if (deferred === 'quota exhausted') quotaExhausted = true; },
               onVerifiedCredential: (verifiedId, version) => { if (verifiedId === id) credentialVersion = version; }
             }
           );
@@ -955,8 +952,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       return {
         ok: false,
-        reason: reason ?? 'key test failed',
-        preserveCredential: reason === 'quota exhausted'
+        reason: quotaExhausted ? 'quota exhausted' : 'key test failed',
+        preserveCredential: quotaExhausted
       };
     };
     const applyAttemptOutcome = (result: SignupAttemptResult): Promise<void> => {
@@ -1091,8 +1088,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     for (const connected of (await firstReady) ?? []) configured.set(connected.id, connected);
     if (harnessReady && harness) configured.set(harness.id, harness);
-    // Sources setup did not reach, or left for a retry, continue in the daemon's route pass.
-    const background = [...new Set([...ids.filter(id => !settled.has(id)), ...table.rowsWith('waiting (retry)')])];
+    // The daemon's route pass continues the sources setup did not reach.
+    const background = [...new Set(ids.filter(id => !settled.has(id)))];
     pendingBackgroundCount = background.length;
     table.setBackground(background);
     // Keep the single checkmark line for a clean 1-row Kilo happy path, and show

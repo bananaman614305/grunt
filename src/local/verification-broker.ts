@@ -2,22 +2,16 @@ import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { cp, lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
-import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, readVerificationJson, readVerificationReceipt, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
+import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, hardenedGitArgs, hardenedGitEnv, hashPattern as hash, headPattern as head, idPattern as names, object, ownerOnly, passedReleaseReceipt, pathWithin as inside, readVerificationJson, readVerificationReceipt, requestIdPattern as ids, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
 import { isProcessLeaseAlive, readProcessStartTicks } from './lease-lock.js';
-import { logSetupDebug } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import type { VerificationPlan, VerificationReceipt, VerificationState } from './verification.js';
 import { measureWorkTiming, startWorkTiming } from './work-timing.js';
 import type { WorkTimingObserver } from './work-timing.js';
 
 const execute = promisify(execFile);
-const ids = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const names = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/;
-const hash = /^[a-f0-9]{64}$/;
-const head = /^[a-f0-9]{40}$/;
-const object = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
-const inside = (root: string, path: string) => path === root || relative(root, path) !== '..' && !relative(root, path).startsWith('..' + sep) && !isAbsolute(relative(root, path));
 const safeError = () => new Error('Invalid or unsafe verification broker request or authority state.');
 export interface VerificationBrokerRequest { version: 1; id: string; planId: string; checkId: string; expectedHead: string; expectedTreeDigest: string }
 export interface VerificationBrokerStatus { version: 1; id: string; state: 'queued' | 'running' | 'completed' | 'failed'; checkId: string; planId: string; code?: 'execution_failed' | 'inputs_changed' | 'interrupted' | 'capture_failed'; receipt?: VerificationReceipt; ownerPid?: number; ownerStartTicks?: string; completedAt?: number }
@@ -41,13 +35,12 @@ async function keyFile(path: string) {
   try { const f = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600); try { await f.writeFile(randomBytes(32)); await f.sync(); } finally { await f.close(); } }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
   const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { const st = await f.stat(); if (!st.isFile() || st.nlink !== 1 || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || st.size !== 32) throw safeError(); return new Uint8Array(await f.readFile()); }
+  try { const st = await f.stat(); if (!st.isFile() || st.nlink !== 1 || !ownerOnly(st) || st.size !== 32) throw safeError(); return new Uint8Array(await f.readFile()); }
   finally { await f.close(); }
 }
 const startTicks = readProcessStartTicks;
 const ownerAlive = (pid: number, ticks?: string) => isProcessLeaseAlive({ ownerPid: pid, token: '', ...(ticks ? { startTicks: ticks } : {}) }, { strictStartTime: true });
-const gitEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
-async function git(args: string[], cwd?: string) { await execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { ...(cwd ? { cwd } : {}), env: gitEnv(), timeout: 60000, maxBuffer: 1024 * 1024 }); }
+async function git(args: string[], cwd?: string) { await execute('git', hardenedGitArgs(args), { ...(cwd ? { cwd } : {}), env: hardenedGitEnv(), timeout: 60000, maxBuffer: 1024 * 1024 }); }
 async function snapshot(project: string, destination: string, before: VerificationState, artifacts: readonly string[]) {
   await git(['clone', '--no-checkout', '--no-hardlinks', '--', project, destination]);
   await git(['checkout', '--detach', before.head], destination);
@@ -86,6 +79,14 @@ export class VerificationBroker {
     return { plan, check };
   }
   private path(id: string) { if (!ids.test(id)) throw safeError(); return join(this.authorityDirectory, 'requests', id); }
+  /** Receipts this broker has already authenticated, so plan verification checks each signature once. */
+  private readonly authenticated = new WeakSet<VerificationReceipt>();
+  private async authenticReceipt(path: string, id: string) {
+    const receipt = await readVerificationReceipt(path);
+    if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError();
+    this.authenticated.add(receipt);
+    return receipt;
+  }
   async status(id: string): Promise<VerificationBrokerStatus | undefined> {
     const path = this.path(id); await directory(join(this.authorityDirectory, 'requests'));
     try { const st = await lstat(path); if (!st.isDirectory() || st.isSymbolicLink()) throw safeError(); }
@@ -94,18 +95,19 @@ export class VerificationBroker {
     try { raw = object(await readJSON(join(path, 'status.json'))); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
     if (raw.version !== 1 || raw.id !== id || !['queued', 'running', 'completed', 'failed'].includes(String(raw.state)) || typeof raw.checkId !== 'string' || !names.test(raw.checkId) || typeof raw.planId !== 'string' || !names.test(raw.planId)) throw safeError();
     let state = raw as unknown as VerificationBrokerStatus;
+    let recovered: VerificationReceipt | undefined;
     if (state.state === 'running') {
       if (!Number.isSafeInteger(state.ownerPid) || Number(state.ownerPid) < 1 || state.ownerStartTicks !== undefined && (typeof state.ownerStartTicks !== 'string' || !/^\d+$/.test(state.ownerStartTicks))) throw safeError();
       if (!await ownerAlive(state.ownerPid!, state.ownerStartTicks)) {
-        let receipt: VerificationReceipt | undefined;
-        try { receipt = await readVerificationReceipt(path); if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); }
+        try { recovered = await this.authenticReceipt(path, id); }
         catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+        const receipt = recovered;
         state = { version: 1, id, planId: state.planId, checkId: state.checkId, state: receipt?.state === 'completed' ? 'completed' : 'failed', ...(receipt?.state === 'completed' ? {} : { code: 'interrupted' as const }), completedAt: receipt?.completedAt ?? (this.options.now ?? Date.now)() };
         await atomic(join(path, 'status.json'), state);
       }
     }
     if (state.state === 'completed' || state.state === 'failed') {
-      try { const receipt = await readVerificationReceipt(path); if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); return { ...state, receipt }; }
+      try { return { ...state, receipt: recovered ?? await this.authenticReceipt(path, id) }; }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
     return state;
@@ -174,21 +176,22 @@ export class VerificationBroker {
       const result: VerificationBrokerStatus = { ...base, completedAt: receipt.completedAt, state: passed ? 'completed' : 'failed', ...(passed ? {} : { code: unchanged ? 'execution_failed' as const : code }), receipt };
       await atomic(join(path, 'status.json'), { ...result, receipt: undefined }); return result;
     } catch (error) {
-      logSetupDebug(`verification ${request.id} ${code}`, error);
+      logRecoveredError('verification', `${request.id} ${code}`, error);
       const result: VerificationBrokerStatus = { ...base, completedAt: (this.options.now ?? Date.now)(), state: 'failed', code: signal.aborted ? 'interrupted' : code };
       await atomic(join(path, 'status.json'), result); return result;
     } finally { await rm(workspace, { recursive: true, force: true }); }
   }
-  private async authenticatedReceipt(id: string) {
+  /** An authenticated completed receipt from the current trusted environment. */
+  private async completedReceipt(id: string) {
     const status = await this.status(id), receipt = status?.receipt;
-    if (!receipt || status.state !== 'completed' || receipt.state !== 'completed' || receipt.exitCode !== 0 || !receipt.unchanged || !receipt.before.clean || !receipt.after.clean || receipt.before.missingArtifacts.length > 0 || receipt.after.missingArtifacts.length > 0 || !sameVerificationState(receipt.before, receipt.after) || receipt.environmentDigest !== this.options.environmentDigest || receipt.completedAt > (this.options.now ?? Date.now)()) throw safeError();
-    const plan = this.plans.find(p => verificationPlanDigest(p) === receipt.planDigest), check = plan?.checks.find(c => c.id === receipt.checkId);
-    if (!check || receipt.commandDigest !== verificationCommandDigest(check.command)) throw safeError();
-    return { receipt, check };
+    if (!receipt || status.state !== 'completed' || receipt.environmentDigest !== this.options.environmentDigest) throw safeError();
+    return receipt;
   }
   /** Publication calls this on the host; a model-supplied `verified:true` is never accepted. */
   async verifiedReceipt(id: string) {
-    const { receipt, check } = await this.authenticatedReceipt(id);
+    const receipt = await this.completedReceipt(id);
+    const plan = this.plans.find(p => verificationPlanDigest(p) === receipt.planDigest), check = plan?.checks.find(c => c.id === receipt.checkId);
+    if (!check || !passedReleaseReceipt(receipt, check, receipt.planDigest, (this.options.now ?? Date.now)())) throw safeError();
     if (!sameVerificationState(await measureWorkTiming('capture', () => captureVerificationState(this.project, check.artifactPaths ?? []), this.timing()), receipt.after)) throw safeError();
     return { id: receipt.id, projectRoot: this.project, head: receipt.after.head, treeDigest: receipt.after.treeDigest, artifactDigest: receipt.after.artifactDigest, checkId: receipt.checkId, mode: 'release' as const, state: 'completed' as const, exitCode: 0 as const, unchanged: true as const, verified: true as const, receipt };
   }
@@ -208,9 +211,9 @@ export class VerificationBroker {
   }
   async verifyPlan(planId: string, receiptIds: readonly string[]) {
     const plan = this.plans.find(p => p.id === planId); if (!plan) throw safeError();
-    // The plan validator captures each distinct artifact set once after checking
-    // all signatures. Avoid an additional full capture for every receipt here.
-    const receipts = await Promise.all(receiptIds.map(async id => (await this.authenticatedReceipt(id)).receipt));
-    return verifyReleaseReceipts(receipts, plan, this.project, this.key, (this.options.now ?? Date.now)());
+    // status() already authenticated each receipt; verifyReleaseReceipts checks
+    // it against the plan and captures each distinct artifact set once.
+    const receipts = await Promise.all(receiptIds.map(id => this.completedReceipt(id)));
+    return verifyReleaseReceipts(receipts, plan, this.project, this.key, (this.options.now ?? Date.now)(), receipt => this.authenticated.has(receipt));
   }
 }

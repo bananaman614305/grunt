@@ -1,4 +1,5 @@
 import { isDeadReference } from './dead-key.js';
+import { isApiKeyFieldName, redactVaultSecrets } from './vault.js';
 import type { SquireGrantSource } from './provider-grant.js';
 
 export type { SquireGrantSource };
@@ -50,8 +51,6 @@ export type SquireCredentialExportResult =
   | { status: 'approval_pending'; approval_id: string; approval_url: string; expires_at?: string }
   | { status: 'refused'; reason: string };
 
-// The setup contract the browser adapter implements. Grunt drives its own
-// browser session.
 export interface SetupSquire extends SquireGrantSource {
   credentials: {
     list(): Promise<SquireCredential[]>;
@@ -75,6 +74,30 @@ export type SquireSetupClient = SetupSquire & {
   signup?: SquireBrowserCapabilities['signup'];
   cancelSignup?(provider: string): Promise<void>;
 };
+
+/**
+ * The API key field of a saved Squire credential for `service`, if it holds
+ * one. `acceptsField` narrows the field names a caller trusts; by default any
+ * `isApiKeyFieldName` field qualifies.
+ */
+export function matchApiKeyCredential(
+  credential: { service?: string | null | undefined; auth_strategy?: string | null | undefined; field_names?: readonly unknown[] | undefined },
+  service: string,
+  acceptsField: (field: string) => boolean = field => isApiKeyFieldName(field, service)
+): string | undefined {
+  if (credential.service?.trim().toLowerCase() !== service.trim().toLowerCase()) return undefined;
+  if (credential.auth_strategy != null && credential.auth_strategy !== 'api_key') return undefined;
+  if (!Array.isArray(credential.field_names)) return undefined;
+  return credential.field_names.find((field): field is string => typeof field === 'string' && acceptsField(field));
+}
+
+export function sanitizeSquireReason(value: string): string {
+  return redactVaultSecrets(value)
+    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
+    .replace(/\p{Cc}|\p{Cf}/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export interface SquireApiKeyLookup {
   service: string;
@@ -100,11 +123,8 @@ export async function listSquireApiKeyCredentials(
     && (lookup.exactHost
       ? item.allowed_hosts.length === 1 && item.allowed_hosts[0] === lookup.host
       : item.allowed_hosts[0] === lookup.host)
-    && (item.auth_strategy == null || item.auth_strategy === 'api_key')
-    && Array.isArray(item.field_names)
-    && item.field_names.length === 1
-    && typeof item.field_names[0] === 'string'
-    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]);
+    && item.field_names?.length === 1
+    && matchApiKeyCredential(item, lookup.service, field => /^(value|api_?key|token|key)$/i.test(field)) !== undefined;
   const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
     item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
   );

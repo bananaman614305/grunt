@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { writePrivateFileAtomic } from './private-file.js';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
+import { matchApiKeyCredential } from './setup-squire.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRuntimeRegistry, findBundledOpenAiRoute, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -228,8 +229,7 @@ export async function setupFallbacks(options: {
               if (!(error instanceof SourceError) || error.code !== 'logged_out') throw error;
               await connect();
               context.signal.throwIfAborted();
-              const findCredential = async () => (await squire.credentials.list()).find(c => c.service?.trim().toLowerCase() === 'opencode'
-                && c.auth_strategy !== 'username_password' && c.field_names.some(field => typeof field === 'string' && /^(?:api_?key|token|key)$/i.test(field)));
+              const findCredential = async () => (await squire.credentials.list()).find(c => matchApiKeyCredential(c, 'opencode', field => /^(?:api_?key|token|key)$/i.test(field)));
               let credential = await findCredential();
               let signedUpNow = false;
               if (!credential) {

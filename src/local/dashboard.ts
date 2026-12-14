@@ -2,8 +2,9 @@ import { formatResetCountdown } from './provider-error.js';
 import { gruntEnv } from '../brand.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import { Chalk } from 'chalk';
-import { stripVTControlCharacters } from 'node:util';
 import type { PoolSnapshot, PoolState, SourceSnapshot } from './source-status.js';
+import { DASHBOARD_COLOR_POLICY, fitAnsi, supportsColor, visibleLength } from './setup-ui.js';
+import { formatLatency, poolMeta, routeMeta } from './ui-format.js';
 import type { Harness } from './harnesses.js';
 import {
   fetchStatus,
@@ -18,37 +19,18 @@ import {
 
 export { fetchStatus, installedPort, parseStatus } from './daemon-client.js';
 
-const poolStateLabels: Record<PoolState, string> = {
-  idle: 'idle',
-  working: 'working',
-  switching: 'switching provider',
-  transient_error: 'transient error',
-  provider_exhausted: 'provider exhausted',
-  globally_exhausted: 'GLOBALLY EXHAUSTED'
+// Terminal symbols, and the shorter terminal wording where it differs from the web labels.
+const symbols: Record<string, string> = {
+  available: '~', ready: '✓', answering: '→', connecting: '~', verifying: '~', limited: '!', error: '×',
+  disabled: '-', unavailable: '-', approval: '!'
 };
-const labels: Record<string, string> = {
-  unknown: '? Unknown', available: '~ Available', ready: '✓ Ready', answering: '→ Answering',
-  connecting: '~ Connecting', verifying: '~ Verifying', limited: '! Limited', error: '× Error',
-  disabled: '- Disabled', unavailable: '- Unavailable', approval: '! Approval'
-};
-function cellWidth(c: string) {
-  const cp = c.codePointAt(0)!;
-  if (/\p{Mark}/u.test(c) || cp === 0x200d || cp === 0xfe0f) return 0;
-  return cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) || cp >= 0x20000) ? 2 : 1;
-}
-function width(value: string) { return [...stripVTControlCharacters(value)].reduce((sum, c) => sum + cellWidth(c), 0); }
+const terminalLabel = (state: string) => `${symbols[state] ?? '?'} ${state === 'approval' ? 'Approval' : routeMeta({ state }).label}`;
+const poolLabel = (state: PoolState) => state === 'switching' ? 'switching provider' : poolMeta(state).label.toLowerCase();
+const width = visibleLength;
 function fit(value: string, limit: number, pad = false) {
-  const input = safe(value); let output = '', used = 0;
-  const clipped = width(input) > limit;
-  for (const c of input) {
-    const size = cellWidth(c);
-    if (used + size > Math.max(0, limit - (clipped ? 1 : 0))) break;
-    output += c; used += size;
-  }
-  if (clipped && limit > 0) { output += '…'; used++; }
-  return output + (pad ? ' '.repeat(Math.max(0, limit - used)) : '');
+  const output = fitAnsi(safe(value), limit);
+  return output + (pad ? ' '.repeat(Math.max(0, limit - width(output))) : '');
 }
-function duration(ms: number) { return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`; }
 function countdown(until: number, now: number) {
   return until <= now ? '0s' : formatResetCountdown((until - now) / 1000);
 }
@@ -112,7 +94,7 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
         : '';
       add(chalk.red(fit(`× GLOBALLY EXHAUSTED${reset} · run usegrunt setup`, columns)));
     } else if (poolState && poolState !== 'idle' && poolState !== 'working') {
-      const tag = poolStateLabels[poolState];
+      const tag = poolLabel(poolState);
       const painted = poolState === 'transient_error' ? chalk.red(tag) : chalk.yellow(tag);
       const plain = `${activeLabel} · ${tag}`;
       add(width(plain) <= columns ? chalk.gray(`${activeLabel} · `) + painted : chalk.gray(fit(plain, columns)));
@@ -141,9 +123,9 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   rows.forEach((source, offset) => {
     const state = stateOf(source), selected = start + offset === selectedIndex;
     const title = `${selected && options.interactive !== false ? '>' : ' '} ${providerDisplayName(source.id)}`;
-    const label = (labels[state] ?? labels.unknown!) + (source.active > 1 && !offline ? ` (${source.active})` : '');
+    const label = terminalLabel(state) + (source.active > 1 && !offline ? ` (${source.active})` : '');
     const model = source.model ?? 'Not observed';
-    const reply = source.lastReplyMs === undefined ? '—' : duration(source.lastReplyMs);
+    const reply = formatLatency(source.lastReplyMs);
     add((selected ? chalk.bold : (s: string) => s)(fit(title, sourceWidth, true)) + '  ' + paint(fit(label, stateWidth, true), state) + (wide ? '  ' + chalk.gray(fit(model, modelWidth, true)) + '  ' + chalk.gray(fit(reply, 6)) : ''));
   });
   if (rows.length < visible.length) add(chalk.gray(fit(`${start + 1}–${start + rows.length} of ${visible.length} sources${options.interactive === false ? ' · expand pane for all' : ' · ↑↓ to scroll'}`, columns)));
@@ -210,7 +192,7 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
   const paint = () => {
     if (closed || paused) { leave(); return; }
     if (!screen) { output.write('\u001b[?1049h\u001b[?25l'); screen = true; }
-    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: env.NO_COLOR === undefined && env.TERM !== 'dumb', selected, details, offline, interactive, showDisabled, notice }));
+    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), selected, details, offline, interactive, showDisabled, notice }));
   };
   const close = () => {
     if (closed) return;
@@ -313,7 +295,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
   }
   if (watch) {
     snapshot = await resolveWatchSnapshot(snapshot, port, options.fetcher, options.signal);
-    output.write(renderDashboard(snapshot, { width: output.columns ?? 80, color: output.isTTY === true && env.NO_COLOR === undefined && env.TERM !== 'dumb', interactive: false }) + '\n');
+    output.write(renderDashboard(snapshot, { width: output.columns ?? 80, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), interactive: false }) + '\n');
   } else {
     const { statusReport } = await import('./status-report.js');
     output.write(await statusReport(snapshot, port, options.fetcher ?? fetch, options.signal) + '\n');

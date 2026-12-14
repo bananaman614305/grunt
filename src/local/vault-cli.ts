@@ -4,13 +4,13 @@ import {
   PROVIDER_DIRECT_ORIGINS,
   defaultProviderOrigin,
   deleteVaultEntry,
-  isApiKeyFieldName,
   isVaultProvider,
   listVaultEntries,
   validateDirectOrigin,
   vaultEnvKeyName,
   writeVaultEntry
 } from './vault.js';
+import { matchApiKeyCredential } from './setup-squire.js';
 import type { VaultProvider } from './vault.js';
 
 const HELP = `Usage: usegrunt vault <list [--json] | set <provider> [--origin <https-origin>] | export <provider> [--origin <https-origin>] | remove <provider>>
@@ -135,11 +135,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
     try {
       await owned?.connect();
       const credentials = await squire.credentials.list();
-      const match = credentials.find(item =>
-        item.service?.trim().toLowerCase() === provider.toLowerCase()
-        && item.auth_strategy !== 'username_password'
-        && item.field_names.some(field => isApiKeyFieldName(field, provider))
-      );
+      const match = credentials.find(item => matchApiKeyCredential(item, provider));
       if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}. Run: usegrunt add ${provider} or usegrunt vault set ${provider}`);
       const exported = await squire.materializeDirectVaultGrant(provider, match.reference, {
         directory,
