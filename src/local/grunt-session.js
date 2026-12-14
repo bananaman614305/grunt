@@ -1,10 +1,18 @@
 // Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
-import { constants, readFileSync } from 'node:fs';
+import { constants, readFileSync, writeFileSync } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join, resolve } from 'node:path';
 
 const runtimeBase = './';
+// One marker covers every session in this Pi process, including lazy imports.
+// The next installer removes it after the process exits.
+if (runtimeBase !== './') {
+  try {
+    writeFileSync(new URL(runtimeBase + '.grunt-session-' + process.pid, import.meta.url),
+      '// Managed by Grunt: active Pi session', { mode: 0o600, flag: 'wx' });
+  } catch { /* Repeated loads and read-only profiles can still use the extension. */ }
+}
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
@@ -506,7 +514,6 @@ async function waitForGruntRoute(baseUrl, signal, query, flattened, minResumeAt)
       // Retain the original constraints if the daemon restarts during a wait.
       query.refusedRoutes = failure?.request_refused_routes ?? [];
       query.minPromptBytes = Math.max(query.minPromptBytes, failure?.request_bytes ?? 0);
-      delete query.sessionId;
       flattened = undefined;
     }
     const now = Date.now();
@@ -807,7 +814,7 @@ export default function gruntSessionExtension(pi) {
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
     const query = {
-      sessionId: error.flattened ? ctx.sessionManager?.getSessionId?.() : undefined,
+      sessionId: ctx.sessionManager?.getSessionId?.(),
       refusedRoutes: error.request_refused_routes ?? [], minPromptTokens, minPromptBytes,
       toolsRequired: typeof pi.getAllTools !== 'function' || tools.length > 0
     };

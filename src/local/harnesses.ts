@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
 import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
@@ -314,16 +316,79 @@ async function removeEmptyDirectory(path: string) {
   });
 }
 
+async function lockPiRuntime(root: string) {
+  const lockPath = join(root, '.install-lock');
+  const startTicks = await readProcessStartTicks(process.pid);
+  const next = { ownerPid: process.pid, token: randomUUID(), ...(startTicks ? { startTicks } : {}) };
+  const invalidLease = () => piFailure('invalid Pi runtime installer lock');
+  const readJson = async (path: string) => {
+    const data = await readPiBinaryFile(path, 'runtime installer lock');
+    return data && JSON.parse(data.toString());
+  };
+  const deadline = Date.now() + 30_000;
+  const busy = 'Pi runtime installer is busy';
+  for (;;) {
+    try {
+      await linkExclusiveJson(lockPath, next);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (Date.now() >= deadline) throw piFailure(busy);
+    const owner = await readJson(lockPath);
+    if (!owner) continue;
+    const previous = parseProcessLease(owner, invalidLease);
+    if (!await isProcessLeaseAlive(previous)) {
+      try {
+        await recoverProcessLease({
+          claimsDirectory: join(root, '.install-claims'), lockPath, previous, next, readJson, invalidLease,
+          ensureClaimsDir: async path => { await piDirectory(path, true); },
+          messages: { liveOwner: busy, liveRecovery: busy, recoveryLimit: 'Too many interrupted Pi installers', ownerChanged: busy }
+        });
+        break;
+      } catch (error) {
+        if (!(error instanceof Error && error.message === busy) && (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+    await delay(50);
+  }
+  return async () => {
+    const current = await readJson(lockPath);
+    if (current && parseProcessLease(current, invalidLease).token === next.token) await rm(lockPath);
+  };
+}
+
+// A Pi process may first need its audit module or a grammar long after startup.
+async function generationInUse(path: string) {
+  for (const name of await readdir(path)) {
+    const match = /^\.grunt-session-([1-9]\d*)$/.exec(name);
+    if (!match) continue;
+    const file = join(path, name);
+    const marker = await readPiBinaryFile(file, 'session marker');
+    if (marker?.toString() !== '// Managed by Grunt: active Pi session') continue;
+    if (await isProcessLeaseAlive({ ownerPid: Number(match[1]), token: name })) return true;
+    await rm(file);
+  }
+  return false;
+}
+
 async function writePiSessionExtension(directory: string): Promise<Change> {
+  const initial = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
+  if (initial.text !== undefined && !initial.text.startsWith(piManagedHeader)) return { changed: false };
+  const root = join(initial.extensionsDir, 'grunt-pi-runtime');
+  await piDirectory(initial.extensionsDir, true);
+  await piDirectory(root, true);
+  const unlock = await lockPiRuntime(root);
+  try { return await publishPiRuntime(directory, root); } finally { await unlock(); }
+}
+
+async function publishPiRuntime(directory: string, root: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   if (current.text !== undefined && !current.text.startsWith(piManagedHeader)) return { changed: false };
   const files = await piRuntimeFiles();
   const id = generationId(files);
-  const root = join(current.extensionsDir, 'grunt-pi-runtime');
   const script = PI_SESSION_EXTENSION_SOURCE.replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';`);
   if (script === PI_SESSION_EXTENSION_SOURCE || Buffer.byteLength(script) > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure('Invalid Pi session extension');
-  await piDirectory(current.extensionsDir, true);
-  await piDirectory(root, true);
   const obsolete = (await readdir(root)).filter(name => name !== id && /^[a-f0-9]{64}$/.test(name));
   const legacy = new Map<string, Buffer>();
   const oldGrammars = join(current.extensionsDir, PI_GRAMMARS_DIR);
@@ -344,6 +409,7 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
     const path = join(root, name);
     if (!await piDirectory(path, false) || !await validGeneration(path, name, files.keys())) continue;
     if ((await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE)).text !== script) break;
+    if (await generationInUse(path)) continue;
     for (const file of files.keys()) await rm(join(path, file));
     await removeEmptyDirectory(join(path, PI_GRAMMARS_DIR));
     await removeEmptyDirectory(path);

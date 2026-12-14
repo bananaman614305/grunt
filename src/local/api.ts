@@ -203,24 +203,31 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     return c.json(sources.status());
   });
   // SDKs may discard the envelope. Retain only retry constraints, never prompt text or provider messages.
-  const failures = new Map<string, { at: number; retry: ReturnType<typeof retryDisposition> }>();
+  const failures = new Map<string, {
+    at: number;
+    retry: ReturnType<typeof retryDisposition>;
+    context: Pick<ModelRequest, 'publicContext' | 'imageInput'>;
+    toolsRequired: boolean;
+  }>();
   app.post('/v1/retry-status', async c => {
     c.header('Cache-Control', 'no-store');
     const input = await c.req.json().then(object, () => null);
     if (!input) return c.json({ error: 'Invalid retry query' }, 400);
     const now = Date.now();
-    const session = cleanSessionId(input.sessionId);
+    const session = cleanSessionId(input.sessionId) ?? cleanSessionId(c.req.header('x-grunt-session-id'));
     const entry = session ? failures.get(session) : undefined;
-    const lastFailure = entry && now - entry.at < 15 * 60_000 ? entry.retry : undefined;
+    const recent = entry && now - entry.at < 15 * 60_000 ? entry : undefined;
+    const lastFailure = recent?.retry;
     if (session && !lastFailure) failures.delete(session);
     const refused = new Set(Array.isArray(input.refusedRoutes) ? input.refusedRoutes : []);
     for (const id of lastFailure?.request_refused_routes ?? []) refused.add(id);
     const bytes = Math.max(typeof input.minPromptBytes === 'number' ? input.minPromptBytes : 0, lastFailure?.request_bytes ?? 0);
     const tokens = typeof input.minPromptTokens === 'number' ? input.minPromptTokens : 0;
-    const tools = input.toolsRequired !== false;
+    const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : recent?.toolsRequired ?? true;
     let retryAt = Infinity;
-    const ready = sources.status().sources.some(row => {
-      if (refused.has(row.id) || row.acceptsPrivateContext === false || (row.admission && row.admission.score <= 0)
+    const context = recent?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
+    const ready = sources.status(true, context).sources.some(row => {
+      if (refused.has(row.id)
         || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < tokens
         || row.maxRequestBytes !== undefined && row.maxRequestBytes < bytes) return false;
       if (tools ? row.toolRoutable : row.routable) return true;
@@ -480,7 +487,10 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const body = codec.errorBody(err, request);
         if (session && !signal.aborted) {
           failures.delete(session);
-          failures.set(session, { at: Date.now(), retry: body.error.retry });
+          failures.set(session, { at: Date.now(), retry: body.error.retry, toolsRequired: needsFunctionTools(request), context: {
+            ...(request.publicContext ? { publicContext: true } : {}),
+            ...(request.imageInput ? { imageInput: true } : {})
+          } });
           if (failures.size > 1024) failures.delete(failures.keys().next().value!);
         }
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));

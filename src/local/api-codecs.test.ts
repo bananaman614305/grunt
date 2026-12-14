@@ -99,7 +99,6 @@ it('matches session retry metadata to a live, admitted alternate and clears it o
     snapshot.sources = [
       { ...route, id: 'refused' }, { ...route, id: 'small', maxRequestBytes: error.request_bytes - 1 },
       { ...route, id: 'learned', inputCeiling: { tokens: 99, source: 'learned' } },
-      { ...route, id: 'unscored', admission: { score: 0, reason: 'unscored' } },
       { ...route, id: 'held', toolRoutable: false, toolRetryAt: retryAt }
     ];
     vi.spyOn(pool, 'status').mockReturnValue(snapshot);
@@ -133,5 +132,57 @@ it('carries size refusals through the recovery deadline into the HTTP timeout', 
     expect(await response.json()).toMatchObject({ error: { code: 'timeout', retry: {
       retryable: true, reason: 'recovery_timeout', request_refused_routes: ['kilo'], request_bytes: expect.any(Number)
     } } });
+  } finally { await pool.close(); }
+});
+
+it.each(['fixed', 'weighted'])('excludes an unregistered fallback from Pi retry readiness and dispatch (%s)', async mode => {
+  const adapter = legacyKiloRegistry.adapters.find(a => a.id === 'zro')!;
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [adapter, { ...adapter, id: 'kenari', model: 'unscored-fixture' }] };
+  const scored = { id: 'zro', supportsFunctionTools: true, available: async () => true,
+    complete: async () => { throw new SourceError('quota', 'limited', 60); } };
+  const fallback = { id: 'codex', supportsFunctionTools: true, available: async () => true,
+    complete: vi.fn(async () => ({ text: 'unregistered' })) };
+  const unscored = { ...fallback, id: 'kenari' };
+  const pool = new Sources([scored, fallback, unscored], mode === 'weighted' ? { registry: () => registry, unrouted: new Set(['codex']) } : undefined);
+  if (mode === 'fixed') pool.setChainRegistry(() => registry);
+  const app = createLocalApp(pool);
+  const post = (path: string, body: unknown) => app.request('http://127.0.0.1:8788/v1/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': 'pi' }, body: JSON.stringify(body)
+  });
+  try {
+    await pool.available(fallback);
+    await pool.available(unscored);
+    const request = { model: 'grunt', messages: [question], tools: [{ type: 'function', function: { name: 'read' } }] };
+    expect((await post('chat/completions', request)).status).toBe(429);
+    expect(pool.status().sources.find(row => row.id === 'codex')?.toolRoutable).toBe(true);
+    const readiness = await (await post('retry-status', { sessionId: 'pi', toolsRequired: true })).json();
+    expect((await post('chat/completions', request)).status).toBe(429);
+    expect(fallback.complete).not.toHaveBeenCalled();
+    expect(readiness.ready).toBe(false);
+  } finally { await pool.close(); }
+});
+
+it('keeps public Pi context through retry polls without making the route available to private sessions', async () => {
+  const source = { id: 'public', supportsFunctionTools: true, available: async () => true,
+    acceptsRequest: (request: { publicContext?: true }) => request.publicContext === true,
+    complete: vi.fn(async () => ({ text: 'public reply' })) };
+  const pool = new Sources([source]);
+  const app = createLocalApp(pool);
+  const post = (path: string, body: unknown, session = 'pi') => app.request('http://127.0.0.1:8788/v1/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': session,
+      ...(path === 'chat/completions' ? { 'X-Grunt-Context': 'public' } : {}) }, body: JSON.stringify(body)
+  });
+  try {
+    await pool.available(source);
+    const request = { model: 'grunt', messages: [question], tools: [{ type: 'function', function: { name: 'read' } }] };
+    vi.spyOn(pool, 'complete').mockRejectedValueOnce(new SourceError('quota', 'limited'));
+    expect((await post('chat/completions', request)).status).toBe(429);
+    const ready = async (sessionId: string) => (await (await post('retry-status', { sessionId, toolsRequired: true }, sessionId)).json()).ready;
+    expect(await ready('private')).toBe(false);
+    const polls = [await ready('pi'), await ready('pi')];
+    expect((await post('chat/completions', request)).status).toBe(200);
+    expect(source.complete).toHaveBeenCalledOnce();
+    expect(polls).toEqual([true, true]);
+    expect(await ready('pi')).toBe(false);
   } finally { await pool.close(); }
 });

@@ -25,11 +25,24 @@ import type { ModelRequest, Source } from './source.js';
 import { PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
-const staging = vi.hoisted(() => ({ newBuild: false, fail: false, edit: '' }));
+const staging = vi.hoisted(() => ({ newBuild: false, fail: false, edit: '', audit: '',
+  beforeRemove: undefined as ((path: string) => Promise<void>) | undefined,
+  onContention: undefined as (() => void) | undefined }));
 vi.mock('node:fs/promises', async original => {
   const fs = await original<typeof FileSystem>();
   return { ...fs,
+    rm: async (...args: Parameters<typeof fs.rm>) => {
+      await staging.beforeRemove?.(String(args[0]));
+      return fs.rm(...args);
+    },
+    link: async (...args: Parameters<typeof fs.link>) => {
+      try { return await fs.link(...args); }
+      catch (error) { staging.onContention?.(); throw error; }
+    },
     readFile: async (...args: Parameters<typeof fs.readFile>) => {
+      if (staging.audit && args[0] instanceof URL && args[0].pathname.endsWith('/grunt-pi-audit.mjs')) {
+        return Buffer.from(staging.audit);
+      }
       if (staging.newBuild && args[0] instanceof URL && args[0].pathname.endsWith('/grunt-pi-tools.mjs')) {
         return Buffer.from('// Managed by Grunt: replacement build');
       }
@@ -2856,6 +2869,88 @@ it('Pi with reasoning:true preserves streamed reasoning_content across multi-tur
     await pool.close();
   }
 }, 30_000);
+
+it('serializes reactivation while a migration is about to prune the same generation', async () => {
+  const { env } = await piFixture();
+  await configurePi(19878, { env });
+  const old = await runtime(dir);
+  const receipts = join(old, PI_RECEIPTS_MODULE_FILE);
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const contention = Promise.withResolvers<void>();
+  staging.beforeRemove = async path => {
+    if (path === receipts) { paused.resolve(); await release.promise; }
+  };
+  try {
+    staging.newBuild = true;
+    const first = migrateManagedPiWorkingContext(19878, env);
+    await Promise.race([paused.promise, first.then(() => { throw new Error('missing prune'); })]);
+    staging.newBuild = false;
+    staging.onContention = contention.resolve;
+    const second = migrateManagedPiWorkingContext(19878, env);
+    await Promise.race([second, contention.promise]);
+    release.resolve();
+    await Promise.all([first, second]);
+    expect(await runtime(dir)).toBe(old);
+    expect(await readFile(receipts, 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
+  } finally {
+    release.resolve();
+    staging.newBuild = false;
+    staging.beforeRemove = staging.onContention = undefined;
+  }
+});
+
+it('keeps the first lazy audit and grammars available across a live Pi migration', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-live-update-'));
+  let port: number;
+  const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_VERITASERUM: '1' };
+  let turns = 0;
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async () => {
+    if (++turns === 1) {
+      staging.newBuild = true;
+      await migrateManagedPiWorkingContext(port, env);
+      return { text: 'First draft' };
+    }
+    return { text: 'Corrected after audit' };
+  } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: request => app.fetch(request) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    port = address.port;
+    app = createLocalApp(pool, { cwd: dir, port });
+    staging.audit = `// Managed by Grunt: test audit
+      import { stat } from 'node:fs/promises';
+      let first = true;
+      export async function auditPiTurn() {
+        await stat(new URL('./grunt-pi-grammars/tree-sitter-html.wasm', import.meta.url));
+        const blocked = first;
+        first = false;
+        return { blocked, revisionMessage: 'Please correct the draft' };
+      }`;
+    await configurePi(port, { env });
+    const old = await runtime(dir);
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-tools',
+        '--provider', 'grunt', '--model', 'grunt', '-p', 'Write a draft.'], { env, cwd: dir, timeout: 15000 },
+      (error, output, stderr) => error ? reject(new Error(error.message + stderr)) : resolve(output));
+      child.stdin?.end();
+    });
+    expect(await runtime(dir)).not.toBe(old);
+    expect(stdout).toContain('Corrected after audit');
+    expect(turns).toBe(2);
+    await migrateManagedPiWorkingContext(port, env);
+    await expect(stat(old)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    staging.newBuild = false;
+    staging.audit = '';
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 20000);
 
 it('keeps the active generation through a staging failure and prunes only managed assets after activation', async () => {
   const { env } = await piFixture();
