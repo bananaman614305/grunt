@@ -387,7 +387,7 @@ describe('Sources recovery trigger', () => {
     }
   });
 
-  it('counts a hedged request as one in-flight request so two ready routes do not trigger saturation signup', async () => {
+  it('counts a sequential timeout failover as one in-flight request so two ready routes do not trigger saturation signup', async () => {
     const dir = await directory();
     let releasePrimary!: () => void;
     let releaseBackup!: () => void;
@@ -411,7 +411,7 @@ describe('Sources recovery trigger', () => {
       complete: async () => { backupStarted(); await backupGate; return { text: 'b' }; }
     };
     const registry = { ...legacyKiloRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
-    const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0, hedgeAfterMs: 10 });
+    const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0, attemptAcceptanceMs: 10 });
     const setup = vi.fn(async () => ({ unavailable: [] }));
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'], open: async () => 2, notify: () => {}, setup });
     const dispatches: { id: string; activeRequests: number }[] = [];
@@ -422,9 +422,9 @@ describe('Sources recovery trigger', () => {
     });
     try {
       await sources.models();
-      const pending = sources.complete({ ...request, sessionId: 'hedged-1' }, AbortSignal.timeout(2000));
+      const pending = sources.complete({ ...request, sessionId: 'failover-1' }, AbortSignal.timeout(2000));
       await backupRunning;
-      // Both primary and hedged backup are simultaneously active for the same client request.
+      // Primary timed out sequentially before backup started; activeRequests stays 1 throughout.
       expect(dispatches).toEqual([
         { id: 'zro', activeRequests: 1 },
         { id: 'runcrate', activeRequests: 1 }

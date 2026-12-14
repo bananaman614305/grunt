@@ -45,19 +45,18 @@ function ask(content: string, patch: Partial<ModelRequest> = {}): ModelRequest {
   return { model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [readTool], stream: false, ...patch };
 }
 
-it('does not hedge a healthy already-pinned session continuation onto another provider', async () => {
+it('keeps a healthy already-pinned session continuation on its pinned provider without switching', async () => {
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const router = new StickyRouter([a, b], {
     registry: () => admitListed({ ...legacyKiloRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
-    random: () => 0,
-    hedgeAfterMs: 10
+    random: () => 0
   });
   routers.push(router);
 
   // Turn 1 binds session to zro.
   expect((await router.complete(ask('turn 1', { sessionId: 'pinned-1' }), AbortSignal.timeout(2000))).text).toBe('zro');
-  // Turn 2 is slow (> hedgeAfterMs) on zro, but stays pinned without racing kilo.
+  // Turn 2 is slow on zro but well inside the pre-acceptance window, so it stays pinned without calling kilo.
   a.complete.mockImplementationOnce(async () => {
     await new Promise(r => setTimeout(r, 45));
     return { text: 'zro-turn-2' };

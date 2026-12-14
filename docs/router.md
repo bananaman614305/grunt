@@ -206,19 +206,21 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   starting together spread over distinct idle routes; with fewer idle routes
   than tasks the rest share as before. The claim is released when the attempt
   succeeds, fails or is cancelled, or the selection is dropped.
-- **Stalled inference.** An unbound automatic inference request (first draw or
-  failover) that stays silent for `HEDGE_AFTER_MS` (10 seconds) may race one
-  idle backup with fresh positive availability that passes the active model gate
-  and supports the request's tools. Both routes retain their dispatch and
-  consent guards. The first valid stream text or completion binds the session.
-  Grunt cancels the other attempt without counting a failure. Named sources,
-  already-pinned continuations, and agents that may perform local work keep a
-  single attempt.
+- **Stalled inference.** Each automatic request runs one sequential attempt at a
+  time (no parallel hedging). When another eligible (`score > 0`) backup exists,
+  an unaccepted attempt (including buffered `stream: false` routes) is bounded by
+  `ATTEMPT_ACCEPTANCE_MS` (30 seconds) inside the 45-second failed-attempt
+  recovery budget (`MAX_FAILED_ATTEMPT_BUDGET_MS`). On error, `429`, or
+  pre-acceptance timeout, Grunt records the failure and cooldown, unpins the
+  session's sticky route, and Thompson-samples another eligible `score > 0`
+  route. Once a provider accepts or commits usable output, it binds the session
+  and finishes under its normal silence watchdog. Named sources keep a single
+  uncapped attempt.
 - **Coding tool eligibility.** `toolRoutable` reflects function-tool support, live availability and tool back-off. APIs receive tools via function calling. CLI routes need native MCP or tool hooks to take client tools.
 - **Supported adapters.** APIs and `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
-  On fresh automatic tool draws, failover and hedges, Grunt selects among
+  On fresh automatic tool draws and failover, Grunt selects among
   tool-capable eligible routes by Thompson sampling. Invalid function-call
   replies set a short tool-scoped cooldown (30s base, doubling on repeat up to
   15 minutes) and record a Thompson loss for the tool workload; any newer

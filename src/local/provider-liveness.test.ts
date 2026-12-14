@@ -11,7 +11,7 @@ import type { Completion, ModelRequest, Source } from './source.js';
 import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
+import { ATTEMPT_ACCEPTANCE_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
 import { createLocalApp } from './api.js';
 import { openAcpClient } from './acp-client.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -105,7 +105,7 @@ it('caller cancellation promptly settles a progress source that ignores its sign
   expect(after.complete).not.toHaveBeenCalled();
 });
 
-it.each(['hedge', 'budget', 'client'] as const)('records %s cancellation without counting a provider failure', async kind => {
+it.each(['budget', 'client'] as const)('records %s cancellation without counting a provider failure', async kind => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-cancel-'));
   const diagnostics = await DiagnosticsStore.open({ directory });
   const started = Promise.withResolvers<void>();
@@ -119,17 +119,15 @@ it.each(['hedge', 'budget', 'client'] as const)('records %s cancellation without
     }) };
   const backup = { ...next(), inferenceOnly: true };
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0,
-    hedgeAfterMs: kind === 'hedge' ? 30 : 1000, failedAttemptBudgetMs: kind === 'budget' ? 60 : 1000 });
+    failedAttemptBudgetMs: kind === 'budget' ? 60 : 1000 });
   pool.setDiagnostics(diagnostics);
   const controller = new AbortController();
   try {
-    // Warm up backup availability so the hedge can dispatch.
     await pool.available(backup);
     const result = pool.complete(request, controller.signal).catch(error => error);
     await started.promise;
     if (kind === 'client') controller.abort();
-    expect(await result).toMatchObject(kind === 'hedge' ? { text: 'next answer' }
-      : kind === 'budget' ? { code: 'timeout' } : { name: 'AbortError' });
+    expect(await result).toMatchObject(kind === 'budget' ? { code: 'timeout' } : { name: 'AbortError' });
     await vi.waitFor(async () => {
       const { events } = await diagnostics.list({ source: primary.id });
       const attempt = events.find(event => event.type === 'attempt.finish');
@@ -148,7 +146,7 @@ it.each(['hedge', 'budget', 'client'] as const)('records %s cancellation without
 
 it('reports the default timing windows', () => {
   expect(PROVIDER_TIMING).toEqual({ acceptanceMs: 30000, silenceMs: 90000 });
-  expect(HEDGE_AFTER_MS).toBe(10000);
+  expect(ATTEMPT_ACCEPTANCE_MS).toBe(30000);
   expect(MAX_FAILED_ATTEMPT_BUDGET_MS).toBe(45000);
   const sources = new Sources([next()]);
   expect(sources.observationConfig()).toMatchObject({
@@ -253,7 +251,7 @@ it('allows a large coding request to finish on its fallback at the observed prov
     }
   };
   const pool = new Sources([primary, fallback], {
-    registry: () => registry, random: () => 0, hedgeAfterMs: 120_000
+    registry: () => registry, random: () => 0
   });
   const result = pool.complete({
     ...request, messages: [{ role: 'user', content: 'x'.repeat(102_748) }],
@@ -291,7 +289,6 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
   const pool = new Sources(ids.map(hang), {
     registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
-    hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 90
   }, new Set(), 50);
   try {
@@ -352,7 +349,6 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   const firstPool = new Sources([firstHang, neverCalled], {
     registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
-    hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 70
   });
   try {
@@ -388,7 +384,6 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   const followPool = new Sources([slowFail1, hang2, third], {
     registry: () => ({ ...legacyKiloRegistry, adapters }),
     random: () => 0,
-    hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 110
   });
   try {
@@ -421,7 +416,6 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   const streamPool = new Sources([streamFail, streamBackup], {
     registry: () => ({ ...legacyKiloRegistry, adapters: adapters.slice(0, 2) }),
     random: () => 0,
-    hedgeAfterMs: 10_000,
     failedAttemptBudgetMs: 40
   });
   try {
@@ -488,7 +482,6 @@ it('keeps the recovery timer armed over HTTP through progress-only and buffered-
     const pool = new Sources([primary, backup], {
       registry: () => ({ ...legacyKiloRegistry, adapters }),
       random: () => 0,
-      hedgeAfterMs: 10_000,
       failedAttemptBudgetMs: 45
     });
     const app = createLocalApp(pool);
@@ -621,7 +614,6 @@ it.each(['silence', 'upstream'] as const)('charges full post-acceptance elapsed 
   const pool = new Sources([primary, backup], {
     registry: () => registry,
     random: () => 0,
-    hedgeAfterMs: 120_000,
     failedAttemptBudgetMs: 45_000
   }, new Set(), { acceptanceMs: 30_000, silenceMs: 50_000 });
   try {

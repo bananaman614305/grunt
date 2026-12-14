@@ -62,7 +62,7 @@ export interface DemandPressureEvent {
   source: Source;
   activeRequests: number;
 }
-// Identifies each distinct client request across primary and hedged provider attempts.
+// Identifies each distinct client request across provider attempts.
 const activeRequestScope = new AsyncLocalStorage<symbol>();
 export class Sources {
   private router: StickyRouter | undefined;
@@ -116,7 +116,9 @@ export class Sources {
   private unrouted(id: string) { return this.routing?.unrouted?.has(id) ?? false; }
   private get registeredRouter() { return this.router ?? this.chainRouter; }
   private createRouter(routing: RoutingOptions) {
-    return new StickyRouter(this.sources, { ...routing, pending: this.pending, disabled: this.disabledModels, observation: this.observation, attempt: this.attempt,
+    const attemptAcceptanceMs = routing.attemptAcceptanceMs ?? this.timing?.acceptanceMs;
+    return new StickyRouter(this.sources, { ...routing, ...(attemptAcceptanceMs === undefined ? {} : { attemptAcceptanceMs }),
+      pending: this.pending, disabled: this.disabledModels, observation: this.observation, attempt: this.attempt,
       scheduleRecovery: (id, at) => this.maintenanceRecovery?.(id, at),
       dropped: id => { if (this.observation.observedAvailable(id) !== false) this.dropped?.(id); },
       observeEligible: (source, at) => {
@@ -184,21 +186,35 @@ export class Sources {
   private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     caller.throwIfAborted();
     const timing = this.timing ?? providerTiming(source.id);
+    const hooks = routingAttemptHooks();
+    const preAcceptanceCapMs = hooks?.preAcceptanceCapMs;
+    if (preAcceptanceCapMs !== undefined) hooks?.claimPreAcceptance?.();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined;
-    let finished = false, awaitingAcceptance = false, nativeWork = false;
+    let finished = false, awaitingAcceptance = false, hasAccepted = false, capSkipped = false, nativeWork = false;
+    let armedAt = Date.now();
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
-    const arm = () => {
+    const arm = (overrideMs?: number) => {
       clearTimeout(timer);
-      const limit = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
+      armedAt = Date.now();
+      const base = overrideMs ?? (awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs);
+      const cap = !hasAccepted && !capSkipped && preAcceptanceCapMs !== undefined ? preAcceptanceCapMs : Infinity;
+      const capped = !hasAccepted && !capSkipped && cap < base;
+      const limit = capped ? cap : base;
+      const acceptanceTimeout = awaitingAcceptance || capped;
       timer = setTimeout(() => {
+        if (caller.aborted) { finished = true; rejectCutoff(caller.reason); return; }
+        if (capped && hooks?.shouldPreAcceptanceTimeout && !hooks.shouldPreAcceptanceTimeout()) {
+          capSkipped = true;
+          const remaining = Math.max(0, base - Math.max(0, Date.now() - armedAt));
+          if (remaining > 0) { arm(remaining); return; }
+        }
         finished = true;
-        if (caller.aborted) { rejectCutoff(caller.reason); return; }
-        const error = replayTimeout(`${source.id} ${awaitingAcceptance ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
+        const error = replayTimeout(`${source.id} ${acceptanceTimeout ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
         markProviderDeadlineFailure(error);
         deadline.abort(error);
         rejectCutoff(error);
@@ -213,10 +229,10 @@ export class Sources {
     };
     caller.addEventListener('abort', cancel, { once: true });
     // Buffered transports have no early receipt signal and use the silence window
-    // from dispatch. Streaming transports start the receipt window at the wire.
+    // from dispatch unless bounded by the router's pre-acceptance cap when backups exist.
+    // Streaming transports start the receipt window at the wire.
     arm();
     const accepted = routingAcceptance();
-    const hooks = routingAttemptHooks();
     const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
     const liveness = {
       caller,
@@ -228,6 +244,7 @@ export class Sources {
       accept: () => {
         if (finished) return;
         awaitingAcceptance = false;
+        hasAccepted = true;
         accepted?.();
         diagnosticAcceptance?.();
         arm();

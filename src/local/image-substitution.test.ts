@@ -13,14 +13,14 @@ const freshNote = (label: string) => `[image ${label} was not shown to you. Do n
 const pools: Sources[] = [];
 afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close())); vi.useRealTimers(); });
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
-function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; useModelGrades?: boolean; hedgeAfterMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
+function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; useModelGrades?: boolean; attemptAcceptanceMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
   const items = (options.ids ?? ['kilo', 'runcrate']).map(source);
   const base = { ...legacyKiloRegistry, adapters: items.map(item => ({ ...legacyKiloRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
     ...(options.fit ? { fit: options.fit } : {}),
     modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof legacyKiloRegistry;
   const registry = options.useModelGrades ? base : admitListed(base);
   const routing = { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}),
-    ...(options.hedgeAfterMs === undefined ? {} : { hedgeAfterMs: options.hedgeAfterMs }) };
+    ...(options.attemptAcceptanceMs === undefined ? {} : { attemptAcceptanceMs: options.attemptAcceptanceMs }) };
   const sources = new Sources(items, options.fixedChain ? undefined : routing);
   if (options.fixedChain) sources.setChainRegistry(routing.registry);
   pools.push(sources);
@@ -307,9 +307,9 @@ it('uses the text-only history on same-request failover from a vision source', a
   expect(seen(items[1]!)[0]!.messages[0]!.content).toBe('[image omitted]');
 });
 
-it.each(['kilo', 'runcrate'])('chooses the history per route when hedging to %s', async backup => {
+it.each(['kilo', 'runcrate'])('chooses the history per route on pre-acceptance timeout failover to %s', async backup => {
   const ids = backup === 'kilo' ? ['runcrate', 'kilo'] : ['kilo', 'runcrate'];
-  const { items: [primary, secondary], app } = pool({ ids, image: ['kilo'], hedgeAfterMs: 10, fit: 'possible' });
+  const { items: [primary, secondary], app } = pool({ ids, image: ['kilo'], attemptAcceptanceMs: 10, fit: 'possible' });
   vi.mocked(primary!.complete).mockImplementation((_request, signal) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   }));
