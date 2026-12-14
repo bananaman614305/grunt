@@ -20,7 +20,7 @@ const streamObserverStorage = new AsyncLocalStorage<StreamTextObserver>();
 const attemptStreamStorage = new AsyncLocalStorage<AttemptStreamContext>();
 interface RoutingAttemptHooks {
   commit(): boolean;
-  progress(): void;
+  progress?(): void;
   accepted(): void;
   // Runs right before the provider is invoked; throws when the request's deadline has passed.
   dispatch?(): void;
@@ -28,6 +28,12 @@ interface RoutingAttemptHooks {
   failed?(error: unknown): void;
   // The provider started work that may have side effects.
   nativeWork?(): void;
+  // Per-attempt pre-acceptance cap when eligible backup routes exist.
+  preAcceptanceCapMs?: number;
+  // Called by the provider watchdog when it enforces preAcceptanceCapMs itself.
+  claimPreAcceptance?(): void;
+  // Returns true while the pre-acceptance cap still applies (uncommitted and a backup remains eligible).
+  shouldPreAcceptanceTimeout?(): boolean;
 }
 const routingAttemptProgress = new AsyncLocalStorage<RoutingAttemptHooks>();
 

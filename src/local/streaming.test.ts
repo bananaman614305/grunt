@@ -477,7 +477,7 @@ it('fails over from an SSE stream sending only keepalives and skips it on client
       : Response.json({ data: [{ id: model, context_length: 262144 }] })
   });
   const backup: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'fallback answer' }) };
-  const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0, hedgeAfterMs: 3000 },
+  const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 },
     new Set(), { acceptanceMs: 300, silenceMs: 150 });
   const local = await startLocal(pool);
   expect(await pool.available(primary)).toBe(true);
