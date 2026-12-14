@@ -1,8 +1,9 @@
 import { constants } from 'node:fs';
-import { access, open, readFile, realpath, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { access, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { generateOutline } from './pi-outline.js';
 import { PI_OUTLINE_BANNER_LINE_RE, PI_OUTLINE_OMITTED_BANNER_LINE_RE, PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
-import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 import type { PiToolHookEvents } from './pi-session-types.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
@@ -305,13 +306,14 @@ function formatSizeShort(bytes: number): string {
 }
 
 // Per-target async mutex so symlink aliases and canonical paths serialize on one queue.
-const fileQueues = new Map<string, Promise<unknown>>();
+const fileQueues = new Map<string, Promise<void>>();
 function withFileQueue<T>(canonicalPath: string, fn: () => Promise<T>): Promise<T> {
   const previous = fileQueues.get(canonicalPath) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(fn);
-  const tracked = next.finally(() => {
+  const next = previous.then(fn);
+  const release = () => {
     if (fileQueues.get(canonicalPath) === tracked) fileQueues.delete(canonicalPath);
-  });
+  };
+  const tracked = next.then(release, release);
   fileQueues.set(canonicalPath, tracked);
   return next;
 }
@@ -650,6 +652,19 @@ function applyLegacyEdits(
   return { ok: true, newBody: next };
 }
 
+async function writeAtomicTarget(targetPath: string, content: string): Promise<void> {
+  const { mode } = await stat(targetPath);
+  // A valid target basename can already fill the filesystem's filename limit.
+  const temporary = join(dirname(targetPath), `.grunt-edit-${randomUUID()}.tmp`);
+  const file = await open(temporary, 'wx', mode & 0o777);
+  try {
+    await file.writeFile(content).finally(() => file.close());
+    await rename(temporary, targetPath);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
 function getNativeReadTool(options: PiToolsOptions, cwd: string, autoResizeImages?: boolean): PiToolDefinition<never> | undefined {
   if (typeof options.nativePi?.createReadToolDefinition !== 'function') return undefined;
   return options.nativePi.createReadToolDefinition(cwd, {
@@ -967,8 +982,7 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         if (finalContent === rawContent) {
           return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
         }
-        const { mode } = await stat(targetPath);
-        await writeAtomicPrivateFileUnlocked(targetPath, finalContent, { mode: mode & 0o777, createDirectory: false });
+        await writeAtomicTarget(targetPath, finalContent);
         return textResult(responseText);
       });
     },

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { lstat, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -380,6 +381,42 @@ describe('pi-outline and pi-tools', () => {
     expect([...tools.keys()]).toEqual(['read', 'edit']);
     const outlineRes = await tools.get('read')!.execute('b1', { path: 'index.html' }, undefined, undefined, { cwd: dir, model: { provider: 'grunt' } });
     expect((outlineRes.content[0] as { text: string }).text).toContain(`export function renderDashboard(root, state) [L${expectedLines['renderFn']}-`);
+  });
+
+  it('atomically edits a long filename in the bundle and handles a rejected queued edit', async () => {
+    const dir = await makeTempDir('grunt-pi-long-filename-');
+    const bundlePath = join(dir, PI_TOOLS_MODULE_FILE);
+    await writeFile(bundlePath, await bundlePiModule('tools'));
+
+    execFileSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { lstat, mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
+      import { join } from 'node:path';
+      import { setImmediate } from 'node:timers/promises';
+
+      const [bundle, cwd] = process.argv.slice(1);
+      const { createEditToolDefinition } = await import(bundle);
+      const edit = createEditToolDefinition({ cwd });
+      const path = 'é'.repeat(125) + 'a.txt';
+      const target = join(cwd, path);
+      const editFile = () => edit.execute('edit', { path, oldText: 'old text', newText: 'new text' },
+        undefined, undefined, { cwd, model: { provider: 'grunt' } });
+
+      await writeFile(target, 'old text\\n', { mode: 0o700 });
+      const mode = (await lstat(target)).mode;
+      assert.equal((await editFile()).isError, undefined);
+      assert.equal(await readFile(target, 'utf8'), 'new text\\n');
+      assert.equal((await lstat(target)).mode, mode);
+      assert.deepEqual((await readdir(cwd)).sort(), ['${PI_TOOLS_MODULE_FILE}', path].sort());
+
+      await unlink(target);
+      await mkdir(target);
+      await assert.rejects(editFile, { code: 'EISDIR' });
+      await setImmediate();
+      await rmdir(target);
+      await writeFile(target, 'old text\\n');
+      assert.equal((await editFile()).isError, undefined);
+    `, pathToFileURL(bundlePath).href, dir], { timeout: 5000 });
   });
 
   it('rejects clipped-line markers before sanitizing and leaves long lines untouched', async () => {
