@@ -1,3 +1,5 @@
+import { setupFallbacks } from './fallback-setup.js';
+import { readVaultEntry } from './vault.js';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +10,7 @@ import type { InMemoryCapturedGrant } from './signup-mcp.js';
 
 const directories: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
 });
 
@@ -46,4 +49,41 @@ it.each(['ifm', 'zro'])('connects a caller-supplied browser Squire before %s loo
   const squire = new BrowserSquire({ directory, signupRuntime: { connect } });
   await expect(setup(() => {}, [provider], { squire, directory, skipPreflight: true })).rejects.toThrow('Could not connect Grunt to Trusty Squire');
   expect(connect).toHaveBeenCalledOnce();
+});
+
+it('exports into the browser configuration directory by default', async () => {
+  const directory = await privateDirectory();
+  vi.stubEnv('GRUNT_CONFIG_DIR', await privateDirectory());
+  const squire = new BrowserSquire({ directory });
+  vi.spyOn(squire, 'call').mockResolvedValue({ status: 'credential_fetched', fields: { api_key: 'sk-exported' } });
+  await squire.materializeDirectVaultGrant('groq', 'vault://groq');
+  expect(await readVaultEntry('groq', directory)).toMatchObject({ api_key: 'sk-exported' });
+});
+
+it('returns the validated grant endpoint', async () => {
+  const squire = new BrowserSquire({ directory: await privateDirectory() });
+  vi.spyOn(squire, 'call').mockResolvedValue({ base_url: 'https://example.com/api/', token: 'fixture' });
+  await expect(squire.credentials.grant('vault://groq')).resolves.toEqual({ base_url: 'https://example.com/api', token: 'fixture' });
+});
+
+it('leaves OpenCode configuration alone when setting up other adapters', async () => {
+  const directory = await privateDirectory();
+  vi.stubEnv('OPENCODE_CONFIG', 'original');
+  await writeFile(join(directory, 'opencode-free.json'), '{}');
+  await setupFallbacks({ directory, adapters: ['zro'], run: vi.fn(), notify: vi.fn(), setupProvider: vi.fn(),
+    squire: { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() } } });
+  expect(process.env.OPENCODE_CONFIG).toBe('original');
+});
+
+it.each([
+  Object.assign(new Error('permission denied'), { code: 'EACCES' }),
+  new Error('missing'),
+  Object.assign(new Error('missing'), { name: 'AbortError' }),
+  Object.assign(new Error('missing'), { name: 'AbortError', code: 'ENOENT' })
+])('forwards the attempt signal and skips installation after an OpenCode probe fails with %s', async error => {
+  const run = vi.fn().mockRejectedValueOnce(error);
+  const result = await setupFallbacks({ directory: await privateDirectory(), run, notify: vi.fn(), verify: vi.fn(),
+    squire: { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() } } });
+  expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version'], false, expect.any(AbortSignal));
+  expect(result.unavailable).toEqual(['opencode']);
 });

@@ -23,7 +23,7 @@ vi.mock('./squire-client-path.js', () => ({ saveSquireClientPath: vi.fn(async ()
 vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 
 import { bundledRegistry } from '../registry.js';
-import { checkFallbackServices, checkService, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
+import { checkFallbackServices, checkService, serviceSources, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, writeAutomaticPool } from './automatic-pool.js';
 import { DailyMaintenance } from './maintenance.js';
 import { AntseedVikey } from './antseed-vikey.js';
@@ -795,3 +795,12 @@ it('keeps a manually empty service without an automatic-pool receipt empty on no
     }
   }
 });
+
+it.each([['EnvironmentFiles', '/etc/grunt.env'], ['UnsetEnvironment', 'GRUNT_SOURCES']])(
+  'ignores a service source selection overridden by %s', async (property, value) => {
+    fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+      stdout: args.includes('Environment') ? 'GRUNT_SOURCES=kilo' : args.includes(property) ? value : '', stderr: ''
+    }));
+    await expect(serviceSources()).resolves.toBeUndefined();
+  }
+);

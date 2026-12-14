@@ -562,6 +562,10 @@ export function createVaultReceiptStore<T extends ProviderGrant>(
  * lock and re-check the credential a provider writes.
  */
 export interface ProviderCredentialDescriptor {
+  /** Inputs that must remain unchanged while verifying the credential. */
+  environmentKeys?: readonly string[];
+  /** A token file that can rotate when the dispatched version is known. */
+  refreshableFile?: (directory: string) => string;
   /** Credential files besides `<directory>/<id>.json`. */
   files?: (directory: string) => readonly string[];
   /** Secret-free version of the credential the provider would send now. */

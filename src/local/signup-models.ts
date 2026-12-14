@@ -5,7 +5,8 @@ import { readBoundedJson } from './http-transport.js';
 import { openCodeApp } from './opencode-app.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { object, selectedReply } from './selected-chat.js';
+import { asRecord } from './plain-object.js';
+import { selectedReply } from './selected-chat.js';
 import { logRecoveredError } from './debug-log.js';
 import { SignupAntseed } from './signup-antseed.js';
 import type { SignupOffer } from './signup-antseed.js';
@@ -67,7 +68,7 @@ export class SignupModels {
       }
       if (offer.minIntervalMs) this.cooldowns.set(bucket, Date.now() + offer.minIntervalMs);
       const content = await readBoundedJson(response, deadline, 128 * 1024);
-      const model = object(content).model;
+      const model = asRecord(content)?.model;
       if (typeof model !== 'string' || !model) return;
       const call = selectedReply('signup', content, request, value => value === model).calls?.[0];
       if (call) return { call, source, model };

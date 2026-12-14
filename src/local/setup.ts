@@ -3,7 +3,7 @@ import { BEATAPI_STORE } from './beatapi-setup.js';
 import { IFM_STORE } from './ifm-setup.js';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
@@ -65,7 +65,6 @@ import { abortable } from './http-transport.js';
 import { matchApiKeyCredential, redactUntrustedText } from './setup-squire.js';
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSetupClient } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = {
-  groq: 'https://console.groq.com/keys',
   kilo: 'https://app.kilo.ai/profile',
   nvidia: 'https://build.nvidia.com/settings/api-keys'
 };
@@ -775,7 +774,7 @@ export class BrowserSquire implements SetupSquire {
     } catch (error) {
       throw new Error(error instanceof Error && /endpoint/.test(error.message) ? 'Squire returned an invalid grant endpoint' : 'Squire returned no app grant');
     }
-    return { base_url: result.base_url as string, token: grant.token };
+    return grant;
   }
   private parseExportResult(result: ObjectValue): SquireCredentialExportResult {
     if (result.status === 'credential_fetched' && result.fields && typeof result.fields === 'object' && !Array.isArray(result.fields)) {
@@ -852,7 +851,7 @@ export class BrowserSquire implements SetupSquire {
     }
     const secret = extractCredentialSecret(exported.fields, provider);
     if (!secret) throw new Error(`Squire returned no usable API key field for ${provider}`);
-    const targetDirectory = options.directory ?? configRoot();
+    const targetDirectory = options.directory ?? this.directory;
     if (!options.stage) {
       await writeVaultEntry(provider, { api_key: secret, origin, source: 'squire' }, targetDirectory);
     }
@@ -924,7 +923,7 @@ export class BrowserSquire implements SetupSquire {
     const entry = resolvedEntry;
     const compatible = isDeclarativeAdapter(entry) ? entry.declarative.compatibleApi : undefined;
     const expectsKey = (!goal || /\b(?:capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
-      && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
+      && !Object.hasOwn(bundledRegistry.nativeBrowserAuth ?? {}, provider);
     const normalized = vaultProviderForService(provider, registry) ?? provider;
     const replacingKey = expectsKey && (await hasDeadKey(this.directory, provider)
       || (normalized !== provider && await hasDeadKey(this.directory, normalized)));

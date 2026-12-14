@@ -1512,7 +1512,6 @@ export const UI_CLIENT_JS = `(function () {
 
   function renderDetail(snap) {
     const panel = document.getElementById('detailPanel');
-    const now = Date.now();
     if (!state.panelOpen || !state.selection) {
       panel.classList.add('hidden');
       panel.classList.remove('open-mobile');

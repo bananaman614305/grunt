@@ -260,7 +260,7 @@ it('covers parallel cold-start setup jobs using one reusable connection and no r
   await expect(setupFallbacks({ directory: location, squire, adapters: providers, signal, notify, connect, run, verify, setupProvider, registry: historicalRegistry })).resolves.toEqual({ unavailable: [] });
   expect(connect).toHaveBeenCalledOnce();
   expect(verify).toHaveBeenCalledOnce();
-  expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version']);
+  expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version'], false, signal);
   expect(setupProvider.mock.calls.map(call => call[1][0]).sort()).toEqual(providers.filter(id => id !== 'opencode').sort());
   for (const call of setupProvider.mock.calls) expect(call[2]).toMatchObject({ directory: location, squire, signal });
 });

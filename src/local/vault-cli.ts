@@ -10,6 +10,7 @@ import {
   vaultEnvKeyName,
   writeVaultEntry
 } from './vault.js';
+import { isLocalVaultReference } from './provider-grant.js';
 import { matchApiKeyCredential } from './setup-squire.js';
 import type { VaultProvider } from './vault.js';
 
@@ -130,12 +131,13 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
       }
     }
     const pinned = validateDirectOrigin(provider, origin ?? defaultProviderOrigin(provider));
-    const owned = io.squire ? undefined : new (await import('./setup.js')).BrowserSquire(io.signal ? { signal: io.signal } : {});
+    const owned = io.squire ? undefined : new (await import('./setup.js')).BrowserSquire({ directory, ...(io.signal ? { signal: io.signal } : {}) });
     const squire = io.squire ?? owned!;
     try {
       await owned?.connect();
       const credentials = await squire.credentials.list();
-      const match = credentials.find(item => matchApiKeyCredential(item, provider));
+      const match = credentials.find(item => typeof item?.reference === 'string' && item.reference.trim() !== ''
+        && !isLocalVaultReference(item.reference) && matchApiKeyCredential(item, provider));
       if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}. Run: usegrunt add ${provider} or usegrunt vault set ${provider}`);
       const exported = await squire.materializeDirectVaultGrant(provider, match.reference, {
         directory,

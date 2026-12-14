@@ -538,7 +538,7 @@ describe('confirmed exhaustion and demand checks', () => {
       await vi.waitFor(() => expect(adapters(setup)).toEqual(['opencode', 'runcrate']));
       await finished(dir);
       expect(adapters(setup)).toEqual(['opencode', 'runcrate']);
-      expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version']);
+      expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version'], false, expect.any(AbortSignal));
       expect(verify).toHaveBeenCalledOnce();
       expect(connect).not.toHaveBeenCalledWith('opencode');
       expect(notify).toHaveBeenCalledWith('grunt routes: opencode existing access reused');

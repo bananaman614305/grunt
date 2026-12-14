@@ -27,7 +27,7 @@ import { beginSetupSession, readKiloRoute } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult, SignupAttemptVerifyResult } from './signup-attempt.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, isSafeServiceFile, launchAgent, readSystemdServiceEnvironment, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty, UNSUPPORTED_SYSTEMD_ENV_ERROR } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, launchAgent, readSystemdServiceEnvironment, SERVICE_NAME, serviceEntryReplacement, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty, UNSUPPORTED_SYSTEMD_ENV_ERROR } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
@@ -57,7 +57,9 @@ export async function command(binary: string, args: string[], interactive = fals
   const run = () => new Promise<void>((resolve, reject) => {
     signal?.throwIfAborted();
     const child = spawn(binary, args, { stdio: interactive ? 'inherit' : 'ignore', ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
-    child.once('error', () => reject(new Error(missingBinaryMessage(binary, `Could not run ${binary}`))));
+    child.once('error', (error: NodeJS.ErrnoException) => reject(Object.assign(
+      new Error(missingBinaryMessage(binary, `Could not run ${binary}`)), { code: error.code }
+    )));
     child.once('exit', code => {
       if (code === 0) { resolve(); return; }
       reject(new Error(`${binary} failed; inspect its service status before retrying. Run: ${serviceStatusCommand()}`));
@@ -524,10 +526,18 @@ type Systemctl = (args: string[]) => Promise<string>;
 const systemctl: Systemctl = async args => (await promisify(execFile)('systemctl', ['--user', ...args], { timeout: 10000 })).stdout;
 export async function serviceSources(run: Systemctl = systemctl): Promise<{ sources: string[]; origin: string; variable: string } | undefined> {
   if (run === systemctl && process.platform !== 'linux') return;
-  let environment: string, dropIns: string;
-  try { [environment, dropIns] = await Promise.all(['Environment', 'DropInPaths'].map(property => run(['show', 'grunt.service', '-p', property, '--value']))) as [string, string]; }
-  catch { return; }
-  const effective = serviceEnvironment(environment), variable = 'GRUNT_SOURCES';
+  const read = (_binary: string, args: string[]) => {
+    // The legacy injected reader only supplies Environment and DropInPaths.
+    if (run !== systemctl && (args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment'))) return Promise.resolve('');
+    return run(args.slice(1));
+  };
+  const result = await Promise.all([
+    readSystemdServiceEnvironment(read),
+    systemdServiceProperty(read, 'DropInPaths')
+  ]).catch(() => undefined);
+  if (!result || result[0].hasSelectionOverride) return;
+  const [{ env: effective }, dropIns] = result;
+  const variable = 'GRUNT_SOURCES';
   const value = effective[variable];
   if (value === undefined) return;
   let origin = 'grunt.service';

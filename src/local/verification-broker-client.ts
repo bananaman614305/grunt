@@ -64,7 +64,7 @@ export async function tickVerificationBroker(options: VerificationBrokerChannels
     || within(options.resultDirectory, options.broker.authorityDirectory) || within(options.broker.authorityDirectory, options.resultDirectory)
     || within(options.projectRoot, options.inboxDirectory) || within(options.projectRoot, options.resultDirectory)) throw new Error('Host verification authority must not be exposed through worker channels.');
   const max = options.maxRequests ?? 8;
-  if (!Number.isSafeInteger(max) || max < 1 || max > 32) throw new Error('Verification ticks accept one to32 queued checks.');
+  if (!Number.isSafeInteger(max) || max < 1 || max > 32) throw new Error('Verification ticks accept one to 32 queued checks.');
   if (process.platform !== 'linux') throw new Error('Host file-queue transport requires Linux directory descriptors; use the in-process broker on other platforms.');
   const inbox = await open(options.inboxDirectory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   const resultsHandle = await open(options.resultDirectory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(async error => { await inbox.close(); throw error; });
