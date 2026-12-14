@@ -1,7 +1,8 @@
+import { ensurePrivateDirectory } from './private-file.js';
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { access, mkdtemp, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
@@ -66,11 +67,7 @@ async function ensureHermes(directory: string, signal: AbortSignal) {
   }
   const git = gitResult.value;
   const uv = uvResult.value;
-  await mkdir(directory, { mode: 0o700, recursive: true });
-  const parent = await lstat(directory);
-  if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o777) !== 0o700) {
-    throw new Error(withRunHint('Nous installation needs a private Grunt configuration directory.', privateDirFixCommand(directory), 'usegrunt add nous'));
-  }
+  await ensurePrivateDirectory(directory, { create: true, message: withRunHint('Nous installation needs a private Grunt configuration directory.', privateDirFixCommand(directory), 'usegrunt add nous') });
   const stage = await mkdtemp(join(directory, '.nous-client-'));
   try {
     const run = (command: string, args: string[], env: NodeJS.ProcessEnv = {}) => exec(command, args, {
@@ -111,11 +108,7 @@ export async function setupNous({ directory, background, signal: caller, notify,
     if (spawnLogin) login = spawnLogin();
     else {
       const paths = await ensureHermes(directory, signal);
-      await mkdir(paths.home, { recursive: true, mode: 0o700 });
-      const info = await lstat(paths.home);
-      if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) {
-        throw new Error(withRunHint('Nous needs a private Hermes profile.', privateDirFixCommand(paths.home), 'usegrunt add nous'));
-      }
+      await ensurePrivateDirectory(paths.home, { create: true, message: withRunHint('Nous needs a private Hermes profile.', privateDirFixCommand(paths.home), 'usegrunt add nous') });
       signal.throwIfAborted();
       login = spawn(paths.python, [paths.entry, 'auth', 'add', 'nous', '--type', 'oauth', '--no-browser', '--scope', 'inference:invoke'], {
         cwd: paths.root, env: paths.env, signal, stdio: ['ignore', 'pipe', 'ignore']

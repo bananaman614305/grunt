@@ -136,6 +136,9 @@ it('reads only an owned private regular grant file and refuses symlinks or broad
   expect(await readFreeApiGrant('zro', location)).toEqual(grant);
   const source = new FreeApi('zro', { directory: location });
   expect(await source.available()).toBe(true);
+  await writeFile(path, JSON.stringify(grant) + ' '.repeat(1024 * 1024));
+  await expect(readFreeApiGrant('zro', location)).rejects.toThrow('Unsafe');
+  await writeFile(path, JSON.stringify(grant));
   await chmod(path, 0o644);
   await expect(readFreeApiGrant('zro', location)).rejects.toThrow('Unsafe');
   expect(await source.available()).toBe(false);

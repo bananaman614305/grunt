@@ -1,12 +1,15 @@
+import { ensurePrivateDirectory, hasOwnerMode } from './private-file.js';
+import { abortable, readBoundedBytes } from './http-transport.js';
+import { SetupOwnerAction } from './setup-failure.js';
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
+import { cleanLiveKitOutput as clean, createLiveKitToken, validateLiveKitNativeConfig, LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
 import { privateDirFixCommand, privateFileFixCommand, tarInstallCommand, withRunHint } from './dependency-hints.js';
 
 const exec = promisify(execFile);
@@ -18,19 +21,14 @@ const archives: Record<string, string> = {
   linux_amd64: 'cb0f769201faa13956a3999bee078ec63fd5f22b855a79c09d648283e50debae',
   linux_arm64: '368b12e35fff71ff14867800f747da3714ec2a56b61b855d552c3d79ef4a9586'
 };
-const clean = (text: string) => text.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
 const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 async function privateDirectory(path: string) {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error(`LiveKit setup requires a private directory owned by this user with mode 0700. Run: ${privateDirFixCommand(path)} && usegrunt add livekit`);
+  await ensurePrivateDirectory(path, { create: true, message: `LiveKit setup requires a private directory owned by this user with mode 0700. Run: ${privateDirFixCommand(path)} && usegrunt add livekit` });
 }
 async function nativeConfig(directory: string, missing = false) {
   await privateDirectory(directory);
-  try {
-    const stat = await lstat(join(directory, 'cli-config.yaml'));
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || (!missing && stat.size === 0)) throw new Error(`Unsafe LiveKit native CLI config; it must be owned by this user with mode 0600. Run: ${privateFileFixCommand(join(directory, 'cli-config.yaml'))} && usegrunt add livekit`);
-  } catch (error) { if (!missing || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  try { await validateLiveKitNativeConfig(directory, missing); }
+  catch { throw new Error(`Unsafe LiveKit native CLI config; it must be owned by this user with mode 0600. Run: ${privateFileFixCommand(join(directory, 'cli-config.yaml'))} && usegrunt add livekit`); }
 }
 async function command(binary: string, args: string[], cwd: string, signal?: AbortSignal) {
   try {
@@ -56,23 +54,24 @@ export async function installLiveKit(directory: string, options: { signal?: Abor
   await privateDirectory(work);
   try {
     const stat = await lstat(paths.binary);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('unsafe');
+    if (!stat.isFile() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0, 0o077)) throw new Error('unsafe');
     await access(paths.binary, constants.X_OK);
     if (clean(await command(paths.binary, ['--version'], work, options.signal)).trim() === `lk version ${LIVEKIT_CLI_VERSION}`) return paths.binary;
   } catch { options.signal?.throwIfAborted(); }
   const temporary = await mkdtemp(join(paths.home, '.install-'));
   try {
     const name = `lk_${LIVEKIT_CLI_VERSION}_${platform}_${arch}.tar.gz`;
-    const response = await (options.fetcher ?? fetch)(`https://github.com/livekit/livekit-cli/releases/download/v${LIVEKIT_CLI_VERSION}/${name}`, { signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000), redirect: 'follow' });
+    const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000);
+    const response = await (options.fetcher ?? fetch)(`https://github.com/livekit/livekit-cli/releases/download/v${LIVEKIT_CLI_VERSION}/${name}`, { signal, redirect: 'follow' });
     if (!response.ok || Number(response.headers.get('content-length')) > 100 * 1024 * 1024) throw new Error('LiveKit release download failed');
-    const archive = Buffer.from(await response.arrayBuffer());
+    const archive = await readBoundedBytes(response, signal, 100 * 1024 * 1024);
     if (archive.length > 100 * 1024 * 1024 || createHash('sha256').update(archive).digest('hex') !== checksum) throw new Error('LiveKit release checksum did not match the pinned official release');
     const path = join(temporary, 'release.tar.gz');
     await writeFile(path, archive, { mode: 0o600, flag: 'wx' });
     await command('tar', ['-xzf', path, '-C', temporary, 'lk'], work, options.signal);
     const binary = join(temporary, 'lk');
     const stat = await lstat(binary);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.()) throw new Error('Invalid LiveKit release binary');
+    if (!stat.isFile() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0, 0)) throw new Error('Invalid LiveKit release binary');
     await chmod(binary, 0o700);
     if (clean(await command(binary, ['--version'], work, options.signal)).trim() !== `lk version ${LIVEKIT_CLI_VERSION}`) throw new Error('LiveKit release version did not match');
     await rename(binary, paths.binary);
@@ -85,30 +84,25 @@ interface SetupOptions {
   /** Test-only dependencies; production always uses the standard native home. */
   nativeDirectory?: string; install?: typeof installLiveKit;
 }
-async function awaitBrowser(promise: Promise<void>, signal: AbortSignal, message: string) {
-  let aborted: (() => void) | undefined;
-  try {
-    await Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      aborted = () => reject(new Error(message));
-      signal.addEventListener('abort', aborted, { once: true });
-      if (signal.aborted) aborted();
-    })]);
-  } catch { throw new Error(message); }
-  finally { if (aborted) signal.removeEventListener('abort', aborted); }
+async function browserSignup(operation: () => Promise<void>, signal: AbortSignal, message: string) {
+  try { await abortable(operation, signal); }
+  catch (error) {
+    if (error instanceof SetupOwnerAction) throw error;
+    throw new Error(message);
+  }
 }
 async function verifyAccount(options: SetupOptions) {
   const deadline = new AbortController();
   const timeout = setTimeout(() => deadline.abort(), 600000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   try {
-    await awaitBrowser(Promise.resolve().then(() => options.squire.signup('livekit', 'https://cloud.livekit.io', 'Use the personal Google identity already connected to Squire to sign up for LiveKit Cloud, or reuse its existing account. Do not open billing pages to audit the plan. Reuse the owned empty grunt project, or create that one ordinary empty free project named grunt if absent. Turn on optional Agent observability on this owned grunt project, leaving unrelated projects unchanged. Do not create rooms, deploy agents, enable hosting or billing, buy credits, inspect API secrets, switch accounts or alter other projects. Finish once the free project is ready; native CLI pairing follows separately if needed. Required human verification needs browser handoff; stop on refusal.')), signal, 'LiveKit free Build account verification did not complete; rerun usegrunt setup');
+    await browserSignup(() => options.squire.signup('livekit', 'https://cloud.livekit.io', 'Use the personal Google identity already connected to Squire to sign up for LiveKit Cloud, or reuse its existing account. Do not open billing pages to audit the plan. Reuse the owned empty grunt project, or create that one ordinary empty free project named grunt if absent. Turn on optional Agent observability on this owned grunt project, leaving unrelated projects unchanged. Do not create rooms, deploy agents, enable hosting or billing, buy credits, inspect API secrets, switch accounts or alter other projects. Finish once the free project is ready; native CLI pairing follows separately if needed. Required human verification needs browser handoff; stop on refusal.'), signal, 'LiveKit free Build account verification did not complete; rerun usegrunt setup');
   } finally { clearTimeout(timeout); }
 }
 async function verifyProject(binary: string, selector: string, work: string, signal?: AbortSignal) {
   // This signs locally through the official CLI and performs no inference.
   // The short-lived token remains backend-only and is discarded immediately.
-  const token = (await command(binary, ['--project', selector, '--config', join(work, 'livekit.toml'), 'token', 'create', '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent'], work, signal)).trim();
-  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) || token.length > 16384) throw new Error('LiveKit native project authentication is unavailable; rerun usegrunt setup');
+  await createLiveKitToken(selector, work, args => command(binary, args, work, signal));
 }
 async function authenticate(binary: string, options: SetupOptions, work: string) {
   // pkg/browser ignores BROWSER and directly executes these platform openers.
@@ -145,8 +139,8 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
       const url = nativeBrowserUrl('livekit', candidate);
       if (!url) { failure = new Error('LiveKit returned an invalid native pairing URL'); abort(); return; }
       paired = true;
-      pairing = awaitBrowser(Promise.resolve().then(() => options.squire.signup('livekit', url.href, pairingAuth.goal)), signal, 'LiveKit browser pairing did not complete; rerun usegrunt setup');
-      void pairing.catch(() => { failure = new Error('LiveKit browser pairing did not complete; rerun usegrunt setup'); abort(); });
+      pairing = browserSignup(() => options.squire.signup('livekit', url.href, pairingAuth.goal), signal, 'LiveKit browser pairing did not complete; rerun usegrunt setup');
+      void pairing.catch(error => { failure = error; abort(); });
     }
   };
   child.stdout.on('data', read); child.stderr.on('data', read);

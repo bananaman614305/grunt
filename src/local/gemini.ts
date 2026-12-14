@@ -1,10 +1,10 @@
-import { constants } from 'node:fs';
+import { registerAdapterGrantReader } from './provider-grant.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
 import { FreeApi, FREE_API_PROVIDERS } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { readPrivateJson, writePrivateFileAtomic } from './private-file.js';
 import { credentialFingerprint, defaultProviderOrigin, readVaultGrant, validateDirectOrigin, withNamedLock, writeVaultEntry } from './vault.js';
 
 import type { ModelRequest, ToolCall } from './source-contract.js';
@@ -12,19 +12,15 @@ import type { ModelRequest, ToolCall } from './source-contract.js';
 const id = 'gemini';
 export const GEMINI_STORE = { service: id, label: 'grunt', api_hosts: [new URL(defaultProviderOrigin(id)).hostname], auth_shape: 'bearer' };
 
-async function verifiedGrant(directory: string): Promise<FreeApiGrant> {
+async function verifiedGrant(directory: string, env = process.env): Promise<FreeApiGrant> {
   if (!dataSharingAccepted(id)) throw new Error(`${id} requires data-sharing approval`);
-  const grant = await readVaultGrant(id, directory);
+  const grant = await readVaultGrant(id, directory, env);
   if (!grant || grant.source !== 'squire') throw new Error(`${id} requires a free account connected through Squire`);
-  const file = await openPrivateFile(join(directory, `${id}-free.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 1024) throw new Error('Unsafe free account receipt');
-    const receipt = JSON.parse(await file.readFile('utf8'));
-    if (receipt?.credential_sha256 !== credentialFingerprint(grant)) throw new Error(`${id} key does not match the free account receipt`);
-    return grant;
-  } finally { await file.close(); }
+  const receipt = await readPrivateJson(join(directory, `${id}-free.json`), { maxBytes: 1024, message: 'Unsafe free account receipt' }) as { credential_sha256?: unknown };
+  if (receipt?.credential_sha256 !== credentialFingerprint(grant)) throw new Error(`${id} key does not match the free account receipt`);
+  return grant;
 }
+registerAdapterGrantReader(id, async (directory, env) => ({ grant: await verifiedGrant(directory, env), source: 'vault' }));
 
 type SignedToolCall = ToolCall & { extra_content?: { google?: { thought_signature?: unknown } } };
 const MAX_SIGNATURES = 256;

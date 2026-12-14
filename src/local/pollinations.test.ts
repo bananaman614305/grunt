@@ -1,3 +1,4 @@
+import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -218,6 +219,9 @@ it('rechecks stale verification before network requests without a saved consent 
 
 it('rejects unsafe receipt files, endpoint substitutions, invented verification and future receipts', async () => {
   const path = await directory(), file = pollinationsGrantPath(path);
+  await chmod(path, 0o755);
+  await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });
+  await chmod(path, 0o700);
   await chmod(file, 0o644); await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });
   await rm(file); const target = join(path, 'target'); await writeFile(target, JSON.stringify(receipt()), { mode: 0o600 }); await symlink(target, file);
   await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });
@@ -330,4 +334,32 @@ it('clamps outgoing max_tokens and attempt diagnostics when Pollinations catalog
   const plainSource = source({ directory: path, fetcher: plainFetcher });
   await plainSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
   expect(JSON.parse(String(posts(plainFetcher)[0]![1]!.body)).max_tokens).toBe(65536);
+});
+
+it.each([0, 1200])('keeps a large prompt policy refusal out of account tracking after %i ms', async delay => {
+  const path = await directory();
+  const fetcher = mock({ infer: () => new Response(new ReadableStream({
+    async start(controller) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (controller.desiredSize !== null && controller.desiredSize > 0) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({
+          padding: 'x'.repeat(10 * 1024), error: { code: 'content_policy' }
+        })));
+        controller.close();
+      }
+    }
+  }), { status: 403 }) });
+  const item = new RefusalSource(source({ directory: path, fetcher }), path);
+  await expect(item.complete(request, AbortSignal.timeout(4000))).rejects.toMatchObject({ code: 'refused' });
+  expect(await readProviderRefusal(path, 'pollinations')).toBeUndefined();
+});
+
+it.each(['stop', 'length'])('keeps Pollinations text-only on %s', async finish => {
+  const path = await directory();
+  const fetcher = mock({ infer: () => completion('', {
+    choices: [{ message: { content: 'answer', reasoning_content: 'private reasoning' }, finish_reason: finish }]
+  }) });
+  const reply = await source({ directory: path, fetcher }).complete(request, AbortSignal.timeout(1000));
+  expect(reply).toEqual({ inputTokens: 23, outputTokens: 5,
+    ...(finish === 'length' ? { text: '', finishReason: 'length' } : { text: 'answer' }) });
 });

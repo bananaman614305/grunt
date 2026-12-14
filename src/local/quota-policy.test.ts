@@ -1,10 +1,11 @@
+import { nousQuotaDelay } from './nous.js';
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapterIds } from '../registry.js';
 import { publishedV5Registry } from '../registry-publish.js';
 import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor } from './quota-policy.js';
 import { parseStatus } from './daemon-client.js';
-import { httpRetryDelay, nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
+import { httpRetryDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 it('covers each default and optional free route with first-party quota documentation', () => {
   const v5 = publishedV5Registry(bundledRegistry, JSON.parse(readFileSync(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8')));

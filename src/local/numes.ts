@@ -1,22 +1,23 @@
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { configRoot } from '../brand.js';
-import { createHash } from 'node:crypto';
+import { credentialFingerprint } from './vault.js';
+import { readBoundedJson } from './http-transport.js';
 import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { extractCatalogTokenLimits, SourceError } from './source-contract.js';
+import { SourceError } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { catalogModelOrder } from './model-catalog.js';
+import { catalogModelOrder, catalogTokenLimits } from './model-catalog.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 
 const { prefix } = FREE_API_PROVIDERS.numes;
 export const NUMES_DEEPSEEK_FLASH_MODEL = 'deepseek/deepseek-v4.1-flash:free';
+const unverified = () => new SourceError('upstream', 'Numes returned HTTP 502');
 const zeroPrice = { prompt: 0, completion: 0 };
 const preferredFreeEndpoint = 'amazee-ai-5149fc8341b341f3a6ebe026ae44f7c7/token-factory-df2d2988c4514d66a143237f387d4e64';
-const chatEndpoint = `${prefix}/chat/completions`;
 const DEEPSEEK_BACKOFF_MS = 15 * 60_000;
 const matchesModel = (value: unknown, selected: string) => value === selected || value === selected.replace(/:free$/, '');
 interface Offer {
@@ -31,29 +32,6 @@ interface Key {
   billing_currency?: string; limit_reset?: string | null;
 }
 const deepSeekKey = (key: Key) => key.billing_currency === 'USD' && key.limit_reset === null;
-const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
-function mergeTokenLimits(a?: ModelTokenLimits, b?: ModelTokenLimits): ModelTokenLimits | undefined {
-  const contextWindow = minPositive(a?.contextWindow, b?.contextWindow);
-  const maxOutputTokens = minPositive(a?.maxOutputTokens, b?.maxOutputTokens);
-  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
-  return {
-    ...(contextWindow === undefined ? {} : { contextWindow }),
-    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
-  };
-}
-function numesCatalogLimits(row: Offer | undefined): ModelTokenLimits | undefined {
-  if (!row) return undefined;
-  const topProvider = row.top_provider && typeof row.top_provider === 'object' && !Array.isArray(row.top_provider)
-    ? row.top_provider as Record<string, unknown>
-    : undefined;
-  const rowLimits = extractCatalogTokenLimits(row);
-  const providerLimits = extractCatalogTokenLimits(topProvider);
-  const documentedOutput = extractCatalogTokenLimits({
-    max_output_tokens: row.maximum_output_length,
-    max_completion_tokens: topProvider?.maximum_output_length
-  });
-  return mergeTokenLimits(mergeTokenLimits(rowLimits, providerLimits), documentedOutput);
-}
 const freeOffer = (entry: Offer) => Number(entry.context_length) >= 200_000
   && entry.pricing?.prompt === '0' && entry.pricing.completion === '0'
   && Object.values(entry.pricing).every(rate => rate === '0')
@@ -78,7 +56,6 @@ export class Numes implements Source {
   private fetcher: typeof fetch;
   private deepSeekRetryAt = 0;
   private metadata = new MetadataFlights();
-  private readonly selectedModels = new WeakMap<Response, string>();
 
   constructor(private options: NumesOptions = {}) {
     this.directory = options.directory ?? configRoot();
@@ -86,13 +63,12 @@ export class Numes implements Source {
     this.client = new FreeApi(this.id, {
       allowStream: true,
       emitClientStream: false,
-      verifyModel: (value, response) => {
-        const selected = this.selectedModels.get(response);
-        return selected !== undefined && matchesModel(value, selected);
+      verifyUsage: usage => {
+        if (usage.cost !== 0) throw unverified();
+        return true;
       },
-      verifyUsage: usage => usage.cost === 0,
       loadGrant: () => this.grant(),
-      fetcher: (input, init) => this.checkedCompletion(input, init)
+      fetcher: this.fetcher
     });
   }
 
@@ -103,7 +79,7 @@ export class Numes implements Source {
   private grant() { return this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
   private metadataKey(base: string, headers: Headers, path: string) {
-    return createHash('sha256').update(JSON.stringify([base, headers.get('Authorization'), path])).digest('hex');
+    return path + ':' + credentialFingerprint({ base_url: base, token: headers.get('Authorization')?.slice('Bearer '.length) ?? '' });
   }
 
   private async deepSeekAvailable(base: string, headers: Headers, selected: string, signal?: AbortSignal | null) {
@@ -116,15 +92,16 @@ export class Numes implements Source {
     return this.metadata.run(this.metadataKey(base, headers, 'key'), signal => this.readUsableKey(base, headers, signal), caller);
   }
   private async readUsableKey(base: string, headers: Headers, signal: AbortSignal) {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
     const response = await diagnosticFetch(this.fetcher, this.id, 'account')(`${base}${prefix}/key`, {
-      headers, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
+      headers, redirect: 'error', signal: deadline
     });
     if (!response.ok) {
       await response.body?.cancel();
       observeAvailabilityFailure(classifyHttpFailure({ source: 'Numes', status: response.status, endpointLabel: 'account', httpMethod: 'GET' }));
       return undefined;
     }
-    const { data } = await response.json() as { data?: Key };
+    const { data } = await readBoundedJson(response, deadline, 4 * 1024 * 1024) as { data?: Key };
     // Owner, 22 Nov: an uncapped key is fine. Every request still pins zero
     // prices and is rejected unless Numes reports a zero cost.
     if (data?.disabled === false && data.is_management_key === false
@@ -137,8 +114,9 @@ export class Numes implements Source {
   }
   private async readDeepSeekOffer(base: string, headers: Headers, selected: string, signal: AbortSignal): Promise<Endpoint | undefined> {
     if (!/^[a-z0-9][a-z0-9._:-]*(?:\/[a-z0-9][a-z0-9._:-]*)?$/i.test(selected)) return undefined;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
     const response = await diagnosticFetch(this.fetcher, this.id, 'models')(`${base}${prefix}/models/${selected}/endpoints`, {
-      headers, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
+      headers, redirect: 'error', signal: deadline
     });
     const captured = Date.parse(response.headers.get('X-Catalogue-Supply-Captured-At') ?? '');
     const age = Date.now() - captured;
@@ -146,7 +124,7 @@ export class Numes implements Source {
       await response.body?.cancel();
       return undefined;
     }
-    const { data } = await response.json() as { data?: { id?: string; endpoints?: Endpoint[] } };
+    const { data } = await readBoundedJson(response, deadline, 4 * 1024 * 1024) as { data?: { id?: string; endpoints?: Endpoint[] } };
     if (data?.id !== selected || !Array.isArray(data.endpoints)) return undefined;
     return data.endpoints.find(endpoint =>
       endpoint.tag === preferredFreeEndpoint && endpoint.billing_currency === 'USD' && Number(endpoint.max_prompt_tokens) >= 200_000
@@ -163,7 +141,7 @@ export class Numes implements Source {
         observeAvailabilityFailure(classifyHttpFailure({ source: 'Numes', status: response.status, endpointLabel: 'models', httpMethod: 'GET' }));
         return undefined;
       }
-      const { data } = await response.json() as { data?: Offer[] };
+      const { data } = await readBoundedJson(response, signal, 4 * 1024 * 1024) as { data?: Offer[] };
       return Array.isArray(data) ? data : [];
     }, caller);
   }
@@ -174,7 +152,7 @@ export class Numes implements Source {
       if (!deepSeekKey(key) || catalogModelOrder(this.id, [NUMES_DEEPSEEK_FLASH_MODEL], registry).length === 0) return undefined;
       const endpoint = await this.deepSeekOffer(base, headers, NUMES_DEEPSEEK_FLASH_MODEL, signal);
       if (!endpoint) return undefined;
-      const limits = numesCatalogLimits(endpoint);
+      const limits = catalogTokenLimits(endpoint);
       return { model: NUMES_DEEPSEEK_FLASH_MODEL, deepSeek: true, ...(limits ? { limits } : {}) };
     }
     const data = await this.offers(base, headers, signal);
@@ -193,12 +171,12 @@ export class Numes implements Source {
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {
         const endpoint = deepSeekKey(key) ? await this.deepSeekAvailable(base, headers, candidate, signal) : undefined;
         if (endpoint) {
-          const limits = numesCatalogLimits(endpoint);
+          const limits = catalogTokenLimits(endpoint);
           return { model: candidate, deepSeek: true, ...(limits ? { limits } : {}) };
         }
         continue;
       }
-      const rowLimits = numesCatalogLimits(rowById.get(candidate));
+      const rowLimits = catalogTokenLimits(rowById.get(candidate));
       return { model: candidate, deepSeek: false, ...(rowLimits ? { limits: rowLimits } : {}) };
     }
   }
@@ -223,36 +201,13 @@ export class Numes implements Source {
     }
   }
 
-  private async checkedCompletion(input: RequestInfo | URL, init?: RequestInit) {
-    const url = String(input);
-    if (!url.endsWith(chatEndpoint) || typeof init?.body !== 'string') return new Response(null, { status: 403 });
-    init.signal?.throwIfAborted();
-    const body = JSON.parse(init.body) as Record<string, unknown>;
-    const selectedModel = typeof body.model === 'string' ? body.model : '';
-    const deepSeekFlash = modelKey(selectedModel) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL);
-    const routing = deepSeekFlash ? { only: [preferredFreeEndpoint], allow_fallbacks: false } : { order: [preferredFreeEndpoint] };
-    const response = await this.fetcher(url, {
-      ...init,
-      body: JSON.stringify({ ...body, model: selectedModel, provider: { max_price: zeroPrice, require_parameters: true, ...routing } })
-    });
-    if (!response.ok) {
-      if (response.status !== 429 && deepSeekFlash && !this.options.deepSeekFlash) this.deepSeekRetryAt = Date.now() + DEEPSEEK_BACKOFF_MS;
-      return response;
-    }
-    if (!response.headers.get('content-type')?.includes('text/event-stream')) {
-      const result = await response.clone().json() as { model?: string; usage?: { cost?: number } };
-      if (!matchesModel(result.model, selectedModel) || result.usage?.cost !== 0) {
-        await response.body?.cancel();
-        return new Response(null, { status: 502 });
-      }
-    }
-    this.selectedModels.set(response, selectedModel);
-    return response;
-  }
-
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {
     signal.throwIfAborted();
-    if (!await this.approved()) throw new SourceError('refused', 'Numes data sharing needs approval before routing');
+    if (!await this.approved()) {
+      const missing = new SourceError('refused', 'Numes data sharing needs approval before routing');
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
     let grant: FreeApiGrant;
     try { grant = await this.grant(); }
@@ -283,7 +238,16 @@ export class Numes implements Source {
       throw new SourceError('refused', 'Numes has no admitted free model');
     }
     signal.throwIfAborted();
-    return this.client.completeWithGrant({ ...request, model: this.id }, signal, { ...grant, base_url: base }, output, selected.limits, selected.model);
+    const { model, deepSeek, limits } = selected;
+    const routing = deepSeek ? { only: [preferredFreeEndpoint], allow_fallbacks: false } : { order: [preferredFreeEndpoint] };
+    return this.client.completeWithGrant({ ...request, model: this.id }, signal, { ...grant, base_url: base }, output, limits, model, {
+      extraBody: { provider: { max_price: zeroPrice, require_parameters: true, ...routing } },
+      verifyModel: value => matchesModel(value, model),
+      modelMismatch: unverified,
+      onHttpFailure: status => {
+        if (status !== 429 && deepSeek && !this.options.deepSeekFlash) this.deepSeekRetryAt = Date.now() + DEEPSEEK_BACKOFF_MS;
+      }
+    });
   }
 
   async close() { this.metadata.close(); await this.client.close(); }

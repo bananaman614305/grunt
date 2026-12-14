@@ -2709,6 +2709,9 @@ class Response:
     async def __aexit__(self, *_): pass
     async def json(self): return self.payload
     async def iter_chunked(self, _):
+        if self.payload is not None:
+            yield json.dumps(self.payload).encode()
+            return
         for chunk in self.chunks:
             yield chunk
 class _UpstreamCM:

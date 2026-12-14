@@ -64,6 +64,8 @@ it('stores only a private grant and rejects an unsafe grant file', async () => {
   expect(await readNvidiaGrant(path)).toEqual(grant);
   expect((await stat(join(path, 'nvidia.json'))).mode & 0o777).toBe(0o600);
   expect(await readdir(path)).toEqual(['nvidia.json']);
+  await writeFile(join(path, 'nvidia.json'), JSON.stringify(grant) + ' '.repeat(1024 * 1024));
+  await expect(readNvidiaGrant(path)).rejects.toThrow('Unsafe');
   await rm(join(path, 'nvidia.json'));
   await writeFile(join(path, 'nvidia.json'), JSON.stringify(grant), { mode: 0o644 });
   await expect(readNvidiaGrant(path)).rejects.toThrow('Unsafe');
@@ -144,4 +146,36 @@ it('clamps outgoing max_tokens and attempt diagnostics when NVIDIA catalog lists
   } finally {
     await source.close();
   }
+});
+
+it('keeps the catalog deadline through the NVIDIA reply', async () => {
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  const fetcher = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/models')) return Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] });
+    deadline.abort();
+    return Response.json({ choices: [{ message: { content: 'late' } }] });
+  });
+  const item = new Nvidia({ loadGrant: async () => grant, fetcher });
+  try { await expect(item.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' }); }
+  finally { await item.close(); }
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('times out a slow NVIDIA catalog through the local completion API before inference', async () => {
+  const fetcher = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/models')) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] });
+    }
+    return Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'late' } }] });
+  });
+  const sources = new Sources([new Nvidia({ loadGrant: async () => grant, fetcher, timeout: 25 })]);
+  try {
+    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+    });
+    expect(response.status).toBe(504);
+    expect(fetcher).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
 });

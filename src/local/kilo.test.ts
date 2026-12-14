@@ -395,6 +395,27 @@ it('bounds completion bytes and does not expose provider payloads', async () => 
   const broken = fixture({ infer: () => { throw new Error('synthetic-private-token'); } });
   await expect(broken.source.complete(request(), new AbortController().signal)).rejects.toThrow('Kilo request failed');
 });
+it('cancels catalog verification even when upstream cleanup stalls', async () => {
+  const controller = new AbortController();
+  const reading = Promise.withResolvers<void>(), cleanup = Promise.withResolvers<void>();
+  const fetcher = async () => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { return cleanup.promise; }
+  }, { highWaterMark: 0 }));
+  const pending = verifyKiloCatalog({ fetcher, signal: controller.signal }).catch(error => error);
+  await reading.promise;
+  controller.abort();
+  try {
+    await expect(Promise.race([pending, new Promise(resolve => setTimeout(resolve, 250))])).resolves.toMatchObject({ code: 'cancelled' });
+  } finally { cleanup.resolve(); }
+});
+
+it('reports an empty catalog body as an upstream JSON error', async () => {
+  await expect(verifyKiloCatalog({ fetcher: async () => new Response('') })).rejects.toMatchObject({
+    code: 'upstream', diagnostics: { failureReason: 'response_json' }
+  });
+});
+
 it('cancels stalled response bodies without waiting for the upstream', async () => {
   const controller = new AbortController(), f = fixture({ infer: () => new Response(new ReadableStream({ start() {} })) });
   const pending = f.source.complete(request(), controller.signal); const rejected = expect(pending).rejects.toMatchObject({ code: 'cancelled' });
@@ -585,6 +606,9 @@ it('moves on when a model reports a server error or answers as another model', a
 it.each([
   ['a client error', () => new Response(null, { status: 400 })],
   ['an invalid completion', () => Response.json(result({ choices: [] }))],
+  ['a charged frame naming another model', () => new Response('data: {"model":"unexpected","usage":{"cost":1}}\n\n', {
+    headers: { 'content-type': 'text/event-stream' }
+  })],
   ['a billed completion', () => Response.json(result({ usage: { ...usage(), cost: 1 } }))]
 ] as const)('does not move on after %s', async (_name, infer) => {
   const f = fixture({ models: promoted, catalogRows: rotation(), infer });

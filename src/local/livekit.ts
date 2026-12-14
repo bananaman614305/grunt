@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
-import { hashFileBuffer, hasOwnerMode, openPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
+import { recordVerifiedCredential } from './attempt-context.js';
+import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, openPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
@@ -9,7 +9,6 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { createActivityTimeout } from './http-transport.js';
-import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
@@ -44,9 +43,10 @@ export function livekitEnvironment(): NodeJS.ProcessEnv {
 export interface LiveKitProject { selector: string; id: string; url: string; default: boolean }
 // The official CLI's normal table includes an API-key column. Project only
 // public identity metadata and never use its secret-bearing JSON output.
+export const cleanLiveKitOutput = (output: string) => output.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
 export function parseLiveKitProjects(output: string): LiveKitProject[] {
   const result: LiveKitProject[] = [];
-  const clean = output.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
+  const clean = cleanLiveKitOutput(output);
   for (const line of clean.split('\n')) {
     const columns = line.split(/[│┃|]/).map(value => value.trim()).filter(Boolean);
     if (columns.length < 4) continue;
@@ -76,20 +76,23 @@ function validateReceipt(value: unknown): LiveKitFreeBuildReceipt {
     projectSelector: receipt.projectSelector, projectId: receipt.projectId, projectURL: url.origin, checkedAt: receipt.checkedAt! };
 }
 async function privateDirectory(path: string, create = false) {
-  if (create) await mkdir(path, { recursive: true, mode: 0o700 });
-  const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) {
+  try { await ensurePrivateDirectory(path, { create }); }
+  catch {
     throw new SourceError('logged_out', 'Unsafe LiveKit private directory; rerun usegrunt setup');
   }
 }
-export async function readLiveKitFreeBuildReceipt(directory = configDirectory()) {
-  await privateDirectory(livekitPaths(directory).home);
-  const file = await openPrivateFile(livekitPaths(directory).receipt, constants.O_RDONLY | constants.O_NOFOLLOW);
+async function receiptSnapshot(paths: ReturnType<typeof livekitPaths>) {
+  await privateDirectory(paths.home);
+  const file = await openPrivateFile(paths.receipt, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 4096) throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
-    return validateReceipt(JSON.parse(await file.readFile('utf8')));
+    const receiptBytes = await file.readFile();
+    return { receipt: validateReceipt(JSON.parse(receiptBytes.toString('utf8'))), receiptBytes };
   } finally { await file.close(); }
+}
+export async function readLiveKitFreeBuildReceipt(directory = configDirectory()) {
+  return (await receiptSnapshot(livekitPaths(directory))).receipt;
 }
 // Setup supplies these public metadata and billing facts only after an actual
 // browser check. The receipt never contains the CLI-owned API key or secret.
@@ -100,10 +103,13 @@ export async function writeLiveKitFreeBuildReceipt(directory: string, receipt: L
 }
 // Inspect metadata only. The official CLI remains the only code reading its
 // native API keys and signing its short-lived inference token.
-export async function validateLiveKitNativeConfig(nativeDirectory = join(homedir(), '.livekit')) {
-  const home = await lstat(nativeDirectory), auth = await lstat(join(nativeDirectory, 'cli-config.yaml'));
-  if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)
-      || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600) || auth.size === 0) {
+export async function validateLiveKitNativeConfig(nativeDirectory = join(homedir(), '.livekit'), allowMissing = false) {
+  await privateDirectory(nativeDirectory);
+  const auth = await lstat(join(nativeDirectory, 'cli-config.yaml')).catch(error => {
+    if (allowMissing && error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (auth && (!auth.isFile() || !hasOwnerMode(auth, 0o600) || !allowMissing && auth.size === 0)) {
     throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
   }
 }
@@ -132,20 +138,9 @@ async function readLiveKitSnapshot(
 }> {
   return withLockedPrivateFiles([paths.receipt, paths.nativeConfig], async () => {
     signal?.throwIfAborted();
-    await privateDirectory(paths.home);
-    const receiptHandle = await openPrivateFile(paths.receipt, constants.O_RDONLY | constants.O_NOFOLLOW);
-    let receiptBytes: Buffer;
-    try {
-      const stat = await receiptHandle.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 4096) {
-        throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
-      }
-      receiptBytes = await receiptHandle.readFile();
-    } finally { await receiptHandle.close(); }
-    const receipt = validateReceipt(JSON.parse(receiptBytes.toString('utf8')));
-
+    const { receipt, receiptBytes } = await receiptSnapshot(paths);
     await validateLiveKitNativeConfig(paths.nativeHome);
-    const configHandle = await openPrivateFile(paths.nativeConfig, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const configHandle = await openPrivateFile(paths.nativeConfig, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let nativeConfigBytes: Buffer;
     try {
       const stat = await configHandle.stat();
@@ -168,8 +163,11 @@ async function inferenceToken(binary: string, receipt: LiveKitFreeBuildReceipt, 
   if (selected.length !== 1 || selected[0]!.id !== receipt.projectId || selected[0]!.url !== receipt.projectURL) {
     throw new SourceError('logged_out', 'LiveKit native project differs from its verified free Build project; rerun usegrunt setup');
   }
-  const token = (await cliOutput(binary, ['--project', receipt.projectSelector, '--config', config, 'token', 'create',
-    '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent'], cwd, signal, 32768, snapshotHome)).trim();
+  return createLiveKitToken(receipt.projectSelector, cwd, args => cliOutput(binary, args, cwd, signal, 32768, snapshotHome));
+}
+export async function createLiveKitToken(selector: string, cwd: string, run: (args: string[]) => Promise<string>) {
+  const token = (await run(['--project', selector, '--config', join(cwd, 'livekit.toml'), 'token', 'create',
+    '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent'])).trim();
   if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) || token.length > 16384) {
     throw new SourceError('logged_out', 'LiveKit CLI returned no inference token; rerun usegrunt setup');
   }
@@ -184,7 +182,13 @@ export class LiveKit implements Source {
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   private cachedToken: { token: string; key: string; credentialVersion: string; expiresAt: number } | undefined;
-  constructor(private options: { directory?: string; binary?: string; fetcher?: typeof fetch; timeout?: number; nativeDirectory?: string; now?: () => number } = {}) {}
+  private readonly source: FreeApi;
+  constructor(private options: { directory?: string; binary?: string; fetcher?: typeof fetch; timeout?: number; nativeDirectory?: string; now?: () => number } = {}) {
+    this.source = new FreeApi('livekit', {
+      fetcher: options.fetcher ?? fetch, verifyModel: isDeepSeekV41Model,
+      timeout: options.timeout ?? 180000, credentialVersion: false
+    });
+  }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async configured(paths: ReturnType<typeof livekitPaths>) {
     const receipt = await readLiveKitFreeBuildReceipt(this.options.directory);
@@ -217,7 +221,6 @@ export class LiveKit implements Source {
   private async completeOnce(request: ModelRequest, caller: AbortSignal, output?: () => void) {
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
     const signal = deadline.signal;
-    const touchProgress = () => { deadline.touch(); output?.(); };
     let temporary: string | undefined;
     try {
       signal.throwIfAborted();
@@ -250,12 +253,8 @@ export class LiveKit implements Source {
       }
       signal.throwIfAborted();
       recordVerifiedCredential(this.id, dispatchedCredentialVersion);
-      const source = new FreeApi('livekit', { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model, timeout: this.options.timeout ?? 180000,
-        loadGrant: async () => ({ base_url: LIVEKIT_GATEWAY, token }) });
-      try {
-        return await withVerifiedCredentialCapture(() => {}, () => source.complete({ ...request, model: this.id }, signal, touchProgress), { forward: false });
-      }
-      finally { await source.close(); }
+      return await this.source.completeWithGrant({ ...request, model: this.id }, caller, { base_url: LIVEKIT_GATEWAY, token }, output,
+        undefined, undefined, { deadline, modelMismatch: () => new SourceError('upstream', 'LiveKit returned an unverified model') });
     } catch (error) {
       if (error instanceof SourceError && (error.code === 'logged_out' || error.diagnostics?.httpStatus === 401)) {
         this.cachedToken = undefined;
@@ -270,5 +269,5 @@ export class LiveKit implements Source {
       if (temporary) await rm(temporary, { recursive: true, force: true });
     }
   }
-  async close() { this.cachedToken = undefined; this.shutdown.abort(); await Promise.allSettled([...this.pending]); }
+  async close() { this.cachedToken = undefined; this.shutdown.abort(); await this.source.close(); await Promise.allSettled([...this.pending]); }
 }
