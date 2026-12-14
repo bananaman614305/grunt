@@ -209,6 +209,38 @@ describe('SignupAttempt unified lifecycle owner', () => {
     }
   });
 
+  it.each([
+    ['perch', ['perch', 'auth', 'cli-auth-session.json']],
+    ['mistral-vibe', ['mistral-vibe', '.env']]
+  ])('rolls back the %s native login file written during a failed attempt', async (id, parts) => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, [id]);
+    const file = join(dir, ...parts);
+    const result = await runSignupAttempt({
+      id,
+      directory: dir,
+      acquire: async () => { await writePrivateFileAtomic(file, 'attempt-login'); },
+      verify: async () => ({ ok: false, reason: 'key test failed' })
+    });
+    expect(result.status).toBe('failed');
+    await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('rejects a gemini free-account receipt that changes during verification', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['gemini']);
+    const result = await runSignupAttempt({
+      id: 'gemini',
+      directory: dir,
+      acquire: async () => {},
+      verify: async () => {
+        await writeFile(join(dir, 'gemini-free.json'), '{"credential_sha256":"changed"}', { mode: 0o600 });
+        return { ok: true };
+      }
+    });
+    expect(result).toMatchObject({ status: 'failed', reason: 'credential changed during verification' });
+  });
+
   it('restores prior vault entry on rollback only while the attempt write is still current', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['kilo']);
@@ -218,8 +250,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const restored = await runSignupAttempt({
       id: 'kilo',
       directory: dir,
-      acquire: async ({ tracker }) => {
-        await tracker.trackVault('kilo', dir, () => writeVaultEntry('kilo', { api_key: 'attempt-kilo-key', origin: 'https://api.kilo.ai', source: 'squire' }, dir));
+      acquire: async () => {
+        await writeVaultEntry('kilo', { api_key: 'attempt-kilo-key', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
       },
       verify: async () => ({ ok: false, reason: 'key test failed' })
     });
@@ -230,8 +262,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const preserved = await runSignupAttempt({
       id: 'kilo',
       directory: dir,
-      acquire: async ({ tracker }) => {
-        await tracker.trackVault('kilo', dir, () => writeVaultEntry('kilo', { api_key: 'attempt-2-key', origin: 'https://api.kilo.ai', source: 'squire' }, dir));
+      acquire: async () => {
+        await writeVaultEntry('kilo', { api_key: 'attempt-2-key', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
       },
       verify: async () => {
         await writeVaultEntry('kilo', { api_key: 'concurrent-newer-key', origin: 'https://api.kilo.ai', source: 'import' }, dir);

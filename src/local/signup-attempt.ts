@@ -14,7 +14,8 @@ import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
 import { hashFileBuffer, hashPrivateFiles, hasOwnerMode, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
-import { installedCredentialFingerprint } from './provider-grant.js';
+import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
+import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
@@ -50,10 +51,12 @@ export interface SignupAttemptVerifyResult {
 }
 
 export interface SignupAttemptRollbackTracker {
-  /** Snapshot and track a local Grunt vault write or delete performed by this attempt. */
-  trackVault<T>(provider: VaultProvider, directory: string, work: () => Promise<T>): Promise<T>;
-  /** Snapshot and track a private grant, receipt, or config file write/delete performed by this attempt. */
-  trackFile<T>(filePath: string, work: () => Promise<T>): Promise<T>;
+  /**
+   * Vault and private-file writes inside `acquire` are tracked automatically.
+   * Use this only for a callback that runs outside the attempt's async context,
+   * such as a browser capture sink, so its writes are tracked too.
+   */
+  observe<T>(work: () => Promise<T>): Promise<T>;
   /** Snapshot and track a process environment variable update performed by this attempt. */
   trackEnv(key: string, value: string): void;
   /** Register an additional idempotent cleanup step (executed in LIFO order on rollback). */
@@ -162,6 +165,57 @@ const TRACKED_NESTED_FILES = new Set([
   'free-build.json'
 ]);
 
+function opencodeNativeAuthPath(): string {
+  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  return join(data, 'opencode', 'auth.json');
+}
+
+const hashFiles = (files: (directory: string) => readonly string[]) =>
+  (directory: string) => hashPrivateFiles(files(directory));
+const livekitFiles = (directory: string) => [join(directory, 'livekit', 'free-build.json'), join(homedir(), '.livekit', 'cli-config.yaml')];
+const mistralVibeFiles = (directory: string) => [join(directory, 'mistral-vibe', 'free-plan.json'), join(directory, 'mistral-vibe', '.env')];
+const perchFiles = (directory: string) => [join(directory, 'perch', 'free-plan.json'), join(directory, 'perch', 'auth', 'cli-auth-session.json')];
+
+/**
+ * Built-in credential descriptors. A provider module can register its own with
+ * `registerProviderCredentialDescriptor`, which takes precedence.
+ */
+const BUILT_IN_CREDENTIAL_DESCRIPTORS: Readonly<Record<string, ProviderCredentialDescriptor>> = {
+  opencode: {
+    files: directory => [
+      join(directory, 'opencode-free.json'),
+      opencodeNativeAuthPath(),
+      ...(process.env.OPENCODE_CONFIG?.trim() ? [resolve(process.env.OPENCODE_CONFIG.trim())] : [])
+    ],
+    effectiveVersion: directory => readOpenCodeEffectiveVersion(directory).catch(() => undefined)
+  },
+  freepi: {
+    files: directory => [join(directory, 'freepi', 'credentials.json')],
+    effectiveVersion: async directory => {
+      const token = await readFreePiToken(directory).catch(() => undefined);
+      return token ? freePiCredentialVersion(token) : undefined;
+    }
+  },
+  livekit: { files: livekitFiles, effectiveVersion: hashFiles(livekitFiles) },
+  'mistral-vibe': { files: mistralVibeFiles, effectiveVersion: hashFiles(mistralVibeFiles) },
+  perch: { files: perchFiles, effectiveVersion: hashFiles(perchFiles) },
+  nous: {
+    files: directory => [nousCredentialPath(directory)],
+    effectiveVersion: directory => readNousCredentialVersion(directory).catch(() => undefined),
+    withLock: (directory, work, options) => withNousAuthStoreLock(directory, work, options)
+  },
+  gemini: { files: directory => [join(directory, 'gemini-free.json')] }
+};
+
+function credentialDescriptor(id: string): ProviderCredentialDescriptor | undefined {
+  return registeredProviderCredentialDescriptors().get(id) ?? BUILT_IN_CREDENTIAL_DESCRIPTORS[id];
+}
+
+function describedCredentialFiles(directory: string): Set<string> {
+  const descriptors = [...Object.values(BUILT_IN_CREDENTIAL_DESCRIPTORS), ...registeredProviderCredentialDescriptors().values()];
+  return new Set(descriptors.flatMap(descriptor => descriptor.files?.(directory) ?? []).map(filePath => resolve(filePath)));
+}
+
 /**
  * Only track credential, grant, receipt, and provider config writes owned by
  * this attempt — never refusal records, dead-key records, diagnostics, session
@@ -181,7 +235,8 @@ function isTrackedCredentialFile(filePath: string, directory: string): boolean {
     return first.endsWith('.json');
   }
   const leaf = parts.at(-1)!;
-  return leaf.endsWith('.json') && (TRACKED_NESTED_FILES.has(leaf) || leaf.includes('receipt'));
+  if (leaf.endsWith('.json') && (TRACKED_NESTED_FILES.has(leaf) || leaf.includes('receipt'))) return true;
+  return describedCredentialFiles(root).has(target);
 }
 
 interface TrackedVaultRecord {
@@ -257,11 +312,7 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
   const withWriteObservers = <T>(work: () => Promise<T>): Promise<T> =>
     withVaultMutationObserver(recordVaultMutation, () => withPrivateFileObserver(recordFileMutation, work));
 
-  const trackVault: SignupAttemptRollbackTracker['trackVault'] = async (_provider, _directory, work) =>
-    withWriteObservers(work);
-
-  const trackFile: SignupAttemptRollbackTracker['trackFile'] = async (_filePath, work) =>
-    withWriteObservers(work);
+  const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
 
   const hasWrites = () => vaultRecords.size > 0 || fileRecords.size > 0 || envRecords.size > 0;
   const trackedFilePaths = () => [...fileRecords.keys()];
@@ -335,37 +386,13 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
-}
-
-function openCodeNativeAuthPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-  return join(data, 'opencode', 'auth.json');
+  return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 function providerCredentialFiles(id: string, directory: string): string[] {
   const files: string[] = [];
   if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) files.push(join(directory, `${id}.json`));
-  if (id === 'opencode') {
-    files.push(join(directory, 'opencode-free.json'));
-    files.push(openCodeNativeAuthPath());
-    if (process.env.OPENCODE_CONFIG?.trim()) files.push(resolve(process.env.OPENCODE_CONFIG.trim()));
-  } else if (id === 'freepi') {
-    files.push(join(directory, 'freepi', 'credentials.json'));
-  } else if (id === 'livekit') {
-    files.push(join(directory, 'livekit', 'free-build.json'));
-    files.push(join(homedir(), '.livekit', 'cli-config.yaml'));
-  } else if (id === 'mistral-vibe') {
-    files.push(join(directory, 'mistral-vibe', 'free-plan.json'));
-    files.push(join(directory, 'mistral-vibe', '.env'));
-  } else if (id === 'perch') {
-    files.push(join(directory, 'perch', 'free-plan.json'));
-    files.push(join(directory, 'perch', 'auth', 'cli-auth-session.json'));
-  } else if (id === 'nous') {
-    files.push(nousCredentialPath(directory));
-  } else if (id === 'gemini') {
-    files.push(join(directory, 'gemini-verification.json'));
-  }
+  files.push(...credentialDescriptor(id)?.files?.(directory) ?? []);
   return [...new Set(files.map(filePath => resolve(filePath)))];
 }
 
@@ -377,7 +404,7 @@ async function readOpenCodeEffectiveVersion(directory: string): Promise<string |
     const key = raw ? (parseJsonc(raw) as { provider?: { opencode?: { options?: { apiKey?: unknown } } } } | undefined)?.provider?.opencode?.options?.apiKey : undefined;
     if (typeof key === 'string' && key) return openCodeApiKeyVersion(key);
   }
-  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(openCodeNativeAuthPath()))?.toString('utf8');
+  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(opencodeNativeAuthPath()))?.toString('utf8');
   const login = authText ? (parseJsonc(authText) as { opencode?: { type?: unknown; key?: unknown } } | undefined)?.opencode : undefined;
   if (login?.type === 'api' && typeof login.key === 'string') {
     return openCodeApiKeyVersion(login.key);
@@ -391,34 +418,8 @@ async function readOpenCodeEffectiveVersion(directory: string): Promise<string |
  * OpenCode free and native logins, Nous Hermes auth, and native CLI credential/receipt files).
  */
 export async function readEffectiveCredentialVersion(id: string, directory: string): Promise<string | undefined> {
-  if (id === 'freepi') {
-    const token = await readFreePiToken(directory).catch(() => undefined);
-    return token ? freePiCredentialVersion(token) : undefined;
-  }
-  if (id === 'opencode') {
-    return readOpenCodeEffectiveVersion(directory).catch(() => undefined);
-  }
-  if (id === 'nous') {
-    return readNousCredentialVersion(directory).catch(() => undefined);
-  }
-  if (id === 'livekit') {
-    return hashPrivateFiles([
-      join(directory, 'livekit', 'free-build.json'),
-      join(homedir(), '.livekit', 'cli-config.yaml')
-    ]);
-  }
-  if (id === 'mistral-vibe') {
-    return hashPrivateFiles([
-      join(directory, 'mistral-vibe', 'free-plan.json'),
-      join(directory, 'mistral-vibe', '.env')
-    ]);
-  }
-  if (id === 'perch') {
-    return hashPrivateFiles([
-      join(directory, 'perch', 'free-plan.json'),
-      join(directory, 'perch', 'auth', 'cli-auth-session.json')
-    ]);
-  }
+  const described = credentialDescriptor(id)?.effectiveVersion;
+  if (described) return described(directory);
   const grantFp = await installedCredentialFingerprint(id, directory).catch(() => undefined);
   if (grantFp) return grantFp;
   return hashPrivateFiles(providerCredentialFiles(id, directory));
@@ -505,7 +506,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
   };
 
   try {
-    // Stage 1: Preflight
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'preflight', 'cancelled');
     }
@@ -548,7 +548,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       }
     }
 
-    // Stage 2: Acquire / Reuse
     acquisitionStarted = true;
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'acquire', 'cancelled', { cancelBrowser: true });
@@ -559,17 +558,15 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     let acquired: SignupAttemptAcquireResult | void;
     try {
       acquired = await attemptTrackerStorage.run(tracker, () =>
-        withVaultMutationObserver(change => tracker.recordVaultMutation(change), () =>
-          withPrivateFileObserver(change => tracker.recordFileMutation(change), () =>
-            withDeferredDeadKeyClear(() => { deferredDeadKeyClearRequested = true; }, () =>
-              options.acquire({
-                id,
-                directory,
-                signal: attemptSignal,
-                tracker,
-                markReused: () => { reused = true; }
-              })
-            )
+        tracker.observe(() =>
+          withDeferredDeadKeyClear(() => { deferredDeadKeyClearRequested = true; }, () =>
+            options.acquire({
+              id,
+              directory,
+              signal: attemptSignal,
+              tracker,
+              markReused: () => { reused = true; }
+            })
           )
         )
       );
@@ -619,7 +616,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       ? hashFileBuffer(await readPrivateFileSnapshotUnlocked(deadKeyPath))
       : undefined;
 
-    // Stage 3: Verify
     if (canTransitionLease() && session?.verify) {
       try {
         await session.verify(id);
@@ -675,7 +671,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     }
     const dispatchVerifiedVersion = reportedVerifyCredentialVersion ?? capturedVerifyCredentialVersion;
 
-    // Stage 4: Commit / Release
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
     }
@@ -688,8 +683,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     const vaultDirs = [...vaultDirSet].sort();
 
     const withCommitLocks = <T>(work: () => Promise<T>): Promise<T> => {
-      const runWithProviderLock = (): Promise<T> => id === 'nous'
-        ? withNousAuthStoreLock(directory, work, { signal: attemptSignal })
+      const providerLock = credentialDescriptor(id)?.withLock;
+      const runWithProviderLock = (): Promise<T> => providerLock
+        ? providerLock(directory, work, { signal: attemptSignal })
         : work();
       const acquireVault = (index: number): Promise<T> => {
         if (index >= vaultDirs.length) {
