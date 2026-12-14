@@ -1,6 +1,6 @@
 import { recordVerifiedCredential } from './attempt-context.js';
 import { providerLiveness } from './provider-liveness.js';
-import { ensurePrivateDirectory, hashPrivateFiles, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hashPrivateFiles, hasOwnerMode, readPrivateJsonVersion, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
@@ -94,10 +94,11 @@ export async function perchPrivateDirectory(path: string, create = false) {
   try { await ensurePrivateDirectory(path, { create, mode: 0, mask: 0o077 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code) throw error; throw eligibilityError(); }
 }
-async function privateJSON(path: string, limit = 4096): Promise<unknown> {
-  try { return await readPrivateJson(path, { maxBytes: limit, rawOpenErrors: true }); }
+async function privateJSONVersion(path: string, limit = 4096) {
+  try { return (await readPrivateJsonVersion(path, { maxBytes: limit, rawOpenErrors: true }))!; }
   catch (error) { if ((error as NodeJS.ErrnoException).code) throw error; throw eligibilityError(); }
 }
+const privateJSON = async (path: string, limit?: number) => (await privateJSONVersion(path, limit)).value;
 async function writeReceipt(directory: string, path: string, value: unknown) {
   const p = perchPaths(directory); await perchPrivateDirectory(p.home, true);
   await writePrivateFileAtomic(path, JSON.stringify(value));
@@ -110,6 +111,11 @@ export async function preparePerchDirectories(directory: string) {
   return p;
 }
 export async function readPerchFreePlanReceipt(directory = directoryDefault()) { return receipt(await privateJSON(perchPaths(directory).receipt)); }
+/** The receipt with the hash of the exact bytes read, for a compare-and-swap revocation. */
+export async function readPerchFreePlanReceiptVersion(directory = directoryDefault()) {
+  const { value, hash } = await privateJSONVersion(perchPaths(directory).receipt);
+  return { receipt: receipt(value), hash };
+}
 export async function writePerchFreePlanReceipt(directory: string, value: PerchFreePlanReceipt) { await writeReceipt(directory, perchPaths(directory).receipt, receipt(value)); }
 export async function readPerchInstallReceipt(directory = directoryDefault()) { return installation(await privateJSON(perchPaths(directory).installReceipt)); }
 export async function writePerchInstallReceipt(directory: string) {

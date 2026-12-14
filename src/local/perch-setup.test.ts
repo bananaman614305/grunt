@@ -134,12 +134,41 @@ it('revokes a stale Starter receipt without rollback when native reuse fails and
   await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('stops instead of revoking a receipt that was replaced during the reuse check', async () => {
+  const f = await fixture();
+  await Perch.writePerchFreePlanReceipt(directory, plan());
+  f.identity.mockReset().mockImplementation(async () => {
+    await Perch.writePerchFreePlanReceipt(directory, plan('newer@example.test'));
+    return null;
+  });
+  await expect(setupPerch(f.options)).rejects.toThrow('active Starter verification');
+  expect(f.squire.signup).not.toHaveBeenCalled();
+  expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ email: 'newer@example.test' });
+});
+
+it.each([
+  ['an owner-action refusal', () => new SetupOwnerAction('owner verification required', 'upstream raw private-native-token')],
+  ['cancellation', () => new DOMException('upstream raw private-native-token', 'AbortError')]
+])('stops on %s during the reuse memory check without browser work or revocation', async (_name, failure) => {
+  const f = await fixture();
+  await Perch.writePerchFreePlanReceipt(directory, plan());
+  const before = await readFile(f.paths.receipt);
+  f.identity.mockReset().mockResolvedValue({ email: 'person@example.test' });
+  f.verifyMemory.mockRejectedValueOnce(failure());
+  const error = await setupPerch(f.options).then(() => null, (reason: unknown) => reason as Error);
+  expect(error?.name === 'AbortError' || error instanceof SetupOwnerAction).toBe(true);
+  expect(error?.message).not.toContain('private-native-token');
+  expect(f.squire.signup).not.toHaveBeenCalled();
+  expect(await readFile(f.paths.receipt)).toEqual(before);
+});
+
 it('keeps owner-action refusals and cancellation typed without exposing upstream text', async () => {
   const f = await fixture();
-  f.squire.signup.mockRejectedValueOnce(new SetupOwnerAction('owner verification required', 'owner verification required'));
+  f.squire.signup.mockRejectedValueOnce(new SetupOwnerAction('owner verification required', 'upstream raw private-native-token'));
   const refusal = await setupPerch(f.options).then(() => null, (error: unknown) => error);
   expect(refusal).toBeInstanceOf(SetupOwnerAction);
   expect((refusal as SetupOwnerAction).reason).toBe('owner verification required');
+  expect((refusal as SetupOwnerAction).message).not.toContain('private-native-token');
   f.squire.signup.mockRejectedValueOnce(new DOMException('private upstream cancellation text', 'AbortError'));
   const cancelled = await setupPerch(f.options).then(() => null, (error: unknown) => error as Error);
   expect(cancelled?.name).toBe('AbortError');

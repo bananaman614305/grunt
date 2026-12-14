@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -175,12 +175,15 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(); }
   try { await lstat(paths.runtime); throw failure(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(); }
   const temporary = await mkdtemp(join(paths.home, '.install-')); await chmod(temporary, 0o700);
-  // Everything this attempt creates after promotion, removed newest first on failure.
-  const created: string[] = [];
+  // Everything this attempt creates after promotion, recorded the moment it
+  // exists and undone newest first on failure. Each entry removes only what is
+  // still this attempt's own: a directory only once empty, a file or link only
+  // while it still holds what was written.
+  const created: Array<() => Promise<unknown>> = [];
   const createDirectory = async (path: string) => {
     const existed = await lstat(path).then(() => true, () => false);
     await privateDirectory(path);
-    if (!existed) created.push(path);
+    if (!existed) created.push(() => rmdir(path));
   };
   try {
     const runtime = join(temporary, 'runtime'); await privateDirectory(runtime);
@@ -203,15 +206,18 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
       const stat = await lstat(join(runtime, relative)); if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o022)) throw failure();
       files[relative] = sha(await readFile(join(runtime, relative)));
     }
-    signal.throwIfAborted(); await rename(runtime, paths.runtime); created.push(paths.runtime);
+    signal.throwIfAborted(); await rename(runtime, paths.runtime);
+    created.push(() => rm(paths.runtime, { recursive: true, force: true }));
     await createDirectory(paths.nativeHome); await createDirectory(paths.state);
     const pluginRoot = join(paths.nativeHome, '.antseed', 'plugins');
     await createDirectory(join(paths.nativeHome, '.antseed')); await createDirectory(pluginRoot);
-    const pluginModules = join(pluginRoot, 'node_modules');
-    await symlink(join(paths.runtime, 'node_modules'), pluginModules); created.push(pluginModules);
+    const pluginModules = join(pluginRoot, 'node_modules'), pluginTarget = join(paths.runtime, 'node_modules');
+    await symlink(pluginTarget, pluginModules);
+    created.push(async () => { if (await readlink(pluginModules) === pluginTarget) await rm(pluginModules); });
     // Atomic and exclusive: an existing config or receipt is never replaced.
     const create = async (path: string, content: string) => {
-      await writeAtomicPrivateFileUnlocked(path, content, { exclusive: true, createDirectory: false }); created.push(path);
+      await writeAtomicPrivateFileUnlocked(path, content, { exclusive: true, createDirectory: false,
+        onRenamed: () => created.push(async () => { if ((await lstat(path)).isFile() && await readFile(path, 'utf8') === content) await rm(path); }) });
     };
     await create(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
     await create(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');
@@ -220,7 +226,7 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     // This function never starts the service. Remove only what this attempt
     // created, so existing files and protocol identity in state/ stay intact.
     // One failed removal does not stop the rest.
-    for (const path of created.reverse()) await rm(path, { recursive: true, force: true }).catch(() => {});
+    for (const undo of created.reverse()) await undo().catch(() => {});
     signal.throwIfAborted();
     throw failure();
   }

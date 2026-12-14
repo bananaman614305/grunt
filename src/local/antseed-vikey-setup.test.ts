@@ -1,3 +1,4 @@
+import type * as fsPromises from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, symlink, lstat, readlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -9,9 +10,21 @@ import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_UNIT, antseedBuyerConfig, antseedBuye
 import type { AntseedSetupCommand } from './antseed-vikey-setup.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
+// Lets a test act between installer steps or fail one removal; both pass through otherwise.
+const fsHooks = vi.hoisted(() => ({
+  beforeSymlink: undefined as (() => Promise<void>) | undefined,
+  beforeRm: undefined as ((path: string) => void) | undefined
+}));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof fsPromises>();
+  return { ...actual,
+    symlink: async (...args: Parameters<typeof actual.symlink>) => { await fsHooks.beforeSymlink?.(); return actual.symlink(...args); },
+    rm: async (...args: Parameters<typeof actual.rm>) => { fsHooks.beforeRm?.(String(args[0])); return actual.rm(...args); } };
+});
+
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-antseed-setup-')); await chmod(directory, 0o700); });
-afterEach(async () => { vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { fsHooks.beforeSymlink = undefined; fsHooks.beforeRm = undefined; vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
 const native = Buffer.from('synthetic pinned native archive');
 const nativeAsset = { url: 'https://github.com/synthetic/asset', size: native.length, sha256: createHash('sha256').update(native).digest('hex') };
 async function put(path: string, body: string | Buffer) { await mkdir(dirname(path), { recursive: true }); await writeFile(path, body, { mode: 0o600 }); }
@@ -190,4 +203,26 @@ it('reports cancellation while waiting for the buyer to become ready', async () 
   const reason = new Error('setup cancelled');
   f.verify.mockImplementation(async () => { setTimeout(() => controller.abort(reason), 10); return false; });
   await expect(setupAntseedVikey({ directory, unitDirectory: join(directory, 'units'), signal: controller.signal, ...f })).rejects.toBe(reason);
+});
+it('keeps files another writer adds to a directory the installer created', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory);
+  fsHooks.beforeSymlink = async () => {
+    await writeFile(join(p.state, 'identity.json'), 'other writer identity', { mode: 0o600 });
+    await writeFile(p.config, 'other writer config', { mode: 0o600 });
+  };
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  expect(await readFile(join(p.state, 'identity.json'), 'utf8')).toBe('other writer identity');
+  expect(await readFile(p.config, 'utf8')).toBe('other writer config');
+  for (const path of [p.runtime, p.receipt, join(p.nativeHome, '.antseed')]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+it('removes a config it published even when cleaning up its temporary file fails', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory);
+  // state/ already exists, so removing it cannot take the config with it.
+  await mkdir(p.state, { recursive: true, mode: 0o700 }); await chmod(p.home, 0o700);
+  fsHooks.beforeRm = path => {
+    if (path.startsWith(`${p.config}.`) && path.endsWith('.tmp')) throw Object.assign(new Error('EPERM: synthetic unlink failure'), { code: 'EPERM' });
+  };
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  fsHooks.beforeRm = undefined;
+  for (const path of [p.config, p.runtime, p.receipt, join(p.nativeHome, '.antseed')]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
 });

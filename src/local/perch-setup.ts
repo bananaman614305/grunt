@@ -6,12 +6,12 @@ import * as Perch from './perch.js';
 import { PerchPlanRequired, runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { removeGroupWrite, removePrivateFile } from './private-file.js';
+import { removeGroupWrite, removePrivateFile, restorePrivateFileIfCurrent } from './private-file.js';
 import { abortable } from './http-transport.js';
 import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import type { StagedCredentialFile } from './signup-attempt.js';
-import { SetupRefusal } from './setup-failure.js';
+import { classifyOwnerActionStop, SetupOwnerAction, SetupRefusal, SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
 
 export interface PerchSignup {
@@ -182,6 +182,16 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
   } finally { lifetime.abort(setupFailure()); await rm(temporary, { recursive: true, force: true }); }
 }
 const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
+// Stops that must end setup as they are, never be retried through the browser.
+const isTypedStop = (error: unknown) => isAbortError(error) || error instanceof SetupRefusal || error instanceof PerchPlanRequired;
+/** Keeps a refusal's type and fixed reason; its message may carry upstream text and is replaced. */
+function sanitizedRefusal(error: SetupRefusal): SetupRefusal {
+  const ownerAction = classifyOwnerActionStop(error.reason);
+  if (ownerAction === SIGNUP_CAPTCHA_REQUIRED) return new SignupCaptchaRequired();
+  if (ownerAction || error instanceof SetupOwnerAction) return new SetupOwnerAction(ownerAction ?? 'owner verification required');
+  const reason = /^[\w .,()'-]{1,80}$/.test(error.reason) ? error.reason : 'setup refused';
+  return new SetupRefusal(reason, `Perch setup stopped: ${reason}`);
+}
 
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
 export async function setupPerch(options: PerchSetupOptions): Promise<'reused' | void> {
@@ -201,8 +211,9 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     stage = 'startup isolation check';
     await Perch.verifyPerchWorkspace(options.directory);
     stage = 'Starter receipt check';
-    let saved: Perch.PerchFreePlanReceipt | undefined;
-    try { saved = await Perch.readPerchFreePlanReceipt(options.directory); } catch { /* A fresh foreground check is required. */ }
+    let saved: Perch.PerchFreePlanReceipt | undefined, savedHash: string | undefined;
+    try { ({ receipt: saved, hash: savedHash } = await Perch.readPerchFreePlanReceiptVersion(options.directory)); }
+    catch { /* A fresh foreground check is required. */ }
     if (options.background && !saved) throw setupFailure();
     stage = 'native identity check';
     let identity = await bounded(() => identify(options.directory, signal, options.processes), signal);
@@ -214,7 +225,10 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       let memory: Awaited<ReturnType<typeof Perch.verifyPerchMemory>> | undefined;
       try {
         memory = await bounded(() => readMemory(options.directory, signal, options.processes), signal);
-      } catch (error) { if (signal.aborted) throw error; }
+      } catch (error) {
+        // Only a plain failed check means the settings need repair.
+        if (signal.aborted || isTypedStop(error)) throw error;
+      }
       if (memory) {
         if (!sameEmail(identity.email, email(memory.email))) throw setupFailure();
         completed = true; options.notify?.('Perch: existing Starter native login and memory settings verified'); return 'reused';
@@ -224,10 +238,12 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     const expected = identity?.email ?? saved?.email;
     if (saved && !options.background) {
       // Reuse failed, so the saved receipt no longer describes a working login.
-      // Revoke it now so a later refusal cannot leave it usable; rollback must
-      // not restore it. Its email still selects the account to match.
+      // Revoke exactly that version now so a later refusal cannot leave it
+      // usable; a newer receipt written meanwhile stops setup instead. This is
+      // not a tracked write, so rollback never restores it. Its email still
+      // selects the account to match.
       stage = 'stale receipt revocation';
-      await removePrivateFile(Perch.perchPaths(options.directory).receipt, { trackAttempt: false });
+      if (!await restorePrivateFileIfCurrent(Perch.perchPaths(options.directory).receipt, savedHash, undefined)) throw setupFailure();
     }
     stage = 'browser account check';
     await browser(options, 'https://chat.perchai.app/', freeGoal(expected), signal);
@@ -267,7 +283,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     options.notify?.(`Perch: setup stopped at ${stage}`);
     // Cancellation and typed refusals keep their type; their messages are fixed.
     if (options.signal?.aborted || (isAbortError(error) && !deadline.signal.aborted)) throw new DOMException('Perch setup was cancelled', 'AbortError');
-    if (error instanceof SetupRefusal) throw error;
+    if (error instanceof SetupRefusal) throw sanitizedRefusal(error);
     if (error instanceof PerchPlanRequired) throw new SetupRefusal('Starter selection required', error.message);
     if (stage === 'startup isolation check') throw new SetupRefusal('startup isolation check failed', 'Perch needs an isolated workspace; inspect external startup configuration and rerun usegrunt setup');
     throw setupFailure();

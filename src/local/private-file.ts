@@ -335,10 +335,17 @@ export async function ensurePrivateDirectory(
  * mode. `afterOpen` runs once the file is open and before it is checked or
  * parsed.
  */
-export async function readPrivateJson(
-  path: string,
-  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined; rawOpenErrors?: boolean | undefined; afterOpen?: (() => Promise<void>) | undefined } = {}
-): Promise<unknown> {
+export async function readPrivateJson(path: string, options: ReadPrivateJsonOptions = {}): Promise<unknown> {
+  return (await readPrivateJsonVersion(path, options))?.value;
+}
+
+type ReadPrivateJsonOptions = { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined; rawOpenErrors?: boolean | undefined; afterOpen?: (() => Promise<void>) | undefined };
+
+/**
+ * `readPrivateJson` that also returns the SHA-256 hash of the exact bytes it
+ * parsed, for a later compare-and-swap against that version.
+ */
+export async function readPrivateJsonVersion(path: string, options: ReadPrivateJsonOptions = {}): Promise<{ value: unknown; hash: string } | undefined> {
   const message = options.message ?? 'Unsafe private file';
   let file;
   try {
@@ -354,7 +361,8 @@ export async function readPrivateJson(
     if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > (options.maxBytes ?? 1024 * 1024)) {
       throw new Error(message);
     }
-    return JSON.parse(await file.readFile('utf8')) as unknown;
+    const content = await file.readFile();
+    return { value: JSON.parse(content.toString('utf8')) as unknown, hash: hashFileBuffer(content)! };
   } finally {
     await file.close();
   }
