@@ -4,7 +4,7 @@ import { constants, readFileSync } from 'node:fs';
 import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, uptime } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { SetupRefusal, setupFailureReason } from './setup-failure.js';
@@ -197,7 +197,7 @@ async function readPiExtensionFile(directory: string, name: string) {
     if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${name} is owned by another user`);
     if (!privatePiMode(info.mode)) throw piFailure(`Pi ${name} is writable by every user`);
     if (name === PI_SESSION_EXTENSION_FILE && info.size > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure(`Pi ${name} is larger than 64 KiB`);
-    return { extensionsDir, path, text: await file.readFile('utf8') };
+    return { extensionsDir, path, text: await file.readFile('utf8'), changedAt: info.ctimeMs };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
     if (error instanceof SetupRefusal) throw error;
@@ -292,11 +292,13 @@ async function stageGeneration(root: string, id: string, files: Map<string, Buff
   const target = join(root, id);
   if (await piDirectory(target, false)) {
     if (!await validGeneration(target, id, files.keys())) throw piFailure('Pi runtime generation is incomplete or modified');
+    await piDirectory(join(target, '.readers'), true);
     return false;
   }
   const temporary = join(root, `${id}.${process.pid}-${randomInt(100000, 1000000)}.tmp`);
   await mkdir(temporary, { mode: 0o700 });
   try {
+    await mkdir(join(temporary, '.readers'), { mode: 0o700 });
     const grammars = join(temporary, PI_GRAMMARS_DIR);
     await mkdir(grammars, { mode: 0o700 });
     for (const [name, data] of files) {
@@ -372,6 +374,19 @@ async function generationInUse(path: string) {
   return false;
 }
 
+async function closePiReaders(path: string, legacySafe: boolean) {
+  const readers = join(path, '.readers');
+  if (!await piDirectory(readers, false)) return legacySafe;
+  if (await generationInUse(readers)) return false;
+  // rmdir and exclusive marker creation compete atomically. A reader that
+  // started after the scan either keeps this directory nonempty or reloads.
+  try { await rmdir(readers); return true; }
+  catch (error) {
+    if (['ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) return false;
+    throw error;
+  }
+}
+
 async function writePiSessionExtension(directory: string): Promise<Change> {
   const initial = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   if (initial.text !== undefined && !initial.text.startsWith(piManagedHeader)) return { changed: false };
@@ -404,25 +419,31 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
   const staged = await stageGeneration(root, id, files);
   const activated = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, script);
   // Only remove recognized files. Preserve edits, unknown files and other installers' staging directories.
+  // Legacy extensions never registered readers. Only a boot since activation
+  // proves that no process still has a lazy import pointing at these files.
+  const legacySafe = !!current.text?.includes("const runtimeBase = './grunt-pi-runtime/")
+    && current.changedAt !== undefined && current.changedAt < Date.now() - (uptime() + 1) * 1000;
   let cleaned = false;
   for (const name of obsolete) {
     const path = join(root, name);
     if (!await piDirectory(path, false) || !await validGeneration(path, name, files.keys())) continue;
     if ((await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE)).text !== script) break;
-    if (await generationInUse(path)) continue;
+    if (await generationInUse(path) || !await closePiReaders(path, legacySafe)) continue;
     for (const file of files.keys()) await rm(join(path, file));
     await removeEmptyDirectory(join(path, PI_GRAMMARS_DIR));
     await removeEmptyDirectory(path);
     cleaned = true;
   }
-  for (const [name, old] of legacy) {
-    const path = join(current.extensionsDir, name);
-    if ((await readPiBinaryFile(path, name))?.equals(old)) {
-      await rm(path);
-      cleaned = true;
+  if (legacySafe) {
+    for (const [name, old] of legacy) {
+      const path = join(current.extensionsDir, name);
+      if ((await readPiBinaryFile(path, name))?.equals(old)) {
+        await rm(path);
+        cleaned = true;
+      }
     }
+    if (hasGrammars) await removeEmptyDirectory(oldGrammars);
   }
-  if (hasGrammars) await removeEmptyDirectory(oldGrammars);
   return staged || cleaned ? { changed: true, backup: undefined } : activated;
 }
 function managedPiModel(model: Record<string, unknown>) {

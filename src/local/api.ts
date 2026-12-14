@@ -1,3 +1,4 @@
+import { textOnlyImageHistory } from './image-input.js';
 import { publicRepositoryLookup } from './public-repository.js';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -7,7 +8,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
@@ -205,8 +206,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
   // SDKs may discard the envelope. Retain only retry constraints, never prompt text or provider messages.
   const failures = new Map<string, {
     at: number;
-    retry: ReturnType<typeof retryDisposition>;
-    context: Pick<ModelRequest, 'publicContext' | 'imageInput'>;
+    retry?: ReturnType<typeof retryDisposition>;
+    context: Pick<ModelRequest, 'publicContext' | 'imageInput' | 'requireImage'>;
+    textOnly?: { tokens: number; bytes: number };
     toolsRequired: boolean;
   }>();
   app.post('/v1/retry-status', async c => {
@@ -216,20 +218,26 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const now = Date.now();
     const session = cleanSessionId(input.sessionId) ?? cleanSessionId(c.req.header('x-grunt-session-id'));
     const entry = session ? failures.get(session) : undefined;
-    const recent = entry && now - entry.at < 15 * 60_000 ? entry : undefined;
-    const lastFailure = recent?.retry;
-    if (session && !lastFailure) failures.delete(session);
+    // Expire the SDK error lookup independently of a long-running wait. Keep the
+    // verified input constraints until success, a newer failure or bounded eviction.
+    if (entry && now - entry.at >= 15 * 60_000) delete entry.retry;
+    if (session && entry) {
+      failures.delete(session);
+      failures.set(session, entry);
+    }
+    const lastFailure = entry?.retry;
     const refused = new Set(Array.isArray(input.refusedRoutes) ? input.refusedRoutes : []);
     for (const id of lastFailure?.request_refused_routes ?? []) refused.add(id);
     const bytes = Math.max(typeof input.minPromptBytes === 'number' ? input.minPromptBytes : 0, lastFailure?.request_bytes ?? 0);
     const tokens = typeof input.minPromptTokens === 'number' ? input.minPromptTokens : 0;
-    const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : recent?.toolsRequired ?? true;
+    const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : entry?.toolsRequired ?? true;
     let retryAt = Infinity;
-    const context = recent?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
+    const context = entry?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
     const ready = sources.status(true, context).sources.some(row => {
+      const bounds = entry?.textOnly && sources.usesTextOnlyInput(row.id) ? entry.textOnly : { tokens, bytes };
       if (refused.has(row.id)
-        || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < tokens
-        || row.maxRequestBytes !== undefined && row.maxRequestBytes < bytes) return false;
+        || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < bounds.tokens
+        || row.maxRequestBytes !== undefined && row.maxRequestBytes < bounds.bytes) return false;
       if (tools ? row.toolRoutable : row.routable) return true;
       for (const time of [row.retryAt, tools ? row.toolRetryAt : undefined]) {
         if (time !== undefined && time > now) retryAt = Math.min(retryAt, time);
@@ -487,10 +495,16 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const body = codec.errorBody(err, request);
         if (session && !signal.aborted) {
           failures.delete(session);
-          failures.set(session, { at: Date.now(), retry: body.error.retry, toolsRequired: needsFunctionTools(request), context: {
-            ...(request.publicContext ? { publicContext: true } : {}),
-            ...(request.imageInput ? { imageInput: true } : {})
-          } });
+          const text = textOnlyImageHistory(request);
+          failures.set(session, {
+            at: Date.now(), retry: body.error.retry, toolsRequired: needsFunctionTools(request),
+            context: {
+              ...(request.publicContext ? { publicContext: true } : {}),
+              ...(request.imageInput ? { imageInput: true } : {}),
+              ...(!text ? { requireImage: true } : {})
+            },
+            ...(text && text !== request ? { textOnly: { tokens: estimatedInputTokens(text), bytes: estimatedRequestBytes(text) } } : {})
+          });
           if (failures.size > 1024) failures.delete(failures.keys().next().value!);
         }
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));

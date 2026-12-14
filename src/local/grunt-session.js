@@ -5,14 +5,19 @@ import { isIP } from 'node:net';
 import { join, resolve } from 'node:path';
 
 const runtimeBase = './';
-// One marker covers every session in this Pi process, including lazy imports.
-// The next installer removes it after the process exits.
-if (runtimeBase !== './') {
+// The installer closes registration by removing the empty reader directory.
+// A startup that lost that race must load the new script before wiring hooks.
+function registerRuntime() {
+  if (runtimeBase === './') return true;
   try {
-    writeFileSync(new URL(runtimeBase + '.grunt-session-' + process.pid, import.meta.url),
+    writeFileSync(new URL(runtimeBase + '.readers/.grunt-session-' + process.pid, import.meta.url),
       '// Managed by Grunt: active Pi session', { mode: 0o600, flag: 'wx' });
-  } catch { /* Repeated loads and read-only profiles can still use the extension. */ }
+    return true;
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
 }
+const registeredRuntime = registerRuntime();
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
@@ -600,6 +605,14 @@ function readAddonSettings() {
 }
 
 export default function gruntSessionExtension(pi) {
+  if (!registeredRuntime) {
+    const active = new URL('./grunt-session.js', import.meta.url);
+    const script = readFileSync(active, 'utf8');
+    if (script.startsWith('// Managed by Grunt:') && !script.includes("const runtimeBase = '" + runtimeBase + "';")) {
+      active.searchParams.set('reload', String(Date.now()));
+      return import(active.href).then(module => module.default(pi));
+    }
+  }
   const settings = readAddonSettings();
   const enabled = (name, setting) => process.env[name] === undefined ? setting !== false : process.env[name] !== '0';
   const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);

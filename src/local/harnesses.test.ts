@@ -1,7 +1,7 @@
 import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
@@ -2900,7 +2900,7 @@ it('serializes reactivation while a migration is about to prune the same generat
   }
 });
 
-it('keeps the first lazy audit and grammars available across a live Pi migration', async () => {
+it.each(['versioned', 'legacy'])('keeps the first lazy audit and grammars available across a live Pi migration from %s', async layout => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-live-update-'));
   let port: number;
@@ -2933,6 +2933,14 @@ it('keeps the first lazy audit and grammars available across a live Pi migration
       }`;
     await configurePi(port, { env });
     const old = await runtime(dir);
+    if (layout === 'legacy') {
+      const extensions = join(dir, 'extensions');
+      for (const name of [PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR]) {
+        await cp(join(old, name), join(extensions, name), { recursive: true });
+      }
+      await writeFile(join(extensions, PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE);
+      await rm(old, { recursive: true });
+    }
     const stdout = await new Promise<string>((resolve, reject) => {
       const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-tools',
         '--provider', 'grunt', '--model', 'grunt', '-p', 'Write a draft.'], { env, cwd: dir, timeout: 15000 },
@@ -2944,6 +2952,7 @@ it('keeps the first lazy audit and grammars available across a live Pi migration
     expect(turns).toBe(2);
     await migrateManagedPiWorkingContext(port, env);
     await expect(stat(old)).rejects.toMatchObject({ code: 'ENOENT' });
+    if (layout === 'legacy') expect(await readFile(join(dir, 'extensions', PI_AUDIT_MODULE_FILE), 'utf8')).toBe(staging.audit);
   } finally {
     staging.newBuild = false;
     staging.audit = '';
@@ -2951,6 +2960,34 @@ it('keeps the first lazy audit and grammars available across a live Pi migration
     await pool.close();
   }
 }, 20000);
+
+it('loads a complete runtime if Pi starts from a previously read script after the installer scans readers', async () => {
+  const { env } = await piFixture();
+  staging.audit = `// Managed by Grunt: late audit
+    export async function auditPiTurn() { return { blocked: true, revisionMessage: 'Correct this' }; }`;
+  try {
+    await configurePi(19878, { env });
+    const old = await runtime(dir);
+    const delayed = join(dir, 'extensions', 'delayed.mjs');
+    await cp(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), delayed);
+    const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+    const sendUserMessage = vi.fn();
+    staging.beforeRemove = async file => {
+      if (file !== join(old, PI_RECEIPTS_MODULE_FILE)) return;
+      const extension = await import(pathToFileURL(delayed).href);
+      await extension.default({ sendUserMessage, on: (name: string, fn: (...args: unknown[]) => Promise<void>) => handlers.set(name, fn) });
+    };
+    staging.newBuild = true;
+    await migrateManagedPiWorkingContext(19878, env);
+    await handlers.get('agent_end')!({ messages: [{ role: 'assistant', stopReason: 'stop', content: 'First draft' }] },
+      { cwd: dir, sessionManager: { getSessionId: () => 'late' } });
+    expect(sendUserMessage).toHaveBeenCalledWith('Correct this', { deliverAs: 'steer' });
+  } finally {
+    staging.newBuild = false;
+    staging.audit = '';
+    staging.beforeRemove = undefined;
+  }
+});
 
 it('keeps the active generation through a staging failure and prunes only managed assets after activation', async () => {
   const { env } = await piFixture();
@@ -2981,6 +3018,9 @@ it('keeps the active generation through a staging failure and prunes only manage
     const active = await runtime(dir);
     expect(active).not.toBe(old);
     expect(await readdir(old)).toEqual(['mine']);
+    expect(await readFile(legacy, 'utf8')).toContain('previous build');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000 * 60 * 60 * 24 * 365 * 10);
+    try { await migrateManagedPiWorkingContext(19878, env); } finally { clock.mockRestore(); }
     await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await configurePi(19878, { env })).toEqual({ changed: false });
     const tools = join(active, PI_TOOLS_MODULE_FILE);

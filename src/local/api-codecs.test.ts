@@ -162,11 +162,16 @@ it.each(['fixed', 'weighted'])('excludes an unregistered fallback from Pi retry 
   } finally { await pool.close(); }
 });
 
-it('keeps public Pi context through retry polls without making the route available to private sessions', async () => {
-  const source = { id: 'public', supportsFunctionTools: true, available: async () => true,
-    acceptsRequest: (request: { publicContext?: true }) => request.publicContext === true,
+it.each(['long wait', 'image history'])('keeps public Pi context through retry polls without exposing it to private sessions (%s)', async scenario => {
+  const image = scenario === 'image history';
+  const clock = vi.spyOn(Date, 'now');
+  const start = Date.now();
+  const source = { id: 'zro', maxRequestBytes: 512, maxInputTokens: 256, supportsFunctionTools: true, available: async () => true,
+    acceptsRequest: (request: { publicContext?: true; imageInput?: boolean }) => request.publicContext === true && !request.imageInput,
     complete: vi.fn(async () => ({ text: 'public reply' })) };
-  const pool = new Sources([source]);
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === 'zro')
+    .map(a => ({ ...a, modalities: ['text'] })) });
+  const pool = new Sources([source], { registry: () => registry });
   const app = createLocalApp(pool);
   const post = (path: string, body: unknown, session = 'pi') => app.request('http://127.0.0.1:8788/v1/' + path, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': session,
@@ -174,15 +179,23 @@ it('keeps public Pi context through retry polls without making the route availab
   });
   try {
     await pool.available(source);
-    const request = { model: 'grunt', messages: [question], tools: [{ type: 'function', function: { name: 'read' } }] };
+    const history = [
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'AAAA'.repeat(400) } }] },
+      { role: 'assistant', content: 'Seen' }, question
+    ];
+    const request = { model: 'grunt', messages: image ? history : [question], tools: [{ type: 'function', function: { name: 'read' } }] };
     vi.spyOn(pool, 'complete').mockRejectedValueOnce(new SourceError('quota', 'limited'));
     expect((await post('chat/completions', request)).status).toBe(429);
     const ready = async (sessionId: string) => (await (await post('retry-status', { sessionId, toolsRequired: true }, sessionId)).json()).ready;
     expect(await ready('private')).toBe(false);
-    const polls = [await ready('pi'), await ready('pi')];
+    const first = await ready('pi');
+    if (!image) clock.mockReturnValue(start + 60 * 60_000);
+    const later = await post('retry-status', { sessionId: 'pi', toolsRequired: true }, 'pi');
+    const result = await later.json();
+    if (!image) expect(result).not.toHaveProperty('lastFailure');
     expect((await post('chat/completions', request)).status).toBe(200);
     expect(source.complete).toHaveBeenCalledOnce();
-    expect(polls).toEqual([true, true]);
+    expect([first, result.ready]).toEqual([true, true]);
     expect(await ready('pi')).toBe(false);
-  } finally { await pool.close(); }
+  } finally { clock.mockRestore(); await pool.close(); }
 });
