@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1337,6 +1337,47 @@ it('surfaces a broker upgrade error before reporting connected when the running 
           expect(twoSameStderr).toContain('lsof is unavailable');
           expect(twoSameStderr).not.toContain(`kill -TERM ${broker1.pid}`);
           expect(twoSameStderr).toContain(`kill -TERM ${broker2SameHome.pid}`);
+
+          // Switching both configured socket symlinks from broker1 to broker2SameHome during the command's wait
+          // must recheck socket owners + birth identity right before printing and fall back to installation guidance alone.
+          const linkWire = join(directory, 'cfg-wire-link.sock');
+          const linkMcp = join(directory, 'cfg-mcp-link.sock');
+          const tmpLinkWire = join(directory, 'cfg-wire-link.tmp.sock');
+          const tmpLinkMcp = join(directory, 'cfg-mcp-link.tmp.sock');
+          await symlink(b1Wire, linkWire);
+          await symlink(b1Mcp, linkMcp);
+          try {
+            const switchTimer = setTimeout(() => {
+              void (async () => {
+                await symlink(b2Wire, tmpLinkWire);
+                await symlink(b2Mcp, tmpLinkMcp);
+                await rename(tmpLinkWire, linkWire);
+                await rename(tmpLinkMcp, linkMcp);
+              })();
+            }, 600);
+            const switchedErr = await execFileAsync(process.execPath, ['--input-type=module', '-e', inlineBody], {
+              cwd: directory,
+              encoding: 'utf8',
+              env: {
+                ...process.env,
+                PATH: `${stubBin}:${noLsofBin}:${stagedBin}`,
+                HOME: maintHome,
+                TRUSTY_SQUIRE_BROKER_SOCKET: linkWire,
+                TRUSTY_SQUIRE_MCP_SOCKET: linkMcp,
+              },
+            }).then(() => undefined, (caught: unknown) => caught as { stderr?: string }).finally(() => clearTimeout(switchTimer));
+            const switchedStderr = String(switchedErr?.stderr ?? '');
+            expect(broker1.exitCode).toBeNull();
+            expect(broker2SameHome.exitCode).toBeNull();
+            expect(switchedStderr).toContain('lsof is unavailable');
+            expect(switchedStderr).toContain('Install lsof');
+            expect(switchedStderr).not.toContain('kill -TERM');
+          } finally {
+            await unlink(linkWire).catch(() => {});
+            await unlink(linkMcp).catch(() => {});
+            await unlink(tmpLinkWire).catch(() => {});
+            await unlink(tmpLinkMcp).catch(() => {});
+          }
         } finally {
           broker1.kill('SIGKILL');
           broker2SameHome.kill('SIGKILL');
@@ -1416,4 +1457,4 @@ it('surfaces a broker upgrade error before reporting connected when the running 
   } finally {
     await new Promise<void>(resolve => legacyMcpServer.close(() => resolve()));
   }
-}, 20_000);
+}, 30_000);
