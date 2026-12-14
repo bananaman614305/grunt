@@ -956,3 +956,129 @@ it('preserves the maintenance deadline above 5s while letting shorter metadata c
     } finally { await sources.close(); }
   } finally { vi.useRealTimers(); }
 });
+
+it('aborts stalled /v1/models read at its original deadline despite staggered calls and recovers on a fresh probe', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const signals: AbortSignal[] = [];
+    const source: Source = {
+      id: 'beatapi',
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(async signal => {
+        signals.push(signal!);
+        if (signals.length === 1) {
+          return await new Promise<boolean>((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+          });
+        }
+        return true;
+      }),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const first = sources.models();
+      await vi.advanceTimersByTimeAsync(3000);
+      const second = sources.models();
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(await first).toEqual(['grunt']);
+      expect(await second).toEqual(['grunt']);
+      expect(signals[0]?.aborted).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await sources.models()).toEqual(['grunt', 'beatapi']);
+      expect(source.available).toHaveBeenCalledTimes(2);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('does not let a foreground admission timeout invalidate an active longer maintenance read', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), 5500);
+      })),
+      complete: vi.fn<Source['complete']>((_req, signal) => new Promise((_resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const maint = sources.check('beatapi', new AbortController().signal);
+      const routedAc = new AbortController();
+      const routed = sources.complete({
+        model: 'grunt',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, routedAc.signal);
+      const routedCancelled = expect(routed).rejects.toMatchObject({ code: 'cancelled' });
+
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBeUndefined();
+      routedAc.abort(new SourceError('cancelled', 'caller left after slow admission'));
+      await routedCancelled;
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+      const status = sources.status().sources.find(s => s.id === 'beatapi');
+      expect(status?.state).toBe('available');
+      expect(status?.routable).toBe(true);
+      expect(status?.errorCode).toBeUndefined();
+      expect(source.available).toHaveBeenCalledOnce();
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('does not let maintenance overwrite a newer upstream outage with an old unsettled probe timeout', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    let releaseStalled!: (value: boolean) => void;
+    let calls = 0;
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => {
+        calls++;
+        if (calls === 1) return new Promise<boolean>(resolve => { releaseStalled = resolve; });
+        return Promise.resolve(true);
+      }),
+      complete: vi.fn<Source['complete']>(async () => {
+        throw new SourceError('upstream', 'live upstream outage');
+      })
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const models = sources.models();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await models).toEqual(['grunt']);
+
+      await expect(sources.complete({
+        model: 'beatapi',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+
+      const maint = await sources.check('beatapi', new AbortController().signal);
+      expect(maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+
+      releaseStalled(false);
+      await vi.advanceTimersByTimeAsync(0);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});

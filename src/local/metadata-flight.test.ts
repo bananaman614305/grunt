@@ -73,3 +73,35 @@ it('releases rejected reads instead of retaining failed access evidence', async 
   await expect(flights.run('grant', read)).rejects.toBeUndefined();
   expect(await flights.run('grant', read)).toBe('fresh'); expect(read).toHaveBeenCalledTimes(2);
 });
+
+it('bounds flight lifetime independently of staggered same-budget callers and recovers on a fresh probe', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  const signals: AbortSignal[] = [];
+  const read = vi.fn((signal: AbortSignal) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Promise<string>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
+    return Promise.resolve('recovered');
+  });
+
+  const first = flights.run('grant', read);
+  const firstRejected = expect(first).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(30);
+
+  const second = flights.run('grant', read);
+  const secondRejected = expect(second).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(20);
+
+  await firstRejected;
+  await secondRejected;
+  expect(signals[0]?.aborted).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await flights.run('grant', read)).toBe('recovered');
+  expect(read).toHaveBeenCalledTimes(2);
+});

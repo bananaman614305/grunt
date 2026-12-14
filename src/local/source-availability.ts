@@ -39,6 +39,7 @@ interface FlightState {
   observeWaiters: number;
   entered: boolean;
   flightAborted: boolean;
+  foregroundTimedOut: boolean;
   snapshot?: { revision: number; wasOpenBefore: boolean };
   settledRevision?: number;
   notifiedPositive: boolean;
@@ -56,6 +57,7 @@ export class SourceAvailability {
   private flights: MetadataFlights;
   private active = new Map<string, Promise<void>>();
   private activeFlights = new Map<string, FlightState>();
+  private unsettledRevisions = new Map<string, { revision: number }>();
   private recordTimeoutKeys = new Set<string>();
   private flightAbortReasons = new WeakSet<object>();
   private checking = new Set<string>();
@@ -109,6 +111,7 @@ export class SourceAvailability {
         observeWaiters: 0,
         entered: false,
         flightAborted: false,
+        foregroundTimedOut: false,
         notifiedPositive: false,
         revisionListeners: new Set(),
         applied,
@@ -157,6 +160,7 @@ export class SourceAvailability {
           stopWaiting = () => flightSignal.removeEventListener('abort', fail);
           flightSignal.addEventListener('abort', fail, { once: true });
         });
+        let revToken: { revision: number } | undefined;
         try {
           const outcome = await Promise.race([raw, aborted]);
           let applied = false;
@@ -186,6 +190,8 @@ export class SourceAvailability {
           stopWaiting?.();
           if (state) {
             const revision = state.settledRevision ?? snapshot.revision;
+            revToken = { revision };
+            this.unsettledRevisions.set(key, revToken);
             for (const notify of state.revisionListeners) notify(revision);
             if (this.activeFlights.get(key) === state) this.activeFlights.delete(key);
             state.resolveApplied();
@@ -194,6 +200,7 @@ export class SourceAvailability {
           // Hold the MetadataFlights slot until an uncooperative probe settles so
           // timed-out or cancelled retries cannot launch duplicate network calls.
           await settledRaw;
+          if (revToken && this.unsettledRevisions.get(key) === revToken) this.unsettledRevisions.delete(key);
         }
       }, options?.signal, timeoutMs, () => {
         const timeout = new SourceError('timeout', timeoutMessage);
@@ -208,15 +215,18 @@ export class SourceAvailability {
           this.settleUnstarted(key, state);
         } else if (state.flightAborted) {
           await state.applied;
-        } else if (recordTimeout && error instanceof SourceError && error.code === 'timeout' && state.snapshot) {
-          // A shorter foreground waiter timed out while a longer waiter kept the flight alive.
-          this.observation.recordAvailabilityError(sourceId, state.snapshot, error);
+        } else if (recordTimeout && error instanceof SourceError && error.code === 'timeout') {
+          // A foreground admission waiter expired while a longer maintenance read stays active.
+          state.foregroundTimedOut = true;
           this.recordTimeoutKeys.delete(key);
         }
       }
       throw error;
     } finally {
-      if (!existingAborted && state) {
+      if (existingAborted) {
+        const retained = this.unsettledRevisions.get(key);
+        if (retained !== undefined && options?.onSettledRevision) options.onSettledRevision(retained.revision);
+      } else if (state) {
         if (options?.onSettledRevision) {
           if (state.settledRevision !== undefined) options.onSettledRevision(state.settledRevision);
           state.revisionListeners.delete(options.onSettledRevision);
@@ -310,7 +320,7 @@ export class SourceAvailability {
       // Bound foreground admission waits and share any active metadata flight
       // per source. An uncooperative timed-out flight keeps holding its slot.
       if (this.active.size >= MAX_PROBES) break;
-      if (this.active.has(source.id) || this.flights.isAbortedPending(source.id) || this.peek(source.id) !== undefined) continue;
+      if (this.active.has(source.id) || this.isUnsettled(source.id) || this.peek(source.id) !== undefined) continue;
       started++;
       const settled = this.probeMetadata(source, { recordTimeout: true }).then(() => {}, () => {}).finally(() => {
         this.active.delete(source.id);
@@ -323,7 +333,9 @@ export class SourceAvailability {
 
   hasPending() { return this.active.size > 0; }
   isPending(id: string) { return this.active.has(id); }
-  isUnsettled(id: string) { return this.flights.isAbortedPending(id); }
+  isUnsettled(id: string) {
+    return this.flights.isAbortedPending(id) || this.activeFlights.get(id)?.foregroundTimedOut === true;
+  }
   isChecking(id: string) { return this.checking.has(id); }
 
   /** Acquire the exclusive per-source proof-check slot, returning undefined if busy or closed. */
