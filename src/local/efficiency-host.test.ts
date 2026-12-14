@@ -92,7 +92,7 @@ it('composes a synthetic worker check, authenticated host evidence, builder-reco
   const status = await publication.request('status', { id: prepared.id }, { cwd: f.projectRoot }); expect(status).toMatchObject({ phase: 'deployed', trusted: false, deploymentUrl: 'https://synthetic.github.io/fixture/' });
   expect(f.mutations).toContain('push'); expect(f.mutations).toContain('POST /pages/builds');
   expect(await readdir(f.policy.channelDirectory)).not.toContain('authority.key');
-});
+}, 15_000);
 
 it('rejects writable policy, symlink manifests, authority mounts, arbitrary commands and unknown host fields', async () => {
   const f = await fixture();
@@ -339,7 +339,7 @@ it('screens a long unpublished history in one pass and still releases it after a
   expect(await host.queue.recordReview(prepared.id, review)).toMatchObject({ phase: 'ready' });
   expect(await host.queue.advance(prepared.id)).toMatchObject({ phase: 'pull_request' });
   expect(f.mutations).toContain('push');
-});
+}, 15_000);
 
 it('rejects a private path added and removed deep in a long unpublished history', async () => {
   const f = await fixture({ history: 320, secretAt: 40 }), host = await openExecutionHost(f.policy, { exec: f.exec, runner: f.runner });

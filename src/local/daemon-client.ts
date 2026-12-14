@@ -1,14 +1,14 @@
+import { diagnosticErrors } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
+import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
-import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
-import { formatResetCountdown } from './provider-error.js';
+import { classifyPoolState, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -138,7 +138,7 @@ export function isSnapshotStale(snapshot: Pick<PoolSnapshot, 'updatedAt'>, now =
   return now - snapshot.updatedAt > 15000 || snapshot.updatedAt > now + 60000;
 }
 
-const errorCodes = new Set(['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled']);
+const errorCodes = new Set<string>(diagnosticErrors);
 const states = new Set(['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'limited', 'error', 'disabled', 'unavailable', 'approval']);
 const poolStates = new Set<PoolState>(['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted']);
 const maintenanceCodes = new Set([...errorCodes, 'busy', 'foreground', 'consent']);
@@ -192,7 +192,7 @@ export function parseStatus(value: unknown): PoolSnapshot {
     if (policy) result.quotaPolicy = policy;
     const refillAt = scheduledQuotaRefill(source.id, item.updatedAt as number, policy);
     if (refillAt !== undefined) result.scheduledQuotaRefillAt = refillAt;
-    const limits = source.id === 'antseed-vikey' ? sellerQuota(source.sellerQuota) : undefined;
+    const limits = sellerQuota(source.sellerQuota);
     if (limits) result.sellerQuota = limits;
     const window = source.quotaWindow as { startedAt?: unknown; resetAt?: unknown } | null | undefined;
     if (nonNegativeFinite(window?.startedAt) && nonNegativeFinite(window?.resetAt) && window.resetAt > window.startedAt
@@ -330,60 +330,35 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
   // Observation can arrive later than the status snapshot. Classify cooldowns at snapshot time.
   const { updatedAt } = snapshot;
 
-  const enabled = snapshot.sources.filter(source => source.state !== 'disabled');
   const observedRoutes = new Map(observation?.routes?.filter(route => route && typeof route.id === 'string')
     .map(route => [route.id, route]));
-  let readyCount = 0, exhaustedCount = 0, unconfiguredCount = 0, errorCount = 0;
-  let pending = false;
-  let earliestResetAt: number | undefined;
-  for (const source of enabled) {
+  const sources = snapshot.sources.map(source => {
     const observed = observedRoutes.get(source.id);
-    if (isStatusRouteRoutable(source, updatedAt, observed)) readyCount++;
-    else if (source.state === 'connecting' || source.state === 'verifying' || source.state === 'unknown') pending = true;
-    else if (source.state === 'limited') exhaustedCount++;
-    else if (source.state === 'error') errorCount++;
-    else if (source.state === 'unavailable' || source.state === 'approval') {
-      if (!source.failureCause || source.failureCause === 'unconfigured') unconfiguredCount++;
-      else errorCount++;
-    }
-    if (source.state === 'limited' || source.state === 'error') {
-      const retryAt = source.retryAt ?? observed?.cooldown?.until;
-      if (typeof retryAt === 'number' && retryAt > updatedAt) {
-        earliestResetAt = Math.min(earliestResetAt ?? retryAt, retryAt);
-      }
-    }
-  }
-  const counts = {
-    readyCount, exhaustedCount, unconfiguredCount, errorCount,
-    ...(earliestResetAt === undefined ? {} : { earliestResetAt })
-  };
-  if (snapshot.poolState) return { ...counts, state: snapshot.poolState, detail: snapshot.poolState.replaceAll('_', ' ') };
-  if (!readyCount && !pending) {
-    if (earliestResetAt !== undefined && earliestResetAt - updatedAt <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
-      const wait = formatResetCountdown((earliestResetAt - updatedAt) / 1000);
-      return { ...counts, state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.` };
-    }
-    return {
-      ...counts, state: 'globally_exhausted',
-      detail: enabled.length ? `0 of ${enabled.length} configured routes are routable right now` : 'No routes configured yet'
-    };
-  }
+    const retryAt = source.retryAt ?? observed?.cooldown?.until;
+    return { ...source, routable: isStatusRouteRoutable(source, updatedAt, observed),
+      ...(typeof retryAt === 'number' ? { retryAt } : {}) };
+  });
+  const switching = !!observation?.inFlight?.some(request => request?.kind !== 'maintenance' && Array.isArray(request?.attempts)
+    && (request.attempts.length > 1 || (request.state === 'routing' && request.attempts.length > 0)));
   const active = snapshot.activeRequests;
-  if (active > 0 && observation?.inFlight?.some(request => request?.kind !== 'maintenance' && Array.isArray(request?.attempts)
-    && (request.attempts.length > 1 || (request.state === 'routing' && request.attempts.length > 0)))) {
-    return { ...counts, state: 'switching', detail: 'Failover in progress across healthy providers' };
-  }
+  const pool = classifyPoolState(sources, active, updatedAt, { switching, legacy: true, legacyState: snapshot.poolState });
+  if (snapshot.poolState) return pool;
+  const { readyCount, exhaustedCount } = pool;
   const limitedNote = exhaustedCount ? `; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} hit quota limits` : '';
-  if (active > 0) {
-    return {
-      ...counts, state: 'working',
-      detail: `${active} active request${active === 1 ? '' : 's'} across ${readyCount} routable provider${readyCount === 1 ? '' : 's'}${limitedNote}`
-    };
+  switch (pool.state) {
+    case 'globally_exhausted': {
+      const enabled = sources.filter(source => source.state !== 'disabled').length;
+      pool.detail = enabled ? `0 of ${enabled} configured routes are routable right now` : 'No routes configured yet';
+      break;
+    }
+    case 'switching': pool.detail = 'Failover in progress across healthy providers'; break;
+    case 'working':
+      pool.detail = `${active} active request${active === 1 ? '' : 's'} across ${readyCount} routable provider${readyCount === 1 ? '' : 's'}${limitedNote}`;
+      break;
+    case 'idle':
+      if (readyCount) pool.detail = `${readyCount} routable provider${readyCount === 1 ? '' : 's'} ready${limitedNote}`;
   }
-  return {
-    ...counts, state: 'idle',
-    detail: readyCount ? `${readyCount} routable provider${readyCount === 1 ? '' : 's'} ready${limitedNote}` : 'Idle; routes ready for requests.'
-  };
+  return pool;
 }
 
 export async function fetchStatus(options: { port: number; fetcher?: typeof fetch; signal?: AbortSignal; setupComplete?: boolean }): Promise<PoolSnapshot> {

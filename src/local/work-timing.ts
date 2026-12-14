@@ -1,3 +1,4 @@
+import { diagnosticRuntimeVersion, diagnosticUuid } from './diagnostic-types.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -18,8 +19,6 @@ export interface WorkTimingObserver {
 export interface WorkTimingOptions { timing?: WorkTimingObserver; parentId?: string; workDisposition?: WorkDisposition }
 interface ActiveSpan { id: string; observer: WorkTimingObserver }
 const active = new AsyncLocalStorage<ActiveSpan>();
-const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-const version = /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[a-zA-Z0-9.-]{1,64})?$/;
 
 /** Trusted metadata only. Observer exceptions never alter the work being measured. */
 export function createWorkTimingObserver(options: {
@@ -40,9 +39,9 @@ export function createWorkTimingObserver(options: {
           const at = now(), elapsed = Math.max(0, monotonic() - started);
           if (!Number.isSafeInteger(at) || at < 0 || !Number.isFinite(elapsed)) return;
           options.sink.record({ version: 1, id: randomUUID(), at, requestId: id, type, kind: 'user', actor: 'worker',
-            stage, ...(parentId && uuid.test(parentId) ? { parentId } : {}),
+            stage, ...(parentId && diagnosticUuid.test(parentId) ? { parentId } : {}),
             ...(input.workDisposition && ['fresh', 'reused', 'deduplicated'].includes(input.workDisposition) ? { workDisposition: input.workDisposition } : {}),
-            ...(options.runtimeVersion && version.test(options.runtimeVersion) ? { runtimeVersion: options.runtimeVersion } : {}),
+            ...(options.runtimeVersion && diagnosticRuntimeVersion.test(options.runtimeVersion) ? { runtimeVersion: options.runtimeVersion } : {}),
             ...(outcome ? { outcome, durationMs: elapsed } : {}) });
         } catch { /* Recording is observation, never execution authority. */ }
       };
@@ -64,7 +63,7 @@ export function startWorkTiming(stage: WorkStage, options: WorkTimingOptions = {
     span = observer?.start(stage, { ...(options.parentId ? { parentId: options.parentId } : {}), ...(options.workDisposition ? { workDisposition: options.workDisposition } : {}) });
   } catch { /* Even an injected observer cannot prevent work. */ }
   let id: string = randomUUID(), finished = false;
-  try { if (span?.id && uuid.test(span.id)) id = span.id; } catch { /* An observer getter cannot prevent execution. */ }
+  try { if (span?.id && diagnosticUuid.test(span.id)) id = span.id; } catch { /* An observer getter cannot prevent execution. */ }
   return { id, finish(outcome) { if (finished) return; finished = true; try { span?.finish(outcome); } catch { /* Observational only. */ } },
     // Never delegate execution to an observer-provided run method.
     run(operation) {

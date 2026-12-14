@@ -1,3 +1,4 @@
+import { isProviderDeadlineFailure, markProviderDeadlineFailure } from './source-contract.js';
 import { resolveRegistryMigrations } from '../registry.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -47,6 +48,21 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await Promise.all(pools.splice(0).map(pool => pool.close()));
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+});
+
+it('keeps retry and deadline evidence when the chain reports skipped routes', async () => {
+  const source = make('limited');
+  const failure = new SourceError('quota', 'try later', 5);
+  failure.rateLimited = true;
+  failure.retryReason = 'recovery_timeout';
+  markProviderDeadlineFailure(failure);
+  vi.mocked(source.complete).mockRejectedValue(failure);
+  const pool = new Sources([source]);
+  pools.push(pool);
+  const reported = await pool.complete(request, AbortSignal.timeout(1000)).catch(error => error);
+  expect(reported).toMatchObject({ rateLimited: true, retryReason: 'recovery_timeout', retryAfter: 5 });
+  expect(reported.message).toContain('Routes skipped: limited');
+  expect(isProviderDeadlineFailure(reported)).toBe(true);
 });
 
 it('answers HTTP 429 with the earliest reset when all routes are long-exhausted across all APIs', async () => {

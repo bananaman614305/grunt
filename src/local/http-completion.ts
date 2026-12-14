@@ -10,12 +10,12 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { createActivityTimeout, readBoundedJson, readBoundedText } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
 import {
   claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText,
-  lengthLimited, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
+  lengthLimited, rateLimit, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
 } from './source-contract.js';
-import type { Completion, ModelRequest, ModelTokenLimits, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, Tool, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 
 export const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -55,32 +55,24 @@ export interface HttpCompletionDecode {
   // The error for a JSON reply that names the wrong model. When set, the model
   // is checked first, before a policy error in the body is read.
   modelMismatch?: () => Error;
-  // The message for a wrong model when modelMismatch is not set.
   mismatchMessage?: string;
   // Marks the reply as served free by this model.
   servedModel?: string;
-  // Receives every SSE event.
   event?: (record: Record<string, unknown>) => void;
-  // Receives the JSON body.
   body?: (record: Record<string, unknown>) => void;
-  // Receives the final usage object.
   usage?: (usage: Record<string, unknown>, stream: boolean) => void;
-  // Report the provider's finish reason on the completion.
   preserveFinish?: boolean;
-  // JSON replies must carry exactly one choice that ends with stop or tool_calls.
   strictJsonFinish?: boolean;
-  // How strictly JSON tool calls are checked (see validToolCalls).
+  singleChoice?: boolean;
+  rejectEmptyToolFinish?: boolean;
+  classifyQuotaNotice?: boolean;
   toolCalls?: 'strict' | 'unique' | 'shape';
-  // A JSON reply without tool calls must have non-empty text.
   requireText?: boolean;
-  // A JSON choice must carry a message object, even with a tool_calls finish.
   requireMessage?: boolean;
-  // Byte cap for a JSON reply. 'unbounded' reads the whole body.
   jsonLimit?: number | 'unbounded';
   stream?: Pick<StreamObserver, 'strictToolArgs' | 'allowAnyFinishReason' | 'allowEmptyFinishReason' | 'allowPostDoneMetadata' | 'maxReasoningOnlyMs' | 'quotaDelay'>;
-  // Forward text and reasoning deltas to the client stream.
   clientStream?: boolean;
-  // Last check on a complete reply (not applied to a truncated JSON reply).
+  // Not applied to truncated JSON replies.
   finish?: (reply: Completion) => Completion;
 }
 
@@ -88,60 +80,112 @@ export interface OpenAiHttpCompletion {
   source: string;
   url: string;
   fetcher: typeof fetch;
-  grant: HttpCredential;
+  grant?: HttpCredential | undefined;
+  credentialVersion?: string | false | undefined;
   headers: Record<string, string>;
-  body: string;
-  // Whether the request asked for SSE.
+  // Serialized JSON string (from buildOpenAiChatBody) or OpenAiChatBodyOptions (which carries extraBody without double-parsing).
+  body: string | OpenAiChatBodyOptions;
   stream: boolean;
-  dispatch: { model: string; account: 'configured' | 'vaulted'; maxOutputTokens?: number | undefined };
-  timeoutMs: number;
+  dispatch?: { model: string; account: 'configured' | 'vaulted'; maxOutputTokens?: number | undefined } | undefined;
+  timeoutMs?: number | undefined;
   closedMessage: string;
   // 'route' is the DeclarativeApi contract. 'probe' keeps the standalone
   // FreeApi messages: every dispatch failure is an unavailable endpoint, a
   // response timeout has no diagnostics, and other failures are a plain
   // invalid completion.
   errors: 'route' | 'probe';
-  // Aborting this stops the attempt and rethrows its reason.
   retire?: AbortSignal;
   // Runs before each SSE event is processed. It may abort `retire`.
   beforeEvent?: () => void;
   // Gets each upstream failure with the attempt's signal and returns the
   // error to report. Cancellation still wins after it settles.
   recover?: (error: SourceError, signal: AbortSignal) => Promise<Error>;
-  // Runs right before the request is sent. Throwing stops the request.
   beforeDispatch?: () => void;
-  // Builds the error for a non-2xx reply. Defaults to openAiHttpFailure.
   failure?: (response: Response) => Promise<Error>;
   parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
   // Checks response headers before the body is read. Throwing rejects the reply.
   acceptResponse?: (response: Response) => Promise<void> | void;
-  // Chooses the SSE reader. Defaults to the response content type.
   readsStream?: (eventStream: boolean) => boolean;
   decode: HttpCompletionDecode;
 }
 
+export interface OpenAiHttpFailureOptions {
+  grant?: HttpCredential | undefined;
+  endpoint?: 'account' | 'models' | 'chat.completions' | undefined;
+  now?: number | undefined;
+  body?: Record<string, unknown> | undefined;
+  parseQuotaDelay?: OpenAiHttpCompletion['parseQuotaDelay'] | undefined;
+  onModelNotFound?: ((status: number, body: Record<string, unknown>) => Error | undefined) | undefined;
+  contextLimit?: ((status: number, body: Record<string, unknown>) => boolean) | undefined;
+  extraRetryDelay?: ((status: number, body: Record<string, unknown>) => number | undefined) | undefined;
+  handleUpstreamBusy?: boolean | undefined;
+  readErrorBody?: boolean | undefined;
+  paymentAsRefusal?: boolean | undefined;
+}
+
 // The shared classification for a non-2xx chat completion.
-export async function openAiHttpFailure(response: Response, source: string, grant: HttpCredential,
-  parseQuotaDelay?: OpenAiHttpCompletion['parseQuotaDelay']): Promise<Error> {
-  let retry = httpRetryDelay(response.headers, response.status);
+export async function openAiHttpFailure(
+  response: Response,
+  source: string,
+  options: OpenAiHttpFailureOptions = {}
+): Promise<Error> {
+  const endpoint = options.endpoint ?? 'chat.completions';
+  const httpMethod = endpoint === 'chat.completions' ? 'POST' as const : 'GET' as const;
+  const requestLabels = { transport: 'http' as const, httpMethod, endpointLabel: endpoint };
+  const now = options.now ?? Date.now();
+  let retry = httpRetryDelay(response.headers, response.status, now);
   let accountBanned = false, accountNoCredit = false, consentRequired = false;
-  if (response.status === 429 && parseQuotaDelay) {
-    retry = await parseQuotaDelay(response, retry);
-  } else if (response.status >= 400 && response.status < 500) {
-    const body = await readQuotaError(response);
+  if (response.status === 429 && options.parseQuotaDelay) {
+    retry = await options.parseQuotaDelay(response, retry);
+  } else if (
+    options.body !== undefined
+    || options.readErrorBody
+    || (response.status >= 400 && response.status < 500)
+    || (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503)
+  ) {
+    const body = options.body ?? await readQuotaError(response);
+    if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
+      return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...requestLabels, failureReason: 'refusal' });
+    }
+    const missingModel = options.onModelNotFound?.(response.status, body);
+    if (missingModel) return missingModel;
+    if (endpoint === 'chat.completions' && options.contextLimit?.(response.status, body)) {
+      return new SourceError('refused', `${source} rejected prompt exceeding its context limit`, undefined, undefined, {
+        httpStatus: response.status,
+        ...requestLabels,
+        // A 413 rejects the body bytes; only a context-length error measures tokens.
+        failureReason: response.status === 413 ? 'request_size' : 'request_context'
+      });
+    }
+    if (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503) {
+      const delay = upstreamBusyDelay(response.headers, body, now);
+      if (delay !== undefined) {
+        return rateLimit(new SourceError('quota', `${source} upstream is busy`, delay, undefined, {
+          httpStatus: response.status, ...requestLabels
+        }));
+      }
+    }
     accountBanned = hasAccountBanSignal(body, response.status);
     accountNoCredit = hasAccountNoCreditSignal(body, response.status);
     consentRequired = hasProviderConsentRequirement(body);
-    if (hasPromptPolicySignal(body)) {
-      return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...labels, failureReason: 'refusal' });
+    if (response.status === 402 || response.status === 429) {
+      retry ??= quotaBodyDelay(body, now) ?? options.extraRetryDelay?.(response.status, body);
     }
-    if (response.status === 402 || response.status === 429) retry ??= quotaBodyDelay(body);
-  } else await response.body?.cancel();
-  return attachCredentialFingerprint(classifyHttpFailure({
-    source, status: response.status, accountBanned, accountNoCredit, consentRequired,
+  } else {
+    await response.body?.cancel();
+  }
+  const failure = classifyHttpFailure({
+    source,
+    status: response.status,
+    accountBanned,
+    accountNoCredit,
+    consentRequired,
     ...(retry === undefined ? {} : { retryAfter: retry }),
-    httpMethod: 'POST', endpointLabel: 'chat.completions'
-  }), grant);
+    ...(options.paymentAsRefusal ? { paymentAsRefusal: true } : {}),
+    httpMethod,
+    endpointLabel: endpoint
+  });
+  return options.grant ? attachCredentialFingerprint(failure, options.grant) : failure;
 }
 
 function providerFinish(reply: Completion, finish: unknown) {
@@ -176,8 +220,9 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
+  if (decode.singleChoice && body.choices.length !== 1) throw new Error('Unexpected choice count');
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
-  if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
+  if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
   const stamp = decode.servedModel ? { servedModel: decode.servedModel, free: true } : {};
   if (lengthLimited(choice.finish_reason)) {
@@ -188,7 +233,8 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   if (rawCalls !== undefined && !validToolCalls(rawCalls, decode.toolCalls)) throw new Error('Invalid completion');
   const calls = rawCalls ?? [];
   const content = message.content;
-  if ((typeof content !== 'string' || decode.requireText && !content) && !calls.length && !claimsToolCallFinish(choice.finish_reason)) {
+  if ((typeof content !== 'string' || decode.requireText && !content) && !calls.length
+    && (decode.rejectEmptyToolFinish || !claimsToolCallFinish(choice.finish_reason))) {
     throw new Error('Empty completion');
   }
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
@@ -242,11 +288,14 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   try {
     let response: Response;
     try {
-      observeAttemptDispatch(spec.dispatch);
+      if (spec.dispatch) observeAttemptDispatch(spec.dispatch);
       spec.beforeDispatch?.();
-      if (spec.grant) recordVerifiedCredential(source, credentialFingerprint(spec.grant));
+      const version = spec.credentialVersion === false ? undefined
+        : spec.credentialVersion ?? (spec.grant ? credentialFingerprint(spec.grant) : undefined);
+      if (version) recordVerifiedCredential(source, version);
+      const body = typeof spec.body === 'string' ? spec.body : buildOpenAiChatBody(spec.body);
       response = await diagnosticFetch(spec.fetcher, source, 'chat.completions', spec.stream)(spec.url, {
-        method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
+        method: 'POST', redirect: 'error', signal, headers: spec.headers, body
       });
     } catch (error) {
       stopped();
@@ -263,7 +312,11 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
     let completionFailure: FailureReason | undefined;
     let completionStreamCause: StreamCause;
     try {
-      if (!response.ok) throw await (spec.failure ?? (failed => openAiHttpFailure(failed, source, spec.grant, spec.parseQuotaDelay)))(response);
+      if (!response.ok) {
+        throw await (spec.failure ?? (failed => openAiHttpFailure(failed, source, {
+          grant: spec.grant, parseQuotaDelay: spec.parseQuotaDelay
+        })))(response);
+      }
       await spec.acceptResponse?.(response);
       const eventStream = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') === true;
       if (spec.readsStream ? spec.readsStream(eventStream) : eventStream) {
@@ -322,11 +375,39 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   }
 }
 
+export interface OpenAiChatBodyOptions {
+  model: string;
+  messages: ModelRequest['messages'];
+  tools?: readonly Tool[] | undefined;
+  toolChoice?: unknown;
+  stream: boolean;
+  includeStreamUsage?: boolean | undefined;
+  maxTokens?: number | undefined;
+  reasoning?: UpstreamReasoningCapabilities | undefined;
+  effort?: ReturnType<typeof effectiveReasoningEffort> | undefined;
+  extraBody?: Record<string, unknown> | undefined;
+}
+
+export function buildOpenAiChatBody(options: OpenAiChatBodyOptions): string {
+  return JSON.stringify({
+    model: options.model,
+    messages: options.messages,
+    tools: options.tools?.length ? options.tools : undefined,
+    ...(options.toolChoice ? { tool_choice: options.toolChoice } : {}),
+    stream: options.stream,
+    ...(options.stream && options.includeStreamUsage !== false ? { stream_options: { include_usage: true } } : {}),
+    ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
+    ...upstreamReasoningParams(options.reasoning, options.effort),
+    ...options.extraBody
+  });
+}
+
 // The request FreeApi and DeclarativeApi's compatible mode send: one model,
 // native function tools, SSE when allowed, and a clamped max_tokens.
 export function compatibleHttpCompletion(options: {
   source: string;
   grant: HttpCredential;
+  credentialVersion?: string | false | undefined;
   path: string;
   model: string;
   request: ModelRequest;
@@ -339,6 +420,7 @@ export function compatibleHttpCompletion(options: {
   closedMessage: string;
   errors: OpenAiHttpCompletion['errors'];
   jsonLimit: number | 'unbounded';
+  extraBody?: Record<string, unknown> | undefined;
   expectedModel?: string | undefined;
   verifyModel?: ((model: unknown, response: Response) => boolean) | undefined;
   modelMismatch?: (() => Error) | undefined;
@@ -362,15 +444,18 @@ export function compatibleHttpCompletion(options: {
     url: `${options.grant.base_url}${options.path}`,
     fetcher: options.fetcher,
     grant: options.grant,
+    ...(options.credentialVersion !== undefined ? { credentialVersion: options.credentialVersion } : {}),
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.grant.token}` },
-    body: JSON.stringify({
-      model: options.model, messages,
-      tools: tools.length ? tools : undefined,
-      ...(toolChoice ? { tool_choice: toolChoice } : {}),
+    body: buildOpenAiChatBody({
+      model: options.model,
+      messages,
+      tools,
+      toolChoice,
       stream: allowStream,
-      ...(allowStream ? { stream_options: { include_usage: true } } : {}),
-      max_tokens: maxTokens,
-      ...upstreamReasoningParams(options.reasoning, effectiveReasoningEffort(request))
+      maxTokens,
+      reasoning: options.reasoning,
+      effort: effectiveReasoningEffort(request),
+      extraBody: options.extraBody
     }),
     stream: allowStream,
     dispatch: { model: options.model, account: 'configured', maxOutputTokens: maxTokens },

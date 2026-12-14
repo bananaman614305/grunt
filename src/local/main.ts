@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import { isCatalogBackedAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
 import { isEligibleRegistryProvider } from './provider-selection.js';
 import { recommendedAdapters } from './routing.js';
@@ -35,38 +35,6 @@ import { configure } from './source-factory.js';
 export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
 
-/**
- * Wraps a local API fetch handler so verifying `/v1/chat/completions` probes
- * attach the exact dispatch-derived credential version in
- * `X-Grunt-Verified-Credential-Version` without modifying `src/local/api.ts`.
- */
-export function wrapVerifiedCompletionFetch(
-  fetchHandler: (request: Request) => Response | Promise<Response>,
-  getVerifying: () => ReadonlySet<string>
-): (request: Request) => Promise<Response> {
-  return async request => {
-    const path = new URL(request.url).pathname;
-    const verifyingAtStart = new Set(getVerifying());
-    const requested = request.headers.get('x-grunt-verify-credential') === '1';
-    if (request.method !== 'POST' || path !== '/v1/chat/completions' || (!requested && verifyingAtStart.size === 0)) {
-      return await fetchHandler(request);
-    }
-    const captured = new Map<string, string>();
-    const response = await withVerifiedCredentialCapture((sourceId, version) => {
-      captured.set(sourceId, version);
-    }, () => fetchHandler(request));
-    const answered = response.headers.get('x-grunt-source');
-    if (response.ok && answered && (requested || verifyingAtStart.has(answered) || getVerifying().has(answered))) {
-      const version = captured.get(answered);
-      if (version) {
-        const headers = new Headers(response.headers);
-        headers.set('x-grunt-verified-credential-version', version);
-        return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-      }
-    }
-    return response;
-  };
-}
 function positive(value: string | undefined, fallback: number): number {
   const number = value === undefined ? fallback : Number(value);
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers. Check GRUNT_PORT / GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
@@ -294,8 +262,7 @@ export function start(env = process.env) {
   void ready.then(() => {
     for (const source of sources.sources) {
       const adapter = registry.adapters.find(entry => entry.id === source.id);
-      const catalog = (adapter && !adapter.model && !adapter.models) || ['opencode', 'freepi', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
-        || isDeclarativeAdapter(adapter) && (adapter.declarative.modelsEndpoint || adapter.declarative.compatibleApi?.catalogAvailabilityPath);
+      const catalog = sources.liveCatalogs.has(source.id) || adapter && ((!adapter.model && !adapter.models) || isCatalogBackedAdapter(adapter, registry));
       if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
     }
   }).catch(() => {});
@@ -308,7 +275,7 @@ export function start(env = process.env) {
       telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });
-  const verifiedFetch = wrapVerifiedCompletionFetch(app.fetch, () => sources.verifying);
+
   const server = serve({ fetch: async request => {
     const path = new URL(request.url).pathname;
     // Observation stays available during startup and stalled session refreshes.
@@ -322,7 +289,7 @@ export function start(env = process.env) {
         await refreshSession(statusRequest && !setupComplete);
       }
     }
-    return verifiedFetch(request);
+    return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
   let closing = false;
   const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };

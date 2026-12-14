@@ -25,6 +25,7 @@ vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 import { bundledRegistry } from '../registry.js';
 import { checkFallbackServices, checkService, installedSources, installService, preflight, resumeBackground, wizard } from './wizard.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, writeAutomaticPool } from './automatic-pool.js';
+import { DailyMaintenance } from './maintenance.js';
 import { AntseedVikey } from './antseed-vikey.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { installedPort } from './dashboard.js';
@@ -171,6 +172,29 @@ it('copies just the daemon and registry and points the new systemd unit at the b
   await expect(stat(join(directory, 'grunt/runtime/node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('checks the buyer catalog at startup for a published fixed-model Antseed offer', async () => {
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  const config = join(directory, 'grunt'), id = 'antseed-vikey';
+  const registry = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 60000).toISOString(),
+    adapters: [{ id, kind: 'model', modalities: ['text'], install: 'builtin:antseed-vikey', model: 'deepseek/deepseek-v4.1-flash-free' }],
+    retired: bundledRegistry.retired?.filter(route => route !== id) };
+  await writeFile(join(config, 'registry.json'), JSON.stringify({ registry }), { mode: 0o600 });
+  const { readEffectiveRegistry } = await import('./registry.js');
+  expect(readEffectiveRegistry(config).adapters.some(adapter => adapter.id === id)).toBe(true);
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  const fetcher = vi.fn(async () => Response.json({ data: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const running = start({ GRUNT_CONFIG_DIR: config, GRUNT_SOURCES: id, GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+  try {
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledWith('http://127.0.0.1:8381/v1/models', expect.anything()));
+  } finally {
+    await running.close();
+    for (const [index, signal] of signals.entries()) process.removeListener(signal, process.listeners(signal)[listeners[index]!] as () => void);
+  }
+});
+
 it('adds a provider to the running daemon with the same unit and runtime', async () => {
   const config = join(directory, 'grunt'), unit = join(directory, 'xdg/systemd/user/grunt.service');
   await installService(['opencode']);
@@ -201,7 +225,8 @@ it('adds a provider to the running daemon with the same unit and runtime', async
       approveDataSharing: async () => ({ approved: ['antseed-vikey'], skipped: [] })
     });
     expect((await sources()).some(source => source.id === 'antseed-vikey')).toBe(true);
-    expect(completion).not.toHaveBeenCalled();
+    expect(completion).toHaveBeenCalledOnce();
+    expect(completion.mock.calls[0]![0]).toMatchObject({ model: 'antseed-vikey', tools: [] });
     expect(fixture.spawn.mock.calls.map(([, args]) => args)).toEqual([['--user', 'show-environment']]);
     expect(fixture.copy).not.toHaveBeenCalled();
     expect(await readFile(unit, 'utf8')).toBe(original);

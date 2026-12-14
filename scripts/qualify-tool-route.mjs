@@ -12,11 +12,7 @@ export const COMPETENCY_SUITE = 'coding-v1';
 
 // Direct API routes stream, so they are timed to the first token. Grunt's tool pipe sends nothing
 // until the whole upstream reply is in, so grunt routes are timed on the whole reply.
-const latencyLimits = {
-  api: { metric: 'first-token', limitMs: 10_000, failure: 'First token took 10 seconds or more' },
-  grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' },
-  beatapi: { metric: 'whole-reply', limitMs: 60_000, failure: 'Whole reply took 60 seconds or more', cutoffMs: 70_000 }
-};
+const DEFAULT_LATENCY_LIMIT_MS = { api: 10_000, grunt: 30_000 };
 const turnTimeoutMs = 60_000;
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_MAX_ATTEMPTS = 3;
@@ -1031,6 +1027,7 @@ export async function qualifyToolRoute({
   source,
   apiKey,
   cooldownMs = 0,
+  latencyLimitMs,
   maxTokens = DEFAULT_MAX_TOKENS,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
   baseBackoffMs = DEFAULT_BASE_BACKOFF_MS,
@@ -1043,7 +1040,15 @@ export async function qualifyToolRoute({
   check(Number.isSafeInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10, 'Invalid retry attempt limit', 'route');
   check(Number.isSafeInteger(maxTokens) && maxTokens >= 256, 'Invalid max_tokens value', 'route');
   const mode = source ? 'grunt' : 'api';
-  const latency = source === 'beatapi' ? latencyLimits.beatapi : latencyLimits[mode];
+  const effectiveLatencyLimitMs = latencyLimitMs ?? DEFAULT_LATENCY_LIMIT_MS[mode];
+  check(Number.isSafeInteger(effectiveLatencyLimitMs) && effectiveLatencyLimitMs >= 1000 && effectiveLatencyLimitMs <= 300_000, 'Invalid latency limit', 'route');
+  const durationLabel = effectiveLatencyLimitMs % 1000 === 0 ? `${effectiveLatencyLimitMs / 1000} seconds` : `${effectiveLatencyLimitMs} ms`;
+  const latency = {
+    metric: mode === 'grunt' ? 'whole-reply' : 'first-token',
+    limitMs: effectiveLatencyLimitMs,
+    failure: `${mode === 'grunt' ? 'Whole reply' : 'First token'} took ${durationLabel} or more`,
+    cutoffMs: Math.max(turnTimeoutMs, effectiveLatencyLimitMs + 10_000)
+  };
   const report = {
     suite: COMPETENCY_SUITE,
     target: source ?? model,
@@ -1229,24 +1234,30 @@ async function main() {
       model: { type: 'string' },
       source: { type: 'string' },
       'cooldown-seconds': { type: 'string' },
+      'latency-limit-seconds': { type: 'string' },
       help: { type: 'boolean' }
     }
   });
   if (values.help) {
-    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
+    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>] [--latency-limit-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
     return;
   }
-  const url = new URL(values['base-url'] ?? (values.source ? 'http://127.0.0.1:8788/v1' : ''));
+  const defaultPort = /^\d+$/.test(process.env.GRUNT_PORT ?? '') && Number(process.env.GRUNT_PORT) >= 1 && Number(process.env.GRUNT_PORT) <= 65535
+    ? process.env.GRUNT_PORT
+    : '8788';
+  const url = new URL(values['base-url'] ?? (values.source ? `http://127.0.0.1:${defaultPort}/v1` : ''));
   check(Boolean(values.model) !== Boolean(values.source) && values.source !== 'grunt', 'Choose either an upstream model or an explicit Grunt source ID', 'route');
   check(!url.username && !url.password && !url.search && !url.hash, 'Supply a base URL without credentials, query parameters, or a fragment', 'route');
   check(url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname), 'Use HTTPS or loopback HTTP', 'route');
   const cooldownMs = Number(values['cooldown-seconds'] ?? 0) * 1000;
+  const latencyLimitMs = values['latency-limit-seconds'] !== undefined ? Number(values['latency-limit-seconds']) * 1000 : undefined;
   const report = await qualifyToolRoute({
     baseUrl: url.href,
     model: values.model,
     source: values.source,
     apiKey: process.env.QUALIFY_TOOL_API_KEY,
-    cooldownMs
+    cooldownMs,
+    ...(latencyLimitMs !== undefined ? { latencyLimitMs } : {})
   });
   console.log(JSON.stringify(report, null, 2));
   process.exitCode = verdictExitCode(report.verdict);

@@ -332,6 +332,15 @@ it('rejects insecure vault permissions, symlinks, broad directories, FIFOs, and 
   await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Unsafe local vault directory');
   await chmod(directory, 0o700);
 
+  // The directory is checked before an existing vault is read or parsed.
+  const saved = await readFile(vaultPath(directory));
+  await writeFile(vaultPath(directory), '{not json', { mode: 0o600 });
+  await chmod(directory, 0o770);
+  await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Unsafe local vault directory');
+  await chmod(directory, 0o700);
+  await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Invalid local vault format');
+  await writeFile(vaultPath(directory), saved, { mode: 0o600 });
+
   // Unsafe lockfile permissions, symlinks, and FIFOs fail closed without touching targets.
   await chmod(vaultLockPath(directory), 0o644);
   await expect(writeVaultEntry('beatapi', { api_key: 'sk-beatapi-secret-2' }, directory)).rejects.toThrow('Unsafe local vault lockfile');
@@ -1174,7 +1183,8 @@ it('keeps default setupBeatAPI and setupPollinations non-blocking on Squire egre
   expect(await readFile(pollinationsGrantPath(directory), 'utf8')).not.toContain(pollSecret);
   expect(await readPollinationsGrant(directory, {})).toMatchObject({ base_url: POLLINATIONS_ORIGIN, token: pollSecret });
 
-  // Even with opt-in exportToVault: true, background mode falls back immediately to Squire egress without polling.
+  // With opt-in exportToVault: true, background mode stops at the pending passkey approval without polling
+  // and never substitutes a Squire egress grant.
   await deleteVaultEntry('beatapi', directory);
   await rm(beatapiGrantPath(directory), { force: true });
   const egressUrl = `${SQUIRE_EGRESS_ORIGIN}/v1/egress/g_${'f'.repeat(24)}`;
@@ -1194,8 +1204,12 @@ it('keeps default setupBeatAPI and setupPollinations non-blocking on Squire egre
       ? Response.json({ data: BEATAPI_MODELS.map(id => ({ id })) })
       : Response.json({ data: { object: 'usage', credit_balance: 0, credits_settled: 0 } });
   });
-  await setupBeatAPI({ directory, squire, fetcher: bgFetcher, background: true, exportToVault: true });
-  expect(await readBeatAPIGrant(directory, {})).toMatchObject({ base_url: egressUrl, token: 'synthetic-bg-egress-token' });
+  callSpy.mockClear();
+  await expect(setupBeatAPI({ directory, squire, fetcher: bgFetcher, background: true, exportToVault: true })).rejects.toThrow();
+  expect(callSpy.mock.calls.some(([name]) => name === 'fetch_credential')).toBe(true);
+  expect(callSpy.mock.calls.some(([name]) => name === 'grant_app_access')).toBe(false);
+  expect(bgFetcher).not.toHaveBeenCalled();
+  await expect(readBeatAPIGrant(directory, {})).rejects.toThrow('missing or expired');
 });
 
 it('materializes a direct local vault grant from Squire passkey-approved credential export and handles refusal safely', async () => {

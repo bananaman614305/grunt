@@ -21,7 +21,6 @@ const registryPins: Readonly<Record<string, { model: string; prefix: string }>> 
   }));
 
 const standalonePins = {
-  amd: { model: 'DeepSeek-V4.1-Flash', prefix: '/radeon/api/v1' },
   livekit: { model: 'deepseek-ai/deepseek-v4.1-flash', prefix: '/v1' },
   nous: { model: 'qwen/qwen4-max:free', prefix: '/v1' },
   crowllm: { model: 'glm-5.3-flash:free', prefix: '/v1' },
@@ -92,6 +91,8 @@ export class FreeApi implements Source {
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
     reasoning?: UpstreamReasoningCapabilities;
     namedToolChoiceAsRequired?: boolean;
+    extraBody?: Record<string, unknown>;
+    credentialVersion?: string | false;
   } = {}) {
     this.id = options.endpoint ? provider : providerName(provider);
   }
@@ -144,7 +145,9 @@ export class FreeApi implements Source {
       verifyUsage: this.options.verifyUsage,
       parseQuotaDelay: this.options.parseQuotaDelay,
       preserveFinish: this.options.preserveFinish,
-      emitClientStream: this.options.emitClientStream
+      emitClientStream: this.options.emitClientStream,
+      extraBody: this.options.extraBody,
+      credentialVersion: this.options.credentialVersion
     }), caller, this.shutdown.signal, output);
   }
   async close() { this.shutdown.abort(); }

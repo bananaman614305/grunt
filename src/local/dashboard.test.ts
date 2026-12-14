@@ -95,6 +95,19 @@ it('strips terminal control sequences in registry metadata and rejects unsafe id
   expect(() => parseStatus({ ...data, sources: [{ id: '\u001b[2J', state: 'ready', active: 0 }] })).toThrow('Invalid local source status');
   expect(() => parseStatus({ ...data, sources: [...data.sources, data.sources[0]] })).toThrow('Invalid local source status');
 });
+it('keeps a legacy dashboard idle when the only routes are connecting or limited', async () => {
+  const { createUiApp } = await import('./ui-server.js');
+  const status = snapshot();
+  status.activeRequests = 0;
+  status.sources = status.sources.filter(row => row.state === 'connecting' || row.state === 'limited');
+  const { app, closeHubs } = createUiApp({ daemonPort: 8788, uiPort: () => 8789, now: () => now,
+    fetcher: async url => String(url).endsWith('/v1/status') ? Response.json(status) : new Response(null, { status: 503 }) });
+  try {
+    const response = await app.request('http://127.0.0.1:8789/api/snapshot', { headers: { Host: '127.0.0.1:8789' } });
+    expect(await response.json()).toMatchObject({ poolState: 'idle', routableCount: 0, poolReason: 'Idle; routes ready for requests.' });
+  } finally { closeHubs(); }
+});
+
 it('fetches only the local status endpoint and refuses oversized or invalid snapshots', async () => {
   const stub = fetcher(); await fetchStatus({ port: 8792, fetcher: stub });
   expect(stub).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8792/v1/status', expect.objectContaining({ redirect: 'error' }));

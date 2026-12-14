@@ -1,3 +1,4 @@
+import * as appModule from './opencode-app.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,6 +30,20 @@ async function pool(env: Record<string, string> = { GRUNT_DAEMON: '1' }, list = 
   }
   return { sources, fake, close: () => sources.close() };
 }
+
+it('constructs a concrete source only when adopted and closes it once', async () => {
+  const createApp = vi.spyOn(appModule, 'openCodeApp');
+  let current = { ...registry, adapters: registry.adapters.filter(adapter => adapter.id !== 'opencode') };
+  const sources = configure({ GRUNT_CONFIG_DIR: directory }, () => current);
+  expect(createApp).not.toHaveBeenCalled();
+  current = registry;
+  sources.adopt(current);
+  sources.adopt(current);
+  expect(createApp).toHaveBeenCalledOnce();
+  const close = vi.spyOn(sources.sources.find(source => source.id === 'opencode')!, 'close');
+  await sources.close();
+  expect(close).toHaveBeenCalledOnce();
+});
 
 it('keeps weighted and sticky routing when one managed source has no registry entry', async () => {
   const warning = vi.spyOn(console, 'error').mockImplementation(() => {});

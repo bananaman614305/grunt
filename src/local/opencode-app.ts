@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRuntimeRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { openCodeApiKeyVersion } from './app-sandbox.js';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
@@ -70,9 +72,13 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
+      const auth = signupModel === undefined ? await openCodeLogin(directory) : {};
+      if ('opencode' in auth && auth.opencode.type === 'api' && typeof auth.opencode.key === 'string') {
+        recordVerifiedCredential('opencode', openCodeApiKeyVersion(auth.opencode.key));
+      }
       return {
         ...env,
-        OPENCODE_AUTH_CONTENT: JSON.stringify(signupModel === undefined ? await openCodeLogin(directory) : {}),
+        OPENCODE_AUTH_CONTENT: JSON.stringify(auth),
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),

@@ -195,6 +195,18 @@ describe('sync-model-benchmarks', () => {
 
     // Original models.json on disk must remain untouched.
     expect(await readFile(modelsPath, 'utf8')).toBe(originalText);
+
+    await expect(syncModelRecords({
+      records: [{ family: 123 as unknown as string, score: 100 }],
+      today: '2026-12-12',
+      fetcher: fixtureFetcher()
+    })).rejects.toThrow(/Invalid candidate model records: 0\.family:/);
+
+    await expect(syncModelRecords({
+      records: [null as unknown as ModelRecord],
+      today: '2026-12-12',
+      fetcher: fixtureFetcher()
+    })).rejects.toThrow(/Invalid candidate model records: 0: must be an object/);
   });
 
   it('continues when one public source fails and throws only if all sources fail', async () => {

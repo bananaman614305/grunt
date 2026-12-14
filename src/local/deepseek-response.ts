@@ -17,8 +17,8 @@ export function verifiedModelFetch(verify: (model: unknown) => boolean, fetcher?
   return async (input, init) => {
     const response = await (fetcher ?? fetch)(input, init);
     if (response.ok && String(input).endsWith('/chat/completions')) {
-      // Streaming SSE responses verify chunk.model incrementally inside FreeApi
-      // before any delta is emitted; cloning and buffering them here would break streaming.
+      // Streaming SSE responses verify chunk.model incrementally in the completion stream
+      // reader before any delta is emitted; cloning and buffering them here would break streaming.
       if (response.headers.get('content-type')?.includes('text/event-stream')) return response;
       const result = await response.clone().json() as { model?: unknown };
       if (!verify(result.model)) {

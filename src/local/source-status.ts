@@ -1,14 +1,14 @@
 import { evidence, posterior, type Speed } from './bandit.js';
 import { admittedModels, bundledRuntimeRegistry, selectableModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
-import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
+import type { LocalLimitReason, Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
-import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
-import { acceptRoutingCompletion, routingAttemptHooks, routingOutputProgress, withAttemptStream } from './attempt-context.js';
+import { localLimitDetail, CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { acceptRoutingCompletion, routingAttemptHooks, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
-import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
+import { diagnosticErrors, currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
@@ -87,9 +87,7 @@ interface Observation {
   failure?: ErrorCode;
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
-  // The latest limit was Grunt's own pacing or busy guard, not the provider's quota.
   localLimit?: LocalLimit;
-  // When Grunt's own limit lifts, from the reported retry seconds.
   localRetryAt?: number;
   availabilityQuota?: boolean;
   retryAt?: number;
@@ -101,16 +99,12 @@ interface Observation {
   profiles?: Partial<Record<RoutingWorkload, RoutingPerformance>>;
 }
 export interface ObservationGuard { revision: number; acceptedRevision?: number }
-const codes = new Set<ErrorCode>(['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled']);
+const codes = new Set<ErrorCode>(diagnosticErrors);
 const failureCode = (error: unknown): ErrorCode => {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   return typeof code === 'string' && codes.has(code as ErrorCode) ? code as ErrorCode : 'upstream';
 };
-export type LocalLimit = 'local_pacing' | 'local_busy';
-const localLimitText: Record<LocalLimit, string> = {
-  local_pacing: 'paced locally by Grunt, not provider quota; retrying soon',
-  local_busy: 'busy with another Grunt request, not provider quota'
-};
+export type LocalLimit = LocalLimitReason;
 function localLimitOf(error: unknown): LocalLimit | undefined {
   const reason = error instanceof SourceError ? error.diagnostics?.failureReason : undefined;
   return reason === 'local_pacing' || reason === 'local_busy' ? reason : undefined;
@@ -227,7 +221,6 @@ export class SourceStatus {
   observedAvailable(id: string) { return this.entry(id).available; }
   failureCause(id: string) { return this.observations.get(id)?.failureCause; }
   errorCode(id: string) { return this.observations.get(id)?.failure; }
-  // True when the route answered a real request after its last real failure.
   servedSinceFailure(id: string) {
     const entry = this.observations.get(id);
     return entry?.lastSuccessAt !== undefined && entry.lastSuccessAt >= (entry.lastFailureAt ?? 0);
@@ -324,7 +317,7 @@ export class SourceStatus {
   routeFailure(id: string, code?: ErrorCode) {
     const failure = code ?? this.entry(id).failure;
     const local = this.entry(id).localLimit;
-    if (local && (failure === 'quota' || failure === undefined)) return localLimitText[local];
+    if (local && (failure === 'quota' || failure === undefined)) return localLimitDetail(local);
     return this.routeProblem(id, failure) ?? (failure === 'quota' ? 'free quota or rate limit reached'
       : failure === 'timeout' ? 'timed out' : failure === 'upstream' ? 'upstream request failed' : undefined);
   }
@@ -515,15 +508,15 @@ export class SourceStatus {
     if (value) this.setBackoff(id, afterRoutingSuccess(value, at, tools ? at : -1, true));
     void this.history?.clear(id, at, tools).catch(() => {});
   }
-  async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, toolProbe = false, admittedAt = this.now()) {
+  async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, admittedAt = this.now()) {
     const at = this.now();
     const recovered = error.code !== 'quota' && (this.routingRecoveryAt(id) ?? 0) > at;
     const candidate = recovered
       ? { code: error.code, signature: '', streak: 1, at, until: at }
-      : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, toolProbe, admittedAt);
+      : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, admittedAt);
     if (!recovered) { this.backoffs.set(id, candidate); this.holdSequence.set(id, ++this.sequence); }
     let value = candidate;
-    try { if (this.history) value = await this.history.failure(id, error, seconds, adaptive, at, toolProbe, admittedAt); }
+    try { if (this.history) value = await this.history.failure(id, error, seconds, adaptive, at, admittedAt); }
     catch { /* Keep the bounded in-memory backoff when private storage is unavailable. */ }
     const current = this.backoffs.get(id);
     const remaining = this.unrecovered(id, value);
@@ -761,9 +754,8 @@ export class SourceStatus {
     const wasOpenBefore = this.routeOpen(source.id);
     const routingHooks = routingAttemptHooks();
     try {
-      const routingProgress = routingOutputProgress();
       let firstOutput: number | undefined;
-      const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
+      const progress = () => { firstOutput ??= this.now(); output?.(); };
       const reply = await source.complete(request, signal, progress);
       // An empty truncation also takes precedence over required tool choice.
       const emptyTruncation = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim();
@@ -817,7 +809,6 @@ export class SourceStatus {
         const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
         const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';
         entry.lastFailureAt = this.now();
-        // Status shows the same deadline the router benches by: the provider's 429 hint, or at most fifteen minutes.
         const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
         this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
         const local = code === 'quota' ? localLimitOf(error) : undefined;
@@ -834,6 +825,7 @@ export class SourceStatus {
     }
   }
   snapshot(options: {
+    sourceMeta?: (row: SourceSnapshot, now: number, toolHoldUntil: number) => void;
     ids: readonly string[];
     disabled: ReadonlySet<string>;
     pending: ReadonlySet<string>;
@@ -882,103 +874,110 @@ export class SourceStatus {
       if (entry.availabilityCheckedAt !== undefined) row.checkedAgoSeconds = Math.max(0, Math.floor((now - entry.availabilityCheckedAt) / 1000));
       row.routable = row.state === 'available' || row.state === 'ready' || row.state === 'answering';
       row.probeFresh = row.routable && this.routingAvailability(id, AVAILABILITY_POSITIVE_MS, AVAILABILITY_NEGATIVE_MS) === true;
-      const local = (row.state === 'limited' || row.state === 'unavailable') && entry.localLimit ? localLimitText[entry.localLimit] : undefined;
+      const local = (row.state === 'limited' || row.state === 'unavailable') && entry.localLimit ? localLimitDetail(entry.localLimit) : undefined;
       const problem = local ?? (row.state === 'unavailable' || row.state === 'error' || row.state === 'approval' ? this.routeProblem(id, row.errorCode) : undefined);
       row.detail = `${problem ?? detail[row.state]}${model ? '; model label comes from the registry, not response attestation' : ''}`;
       if (entry.performance?.bandit) {
         const p = posterior(this.localEvidence(id));
         row.posterior = { alpha: p.alpha, beta: p.beta, ttftP50Ms: Math.exp(p.ttft), tpsP50: Math.exp(p.tps) };
       }
+      options.sourceMeta?.(row, now, activeToolHold?.until ?? 0);
       return row;
     });
     const activeRequests = sources.reduce((total, source) => total + source.active, 0);
-    const pool = this.computePoolState(sources, activeRequests, now);
+    const pool = classifyPoolState(sources, activeRequests, now, {
+      switching: this.activeSwitches > 0, switchingFrom: this.switchingFrom, switchingTo: this.switchingTo,
+      recovering: this.lastTransientAt > 0 && now - this.lastTransientAt <= 30000
+    });
     return { version: 1, updatedAt: now, poolState: pool.state, pool, sources, activeRequests };
   }
-  refreshPoolState(snapshot: PoolSnapshot): PoolSnapshot {
-    const pool = this.computePoolState(snapshot.sources, snapshot.activeRequests, snapshot.updatedAt);
-    snapshot.pool = pool;
-    snapshot.poolState = pool.state;
-    return snapshot;
+}
+
+export function classifyPoolState(sources: SourceSnapshot[], activeRequests: number, now: number, context: {
+  switching: boolean;
+  switchingFrom?: string | undefined;
+  switchingTo?: string | undefined;
+  recovering?: boolean;
+  legacyState?: PoolState | undefined;
+  legacy?: boolean;
+}): PoolStateInfo {
+  const enabled = sources.filter(source => source.state !== 'disabled');
+  let readyCount = 0, toolReadyCount = 0, connectingCount = 0, unknownCount = 0, exhaustedCount = 0, errorCount = 0, unconfiguredCount = 0;
+  let earliestResetAt: number | undefined;
+  for (const source of enabled) {
+    if (source.routable !== false && (source.state === 'ready' || source.state === 'available' || source.state === 'answering')) {
+      readyCount++;
+      if (source.toolRoutable === true) toolReadyCount++;
+    }
+    else if (source.state === 'connecting' || source.state === 'verifying') connectingCount++;
+    else if (source.state === 'unknown') unknownCount++;
+    else if (source.state === 'limited') exhaustedCount++;
+    else if (source.state === 'error') errorCount++;
+    else if (source.state === 'unavailable' || source.state === 'approval') {
+      if (!source.failureCause || source.failureCause === 'unconfigured') unconfiguredCount++;
+      else errorCount++;
+    }
+    if (source.retryAt !== undefined && source.retryAt > now && (source.state === 'limited' || source.state === 'error')) {
+      earliestResetAt = earliestResetAt === undefined ? source.retryAt : Math.min(earliestResetAt, source.retryAt);
+    }
   }
-  private computePoolState(sources: SourceSnapshot[], activeRequests: number, now: number): PoolStateInfo {
-    const enabled = sources.filter(source => source.state !== 'disabled');
-    let readyCount = 0, toolReadyCount = 0, connectingCount = 0, unknownCount = 0, exhaustedCount = 0, errorCount = 0, unconfiguredCount = 0;
-    let earliestResetAt: number | undefined;
-    for (const source of enabled) {
-      if (source.routable !== false && (source.state === 'ready' || source.state === 'available' || source.state === 'answering')) {
-        readyCount++;
-        if (source.toolRoutable === true) toolReadyCount++;
-      }
-      else if (source.state === 'connecting' || source.state === 'verifying') connectingCount++;
-      else if (source.state === 'unknown') unknownCount++;
-      else if (source.state === 'limited') exhaustedCount++;
-      else if (source.state === 'error') errorCount++;
-      else if (source.state === 'unavailable' || source.state === 'approval') {
-        if (!source.failureCause || source.failureCause === 'unconfigured') unconfiguredCount++;
-        else errorCount++;
-      }
-      if (source.retryAt !== undefined && source.retryAt > now && (source.state === 'limited' || source.state === 'error')) {
-        earliestResetAt = earliestResetAt === undefined ? source.retryAt : Math.min(earliestResetAt, source.retryAt);
-      }
-    }
-    const base = {
-      ...(earliestResetAt === undefined ? {} : { earliestResetAt }),
-      exhaustedCount, readyCount, toolReadyCount, unconfiguredCount, errorCount
-    };
-    const hasToolMetadata = enabled.some(source => source.toolRoutable !== undefined);
-    const readyBreakdown = (count: number) => {
-      const label = `${count} route${count === 1 ? '' : 's'} ready`;
-      if (!hasToolMetadata) return label;
-      const fallbackCount = Math.max(0, count - toolReadyCount);
-      return fallbackCount === 0
-        ? `${label} (${toolReadyCount} coding/tool-ready)`
-        : `${label} (${toolReadyCount} coding/tool-ready, ${fallbackCount} non-tool fallback)`;
-    };
-    const shortReset = earliestResetAt !== undefined && earliestResetAt - now <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000;
-    if (enabled.length === 0) {
-      const detail = sources.length === 0
-        ? 'No routes configured in pool. Run usegrunt setup.'
-        : `All ${sources.length} route${sources.length === 1 ? '' : 's'} disabled. Enable a route or run usegrunt setup.`;
-      return { state: 'globally_exhausted', detail, ...base };
-    }
-    if (readyCount === 0 && connectingCount === 0 && unknownCount === 0) {
-      if (shortReset) {
-        const wait = formatResetCountdown((earliestResetAt! - now) / 1000);
-        return { state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.`, ...base };
-      }
-      const parts: string[] = [];
-      if (exhaustedCount) parts.push(`${exhaustedCount} quota-limited${earliestResetAt ? ` (earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)})` : ''}`);
-      if (unconfiguredCount) parts.push(`${unconfiguredCount} need setup`);
-      if (errorCount) parts.push(`${errorCount} errored or barred`);
-      return { state: 'globally_exhausted', detail: `All routes unavailable (${parts.join(', ') || 'none eligible'}). Run usegrunt status or usegrunt setup.`, ...base };
-    }
-    if (activeRequests > 0 && this.activeSwitches > 0) {
-      const transition = this.switchingFrom && this.switchingTo ? ` (${this.switchingFrom} -> ${this.switchingTo})` : '';
-      return { state: 'switching', detail: `Switching request to another provider${transition}.`,
-        ...(this.switchingFrom ? { switchingFrom: this.switchingFrom } : {}),
-        ...(this.switchingTo ? { switchingTo: this.switchingTo } : {}), ...base };
-    }
-    if (activeRequests > 0 && this.lastTransientAt > 0 && now - this.lastTransientAt <= 30000 && errorCount > 0) {
-      return { state: 'transient_error', detail: 'Recovering from a temporary provider error.', ...base };
-    }
-    const mixedSummary = exhaustedCount > 0
-      ? (() => {
-        const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
-        const availableCount = unknownCount + connectingCount;
-        const available = readyCount
-          ? readyBreakdown(readyCount)
-          : `${availableCount} route${availableCount === 1 ? '' : 's'} available`;
-        return `${available}; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}`;
-      })()
-      : undefined;
-    if (activeRequests > 0) {
-      const detail = `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}${mixedSummary ? `; ${mixedSummary}` : ''}.`;
-      return { state: 'working', detail, ...base };
-    }
-    if (mixedSummary) {
-      return { state: 'idle', detail: `${mixedSummary}.`, ...base };
-    }
-    return { state: 'idle', detail: readyCount ? `${readyBreakdown(readyCount)}.` : 'Idle; routes ready for requests.', ...base };
+  const base = {
+    ...(earliestResetAt === undefined ? {} : { earliestResetAt }),
+    exhaustedCount, readyCount, ...(context.legacy ? {} : { toolReadyCount }), unconfiguredCount, errorCount
+  };
+  if (context.legacyState) return { state: context.legacyState, detail: context.legacyState.replaceAll('_', ' '), ...base };
+  const hasToolMetadata = enabled.some(source => source.toolRoutable !== undefined);
+  const readyBreakdown = (count: number) => {
+    const label = `${count} route${count === 1 ? '' : 's'} ready`;
+    if (!hasToolMetadata) return label;
+    const fallbackCount = Math.max(0, count - toolReadyCount);
+    return fallbackCount === 0
+      ? `${label} (${toolReadyCount} coding/tool-ready)`
+      : `${label} (${toolReadyCount} coding/tool-ready, ${fallbackCount} non-tool fallback)`;
+  };
+  const shortReset = earliestResetAt !== undefined && earliestResetAt - now <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000;
+  if (enabled.length === 0) {
+    const detail = sources.length === 0
+      ? 'No routes configured in pool. Run usegrunt setup.'
+      : `All ${sources.length} route${sources.length === 1 ? '' : 's'} disabled. Enable a route or run usegrunt setup.`;
+    return { state: 'globally_exhausted', detail, ...base };
   }
+  if (readyCount === 0 && connectingCount === 0 && unknownCount === 0) {
+    if (shortReset) {
+      const wait = formatResetCountdown((earliestResetAt! - now) / 1000);
+      return { state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.`, ...base };
+    }
+    const parts: string[] = [];
+    if (exhaustedCount) parts.push(`${exhaustedCount} quota-limited${earliestResetAt ? ` (earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)})` : ''}`);
+    if (unconfiguredCount) parts.push(`${unconfiguredCount} need setup`);
+    if (errorCount) parts.push(`${errorCount} errored or barred`);
+    return { state: 'globally_exhausted', detail: `All routes unavailable (${parts.join(', ') || 'none eligible'}). Run usegrunt status or usegrunt setup.`, ...base };
+  }
+  if (activeRequests > 0 && context.switching) {
+    const transition = context.switchingFrom && context.switchingTo ? ` (${context.switchingFrom} -> ${context.switchingTo})` : '';
+    return { state: 'switching', detail: `Switching request to another provider${transition}.`,
+      ...(context.switchingFrom ? { switchingFrom: context.switchingFrom } : {}),
+      ...(context.switchingTo ? { switchingTo: context.switchingTo } : {}), ...base };
+  }
+  if (activeRequests > 0 && context.recovering && errorCount > 0) {
+    return { state: 'transient_error', detail: 'Recovering from a temporary provider error.', ...base };
+  }
+  const mixedSummary = exhaustedCount > 0
+    ? (() => {
+      const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
+      const availableCount = unknownCount + connectingCount;
+      const available = readyCount
+        ? readyBreakdown(readyCount)
+        : `${availableCount} route${availableCount === 1 ? '' : 's'} available`;
+      return `${available}; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}`;
+    })()
+    : undefined;
+  if (activeRequests > 0) {
+    const detail = `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}${mixedSummary ? `; ${mixedSummary}` : ''}.`;
+    return { state: 'working', detail, ...base };
+  }
+  if (mixedSummary && !context.legacy) {
+    return { state: 'idle', detail: `${mixedSummary}.`, ...base };
+  }
+  return { state: 'idle', detail: readyCount ? `${readyBreakdown(readyCount)}.` : 'Idle; routes ready for requests.', ...base };
 }

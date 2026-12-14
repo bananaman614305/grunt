@@ -467,6 +467,8 @@ it.each([false, true])('returns HTTP 429 with earliest retry when all candidates
 it('substitutes fresh user images on text-only routes while keeping pixels for vision routes and requiring vision for system images', async () => {
   const { a, b, sources } = routed();
   const app = createLocalApp(sources);
+  expect(sources.dispatchEligible(a.id, { ...request, requireImage: true })).toBe(false);
+  expect(sources.dispatchEligible(b.id, { ...request, requireImage: true })).toBe(true);
   const imagePayload = { ...request, messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }] };
   const systemImagePayload = { ...request, messages: [{ role: 'system', content: [{ type: 'text', text: 'ref' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }, { role: 'user', content: 'describe' }] };
   // First turn binds the task to text-only opencode (a).
@@ -1438,6 +1440,8 @@ it('fails over when a tool-capable route reports invalid tool calls and records 
     // The refusal recorded a brief tool-scoped cooldown (30s) rather than a general outage:
     // a subsequent tool request skips kilo, while a text-only request still draws it.
     expect(sources.status().sources.find(row => row.id === 'kilo')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000, toolRoutable: false });
+    expect(sources.dispatchEligible('kilo', { ...request, tools: piTools })).toBe(false);
+    expect(sources.dispatchEligible('kilo', request)).toBe(true);
     const nextTool = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Another tool task' }], tools: piTools }, AbortSignal.timeout(1000));
     expect(nextTool.calls?.[0]?.function.name).toBe('read');
     expect(refusingRoute.complete).toHaveBeenCalledOnce();

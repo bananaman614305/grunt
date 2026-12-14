@@ -25,6 +25,7 @@ export async function runTerminalSignIn(
     const pattern = new RegExp(step.waitFor, 'm');
     const deadline = performance.now() + (auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS);
     const { type, submit } = step;
+    let wait = 50;
     while (true) {
       signal.throwIfAborted();
       const state = await pane.state().catch(unreadable);
@@ -51,7 +52,8 @@ export async function runTerminalSignIn(
       }
       if (state.exited) throw new Error(`${id} terminal exited before confirming sign-in`);
       if (performance.now() >= deadline) throw new Error(`${id} terminal sign-in timed out waiting for step ${index + 1}`);
-      await delay(50, undefined, { signal });
+      await delay(Math.min(wait, Math.max(0, deadline - performance.now())), undefined, { signal });
+      wait = Math.min(wait * 2, 500);
     }
   }
 }

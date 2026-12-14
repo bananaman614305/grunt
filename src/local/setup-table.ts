@@ -1,5 +1,6 @@
 import { observeTerminal } from './terminal.js';
 import { createSetupUI, fitAnsi, SPINNER_FRAMES, visibleLength } from './setup-ui.js';
+import type { SetupUI } from './setup-ui.js';
 
 type Output = Pick<NodeJS.WriteStream, 'write' | 'isTTY'> & { columns?: number; rows?: number };
 type Input = Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'resume' | 'pause' | 'on' | 'off'>;
@@ -51,8 +52,9 @@ export class SetupTable {
     const write = output.write;
     this.write = text => { write.call(output, text); };
   }
+  private cachedUI: SetupUI | undefined;
   private ui() {
-    return createSetupUI(this.output);
+    return this.cachedUI ??= createSetupUI(this.output);
   }
   set(kind: 'tool' | 'source', name: string, status: string) {
     this.rows.set(`${kind}:${name}`, { kind, name, status });
@@ -196,7 +198,6 @@ export class SetupTable {
     this.status = line;
     if (!this.paused) this.draw();
   }
-  // Draw the final table and print anything held while it was live.
   finish() {
     // Keys go back to the terminal even when the table never went live.
     this.stopKeys?.();
@@ -333,7 +334,6 @@ export class SetupTable {
     const lines = this.layout(columns).lines.map(line => fitAnsi(line, Math.max(1, columns - 1)));
     let frame = this.rewind(columns);
     frame += lines.map(line => `\x1b[2K${line}`).join('\r\n');
-    // Clear anything left below a shorter frame.
     frame += '\x1b[J\r';
     this.write(frame);
     this.drawn = lines;

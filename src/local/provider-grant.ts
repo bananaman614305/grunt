@@ -1,11 +1,12 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { readPrivateJson, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
+import { SetupOwnerAction } from './setup-failure.js';
+import { logSetupDebug } from './setup-debug.js';
 import type { SquireGrantSource } from './setup-squire.js';
 export { listSquireApiKeyCredentials } from './setup-squire.js';
 export type { SquireApiKeyLookup, SquireGrantSource } from './setup-squire.js';
@@ -178,8 +179,12 @@ export async function resolveSquireGrant(
       return options.stageExport
         ? { base_url: direct.base_url, token: direct.token, transport: 'direct', storedInVault: false, exported: true }
         : { base_url: direct.base_url, token: direct.token, transport: 'direct', storedInVault: true };
-    } catch {
+    } catch (error) {
       options.signal?.throwIfAborted();
+      // The owner must approve the export; an egress grant would bypass that choice.
+      if (error instanceof SetupOwnerAction) throw error;
+      // Any other export failure keeps setup going on the Squire egress grant below.
+      logSetupDebug(`${provider} vault export`, error);
     }
   }
   const grant = validateProviderGrant(await squire.credentials.grant(reference));
@@ -225,12 +230,7 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   return undefined;
 }
 async function readGrantFile(id: string, location: string): Promise<unknown> {
-  const file = await openPrivateFile(join(location, `${id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw new Error('Unsafe private provider grant file');
-    return JSON.parse(await file.readFile('utf8'));
-  } finally { await file.close(); }
+  return readPrivateJson(join(location, `${id}.json`), { maxBytes: Infinity, message: 'Unsafe private provider grant file', rawOpenErrors: true });
 }
 export async function readPrivateProviderGrant(
   provider: Provider,
@@ -429,7 +429,7 @@ function describe(grant: FreeApiGrant, source: ResolvedProviderCredential['sourc
   return { grant, origin: new URL(grant.base_url).origin, source, fingerprint: credentialFingerprint(grant) };
 }
 
-// Wrappers that predate the resolver return the raw grant file when it was the source.
+// The raw grant file when it was the source, else only the grant.
 function savedRecord(resolved: ResolvedProviderCredential): unknown {
   return resolved.source === 'file' ? resolved.saved : { base_url: resolved.grant.base_url, token: resolved.grant.token };
 }
@@ -455,6 +455,27 @@ type AdapterGrantReader = (location: string, env: NodeJS.ProcessEnv) => Promise<
 const adapterGrantReaders = new Map<string, AdapterGrantReader>();
 export function registerAdapterGrantReader(id: string, reader: AdapterGrantReader): void {
   adapterGrantReaders.set(id, reader);
+}
+
+/**
+ * Where a provider keeps credentials beyond its `<id>.json` grant file, and how
+ * to read the version it would send. Signup attempts use this to roll back,
+ * lock and re-check the credential a provider writes.
+ */
+export interface ProviderCredentialDescriptor {
+  /** Credential files besides `<directory>/<id>.json`. */
+  files?: (directory: string) => readonly string[];
+  /** Secret-free version of the credential the provider would send now. */
+  effectiveVersion?: (directory: string) => Promise<string | undefined>;
+  /** A provider-owned lock to hold while a verified credential is committed. */
+  withLock?: <T>(directory: string, work: () => Promise<T>, options: { signal?: AbortSignal | undefined }) => Promise<T>;
+}
+const providerCredentialDescriptors = new Map<string, ProviderCredentialDescriptor>();
+export function registerProviderCredentialDescriptor(id: string, descriptor: ProviderCredentialDescriptor): void {
+  providerCredentialDescriptors.set(id, descriptor);
+}
+export function registeredProviderCredentialDescriptors(): ReadonlyMap<string, ProviderCredentialDescriptor> {
+  return providerCredentialDescriptors;
 }
 
 /**

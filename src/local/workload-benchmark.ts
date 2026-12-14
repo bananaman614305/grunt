@@ -346,7 +346,9 @@ export async function runWorkloadBenchmark(args: string[]) {
     ] };
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runWorkloadBenchmark(process.argv.slice(2)).then(result => console.log(JSON.stringify(result, null, 2))).catch(() => {
-    console.error('Workload benchmark failed; check arguments and trusted baseline compatibility. Compiled runs require built checkouts; source-only comparisons require the source harness with --import tsx.'); process.exitCode = 1;
+  runWorkloadBenchmark(process.argv.slice(2)).then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`Workload benchmark failed (${detail}); check arguments and trusted baseline compatibility. Compiled runs require built checkouts; source-only comparisons require the source harness with --import tsx.`);
+    process.exitCode = 1;
   });
 }

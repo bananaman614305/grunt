@@ -16,7 +16,7 @@ import { createWorkTimingObserver } from './work-timing.js';
 import type { DiagnosticEvent } from './diagnostics.js';
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
-  return { ...actual, open: vi.fn(actual.open) };
+  return { ...actual, open: vi.fn(actual.open), readFile: vi.fn(actual.readFile) };
 });
 
 const exec = promisify(execFile);
@@ -123,6 +123,40 @@ it('never publishes a failed, interrupted, or throwing runner as success, withou
   const result = await f.broker.run(f.request); expect(result.state).toBe('failed'); expect(JSON.stringify(result)).not.toContain('fixture-secret');
   await expect(f.broker.verifiedReceipt(f.request.id)).rejects.toThrow();
 });
+it.each([
+  { label: 'message', error: () => Object.assign(new Error('runner failed with key synthetic-runner-secret-1234'), { code: 'EPIPE' }), printed: 'Error code=EPIPE' },
+  { label: 'code', error: () => Object.assign(new Error('runner failed'), { code: 'synthetic-runner-secret-1234' }), printed: 'Error code=other' },
+  { label: 'name', error: () => Object.assign(new Error('runner failed'), { name: 'SyntheticRunnerSecretKey' }), printed: 'Error' },
+  { label: 'changing name', error: () => {
+    let reads = 0;
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'name', { get: () => (reads++ % 2 === 0 ? 'TypeError' : 'synthetic-runner-secret-name') });
+    return error;
+  }, printed: 'TypeError' },
+  { label: 'changing code', error: () => {
+    let reads = 0;
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'code', { get: () => (reads++ % 2 === 0 ? 'EPIPE' : 'synthetic-runner-secret-code') });
+    return error;
+  }, printed: 'Error code=EPIPE' },
+  { label: 'throwing name', error: () => {
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'name', { get: () => { throw new Error('synthetic-runner-secret-getter'); } });
+    return error;
+  }, printed: 'Error' }
+])('keeps a synthetic secret in the runner error $label out of setup debug output', async ({ error, printed }) => {
+  vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
+  const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const f = await fixture(async () => { throw error(); });
+    expect((await f.broker.run(f.request)).state).toBe('failed');
+    const output = stderr.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(output).toContain(`verification ${f.request.id}`);
+    expect(output).toContain(`: ${printed}`);
+    expect(output.toLowerCase()).not.toContain('synthetic');
+    expect(output).not.toContain('runner failed');
+  } finally { stderr.mockRestore(); vi.unstubAllEnvs(); }
+});
 it('records nonzero check exit codes as authenticated failures rather than release proof', async () => {
   const f = await fixture(async () => ({ exitCode: 7 })); const r = await f.broker.run(f.request);
   expect(r.state).toBe('failed'); expect(r.receipt?.exitCode).toBe(7); await expect(f.broker.verifiedReceipt(f.request.id)).rejects.toThrow();
@@ -191,6 +225,17 @@ it('reconciles a dead host owner without rerunning its check or deleting its par
   const snapshot = join(authority, 'snapshots', f.request.id); await mkdir(snapshot); await writeFile(join(snapshot, 'partial'), 'preserve');
   const result = await f.broker.run(f.request); expect(result.state).toBe('failed'); expect(result.code).toBe('interrupted'); expect(f.run).not.toHaveBeenCalled();
   expect(await readFile(join(snapshot, 'partial'), 'utf8')).toBe('preserve');
+});
+it('treats a host owner with an unreadable start time as gone when one was recorded', async () => {
+  const f = await fixture(), path = join(authority, 'requests', f.request.id);
+  await mkdir(path); await writeFile(join(path, 'request.json'), JSON.stringify(f.request), { mode: 0o600 });
+  await writeFile(join(path, 'status.json'), JSON.stringify({ version: 1, id: f.request.id, planId: 'publish', checkId: 'unit', state: 'running', ownerPid: process.pid, ownerStartTicks: '1' }), { mode: 0o600 });
+  const actualReadFile = vi.mocked(fs.readFile).getMockImplementation()!;
+  vi.mocked(fs.readFile).mockImplementation(((file: Parameters<typeof fs.readFile>[0], ...rest: unknown[]) => {
+    if (file === `/proc/${process.pid}/stat`) return Promise.reject(Object.assign(new Error('unreadable'), { code: 'EACCES' }));
+    return (actualReadFile as (...args: unknown[]) => unknown)(file, ...rest);
+  }) as typeof fs.readFile);
+  expect(await f.broker.status(f.request.id)).toMatchObject({ state: 'failed', code: 'interrupted' });
 });
 it('recovers a completed authenticated receipt if the host exited before final status publication', async () => {
   const f = await fixture(); await f.broker.run(f.request);

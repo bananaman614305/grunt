@@ -1,12 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateJson, withSqliteLockFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, realpathSync } from 'node:fs';
-import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import type { DeclarativeAppInstaller } from '../registry.js';
 
@@ -52,7 +48,11 @@ const terminalVaultPackages: Readonly<Partial<Record<VaultProvider, { package: s
   ccode: { package: '@ccode-si/cli', bin: 'ccode', version: '1.12.3' }
 };
 
+// Darus moved gateways. Entries and env keys for the former origin stay
+// listable and replaceable but never resolve to a grant.
 const LEGACY_DARUS_ORIGIN = 'https://gateway.darusalfatah.id';
+const isLegacyDarusOrigin = (provider: VaultProvider, origin: string | undefined) =>
+  provider === 'darus' && origin === LEGACY_DARUS_ORIGIN;
 
 /**
  * Exact pinned HTTPS origins a provider's local vault key is allowed to call
@@ -248,20 +248,15 @@ export function validateProviderEndpoint(
   return { base_url: validateDirectOrigin(provider, baseUrl), transport: 'direct' };
 }
 
-async function assertPrivateDirectory(directory: string, create = false): Promise<void> {
-  if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
-  const stat = await lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) {
-    throw new Error('Unsafe local vault directory');
-  }
+function assertPrivateDirectory(directory: string, create = false): Promise<void> {
+  return ensurePrivateDirectory(directory, { create, message: 'Unsafe local vault directory' });
 }
 
 function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
   if (!isRecord(value)) throw new Error('Invalid local vault entry');
   const api_key = validateVaultToken(value.api_key);
   const storedOrigin = typeof value.origin === 'string' ? value.origin : '';
-  // Existing Darus entries can be listed or replaced after the gateway move.
-  const origin = provider === 'darus' && storedOrigin === LEGACY_DARUS_ORIGIN
+  const origin = isLegacyDarusOrigin(provider, storedOrigin)
     ? storedOrigin : validateDirectOrigin(provider, storedOrigin);
   const source = value.source;
   if (source !== 'local' && source !== 'squire' && source !== 'import') {
@@ -275,21 +270,21 @@ function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
 }
 
 async function readVaultStore(directory = configRoot()): Promise<VaultStore | undefined> {
-  let file;
+  let raw: unknown;
+  let directoryChecked = false;
   try {
-    file = await openPrivateFile(vaultPath(directory), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    raw = await readPrivateJson(vaultPath(directory), {
+      maxBytes: MAX_VAULT_BYTES,
+      message: 'Unsafe local vault file',
+      // An existing vault is trusted only inside a private directory.
+      afterOpen: async () => { await assertPrivateDirectory(directory, false); directoryChecked = true; }
+    });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
-    throw new Error('Unsafe local vault file');
+    if (!directoryChecked || error instanceof Error && error.message === 'Unsafe local vault file') throw error;
+    throw new Error('Invalid local vault format');
   }
+  if (raw === undefined) return undefined;
   try {
-    await assertPrivateDirectory(directory, false);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > MAX_VAULT_BYTES) {
-      throw new Error('Unsafe local vault file');
-    }
-    const raw: unknown = JSON.parse(await file.readFile('utf8'));
     if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.providers)) {
       throw new Error('Invalid local vault format');
     }
@@ -304,178 +299,37 @@ async function readVaultStore(directory = configRoot()): Promise<VaultStore | un
       throw error;
     }
     throw new Error('Invalid local vault format');
-  } finally {
-    await file.close();
   }
-}
-
-const writeQueues = new Map<string, Promise<unknown>>();
-
-function isSqliteBusy(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const code = String((error as { code?: unknown }).code ?? '');
-  if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return true;
-  const message = error instanceof Error ? error.message : '';
-  return /\bSQLITE_(?:BUSY|LOCKED)\b/.test(message);
-}
-
-function lockQueueKey(directory: string): string {
-  const absolute = resolve(directory);
-  try {
-    return realpathSync(absolute);
-  } catch {
-    const parts: string[] = [];
-    let current = absolute;
-    while (true) {
-      const parent = dirname(current);
-      if (parent === current) return absolute;
-      parts.unshift(basename(current));
-      current = parent;
-      try {
-        return join(realpathSync(current), ...parts);
-      } catch { /* Continue walking to an existing ancestor. */ }
-    }
-  }
-}
-
-async function ensurePrivateLockFile(lockPath: string): Promise<void> {
-  try {
-    const created = await openPrivateFile(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    await created.close();
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== 'EEXIST') throw new Error('Unsafe local vault lockfile');
-  }
-  let handle;
-  try {
-    handle = await openPrivateFile(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await handle.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) {
-      throw new Error('Unsafe local vault lockfile');
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Unsafe local vault lockfile') throw error;
-    throw new Error('Unsafe local vault lockfile');
-  } finally {
-    await handle?.close();
-  }
-}
-
-/**
- * Acquires an OS-managed process lock backed by SQLite's write transaction on
- * a private mode-0600 lock database. The OS releases the lock automatically on
- * process exit or crash (including SIGKILL), so contenders never unlink another
- * owner's lockfile or evict a live owner by age.
- */
-async function waitForQueue(previous: Promise<unknown>, signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted();
-  if (!signal) {
-    await previous.catch(() => {});
-    return;
-  }
-  return new Promise<void>((resolveWait, rejectWait) => {
-    const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    previous.then(
-      () => { signal.removeEventListener('abort', onAbort); resolveWait(); },
-      () => { signal.removeEventListener('abort', onAbort); resolveWait(); }
-    );
-  });
 }
 
 async function withVaultFileLock<T>(
   directory: string,
+  lockPath: string,
   work: () => Promise<T>,
-  timeoutMs = VAULT_LOCK_TIMEOUT_MS,
-  lockPath = vaultLockPath(directory),
-  signal?: AbortSignal
+  options: { timeoutMs?: number | undefined; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  signal?.throwIfAborted();
+  options.signal?.throwIfAborted();
   await assertPrivateDirectory(directory, true);
-  await ensurePrivateLockFile(lockPath);
-
-  const { createClient } = await import('@libsql/client');
-  const db = createClient({ url: pathToFileURL(lockPath).href, concurrency: 1 });
-  const deadline = Date.now() + timeoutMs;
-  let transaction: Awaited<ReturnType<typeof db.transaction>> | undefined;
-  let busyTimeoutSet = false;
-
-  try {
-    while (!transaction) {
-      signal?.throwIfAborted();
-      try {
-        if (!busyTimeoutSet) {
-          await db.execute('PRAGMA busy_timeout=0');
-          busyTimeoutSet = true;
-        }
-        transaction = await db.transaction('write');
-      } catch (error) {
-        if (!isSqliteBusy(error)) throw error;
-        if (Date.now() >= deadline) {
-          throw new Error('Timed out waiting for local Grunt vault lock');
-        }
-        await delay(10 + Math.floor(Math.random() * 15), undefined, signal ? { signal } : undefined);
-      }
-    }
-
-    try {
-      return await work();
-    } finally {
-      try {
-        await transaction.rollback();
-      } finally {
-        transaction.close();
-      }
-    }
-  } finally {
-    db.close();
-  }
+  return withSqliteLockFile(lockPath, work, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS,
+    timeoutMessage: 'Timed out waiting for local Grunt vault lock',
+    unsafeMessage: 'Unsafe local vault lockfile'
+  });
 }
 
-async function serializeWrite<T>(
+/**
+ * A separate OS-released lock database for a multi-step update that itself
+ * writes the vault (so it cannot hold the vault lock).
+ */
+export function withNamedLock<T>(
   directory: string,
+  name: string,
   work: () => Promise<T>,
-  timeoutMs = VAULT_LOCK_TIMEOUT_MS,
-  signal?: AbortSignal
+  options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  signal?.throwIfAborted();
-  const key = lockQueueKey(directory);
-  const previous = writeQueues.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>(resolveLock => { release = resolveLock; });
-  const tail = previous.then(() => current, () => current);
-  writeQueues.set(key, tail);
-  let acquired = false;
-  try {
-    await waitForQueue(previous, signal);
-    acquired = true;
-    signal?.throwIfAborted();
-    return await withVaultFileLock(directory, work, timeoutMs, vaultLockPath(directory), signal);
-  } finally {
-    if (acquired) {
-      release();
-      if (writeQueues.get(key) === tail) writeQueues.delete(key);
-    } else {
-      void previous.finally(() => {
-        release();
-        if (writeQueues.get(key) === tail) writeQueues.delete(key);
-      });
-    }
-  }
-}
-
-// The same OS-released process lock on a separate lock database, for a multi-step
-// update that itself writes the vault (so it cannot hold the vault lock).
-export function withNamedLock<T>(directory: string, name: string, work: () => Promise<T>, options: { timeoutMs?: number } = {}): Promise<T> {
   if (!/^[a-z0-9-]+$/.test(name)) throw new Error('Invalid lock name');
-  const key = `${lockQueueKey(directory)}#${name}`;
-  const previous = writeQueues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(() => withVaultFileLock(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS, join(directory, `.${name}-lock.db`)));
-  writeQueues.set(key, next);
-  void next.finally(() => {
-    if (writeQueues.get(key) === next) writeQueues.delete(key);
-  }).catch(() => {});
-  return next;
+  return withVaultFileLock(directory, join(directory, `.${name}-lock.db`), work, options);
 }
 
 export function withVaultLock<T>(
@@ -483,18 +337,12 @@ export function withVaultLock<T>(
   work: () => Promise<T>,
   options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  return serializeWrite(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS, options.signal);
+  return withVaultFileLock(directory, vaultLockPath(directory), work, options);
 }
 
 async function persistVaultStore(store: VaultStore, directory: string): Promise<void> {
   await assertPrivateDirectory(directory, true);
-  const temporary = join(directory, `.vault-${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify(store, null, 2), { flag: 'wx', mode: 0o600 });
-    await rename(temporary, vaultPath(directory));
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await writeAtomicPrivateFileUnlocked(vaultPath(directory), JSON.stringify(store, null, 2));
 }
 
 export function readVaultEnvGrant(
@@ -506,8 +354,8 @@ export function readVaultEnvGrant(
   const rawKey = gruntEnv(`VAULT_${slug}_KEY`, env);
   if (rawKey === undefined || rawKey === '') return undefined;
   const rawOrigin = gruntEnv(`VAULT_${slug}_ORIGIN`, env);
-  // An unscoped Darus environment key previously defaulted to the former gateway.
-  if (id === 'darus' && (!rawOrigin || directHttpsOrigin(rawOrigin) === LEGACY_DARUS_ORIGIN)) return undefined;
+  // An unscoped Darus environment key previously meant the former gateway.
+  if (id === 'darus' && (!rawOrigin || isLegacyDarusOrigin(id, directHttpsOrigin(rawOrigin)))) return undefined;
   const token = validateVaultToken(rawKey);
   const base_url = validateDirectOrigin(id, rawOrigin || defaultProviderOrigin(id));
   return { base_url, token, source: 'env' };
@@ -547,7 +395,7 @@ export async function readVaultGrant(
   const fromEnv = readVaultEnvGrant(id, env);
   if (fromEnv) return fromEnv;
   const entry = await readVaultEntry(id, directory);
-  if (!entry || (id === 'darus' && entry.origin === LEGACY_DARUS_ORIGIN)) return undefined;
+  if (!entry || isLegacyDarusOrigin(id, entry.origin)) return undefined;
   return { base_url: entry.origin, token: entry.api_key, source: entry.source };
 }
 
@@ -584,7 +432,7 @@ export async function writeVaultEntry(
   const origin = validateDirectOrigin(id, input.origin ?? defaultProviderOrigin(id));
   const source: VaultEntrySource = input.source ?? 'local';
   const updated_at = new Date().toISOString();
-  await serializeWrite(directory, async () => {
+  await withVaultLock(directory, async () => {
     await assertPrivateDirectory(directory, true);
     const store = (await readVaultStore(directory)) ?? { version: 1 as const, providers: {} };
     const prior = store.providers[id] ? { ...store.providers[id]! } : undefined;
@@ -601,7 +449,7 @@ export async function deleteVaultEntry(
   directory = configRoot()
 ): Promise<boolean> {
   const id = assertVaultProvider(provider);
-  return serializeWrite(directory, async () => {
+  return withVaultLock(directory, async () => {
     const store = await readVaultStore(directory);
     if (!store || !store.providers[id]) return false;
     const prior = { ...store.providers[id]! };
@@ -622,7 +470,7 @@ export async function isVaultEntryCurrent(
   directory = configRoot()
 ): Promise<boolean> {
   const id = assertVaultProvider(provider);
-  return serializeWrite(directory, async () => {
+  return withVaultLock(directory, async () => {
     const store = await readVaultStore(directory);
     return sameVaultEntryValue(store?.providers[id], expectedWritten);
   });
@@ -640,7 +488,7 @@ export async function restoreVaultEntryIfCurrent(
   directory = configRoot()
 ): Promise<boolean> {
   const id = assertVaultProvider(provider);
-  return serializeWrite(directory, async () => {
+  return withVaultLock(directory, async () => {
     const store = await readVaultStore(directory);
     const current = store?.providers[id];
     if (!sameVaultEntryValue(current, expectedWritten)) return false;
@@ -693,6 +541,7 @@ export async function listVaultEntries(
 const API_KEY_FIELD_NAMES = new Set(['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken']);
 
 export function isApiKeyFieldName(field: string, provider: string): boolean {
+  if (typeof field !== 'string') return false;
   const prefix = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
   const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
   const stripped = prefix && normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;

@@ -5,9 +5,9 @@ import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations } from '../registry.js';
-import { previousCanonicalRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedCatalogRegistry } from '../registry-publish.js';
+import { publishedCatalogRegistry } from '../registry-publish.js';
 import type { Registry } from '../registry.js';
-import { REGISTRY_URL, RegistrySync, readEffectiveRegistry } from './registry.js';
+import { REGISTRY_URL, RegistrySync, previousCanonicalRegistry, readEffectiveRegistry } from './registry.js';
 
 vi.mock('node:fs', async original => ({ ...await original<typeof fs>() }));
 
@@ -81,17 +81,22 @@ it('upgrades the previous default URL cache at the same publication time', async
   expect(sync.current).toEqual(resolveRegistryMigrations(latest));
 });
 
-it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
-  const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), changed = vi.fn();
+it('retains the last good newer pool, private cache and ETag after a stale response and fires changed on load only when current changes', async () => {
+  const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), newer = published(3000), changed = vi.fn();
   const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 10 });
   await writeFile(cache, saved, { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(1000), { headers: { ETag: '"older"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, changed });
-  await sync.load(); changed.mockClear(); await sync.sync();
+  await sync.load();
+  expect(changed).not.toHaveBeenCalled();
+  await sync.sync();
   expect(sync.current).toEqual(fresh);
   expect(await readFile(cache, 'utf8')).toBe(saved);
   expect(changed).not.toHaveBeenCalled();
   for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({ 'If-None-Match': '"last-good"' });
+  await writeFile(cache, JSON.stringify({ registry: newer, etag: '"newer"', feed: 10 }), { mode: 0o600 });
+  sync.load();
+  expect(changed).toHaveBeenCalledExactlyOnceWith(newer);
 });
 
 it.each([
@@ -227,23 +232,20 @@ it('upgrades the previous pool cache to the admission feed without sending its E
   expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"v6"' });
 });
 
-it.each([publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry])(
-  'ignores legacy caches without admission data and persists the current feed', async project => {
-    const canonical = published(1000);
-    const legacy = project(canonical);
-    expect(legacy.modelFamilies).toBeUndefined();
-    const path = await directory();
-    await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: legacy, etag: '"legacy"' }));
-    const fetcher = vi.fn<typeof fetch>(async () => Response.json(canonical, { headers: { ETag: '"current"' } }));
-    const sync = new RegistrySync({ directory: path, fetcher });
-    await sync.load();
-    expect(sync.current).toEqual(bundledRuntimeRegistry);
-    await sync.sync();
-    expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
-    expect(sync.current).toEqual(canonical);
-    expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
-  }
-);
+it('ignores legacy caches without admission data and persists the current feed', async () => {
+  const canonical = published(1000);
+  const { modelScores: _scores, ...legacy } = canonical;
+  const path = await directory();
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: legacy, etag: '"legacy"' }), { mode: 0o600 });
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(canonical, { headers: { ETag: '"current"' } }));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.load();
+  expect(sync.current).toEqual(bundledRuntimeRegistry);
+  await sync.sync();
+  expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
+  expect(sync.current).toEqual(canonical);
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
+});
 
 it.each([8, 10])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
   const path = await directory();

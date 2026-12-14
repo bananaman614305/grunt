@@ -5,9 +5,21 @@ import { setTimeout as realDelay } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { beginSetupSession, readKiloRoute, readSetupSession } from './setup-session.js';
 import type { SetupSession } from './setup-session.js';
+import type * as FsPromises from 'node:fs/promises';
+
+const stagedWrite = vi.hoisted(() => ({ hook: undefined as ((path: string) => void) | undefined }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const writeFileWithHook = (async (...args: Parameters<typeof actual.writeFile>) => {
+    await actual.writeFile(...args);
+    if (typeof args[0] === 'string') stagedWrite.hook?.(args[0]);
+  }) as typeof actual.writeFile;
+  return { ...actual, writeFile: writeFileWithHook, default: { ...actual, writeFile: writeFileWithHook } };
+});
 
 const directories: string[] = [], sessions: SetupSession[] = [];
 afterEach(async () => {
+  stagedWrite.hook = undefined;
   await Promise.all(sessions.splice(0).map(session => session.close()));
   vi.useRealTimers();
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
@@ -25,6 +37,25 @@ it('owns the full batch while releasing providers independently without exposing
   const metadata = await lstat(await statePath(path)); expect(metadata.mode & 0o777).toBe(0o600);
   expect(Object.keys(await saved(path)).sort()).toEqual(['expires', 'id', 'owned', 'pending', 'pid', 'verifying', 'version']);
   await session.close(); expect(await readSetupSession(path)).toBeUndefined();
+});
+
+it('does not publish a release cancelled while state.json is being staged', async () => {
+  const path = await directory(), session = await begin(path);
+  const controller = new AbortController(), onPublished = vi.fn();
+  stagedWrite.hook = file => { if (/state\.json\..+\.tmp$/.test(file)) controller.abort(); };
+  expect(await session.release('kilo', { signal: controller.signal, onPublished })).toBe(false);
+  stagedWrite.hook = undefined;
+  expect(onPublished).not.toHaveBeenCalled();
+  expect(await readSetupSession(path)).toEqual({ owned: new Set(['kilo', 'perch']), pending: new Set(['kilo', 'perch']), verifying: new Set() });
+  expect((await readdir(path)).filter(name => name.endsWith('.tmp'))).toEqual([]);
+});
+
+it.skipIf(process.platform === 'win32')('fails closed when the configuration directory is not private', async () => {
+  const path = await directory(); await begin(path);
+  await chmod(path, 0o770);
+  await expect(readSetupSession(path)).rejects.toThrow('Cannot coordinate provider setup safely');
+  await chmod(path, 0o700);
+  expect(await readSetupSession(join(path, 'missing'))).toBeUndefined();
 });
 
 it('rejects a second installer without changing the active lease', async () => {

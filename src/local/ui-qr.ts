@@ -169,7 +169,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
     setFunc(i, 6, i % 2 === 0);
   }
 
-  // Reserve format info strips + dark module.
   for (let i = 0; i <= 8; i++) {
     if (!reserved[8]![i]) setFunc(8, i, false);
     if (!reserved[i]![8]) setFunc(i, 8, false);
@@ -190,7 +189,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
     }
   }
 
-  // Place data bits in zigzag column pairs.
   let bitIndex = 0;
   const totalBits = codewords.length * 8;
   let upward = true;
@@ -213,7 +211,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
     upward = !upward;
   }
 
-  // Mask 0 ((r + c) % 2 === 0) with ECC Level L (ecBits = 01).
   const mask = 0;
   for (let r = 0; r < size; r++) {
     for (let c = 0; c < size; c++) {

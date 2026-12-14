@@ -1,10 +1,12 @@
 import type { Observation } from './observe.js';
+import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cooldownCounts, poolCardMeta, poolMeta } from './ui-format.js';
+import type { UiCacheStats, UiCooldownCounts, UiTone } from './ui-format.js';
 import { aggregateDiagnosticMetrics, diagnosticMetricsNeedSummary, emptyDiagnosticTokens, parseDiagnosticMetrics } from './diagnostic-metrics.js';
 import type { DiagnosticTimeBucket as UiTimeBucket, DiagnosticTokenCounts as UiTokenCounts } from './diagnostic-metrics.js';
 import { providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
-import { fetchBoundedJson, isStatusRouteRoutable, OBSERVATION_PATH, parseStatus, PROVIDER_DISPLAY_NAMES, resolvePoolState } from './daemon-client.js';
+import { fetchBoundedJson, isStatusRouteRoutable, OBSERVATION_PATH, parseStatus, providerDisplayName, resolvePoolState } from './daemon-client.js';
 import type { PoolSnapshot, PoolState, SourceSnapshot, SourceState } from './source-status.js';
 
 export type UiWindow = '1h' | '24h' | '7d' | '30d';
@@ -46,6 +48,7 @@ export interface UiRouteView {
   actionCommand: string | null;
   remaining: UiRemainingUsage;
   tokens: UiTokenCounts;
+  cacheSummary: UiCacheStats;
   maintenance: SourceSnapshot['maintenance'] | null;
   policyDetail: string | null;
 }
@@ -108,10 +111,27 @@ export interface UiSnapshot {
   routes: UiRouteView[];
   inFlight: UiRequestView[];
   completed: UiRequestView[];
+  /** Derived once here so the live dashboard and the static snapshot agree. */
+  cacheSummary: UiCacheStats;
+  cooldownSummary: UiCooldownCounts;
+  poolSummary: UiTone;
 }
 
+export type UiSnapshotData = Omit<UiSnapshot, 'cacheSummary' | 'cooldownSummary' | 'poolSummary'>;
+/** Adds the derived summaries; call again after changing snapshot fields. */
+export function withSummaries(snapshot: UiSnapshotData): UiSnapshot {
+  return {
+    ...snapshot,
+    cacheSummary: analyzeCacheStats(snapshot.totals, CACHE_LOW_SAMPLE_TOKENS),
+    cooldownSummary: cooldownCounts(snapshot),
+    poolSummary: poolCardMeta(snapshot, poolMeta)
+  };
+}
+
+// The daemon's provider names, with a title-cased label for providers it does not name.
 function displayName(id: string): string {
-  return PROVIDER_DISPLAY_NAMES[id] ?? id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
+  const name = providerDisplayName(id);
+  return name !== id ? name : id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
 }
 
 const REFILL_LABELS: Record<string, string> = {
@@ -197,7 +217,7 @@ export async function collectUiSnapshot(options: {
     const raw = await fetchBoundedJson(`${base}/v1/status`, fetcher, 512 * 1024, options.signal);
     parsedStatus = parseStatus(raw);
   } catch (error) {
-    return {
+    return withSummaries({
       version: 1,
       observedAt: now,
       window: options.window,
@@ -223,7 +243,7 @@ export async function collectUiSnapshot(options: {
       routes: [],
       inFlight: [],
       completed: []
-    };
+    });
   }
 
   // Determine whether any route needs a wider metrics window than the selected display window
@@ -237,7 +257,6 @@ export async function collectUiSnapshot(options: {
   }
   const needSeparateQuotaMetrics = earliestPolicySince !== null && earliestPolicySince < since;
 
-  // Fetch observe + display metrics (and independent policy-window metrics when wider) in parallel.
   const [observeRes, metricsRes, quotaMetricsRes] = await Promise.allSettled([
     fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=25`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<Observation>,
     fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal),
@@ -294,6 +313,7 @@ export async function collectUiSnapshot(options: {
       comesBackKind = 'scheduled_refill';
     }
 
+    const routeTokens = display.routeTokens.get(source.id) ?? emptyDiagnosticTokens();
     return {
       id: source.id,
       name: displayName(source.id),
@@ -315,7 +335,8 @@ export async function collectUiSnapshot(options: {
       resetCadence: policy ? (REFILL_LABELS[policy.refill] ?? policy.refill) : 'Unpublished',
       actionCommand: actionCmd,
       remaining: buildRemainingUsage(source, source.quotaObserved, quota, now),
-      tokens: display.routeTokens.get(source.id) ?? emptyDiagnosticTokens(),
+      tokens: routeTokens,
+      cacheSummary: analyzeCacheStats(routeTokens, CACHE_LOW_SAMPLE_TOKENS),
       maintenance: source.maintenance ?? null,
       policyDetail: policy?.detail ?? null
     };
@@ -333,7 +354,7 @@ export async function collectUiSnapshot(options: {
   const erroredCooldownCount = routes.filter(r => r.state !== 'limited' && r.retryAt !== null && r.retryAt > now).length;
   const coolingDownCount = quotaLimitedCount + erroredCooldownCount;
 
-  return {
+  return withSummaries({
     version: 1,
     observedAt: now,
     window: options.window,
@@ -359,5 +380,5 @@ export async function collectUiSnapshot(options: {
     routes,
     inFlight,
     completed
-  };
+  });
 }

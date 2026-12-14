@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
-import { bindReview, parseReviewRecord, reviewSummaryLimit } from './publication-review.js';
+import { bindReview, parseReviewRecord, reviewSummaryLimit } from './publication.js';
 import type { PublicationRecord } from './publication.js';
 const release: PublicationRecord = { version: 1, id: randomUUID(), createdAt: 1, updatedAt: 1, phase: 'awaiting_review', verificationIds: [randomUUID()], request: { head: 'a'.repeat(40), branch: 'grunt/test', title: 'fixture', body: 'fixture', verificationIds: [] }, snapshot: { projectRoot: '/synthetic/project', head: 'a'.repeat(40), treeDigest: 'b'.repeat(64), artifactDigest: 'c'.repeat(64), clean: true, branch: 'grunt/test', baseHead: 'd'.repeat(40), baseIsAncestor: true, gitTree: 'e'.repeat(40) } };
 const input = { id: release.id, head: 'a'.repeat(40), gitTree: 'e'.repeat(40), verdict: 'approve', summary: 'Read the diff; no findings.' };

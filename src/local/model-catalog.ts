@@ -1,5 +1,5 @@
 import { dispatchGate, effectiveModelScore, servedContextReading } from '../model-gate.js';
-import { admittedModels, bundledModels, bundledRuntimeRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
+import { adapterModels, admittedModels, bundledModels, bundledRuntimeRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
 import { SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
@@ -47,7 +47,7 @@ export function preferredLiveModel(
     return catalogModelOrder(adapter, preferred ? live.filter(model => preferred.includes(model)) : live, registry, contexts)[0];
   }
   const admitted = contexts ? catalogModelOrder(adapter, live, registry, contexts) : admittedModels(adapter, registry);
-  const target = preferred ?? adapter.models ?? (adapter.model ? [adapter.model] : []);
+  const target = preferred ?? adapterModels(adapter);
   const liveSet = new Set(live);
   const admittedSet = new Set(admitted);
   return target.find(model => admittedSet.has(model) && liveSet.has(model));

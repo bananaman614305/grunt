@@ -4,8 +4,8 @@ import { configRoot } from '../brand.js';
 
 export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
 
-// Pi's standalone audit needs only the saved agent bearer and its API origin.
-// The signup SDK accepts both the current and legacy on-disk field names.
+// Pi's standalone audit needs only the saved agent bearer and its API origin,
+// stored under either the current or the legacy field names.
 export async function readSquireJevProxy() {
   try {
     const session: unknown = JSON.parse(await readFile(join(configRoot(), GRUNT_SIGNUP_SESSION_FILE), 'utf8'));

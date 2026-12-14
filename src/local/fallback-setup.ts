@@ -229,7 +229,7 @@ export async function setupFallbacks(options: {
               await connect();
               context.signal.throwIfAborted();
               const findCredential = async () => (await squire.credentials.list()).find(c => c.service?.trim().toLowerCase() === 'opencode'
-                && c.auth_strategy !== 'username_password' && c.field_names.some(field => /^(?:api_?key|token|key)$/i.test(field)));
+                && c.auth_strategy !== 'username_password' && c.field_names.some(field => typeof field === 'string' && /^(?:api_?key|token|key)$/i.test(field)));
               let credential = await findCredential();
               let signedUpNow = false;
               if (!credential) {
@@ -248,11 +248,11 @@ export async function setupFallbacks(options: {
               const grant = await squire.credentials.grant(credential.reference);
               context.signal.throwIfAborted();
               const path = join(options.directory, 'opencode-free.json');
-              await context.tracker.trackFile(path, () => writePrivateFileAtomic(
+              await writePrivateFileAtomic(
                 path,
                 JSON.stringify({ provider: { opencode: { options: { baseURL: grant.base_url.replace(/\/$/, '') + '/zen/v1', apiKey: grant.token } } } }),
                 { mode: 0o600, signal: context.signal }
-              ));
+              );
               context.tracker.trackEnv('OPENCODE_CONFIG', path);
               context.signal.throwIfAborted();
               await verify();

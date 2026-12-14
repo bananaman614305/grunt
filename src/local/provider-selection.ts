@@ -17,28 +17,23 @@ export interface CandidateOrderOptions {
   preferredOrder?: readonly string[];
 }
 
-/** True when a registry adapter is supported by this client and active (not disabled, retiring, or expired). */
 export function isEligibleRegistryAdapter(adapter: Adapter, now = Date.now()): boolean {
   return isSupportedAdapter(adapter) && !scoutRetired(adapter, now);
 }
 
-/** Active, supported registry adapters in registry order. */
 export function eligibleRegistryAdapters(registry: Registry, now = Date.now()): Adapter[] {
   return registry.adapters.filter(adapter => isEligibleRegistryAdapter(adapter, now));
 }
 
-/** Active, supported provider IDs derived from the effective registry in registry order. */
 export function eligibleProviderIds(registry: Registry, now = Date.now()): string[] {
   return eligibleRegistryAdapters(registry, now).map(adapter => adapter.id);
 }
 
-/** True when `id` is listed in `registry` as an active, supported provider. */
 export function isEligibleRegistryProvider(registry: Registry, id: string, now = Date.now()): boolean {
   const adapter = registry.adapters.find(entry => entry.id === id);
   return !!adapter && isEligibleRegistryAdapter(adapter, now);
 }
 
-/** All provider IDs that `usegrunt add <provider>` recognizes for the given registry. */
 export function supportedAddProviderIds(registry: Registry): string[] {
   return [
     ...new Set([
@@ -49,7 +44,6 @@ export function supportedAddProviderIds(registry: Registry): string[] {
   ];
 }
 
-/** Keep non-empty, non-disabled, non-retired IDs from a saved provider list without reordering them. */
 export function filterActiveSavedProviderIds(
   ids: readonly string[],
   registry: Registry,
@@ -71,7 +65,6 @@ function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnony
   return false;
 }
 
-/** True when a provider can serve without an account signup flow. */
 export function isAnonymousProvider(
   id: string,
   registry?: Registry,

@@ -1,3 +1,4 @@
+import { formatResetCountdown } from './provider-error.js';
 import { gruntEnv } from '../brand.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import { Chalk } from 'chalk';
@@ -49,8 +50,7 @@ function fit(value: string, limit: number, pad = false) {
 }
 function duration(ms: number) { return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`; }
 function countdown(until: number, now: number) {
-  const seconds = Math.max(0, Math.ceil((until - now) / 1000));
-  return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.ceil(seconds / 60)}m` : `${Math.ceil(seconds / 3600)}h`;
+  return until <= now ? '0s' : formatResetCountdown((until - now) / 1000);
 }
 export interface DashboardRenderOptions {
   width?: number; height?: number; color?: boolean; now?: number; selected?: number; details?: boolean;

@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -12,12 +14,14 @@ import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
-import { hashFileBuffer, hashPrivateFiles, hasOwnerMode, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, openPrivateFile, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
-import { installedCredentialFingerprint } from './provider-grant.js';
+import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
+import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
+import { logSetupDebug } from './setup-debug.js';
 import { SourceError } from './source-contract.js';
 import { isVaultProvider, readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultLock, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
@@ -50,16 +54,33 @@ export interface SignupAttemptVerifyResult {
 }
 
 export interface SignupAttemptRollbackTracker {
-  /** Snapshot and track a local Grunt vault write or delete performed by this attempt. */
-  trackVault<T>(provider: VaultProvider, directory: string, work: () => Promise<T>): Promise<T>;
-  /** Snapshot and track a private grant, receipt, or config file write/delete performed by this attempt. */
-  trackFile<T>(filePath: string, work: () => Promise<T>): Promise<T>;
+  /**
+   * Vault and private-file writes inside `acquire` are tracked automatically.
+   * Use this only for a callback that runs outside the attempt's async context,
+   * such as a browser capture sink, so its writes are tracked too.
+   */
+  observe<T>(work: () => Promise<T>): Promise<T>;
+  /**
+   * Stage a declared credential file for a native CLI. The CLI writes the
+   * returned attempt-owned path; `publish()` copies it over the live file only
+   * while the live file still matches the version seen here, and the attempt
+   * then owns that write for rollback. Native writes made straight to a live
+   * file are not attributed to the attempt and are never rolled back.
+   */
+  stageCredentialFile(livePath: string): Promise<StagedCredentialFile>;
   /** Snapshot and track a process environment variable update performed by this attempt. */
   trackEnv(key: string, value: string): void;
   /** Register an additional idempotent cleanup step (executed in LIFO order on rollback). */
   registerRollback(fn: () => Promise<void> | void): void;
   /** Register a hook that runs only when this attempt passes verification and commits. */
   onCommit(fn: () => Promise<void> | void): void;
+}
+
+export interface StagedCredentialFile {
+  /** Attempt-owned path to write instead of the live file. */
+  readonly path: string;
+  /** Publishes the staged file; false when nothing was staged or the live file changed since staging. */
+  publish(): Promise<boolean>;
 }
 
 export interface SignupAttemptContext {
@@ -108,8 +129,6 @@ export function currentAttemptTracker(): SignupAttemptRollbackTracker | undefine
 
 export function sanitizeAttemptReason(value: string): string {
   return redactVaultSecrets(value)
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, '[redacted]')
-    .replace(/\b(?:gsk_|nvapi-|sk-|sk_|ghp_|eyJ)[A-Za-z0-9_+/.=-]+/g, '[redacted]')
     .replace(/\b[A-Za-z0-9_+-]{32,}={0,2}\b/g, '[redacted]')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ')
     .replace(/\s+/g, ' ')
@@ -162,14 +181,66 @@ const TRACKED_NESTED_FILES = new Set([
   'free-build.json'
 ]);
 
+function opencodeNativeAuthPath(): string {
+  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  return join(data, 'opencode', 'auth.json');
+}
+
+const hashFiles = (files: (directory: string) => readonly string[]) =>
+  (directory: string) => hashPrivateFiles(files(directory));
+const livekitFiles = (directory: string) => [join(directory, 'livekit', 'free-build.json'), join(homedir(), '.livekit', 'cli-config.yaml')];
+const mistralVibeFiles = (directory: string) => [join(directory, 'mistral-vibe', 'free-plan.json'), join(directory, 'mistral-vibe', '.env')];
+const perchFiles = (directory: string) => [join(directory, 'perch', 'free-plan.json'), join(directory, 'perch', 'auth', 'cli-auth-session.json')];
+
+/**
+ * Built-in credential descriptors. A provider module can register its own with
+ * `registerProviderCredentialDescriptor`, which takes precedence.
+ */
+const BUILT_IN_CREDENTIAL_DESCRIPTORS: Readonly<Record<string, ProviderCredentialDescriptor>> = {
+  opencode: {
+    files: directory => [
+      join(directory, 'opencode-free.json'),
+      opencodeNativeAuthPath(),
+      ...(process.env.OPENCODE_CONFIG?.trim() ? [resolve(process.env.OPENCODE_CONFIG.trim())] : [])
+    ],
+    effectiveVersion: directory => readOpenCodeEffectiveVersion(directory).catch(() => undefined)
+  },
+  freepi: {
+    files: directory => [join(directory, 'freepi', 'credentials.json')],
+    effectiveVersion: async directory => {
+      const token = await readFreePiToken(directory).catch(() => undefined);
+      return token ? freePiCredentialVersion(token) : undefined;
+    }
+  },
+  livekit: { files: livekitFiles, effectiveVersion: hashFiles(livekitFiles) },
+  'mistral-vibe': { files: mistralVibeFiles, effectiveVersion: hashFiles(mistralVibeFiles) },
+  perch: { files: perchFiles, effectiveVersion: hashFiles(perchFiles) },
+  nous: {
+    files: directory => [nousCredentialPath(directory)],
+    effectiveVersion: directory => readNousCredentialVersion(directory).catch(() => undefined),
+    withLock: (directory, work, options) => withNousAuthStoreLock(directory, work, options)
+  },
+  gemini: { files: directory => [join(directory, 'gemini-free.json')] }
+};
+
+function credentialDescriptor(id: string): ProviderCredentialDescriptor | undefined {
+  return registeredProviderCredentialDescriptors().get(id) ?? BUILT_IN_CREDENTIAL_DESCRIPTORS[id];
+}
+
+function declaredCredentialFiles(id: string, directory: string): Set<string> {
+  return new Set((credentialDescriptor(id)?.files?.(directory) ?? []).map(filePath => resolve(filePath)));
+}
+
 /**
  * Only track credential, grant, receipt, and provider config writes owned by
  * this attempt — never refusal records, dead-key records, diagnostics, session
- * leases, or registry/consent metadata.
+ * leases, or registry/consent metadata. Files the active provider declares are
+ * always tracked.
  */
-function isTrackedCredentialFile(filePath: string, directory: string): boolean {
+function isTrackedCredentialFile(filePath: string, directory: string, declared: ReadonlySet<string>): boolean {
   const root = resolve(directory);
   const target = resolve(filePath);
+  if (declared.has(target)) return true;
   const rel = relative(root, target);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
   const parts = rel.split(sep);
@@ -207,6 +278,7 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   recordVaultMutation(change: VaultMutation): void;
   recordFileMutation(change: PrivateFileMutation): void;
   hasWrites(): boolean;
+  discardStaging(): Promise<void>;
   trackedFilePaths(): string[];
   trackedVaultDirectories(): string[];
   writesStillCurrentUnlocked(): Promise<boolean>;
@@ -214,7 +286,7 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   rollback(): Promise<void>;
 }
 
-function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbackTracker {
+function createAttemptRollbackTracker(attemptDirectory: string, declared: ReadonlySet<string>): InternalRollbackTracker {
   const vaultRecords = new Map<string, TrackedVaultRecord>();
   const fileRecords = new Map<string, TrackedFileRecord>();
   const envRecords = new Map<string, TrackedEnvRecord>();
@@ -235,12 +307,15 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
         written: change.written ? { ...change.written } : undefined
       });
     } else {
+      // Someone else changed the entry since this attempt's last write, so
+      // rollback must stop at that newer entry instead of the pre-signup one.
+      if (!sameVaultEntry(change.prior, existing.written)) existing.prior = change.prior ? { ...change.prior } : undefined;
       existing.written = change.written ? { ...change.written } : undefined;
     }
   };
 
   const recordFileMutation = (change: PrivateFileMutation) => {
-    if (!isTrackedCredentialFile(change.path, attemptDirectory)) return;
+    if (!isTrackedCredentialFile(change.path, attemptDirectory, declared)) return;
     const canonical = resolve(change.path);
     const existing = fileRecords.get(canonical);
     if (!existing) {
@@ -250,6 +325,9 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
         writtenHash: change.writtenHash
       });
     } else {
+      // Someone else wrote the file since this attempt's last write, so
+      // rollback must stop at that newer content instead of the pre-signup one.
+      if (hashFileBuffer(change.prior) !== existing.writtenHash) existing.prior = change.prior;
       existing.writtenHash = change.writtenHash;
     }
   };
@@ -257,11 +335,53 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
   const withWriteObservers = <T>(work: () => Promise<T>): Promise<T> =>
     withVaultMutationObserver(recordVaultMutation, () => withPrivateFileObserver(recordFileMutation, work));
 
-  const trackVault: SignupAttemptRollbackTracker['trackVault'] = async (_provider, _directory, work) =>
-    withWriteObservers(work);
+  const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
 
-  const trackFile: SignupAttemptRollbackTracker['trackFile'] = async (_filePath, work) =>
-    withWriteObservers(work);
+  const stagingDirectories: string[] = [];
+  // The staged output must be a regular file this user owns, opened without
+  // following symlinks, so publish never copies another file into place.
+  const readStagedCredential = async (stagedPath: string): Promise<Buffer | undefined> => {
+    let file;
+    try {
+      file = await openPrivateFile(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new Error('Unsafe staged credential file', { cause: error });
+    }
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || !hasOwnerMode(stat, 0, 0)) throw new Error('Unsafe staged credential file');
+      return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  };
+  const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async livePath => {
+    const target = resolve(livePath);
+    if (!declared.has(target)) throw new Error('Only a provider-declared credential file can be staged');
+    const expectedHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(target));
+    // A dot-directory under the attempt directory is never tracked as a credential.
+    const stagingRoot = join(attemptDirectory, `.signup-staging-${randomUUID()}`);
+    await ensurePrivateDirectory(stagingRoot, { create: true, message: 'Unsafe signup staging directory' });
+    stagingDirectories.push(stagingRoot);
+    const stagedPath = join(stagingRoot, basename(target));
+    return {
+      path: stagedPath,
+      publish: async () => {
+        const staged = await readStagedCredential(stagedPath);
+        if (staged === undefined) return false;
+        const published = await publishPrivateFileIfCurrent(target, expectedHash, staged);
+        if (!published) return false;
+        recordFileMutation({ path: target, prior: published.prior, writtenHash: hashFileBuffer(staged) });
+        return true;
+      }
+    };
+  };
+  const discardStaging = async () => {
+    for (const directory of stagingDirectories.splice(0)) {
+      await rm(directory, { recursive: true, force: true }).catch(error => logSetupDebug('discard signup staging', error));
+    }
+  };
 
   const hasWrites = () => vaultRecords.size > 0 || fileRecords.size > 0 || envRecords.size > 0;
   const trackedFilePaths = () => [...fileRecords.keys()];
@@ -335,37 +455,13 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
-}
-
-function openCodeNativeAuthPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-  return join(data, 'opencode', 'auth.json');
+  return { recordVaultMutation, recordFileMutation, hasWrites, stageCredentialFile, discardStaging, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 function providerCredentialFiles(id: string, directory: string): string[] {
   const files: string[] = [];
   if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) files.push(join(directory, `${id}.json`));
-  if (id === 'opencode') {
-    files.push(join(directory, 'opencode-free.json'));
-    files.push(openCodeNativeAuthPath());
-    if (process.env.OPENCODE_CONFIG?.trim()) files.push(resolve(process.env.OPENCODE_CONFIG.trim()));
-  } else if (id === 'freepi') {
-    files.push(join(directory, 'freepi', 'credentials.json'));
-  } else if (id === 'livekit') {
-    files.push(join(directory, 'livekit', 'free-build.json'));
-    files.push(join(homedir(), '.livekit', 'cli-config.yaml'));
-  } else if (id === 'mistral-vibe') {
-    files.push(join(directory, 'mistral-vibe', 'free-plan.json'));
-    files.push(join(directory, 'mistral-vibe', '.env'));
-  } else if (id === 'perch') {
-    files.push(join(directory, 'perch', 'free-plan.json'));
-    files.push(join(directory, 'perch', 'auth', 'cli-auth-session.json'));
-  } else if (id === 'nous') {
-    files.push(nousCredentialPath(directory));
-  } else if (id === 'gemini') {
-    files.push(join(directory, 'gemini-verification.json'));
-  }
+  files.push(...credentialDescriptor(id)?.files?.(directory) ?? []);
   return [...new Set(files.map(filePath => resolve(filePath)))];
 }
 
@@ -377,7 +473,7 @@ async function readOpenCodeEffectiveVersion(directory: string): Promise<string |
     const key = raw ? (parseJsonc(raw) as { provider?: { opencode?: { options?: { apiKey?: unknown } } } } | undefined)?.provider?.opencode?.options?.apiKey : undefined;
     if (typeof key === 'string' && key) return openCodeApiKeyVersion(key);
   }
-  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(openCodeNativeAuthPath()))?.toString('utf8');
+  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(opencodeNativeAuthPath()))?.toString('utf8');
   const login = authText ? (parseJsonc(authText) as { opencode?: { type?: unknown; key?: unknown } } | undefined)?.opencode : undefined;
   if (login?.type === 'api' && typeof login.key === 'string') {
     return openCodeApiKeyVersion(login.key);
@@ -391,34 +487,8 @@ async function readOpenCodeEffectiveVersion(directory: string): Promise<string |
  * OpenCode free and native logins, Nous Hermes auth, and native CLI credential/receipt files).
  */
 export async function readEffectiveCredentialVersion(id: string, directory: string): Promise<string | undefined> {
-  if (id === 'freepi') {
-    const token = await readFreePiToken(directory).catch(() => undefined);
-    return token ? freePiCredentialVersion(token) : undefined;
-  }
-  if (id === 'opencode') {
-    return readOpenCodeEffectiveVersion(directory).catch(() => undefined);
-  }
-  if (id === 'nous') {
-    return readNousCredentialVersion(directory).catch(() => undefined);
-  }
-  if (id === 'livekit') {
-    return hashPrivateFiles([
-      join(directory, 'livekit', 'free-build.json'),
-      join(homedir(), '.livekit', 'cli-config.yaml')
-    ]);
-  }
-  if (id === 'mistral-vibe') {
-    return hashPrivateFiles([
-      join(directory, 'mistral-vibe', 'free-plan.json'),
-      join(directory, 'mistral-vibe', '.env')
-    ]);
-  }
-  if (id === 'perch') {
-    return hashPrivateFiles([
-      join(directory, 'perch', 'free-plan.json'),
-      join(directory, 'perch', 'auth', 'cli-auth-session.json')
-    ]);
-  }
+  const described = credentialDescriptor(id)?.effectiveVersion;
+  if (described) return described(directory);
   const grantFp = await installedCredentialFingerprint(id, directory).catch(() => undefined);
   if (grantFp) return grantFp;
   return hashPrivateFiles(providerCredentialFiles(id, directory));
@@ -466,7 +536,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     await session.hold(id).catch(() => {});
   };
 
-  const tracker = createAttemptRollbackTracker(directory);
+  const tracker = createAttemptRollbackTracker(directory, declaredCredentialFiles(id, directory));
 
   const resolveFailureReason = (error: unknown, explicitReason?: string): string => {
     if (explicitReason) {
@@ -505,7 +575,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
   };
 
   try {
-    // Stage 1: Preflight
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'preflight', 'cancelled');
     }
@@ -548,7 +617,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       }
     }
 
-    // Stage 2: Acquire / Reuse
     acquisitionStarted = true;
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'acquire', 'cancelled', { cancelBrowser: true });
@@ -559,17 +627,15 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     let acquired: SignupAttemptAcquireResult | void;
     try {
       acquired = await attemptTrackerStorage.run(tracker, () =>
-        withVaultMutationObserver(change => tracker.recordVaultMutation(change), () =>
-          withPrivateFileObserver(change => tracker.recordFileMutation(change), () =>
-            withDeferredDeadKeyClear(() => { deferredDeadKeyClearRequested = true; }, () =>
-              options.acquire({
-                id,
-                directory,
-                signal: attemptSignal,
-                tracker,
-                markReused: () => { reused = true; }
-              })
-            )
+        tracker.observe(() =>
+          withDeferredDeadKeyClear(() => { deferredDeadKeyClearRequested = true; }, () =>
+            options.acquire({
+              id,
+              directory,
+              signal: attemptSignal,
+              tracker,
+              markReused: () => { reused = true; }
+            })
           )
         )
       );
@@ -619,7 +685,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       ? hashFileBuffer(await readPrivateFileSnapshotUnlocked(deadKeyPath))
       : undefined;
 
-    // Stage 3: Verify
     if (canTransitionLease() && session?.verify) {
       try {
         await session.verify(id);
@@ -675,7 +740,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     }
     const dispatchVerifiedVersion = reportedVerifyCredentialVersion ?? capturedVerifyCredentialVersion;
 
-    // Stage 4: Commit / Release
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
     }
@@ -688,8 +752,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     const vaultDirs = [...vaultDirSet].sort();
 
     const withCommitLocks = <T>(work: () => Promise<T>): Promise<T> => {
-      const runWithProviderLock = (): Promise<T> => id === 'nous'
-        ? withNousAuthStoreLock(directory, work, { signal: attemptSignal })
+      const providerLock = credentialDescriptor(id)?.withLock;
+      const runWithProviderLock = (): Promise<T> => providerLock
+        ? providerLock(directory, work, { signal: attemptSignal })
         : work();
       const acquireVault = (index: number): Promise<T> => {
         if (index >= vaultDirs.length) {
@@ -866,5 +931,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     for (const { signal, handler } of listeners) {
       signal.removeEventListener('abort', handler);
     }
+    await tracker.discardStaging();
   }
 }

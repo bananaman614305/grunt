@@ -247,7 +247,7 @@ it('does not let a late maintenance success erase a newer failed availability ob
 
 it('checks Free-Pi metadata without issuing inference calls', async () => {
   const now = Date.now();
-  const source = { ...fake('freepi'), supportsFunctionTools: true };
+  const source = { ...fake('freepi'), metadataOnlyMaintenance: true, supportsFunctionTools: true };
   const sources = new Sources([source], { registry: () => legacyKiloRegistry, now: () => now });
   try {
     expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'metadata' });

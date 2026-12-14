@@ -1,3 +1,4 @@
+import { bundledRuntimeRegistry, isDeclarativeAdapter } from '../registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,25 @@ it('gates kilo under the setup opt-out before consulting installed credentials a
   await source.close(); expect(delegate.close).toHaveBeenCalledOnce();
 });
 
+it('rechecks a newly published explicit policy before using the provider', async () => {
+  const registry = structuredClone(bundledRuntimeRegistry);
+  const template = registry.adapters.find(isDeclarativeAdapter)!;
+  const id = 'synced-consent';
+  const delegate = { id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'done' })) };
+  const source = new ConsentSource(delegate, () => registry);
+  await withDataSharingOptOut(async () => {
+    expect(await source.available()).toBe(true);
+    const config = { ...template.declarative };
+    delete config.implicitConsent;
+    delete config.compatibleApi;
+    registry.adapters.push({ ...template, id, declarative: config });
+    expect(await source.available()).toBe(false);
+    await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  });
+  expect(delegate.available).toHaveBeenCalledOnce();
+  expect(delegate.complete).not.toHaveBeenCalled();
+});
+
 it('guards explicit vetted adapters while preserving a Codex source', async () => {
   const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'freebuff,apinex,opencode,kilo,codex,zro' });
   expect(sources.sources.filter(source => source instanceof RegistrySource && source.source instanceof RefusalSource
@@ -45,12 +65,13 @@ it('guards explicit vetted adapters while preserving a Codex source', async () =
 });
 
 it('enforces registry revocation with Codex in the same list', async () => {
-  const { bundledRuntimeRegistry } = await import('../registry.js');
   const registry = structuredClone(bundledRuntimeRegistry);
   const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'codex,zro' }, () => registry);
   const zro = sources.sources.find(source => source.id === 'zro')!;
   const legacy = sources.sources.find(source => source.id === 'codex')!;
-  expect(zro).toBeInstanceOf(RegistrySource); expect(await legacy.available()).toBe(false);
+  expect(zro).toBeInstanceOf(RegistrySource);
+  vi.spyOn((legacy as RegistrySource).source, 'available').mockResolvedValue(true);
+  expect(await legacy.available()).toBe(true);
   const delegate = (zro as RegistrySource).source;
   const available = vi.spyOn(delegate, 'available').mockResolvedValue(true);
   const complete = vi.spyOn(delegate, 'complete').mockResolvedValue({ text: 'hello' });

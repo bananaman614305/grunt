@@ -433,12 +433,12 @@ describe('qualify-tool-route coding competency suite', () => {
 
   it.each([
     // Grunt's tool pipe sends nothing until the whole upstream reply is in, so grunt routes are timed on the whole reply.
-    { mode: 'grunt', replyMs: 15_000, qualified: true, failure: undefined },
-    { mode: 'grunt', replyMs: 31_000, qualified: false, failure: 'Whole reply took 30 seconds or more' },
-    { mode: 'beatapi', replyMs: 41_460, qualified: true, failure: undefined },
-    { mode: 'beatapi', replyMs: 60_000, qualified: false, failure: 'Whole reply took 60 seconds or more' },
-    { mode: 'api', replyMs: 15_000, qualified: false, failure: 'First token took 10 seconds or more' }
-  ] as const)('times $mode routes that answer in $replyMs ms', async ({ mode, replyMs, qualified, failure }) => {
+    { mode: 'grunt', latencyLimitMs: undefined, replyMs: 15_000, qualified: true, failure: undefined },
+    { mode: 'grunt', latencyLimitMs: undefined, replyMs: 31_000, qualified: false, failure: 'Whole reply took 30 seconds or more' },
+    { mode: 'grunt', latencyLimitMs: 60_000, replyMs: 41_460, qualified: true, failure: undefined },
+    { mode: 'grunt', latencyLimitMs: 60_000, replyMs: 60_000, qualified: false, failure: 'Whole reply took 60 seconds or more' },
+    { mode: 'api', latencyLimitMs: undefined, replyMs: 15_000, qualified: false, failure: 'First token took 10 seconds or more' }
+  ] as const)('times $mode routes (limit=$latencyLimitMs) that answer in $replyMs ms', async ({ mode, latencyLimitMs, replyMs, qualified, failure }) => {
     let clock = 0;
     const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
     try {
@@ -448,13 +448,19 @@ describe('qualify-tool-route coding competency suite', () => {
         clock += replyMs;
         if (mode === 'api') return response;
         const headers = new Headers(response.headers);
-        headers.set('x-grunt-source', mode === 'beatapi' ? 'beatapi' : 'hermes');
+        headers.set('x-grunt-source', 'hermes');
         headers.set('x-grunt-model', 'fixture-model');
         headers.set('x-grunt-adapter-sha256', 'a'.repeat(64));
         return new Response(response.body, { headers });
       };
-      const target = mode === 'api' ? { model: 'fixture' } : { source: mode === 'beatapi' ? 'beatapi' : 'hermes' };
-      const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', ...target, fetcher, sleep: noSleep });
+      const target = mode === 'api' ? { model: 'fixture' } : { source: 'hermes' };
+      const result = await qualifyToolRoute({
+        baseUrl: 'https://fixture.example/v1',
+        ...target,
+        ...(latencyLimitMs !== undefined ? { latencyLimitMs } : {}),
+        fetcher,
+        sleep: noSleep
+      });
       expect(result.qualified).toBe(qualified);
       expect(result.verdict).toBe(qualified ? 'pass' : 'fail');
       expect(result.turns[0]).toEqual(expect.objectContaining({ elapsedMs: replyMs, passed: qualified }));

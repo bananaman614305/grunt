@@ -81,6 +81,6 @@ export class FleetSignals {
       this.routes = routes;
       this.generated = generated;
       this.etag = response.headers.get('etag') ?? undefined;
-    } catch { this.generated = -Infinity; this.etag = undefined; }
+    } catch { /* Keep the last good snapshot until MAX_AGE expires. */ }
   }
 }

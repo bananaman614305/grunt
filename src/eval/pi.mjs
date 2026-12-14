@@ -6,7 +6,10 @@ import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 
-export const daemon = 'http://127.0.0.1:8788';
+const defaultPort = /^\d+$/.test(process.env.GRUNT_PORT ?? '') && Number(process.env.GRUNT_PORT) >= 1 && Number(process.env.GRUNT_PORT) <= 65535
+  ? process.env.GRUNT_PORT
+  : '8788';
+export const daemon = `http://127.0.0.1:${defaultPort}`;
 export const pi = process.env.GRUNT_EVAL_PI ?? 'pi';
 export const managedPiEnv = Object.fromEntries([
   'GRUNT_PI_CONTEXT_PRUNER',

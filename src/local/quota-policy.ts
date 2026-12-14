@@ -3,7 +3,6 @@ import type { Adapter, Registry } from '../registry.js';
 import type { QuotaPolicy } from '../quota-policy-schema.js';
 
 // Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
-// Longer waits or pools with zero recoverable routes fail fast as global exhaustion (HTTP 402).
 export const TRANSIENT_RETRY_WINDOW_SECONDS = 60;
 
 // Public policy for the exact free route. Numeric limits describe documented

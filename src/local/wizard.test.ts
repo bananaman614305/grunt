@@ -332,6 +332,20 @@ it('stops waiting at the limit and fails without retrying an adapter that is not
   expect(lines).toEqual(['opencode: grunt is still preparing this adapter; waiting', 'opencode: FAIL — grunt returned HTTP 503', 'kilo: FAIL — grunt returned HTTP 503']);
   expect(calls).toBeGreaterThan(1);
 });
+it('propagates a caller abort during a fallback check instead of reporting no answer', async () => {
+  const { createServer } = await import('node:http');
+  const hung = createServer(() => {});
+  await new Promise<void>(resolve => hung.listen(0, '127.0.0.1', resolve));
+  const port = (hung.address() as { port: number }).port;
+  const controller = new AbortController(), lines: string[] = [], unavailable: string[] = [];
+  setTimeout(() => controller.abort(new Error('setup cancelled')), 100);
+  try {
+    await expect(checkFallbackServices(unavailable, port, line => lines.push(line), ['opencode'],
+      { limit: 5000, interval: 50, retryPreparing: false, signal: controller.signal })).rejects.toThrow('setup cancelled');
+  } finally { hung.closeAllConnections(); hung.close(); }
+  expect(lines).toEqual([]);
+  expect(unavailable).toEqual([]);
+});
 it('names a unit override whose GRUNT_SOURCES lacks an adapter and leaves it unchanged', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-unit-test-'));
   const dropIn = join(dir, '20-sources.conf'), other = join(dir, '10-other.conf');

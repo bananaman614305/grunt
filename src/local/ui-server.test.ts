@@ -12,7 +12,7 @@ import { DelegatingSource } from './delegating-source.js';
 import { FreePi, FREEPI_CLIENT_MIN, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { collectUiSnapshot } from './ui-data.js';
+import { collectUiSnapshot, withSummaries } from './ui-data.js';
 import type { UiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, renderUiHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
@@ -811,6 +811,20 @@ interface FakeNode {
   appendChild: (child: FakeNode) => FakeNode;
   addEventListener: (type: string, fn: (ev: unknown) => void) => void;
   click: () => void;
+  parent?: FakeNode | undefined;
+  remove: () => void;
+  replaceWith: (other: FakeNode) => void;
+  focus: () => void;
+}
+
+// Like a browser, detaching the focused element (or an ancestor) moves focus to the body.
+const fakeFocus: { active: FakeNode | null; body: FakeNode | null } = { active: null, body: null };
+function detachFakeNode(node: FakeNode) {
+  for (let n: FakeNode | undefined = fakeFocus.active ?? undefined; n; n = n.parent) {
+    if (n === node) { fakeFocus.active = fakeFocus.body; break; }
+  }
+  if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
+  node.parent = undefined;
 }
 
 function makeFakeNode(tag: string, initialText = ''): FakeNode {
@@ -854,6 +868,7 @@ function makeFakeNode(tag: string, initialText = ''): FakeNode {
       return this.children.map(c => c.textContent).join('');
     },
     set textContent(v: string) {
+      for (const child of [...this.children]) detachFakeNode(child);
       this.children = [];
       this._text = String(v ?? '');
     },
@@ -867,8 +882,25 @@ function makeFakeNode(tag: string, initialText = ''): FakeNode {
       return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k]! : null;
     },
     appendChild(child: FakeNode) {
+      if (child.parent) detachFakeNode(child);
       this.children.push(child);
+      child.parent = node;
       return child;
+    },
+    remove() {
+      if (node.parent) detachFakeNode(node);
+    },
+    replaceWith(other: FakeNode) {
+      const parent = node.parent;
+      if (!parent) return;
+      if (other.parent) detachFakeNode(other);
+      const index = parent.children.indexOf(node);
+      detachFakeNode(node);
+      parent.children.splice(index, 0, other);
+      other.parent = parent;
+    },
+    focus() {
+      fakeFocus.active = node;
     },
     addEventListener(type: string, fn: (ev: unknown) => void) {
       (this.listeners[type] ??= []).push(fn);
@@ -886,7 +918,10 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
   for (const match of html.matchAll(/<([a-z0-9-]+)[^>]*\bid="([^"]+)"/gi)) {
     byId.set(match[2]!, makeFakeNode(match[1]!.toLowerCase()));
   }
+  fakeFocus.body = makeFakeNode('body');
+  fakeFocus.active = fakeFocus.body;
   const doc = {
+    get activeElement() { return fakeFocus.active; },
     getElementById: (id: string) => byId.get(id) ?? null,
     createElement: (tag: string) => makeFakeNode(tag.toLowerCase()),
     createElementNS: (_ns: string, tag: string) => makeFakeNode(tag.toLowerCase()),
@@ -908,15 +943,21 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
       return nowMs;
     }
   };
+  let intervalFn: (() => void) | undefined;
   const runner = new Function('document', 'fetch', 'EventSource', 'setInterval', 'Date', UI_CLIENT_JS);
-  runner(doc, mockFetch, undefined, () => 0, FakeDate);
+  runner(doc, mockFetch, undefined, (fn: () => void) => { intervalFn = fn; return 0; }, FakeDate);
   // Flush the initial fetchOnce() microtask chain.
   await new Promise(resolve => setTimeout(resolve, 0));
   return {
+    activeElement: () => fakeFocus.active,
     el: (id: string) => {
       const node = byId.get(id);
       if (!node) throw new Error(`Missing element #${id}`);
       return node;
+    },
+    tick: (ms: number) => {
+      nowMs += ms;
+      intervalFn?.();
     },
     setSnapshot: async (next: UiSnapshot) => {
       currentSnap = next;
@@ -992,6 +1033,36 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     coolingBtn.click();
     expect(dom.el('routesTbody').children).toHaveLength(3);
 
+    // The 1s timer rewrites countdown text in place instead of rebuilding the tables.
+    const rowsBefore = [...dom.el('routesTbody').children];
+    const subBefore = dom.el('sumNextSub').children[3];
+    dom.tick(1000);
+    expect(dom.el('sumNextSub').textContent).toBe('Next back: LiveKit in 38m 27s (01:07 UTC)');
+    expect(dom.el('sumNextSub').children[3]).toBe(subBefore);
+    expect(dom.el('routesTbody').children).toEqual(rowsBefore);
+    dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
+    dom.tick(-1000);
+
+    // When a reset passes, only that route's reset cell and the schedule rows that depend on it change.
+    const livekitRow = rowsBefore.find(row => row.textContent.includes('LiveKit'))!;
+    const resetCell = livekitRow.children.find(td => td.textContent.includes('38m 28s'))!;
+    expect(resetCell).toBeDefined();
+    const scheduleBefore = [...dom.el('autoScheduleTbody').children];
+    expect(scheduleBefore.some(row => row.textContent.includes('LiveKit'))).toBe(true);
+    const otherSchedule = scheduleBefore.filter(row => !row.textContent.includes('LiveKit'));
+    expect(otherSchedule.length).toBeGreaterThan(0);
+    otherSchedule[0]!.focus();
+    dom.tick(resetAt - now + 1000);
+    expect(dom.activeElement()).toBe(otherSchedule[0]);
+    dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
+    expect(livekitRow.children).toContain(resetCell);
+    expect(resetCell.textContent).not.toMatch(/\d+m \d+s/);
+    const scheduleAfter = dom.el('autoScheduleTbody').children;
+    expect(scheduleAfter.some(row => row.textContent.includes('LiveKit'))).toBe(false);
+    expect(scheduleAfter).toHaveLength(otherSchedule.length);
+    scheduleAfter.forEach((row, i) => expect(row).toBe(otherSchedule[i]));
+    dom.tick(-(resetAt - now + 1000));
+
     // Static snapshot HTML matches Card 1 and Card 3.
     const readyStatic = renderStaticSnapshotHtml(snap);
     expect(readyStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
@@ -1065,17 +1136,17 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(exhaustedStatic).toContain('Earliest route:');
 
     // Preserves distinct semantics & tones for working, switching, transient_error, provider_exhausted, and stale/offline states.
-    await dom.setSnapshot({ ...snap, poolState: 'working', activeRequests: 2 });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'working', activeRequests: 2 }));
     expect(dom.el('sumState').textContent).toBe('Working');
     expect(dom.el('sumDot').className).toBe('dot activity');
     expect(dom.el('sumStateSub').textContent).toBe('2 active · 2 ready · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, poolState: 'switching', poolReason: 'Failover in progress across healthy providers' });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'switching', poolReason: 'Failover in progress across healthy providers' }));
     expect(dom.el('sumState').textContent).toBe('Switching');
     expect(dom.el('sumDot').className).toBe('dot warning');
     expect(dom.el('sumStateSub').textContent).toBe('Failover in progress across healthy providers');
 
-    const transientSnap = { ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' };
+    const transientSnap = withSummaries({ ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' });
     await dom.setSnapshot(transientSnap);
     expect(dom.el('sumState').textContent).toBe('Transient error');
     expect(dom.el('sumDot').className).toBe('dot warning');
@@ -1084,12 +1155,12 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(transientStatic).toContain('Transient error');
     expect(transientStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, poolState: 'provider_exhausted' });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'provider_exhausted' }));
     expect(dom.el('sumState').textContent).toBe('Provider exhausted');
     expect(dom.el('sumDot').className).toBe('dot warning');
     expect(dom.el('sumStateSub').textContent).toBe('2 ready · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' });
+    await dom.setSnapshot(withSummaries({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' }));
     expect(dom.el('sumState').textContent).toBe('Daemon offline');
     expect(dom.el('sumDot').className).toBe('dot failure');
   });

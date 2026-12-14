@@ -39,10 +39,12 @@ import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from '
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { freebuffRuntimeHook, usesFreebuffClientRoute } from './declarative-app-freebuff.js';
 import { HERMES_FREE_MODEL, hermesRuntimeHook, usesHermesNousRoute } from './declarative-app-hermes.js';
-import { loopbackHttpOrigin } from './declarative-app-http.js';
-import { PtyMcpAppTransport } from './declarative-app-pty.js';
+import { loopbackHttpOrigin, LocalHttpApp } from './declarative-app-http.js';
+import { PtyMcpAppTransport, ptyMcpProxyOptions } from './declarative-app-pty.js';
+import { McpSessionManager } from './declarative-app-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
+import { withAvailabilityFailureCapture } from './provider-error.js';
 import { SourceError } from './source-contract.js';
 import { canReplay, Sources } from './source.js';
 
@@ -2821,7 +2823,8 @@ it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/r
   expect(usesHermesNousRoute(hermesAdapter)).toBe(true);
   expect(usesFreebuffClientRoute(freebuffAdapter)).toBe(true);
 
-  const transport = new PtyMcpAppTransport('hermes', [hermesRuntimeHook, freebuffRuntimeHook]);
+  const session = new McpSessionManager('hermes', ptyMcpProxyOptions('hermes', [hermesRuntimeHook, freebuffRuntimeHook]));
+  const transport = new PtyMcpAppTransport('hermes', [hermesRuntimeHook, freebuffRuntimeHook], session);
   const augmentedHermes = structuredClone(hermesAdapter);
   const augmentedFreebuff = structuredClone(freebuffAdapter);
   transport.augmentAdapter(augmentedHermes);
@@ -3038,7 +3041,7 @@ process.stdin.on('data', part => {
     };
     let markOneshotRunning!: () => void;
     const oneshotRunning = new Promise<void>(r => { markOneshotRunning = r; });
-    const activeOneshotTurn = transport.startOneshotMcp({
+    const activeOneshotTurn = session.startOneshotMcp({
       request: makeRequest('custom-reason-sess'),
       signal: AbortSignal.timeout(10000),
       timeoutMs: 10000,
@@ -3064,3 +3067,191 @@ process.stdin.on('data', part => {
     await transport.close();
   }
 }, 25000);
+
+it('classifies missing sandbox binary ENOENT on LocalHttpApp.start as not_installed and rethrows quota/aborts in DeclarativeApp.available', async () => {
+  const dir = await makeTemp('grunt-http-enoent-');
+  const paths = await prepareAppDirectories('phase-two-fixture', dir);
+  await writeAppState('phase-two-fixture', {
+    version: 1,
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'cli',
+    installerFingerprint: 'fp'
+  }, dir);
+  const workDir = await mkdtemp(join(paths.tmp, 'req-'));
+  const httpApp = new LocalHttpApp();
+  await expect(httpApp.complete({
+    id: 'phase-two-fixture',
+    key: 'k',
+    program: '/sandbox/pkg/cli',
+    transport: { ...localHttp, startupTimeoutMs: 1000 },
+    paths,
+    spec: { mode: 'run', pkgDir: paths.pkg, homeDir: paths.home, workDir },
+    backend: { kind: 'bwrap', binary: join(dir, 'missing-bwrap') },
+    sandboxNode: process.execPath,
+    request: { model: 'phase-two-fixture', cwd: dir, stream: false, tools: [], messages: [{ role: 'user', content: 'hi' }] },
+    model: 'phase-two-fixture',
+    signal: AbortSignal.timeout(3000),
+    hasProjectInstructions: false,
+    dispatch() {},
+    retainWorkspace() {},
+    classify: () => new SourceError('upstream', 'generic upstream error')
+  })).rejects.toMatchObject({ code: 'not_installed' });
+  await httpApp.close();
+
+  const adapter: DeclarativeAppAdapter = {
+    id: 'phase-two-fixture',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'npm', package: 'fixture', version: '1.0.0', bin: 'fixture' },
+      auth: { type: 'none' },
+      transport: localHttp,
+      disclosure: 'Fixture',
+      policyUrl: 'https://example.test/privacy',
+      policyVersion: '2026-12-01'
+    }
+  };
+  await recordDataSharingConsent(dir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  await writeAppState(adapter.id, {
+    version: 1, installedAt: new Date().toISOString(), binaryRelPath: 'fixture',
+    installerFingerprint: installerFingerprint(adapter.declarativeApp.installer)
+  }, dir);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeFile(join(paths.pkg, 'fixture'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  const aborted = new AbortController();
+  aborted.abort(new Error('caller cancelled'));
+  const abortSource = new DeclarativeApp(adapter.id, { directory: dir, adapter: () => adapter });
+  await expect(abortSource.available(aborted.signal)).rejects.toThrow('caller cancelled');
+  await abortSource.close();
+
+  const midAbort = new AbortController();
+  const midAbortSource = new DeclarativeApp(adapter.id, {
+    directory: dir,
+    adapter: () => adapter,
+    prepare: async () => { midAbort.abort(new Error('aborted mid-prepare')); return {}; }
+  });
+  await expect(midAbortSource.available(midAbort.signal)).rejects.toThrow('aborted mid-prepare');
+  await midAbortSource.close();
+
+  const quotaSource = new DeclarativeApp(adapter.id, {
+    directory: dir,
+    adapter: () => adapter,
+    prepare: async () => { throw new SourceError('quota', 'rate limited', 42); }
+  });
+  await expect(quotaSource.available()).rejects.toMatchObject({ code: 'quota', retryAfter: 42 });
+  await quotaSource.close();
+
+  const observed = await withAvailabilityFailureCapture(async slot => {
+    const failing = new DeclarativeApp(adapter.id, {
+      directory: dir,
+      adapter: () => adapter,
+      prepare: async () => { throw new SourceError('logged_out', 'need login'); }
+    });
+    expect(await failing.available()).toBe(false);
+    await failing.close();
+    return slot.error;
+  });
+  expect(observed).toMatchObject({ code: 'logged_out' });
+});
+
+it.skipIf(!realBwrap)('enforces local-http choice, empty tool-call finish, SSE finish, and ordinary billing prose rules', async () => {
+  const billingProse = "Add credits to continue\nRequests with this api key can't be completed right now: the account has no available credit balance or active plan.";
+  const script = `#!/usr/bin/env node
+const http = require('node:http');
+const port = Number(process.argv[2]);
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', chunk => body += chunk);
+  req.on('end', () => {
+    const { messages } = JSON.parse(body || '{}');
+    const prompt = messages?.at(-1)?.content;
+    if (prompt === 'multi-choice') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [
+        { finish_reason: 'stop', message: { content: 'first' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ] }));
+    }
+    if (prompt === 'multi-choice-refusal') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [
+        { finish_reason: 'content_filter', message: { content: '', refusal: 'policy refusal' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ] }));
+    }
+    if (prompt === 'empty-tools') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [{ finish_reason: 'tool_calls', message: { content: '' } }] }));
+    }
+    if (prompt === 'bad-sse-finish') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return res.end('data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'mystery' }] }) + '\\n\\ndata: [DONE]\\n\\n');
+    }
+    if (prompt === 'billing-sse') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return res.end(
+        'data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: { role: 'assistant', content: ${JSON.stringify(billingProse)} }, finish_reason: null }] }) + '\\n\\n'
+        + 'data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\\n\\ndata: [DONE]\\n\\n'
+      );
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ model: 'fixture-model', choices: [{ finish_reason: 'stop', message: { content: ${JSON.stringify(billingProse)} } }] }));
+  });
+});
+server.listen(port, '127.0.0.1', () => process.stdout.write('READY:' + port + '\\n'));
+`;
+  const { source } = await setupTransport({
+    type: 'local-http',
+    args: ['{{port}}'],
+    portPattern: 'READY:(\\d+)',
+    apiPath: '/v1/chat/completions',
+    startupTimeoutMs: 5000
+  }, script, realBwrap!);
+  try {
+    const req = (content: string, stream = false) => ({
+      model: 'phase-two-fixture', cwd: process.cwd(), stream, tools: [],
+      messages: [{ role: 'user' as const, content }]
+    });
+    await expect(source.complete(req('multi-choice'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    await expect(source.complete(req('multi-choice-refusal'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    await expect(source.complete(req('empty-tools'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    await expect(source.complete(req('bad-sse-finish', true), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    const jsonReply = await source.complete(req('billing-json'), AbortSignal.timeout(5000));
+    expect(jsonReply.text).toBe(billingProse);
+    await expect(source.complete(req('billing-sse', true), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota' });
+  } finally {
+    await source.close();
+  }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('reserves a final terminal-auth status probe before confirmation expires', async () => {
+  const { source } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: '^>', promptPattern: '^>', settleMs: 100,
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const file = path.join(process.env.HOME, 'login-done');
+if (process.argv[2] === 'status') process.exit(fs.existsSync(file) ? 0 : 1);
+if (process.argv[2] === 'login') {
+  console.log('Connected');
+  // Delayed sign-in completion past the initial polling steps while reserving a final status check before 2500ms.
+  setTimeout(() => fs.writeFileSync(file, '1'), 2050);
+  setTimeout(() => process.exit(0), 2250);
+}
+`, realBwrap!, 5000, {
+    auth: {
+      type: 'terminal',
+      command: ['login'],
+      statusArgs: ['status'],
+      stepTimeoutMs: 2500,
+      steps: [{ waitFor: '^Connected$' }]
+    },
+    squire: () => ({})
+  });
+  await source.close();
+});

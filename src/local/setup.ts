@@ -64,7 +64,7 @@ import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
-import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run } from './setup-squire.js';
+import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSetupClient } from './setup-squire.js';
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gtw.ai.id/masuk', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
@@ -78,11 +78,9 @@ function setupReason(...values: unknown[]): string {
     .map(redactedText).filter(Boolean))].join(' ');
 }
 function redactedText(value: string) {
-  return value.normalize('NFKC')
+  return redactVaultSecrets(value.normalize('NFKC')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ')
-    .replace(/https?:\/\/\S+/gi, '[link omitted]')
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, '[redacted]')
-    .replace(/\b(?:gsk_|nvapi-|sk-|sk_|ghp_|eyJ)[A-Za-z0-9_+/.=-]+/g, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[link omitted]'))
     .replace(/[A-Za-z0-9_+/=-]{24,}/g, '[redacted]')
     .split(/(?<=[.!?;])\s+/)
     .filter(sentence => !/\b(?:passwords?|passcodes?|passphrases?|secrets?|credentials?|authorization|cookies?|session[ _-]+tokens?)\b/i.test(sentence))
@@ -116,25 +114,6 @@ export class SetupFailure extends SetupRefusal {
   constructor(reason: string) { super(reason, reason); }
 }
 
-function trackVault<T>(
-  provider: VaultProvider,
-  directory: string,
-  work: () => Promise<T>,
-  tracker?: SignupAttemptRollbackTracker
-): Promise<T> {
-  const active = tracker ?? currentAttemptTracker();
-  return active ? active.trackVault(provider, directory, work) : work();
-}
-
-function trackFile<T>(
-  filePath: string,
-  work: () => Promise<T>,
-  tracker?: SignupAttemptRollbackTracker
-): Promise<T> {
-  const active = tracker ?? currentAttemptTracker();
-  return active ? active.trackFile(filePath, work) : work();
-}
-
 // The provider's own HTTP 401 or 403 to a request with the saved key.
 const rejectedStatus = (error: unknown) => error instanceof SourceError && [401, 403].includes(error.diagnostics?.httpStatus ?? 0) ? error.diagnostics!.httpStatus : undefined;
 // A provider fault (HTTP 5xx, network error or timeout) says nothing about the key.
@@ -142,12 +121,10 @@ const transientFailure = (error: unknown) => error instanceof Error && error.nam
   || error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
 
 export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } ) {
-  const pending: string[] = [];
   const dropped: string[] = [];
   const reused: string[] = [];
   const ownerActions = new Map<string, string>();
   const dropReasons = new Map<string, string>();
-  const tracker = options.tracker ?? currentAttemptTracker();
   const markReused = (provider: string) => {
     if (!reused.includes(provider)) reused.push(provider);
     options.onAccessReused?.(provider);
@@ -243,9 +220,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             ...(options.stageExport ? { stageExport: true } : {}),
             notify: options.notify
           });
-          resolved = isVaultProvider(provider)
-            ? await trackVault(provider, directory, resolveGrant, tracker)
-            : await resolveGrant();
+          resolved = await resolveGrant();
           if (!newlyCaptured && await isDeadGrant(directory, provider, resolved)) {
             options.notify(`${provider}: saved key is marked dead; skipping`);
             continue;
@@ -271,7 +246,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           if (materialized && isVaultProvider(provider)
             && !(error instanceof SourceError && error.code === 'quota')
             && !transientFailure(error)) {
-            await trackVault(provider, directory, () => deleteVaultEntry(provider, directory), tracker).catch(() => {});
+            await deleteVaultEntry(provider, directory).catch(() => {});
           }
           if (error instanceof GrantVerificationError) {
             options.signal?.throwIfAborted();
@@ -336,7 +311,8 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     if (squire.withStagedCapture) await squire.withStagedCapture(provider, runProvision);
     else await runProvision();
   }
-  return { pending, dropped, reused, ownerActions, dropReasons };
+  // `pending` stays in the result for callers that read it; nothing is deferred now.
+  return { pending: [] as string[], dropped, reused, ownerActions, dropReasons };
 }
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
@@ -395,13 +371,13 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
         else if (!isQuota(error)) throw error;
       } finally { await candidate.close(); }
       if (context?.staged) {
-        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
-        await trackFile(file, () => removePrivateFile(file), tracker);
+        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
+        await removePrivateFile(file);
         return;
       }
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
-      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await trackFile(file, () => removePrivateFile(file), tracker);
-      else await trackFile(file, () => writeDeclarativeProviderGrant(id, grant, directory), tracker);
+      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await removePrivateFile(file);
+      else await writeDeclarativeProviderGrant(id, grant, directory);
       if (transientError) throw transientError;
       return;
     }
@@ -411,17 +387,17 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     const install = () => locked(async () => {
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
       if (!vaulted && context?.staged) {
-        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
+        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
       } else if (vaulted && fingerprint(vaulted) !== fingerprint(grant)) {
         if ((!context?.exported && !context?.staged) || vaulted.source === 'env') {
           throw new Error(`${id} key verified, but the local Grunt vault holds a different ${id} key; the installed key was kept. Rerun setup with vault export enabled and approve the Squire passkey export, or review it with usegrunt vault`);
         }
         const installed = await loadReceipt();
         const previous = installed && fingerprint(installed) === fingerprint(vaulted) ? vaulted : undefined;
-        await trackFile(file, () => writeGrantReceipt(id, receipt, proof, directory, { replacement: previous ? { previous } : {} }), tracker);
-        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
+        await writeGrantReceipt(id, receipt, proof, directory, { replacement: previous ? { previous } : {} });
+        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
       }
-      await trackFile(file, () => writeGrantReceipt(id, receipt, proof, directory), tracker);
+      await writeGrantReceipt(id, receipt, proof, directory);
       const saved = await loadReceipt();
       if (!saved || fingerprint(saved) !== fingerprint(grant)) throw new Error(`${id} key verified but the daemon cannot load it; review the ${id} entry with usegrunt vault`);
     });
@@ -433,7 +409,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       else if (!isQuota(error) && stale && !limited) {
         await locked(async () => {
           const current = await loadReceipt();
-          if (current && fingerprint(current) === stale) await trackFile(file, () => removePrivateFile(file), tracker);
+          if (current && fingerprint(current) === stale) await removePrivateFile(file);
         });
       }
       throw error;
@@ -458,10 +434,10 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     if (transport === 'direct') {
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
       if (!vaulted || (vaulted.source !== 'env' && fingerprint(vaulted) !== fingerprint(grant))) {
-        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
+        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
       }
     }
-    await trackFile(file, () => writeGrantReceipt(id, receipt, checked, directory), tracker);
+    await writeGrantReceipt(id, receipt, checked, directory);
   } : undefined;
   try {
     const result = await setupProviders(squire, { hasKey, addGrant, ...(addVerifiedGrant ? { addVerifiedGrant } : {}) }, {
@@ -544,7 +520,6 @@ export class BrowserSquire implements SetupSquire {
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
   private stagedProviders = new Map<string, number>();
-  private stageGeminiCapture = false;
   stagedGrant(provider: string) {
     const normalized = vaultProviderForService(provider) ?? provider;
     const entry = this.capturedInMemory.get(normalized) ?? this.capturedInMemory.get(provider);
@@ -905,7 +880,7 @@ export class BrowserSquire implements SetupSquire {
     if (!secret) throw new Error(`Squire returned no usable API key field for ${provider}`);
     const targetDirectory = options.directory ?? configRoot();
     if (!options.stage) {
-      await trackVault(provider, targetDirectory, () => writeVaultEntry(provider, { api_key: secret, origin, source: 'squire' }, targetDirectory));
+      await writeVaultEntry(provider, { api_key: secret, origin, source: 'squire' }, targetDirectory);
     }
     return { base_url: origin, token: secret };
   }
@@ -920,21 +895,6 @@ export class BrowserSquire implements SetupSquire {
       }
       if (result.run.state !== 'completed') throw new SetupFailure(result.reason ?? 'browser could not continue');
     } finally { this.signupFacts.delete(service); }
-  }
-  async captureGeminiKey(url: string, goal: string, signal?: AbortSignal) {
-    const provider = 'gemini';
-    if (this.stageGeminiCapture) throw new SetupFailure('gemini: signup is already in progress');
-    this.stageGeminiCapture = true;
-    this.capturedInMemory.delete(provider);
-    try {
-      await this.signup(provider, url, goal, undefined, signal);
-      const grant = this.capturedInMemory.get(provider);
-      if (!grant) throw new SetupFailure(`${provider}: signup completed without capturing a key`);
-      return grant;
-    } finally {
-      this.capturedInMemory.delete(provider);
-      this.stageGeminiCapture = false;
-    }
   }
   private drive(provider: string, url?: string, goal?: string, attemptSignal?: AbortSignal): Promise<Run> {
     if (this.closed) return Promise.reject(new Error('Squire setup is closed'));
@@ -1055,8 +1015,7 @@ export class BrowserSquire implements SetupSquire {
             if (replacingKey && token && await isDeadGrant(this.directory, provider, { base_url: origin, token })) {
               throw new Error('The captured key was already rejected by the provider');
             }
-            const stageInMemory = this.stagedProviders.has(provider) || this.stagedProviders.has(normalized)
-              || (provider === 'gemini' && this.stageGeminiCapture);
+            const stageInMemory = this.stagedProviders.has(provider) || this.stagedProviders.has(normalized);
             const persist = () => persistCapturedCredential({
               provider, directory: this.directory, registry, fallbackUrl: url,
               credential: { kind: 'api_key', fields: record.fields, service: provider, url: record.origin },
@@ -1064,11 +1023,8 @@ export class BrowserSquire implements SetupSquire {
               ...(isVaultProvider(normalized) ? { stagedMeta: this.localVaultSummary(normalized, defaultProviderOrigin(normalized)) } : {}),
               storeInMemory: grant => { this.capturedInMemory.set(grant.provider, grant); },
             });
-            const captured = !stageInMemory && isVaultProvider(normalized)
-              ? await trackVault(normalized, this.directory, persist, activeTracker)
-              : activeTracker
-                ? await activeTracker.trackFile(this.directory, persist)
-                : await persist();
+            // Squire can call this sink outside the attempt's async context.
+            const captured = activeTracker ? await activeTracker.observe(persist) : await persist();
             if (!captured) throw new Error('The browser did not capture a provider key');
             this.metadata = undefined;
             this.grants.delete(localVaultReference(normalized));
@@ -1155,14 +1111,14 @@ export async function bootstrapKilo(
       let directOrigin: string | undefined;
       try { directOrigin = validateDirectOrigin('kilo', validated.base_url); } catch { /* Squire egress grant. */ }
       if (directOrigin) {
-        await trackVault('kilo', directory, () => writeVaultEntry('kilo', { api_key: validated.token, origin: directOrigin, source: 'squire' }, directory), tracker);
-        await trackFile(kiloGrantPath, () => removePrivateFile(kiloGrantPath), tracker);
+        await writeVaultEntry('kilo', { api_key: validated.token, origin: directOrigin, source: 'squire' }, directory);
+        await removePrivateFile(kiloGrantPath);
       } else {
-        await trackFile(kiloGrantPath, () => writePrivateProviderGrant('kilo', validated, directory), tracker);
+        await writePrivateProviderGrant('kilo', validated, directory);
         // Remove any dead local vault entry so the verified egress grant is read.
         const vaulted = await readVaultGrant('kilo', directory).catch(() => undefined);
         if (vaulted && await isDeadGrant(directory, 'kilo', vaulted)) {
-          await trackVault('kilo', directory, () => deleteVaultEntry('kilo', directory), tracker).catch(() => {});
+          await deleteVaultEntry('kilo', directory).catch(() => {});
         }
       }
       await clearDeadKeys(directory, 'kilo').catch(() => {});
@@ -1241,10 +1197,15 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         const result = await setupGemini(signupUrl, {
           directory: location, notify,
           signup: async goal => {
-            const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
-            if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
+            const client = squire as SquireSetupClient;
+            if (!client.signup || !client.stagedGrant || !client.withStagedCapture) throw new Error(`${provider} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
             await ensureConnected();
-            return capture.call(squire, signupUrl, goal);
+            return client.withStagedCapture(provider, async () => {
+              await client.signup!(provider, signupUrl, goal);
+              const grant = client.stagedGrant!(provider);
+              if (!grant) throw new SetupFailure(`${provider}: signup completed without capturing a key`);
+              return grant;
+            });
           },
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...signalOpt
@@ -1292,7 +1253,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
             const signup = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>).signup;
             if (!signup) throw new Error(`Free-Pi requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
             await ensureConnected();
-            // The device code is a fact Squire types; dropping it left the field empty.
             await signup.call(squire, service, url, instructions, facts);
           }
         },
@@ -1372,15 +1332,15 @@ export async function setup(notify = console.log, providers: string[] = [], opti
               }
             } finally { await candidate.close(); }
             if (context?.staged) {
-              await trackVault('nvidia', location, () => writeVaultEntry('nvidia', { api_key: grant.token, origin: validateDirectOrigin('nvidia', grant.base_url), source: 'squire' }, location), tracker);
-              await trackFile(nvidiaGrantPath, () => removePrivateFile(nvidiaGrantPath), tracker);
+              await writeVaultEntry('nvidia', { api_key: grant.token, origin: validateDirectOrigin('nvidia', grant.base_url), source: 'squire' }, location);
+              await removePrivateFile(nvidiaGrantPath);
               return;
             }
             const vaulted = await readVaultGrant('nvidia', location).catch(() => undefined);
             if (vaulted && vaulted.base_url === grant.base_url && vaulted.token === grant.token) {
-              await trackFile(nvidiaGrantPath, () => removePrivateFile(nvidiaGrantPath), tracker);
+              await removePrivateFile(nvidiaGrantPath);
             } else {
-              await trackFile(nvidiaGrantPath, () => writeNvidiaGrant(grant, location), tracker);
+              await writeNvidiaGrant(grant, location);
             }
           }
         }, {

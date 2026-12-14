@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
+import { shellQuote } from './process-utils.js';
 
 // Freebuff ships as a Bun-compiled binary. Grunt reads the JavaScript bundle
 // out of the binary the app installed, changes only where local tools run,
@@ -112,8 +113,10 @@ export interface PreparedFreebuffClient { bundle: string }
 // written under the app package folder, which the sandbox mounts read-only.
 export async function prepareFreebuffClient(options: { home: string; pkg: string; visiblePkg: string }): Promise<PreparedFreebuffClient> {
   const binaryPath = join(options.home, FREEBUFF_BINARY);
-  const binary = await readFile(binaryPath).catch(() => { throw new Error('The Freebuff app binary is not installed'); });
-  // A new binary or a changed patch gets a fresh copy.
+  const binary = await readFile(binaryPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') throw new Error('The Freebuff app binary is not installed');
+    throw error;
+  });
   const key = createHash('sha256').update(binary).update(JSON.stringify(PATCHES)).update(FREEBUFF_PRELUDE).digest('hex').slice(0, 32);
   const hostDir = join(options.pkg, BUNDLE_DIR, key);
   const visibleDir = posix.join(options.visiblePkg, BUNDLE_DIR, key);
@@ -646,7 +649,7 @@ function terminalResult(command: string, text: string) {
   return { command, stdout: text, ...(exit ? { exitCode: Number(exit[1]) } : {}) };
 }
 
-const quote = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+const quote = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : shellQuote(value);
 
 // Splits ripgrep flags the way a shell would, without expansion. Returns
 // undefined for input a shell would treat specially.
