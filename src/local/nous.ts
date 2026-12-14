@@ -1,3 +1,4 @@
+import { isZeroPriceValue } from './http-completion.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
@@ -676,15 +677,11 @@ type CatalogModel = {
   supported_parameters?: unknown;
 };
 
-function isZero(value: unknown): boolean {
-  return value === 0 || (typeof value === 'string' && /^0(?:\.0+)?$/.test(value));
-}
-
 function isFreeModel(model: CatalogModel): boolean {
   const pricing = model.pricing;
   if (!pricing || typeof pricing !== 'object' || Array.isArray(pricing)) return false;
   const fields = pricing as Record<string, unknown>;
-  return isZero(fields.prompt) && isZero(fields.completion) && Object.values(fields).every(isZero)
+  return isZeroPriceValue(fields.prompt) && isZeroPriceValue(fields.completion) && Object.values(fields).every(isZeroPriceValue)
     && typeof model.context_length === 'number' && Number.isSafeInteger(model.context_length) && model.context_length >= 200_000
     && Array.isArray(model.supported_parameters) && model.supported_parameters.includes('tools');
 }

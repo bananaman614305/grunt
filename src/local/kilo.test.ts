@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
+import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog, verifyKiloGrant } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { writeVaultEntry } from './vault.js';
@@ -988,4 +988,11 @@ it('clamps outgoing max_tokens and attempt diagnostics against per-model live ca
   await expect(overBudget.source.complete({ ...request(), maxTokens: 65536 }, AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'refused', diagnostics: { failureReason: 'completion_usage' }
   });
+});
+
+it('reports malformed Kilo key-verification responses as key-verification failures', async () => {
+  const fetcher = vi.fn(async () => new Response('{not json', { status: 200, headers: { 'content-type': 'application/json' } }));
+  const failure = await verifyKiloGrant({ base_url: 'https://kilo.example', token: 'kilo-key' }, { fetcher: fetcher as unknown as typeof fetch }).catch((error: unknown) => error);
+  expect(failure).toMatchObject({ message: 'Kilo key verification failed' });
+  expect((failure as Error).message).not.toContain('metadata');
 });

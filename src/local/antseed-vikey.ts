@@ -1,6 +1,6 @@
 import { diagnosticFetch } from './diagnostic-types.js';
 import { isDeepSeekV41Model } from './free-api.js';
-import { buildOpenAiChatBody, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { buildOpenAiChatBody, executeOpenAiHttpCompletion, isZeroPriceValue, openAiHttpFailure } from './http-completion.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { sellerQuota } from './quota-policy.js';
 import type { SellerQuota } from './quota-policy.js';
@@ -86,7 +86,7 @@ export class AntseedVikey implements Source {
         acceptResponse: async response => {
           const prices = ['input', 'cached-input', 'output'].map(kind => response.headers.get(`x-antseed-${kind}-usd-per-million`));
           if (response.headers.get('x-antseed-peer-id') !== ANTSEED_BUYER_PEER || response.headers.get('x-antseed-unit-priced') !== '0'
-            || prices.some(price => price === null || !/^0(?:\.0+)?$/.test(price))) {
+            || prices.some(price => price === null || !isZeroPriceValue(price))) {
             await response.body?.cancel();
             throw new SourceError('refused', 'Antseed Vikey did not attest the pinned $0 offer');
           }
