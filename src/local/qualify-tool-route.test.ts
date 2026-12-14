@@ -13,7 +13,7 @@ interface ProbeRequest {
 }
 
 interface FixtureOptions {
-  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'numeric-id' | 'truncated-reasoning';
+  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'long-invalid-json' | 'truncated-long-json' | 'quoted-position' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
   required?: 'call' | 'text';
   named?: 'chosen' | 'other';
   l1?: 'pass' | 'pass-with-dollar-amp' | 'read-only' | 'skip-tests' | 'loop-after-green' | 'hallucinated-edit-schema' | 'fails-hidden-mutation' | 'edit-test-file';
@@ -26,6 +26,14 @@ const noSleep = async () => {};
 function reply(delta: Record<string, unknown>, finishReason = 'stop') {
   const event = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
   return new Response(event({ choices: [{ index: 0, delta }] })
+    + event({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
+    + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+}
+
+// One SSE event per delta, as providers stream tool calls in pieces.
+function chunked(deltas: Record<string, unknown>[], finishReason: string) {
+  const event = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
+  return new Response(deltas.map(delta => event({ choices: [{ index: 0, delta }] })).join('')
     + event({ choices: [{ index: 0, delta: {}, finish_reason: finishReason }] })
     + 'data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
 }
@@ -62,6 +70,35 @@ function fixture(options: FixtureOptions = {}) {
             return reply({ reasoning_content: 'Thinking deeply about READY...' }, 'length');
           }
           if (opts.auto === 'bad-args') return call('read_file', { ...args, start_line: 0 });
+          if (opts.auto === 'long-bad-args') return call('read_file', { ...args, path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0 });
+          if (opts.auto === 'quoted-position') {
+            // Node gives no offset here and quotes the text, which itself reads like a position.
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-quoted', type: 'function', function: { name: 'read_file', arguments: '! at position 9' } }]
+            }, 'tool_calls');
+          }
+          if (opts.auto === 'long-invalid-json' || opts.auto === 'truncated-long-json') {
+            // Node quotes text around an unexpected token and reports a position for a missing comma;
+            // the bad spot sits past the 500-character excerpt cutoff in both.
+            const text = opts.auto === 'long-invalid-json'
+              ? `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`
+              : `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`;
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-long-json', type: 'function', function: { name: 'read_file', arguments: text } }]
+            }, 'tool_calls');
+          }
+          if (opts.auto === 'invalid-json') {
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-json', type: 'function', function: { name: 'read_file', arguments: '{"path": "src/status.ts", ' } }]
+            }, 'tool_calls');
+          }
+          if (opts.auto === 'null-id' || opts.auto === 'null-id-only') {
+            const text = JSON.stringify(args);
+            return chunked([
+              { tool_calls: [{ index: 0, id: opts.auto === 'null-id' ? 'call-split' : null, type: 'function', function: { name: 'read_file', arguments: text.slice(0, 10) } }] },
+              { tool_calls: [{ index: 0, id: null, function: { arguments: text.slice(10) } }] }
+            ], 'tool_calls');
+          }
           if (opts.auto === 'numeric-id') {
             return reply({
               tool_calls: [{ index: 0, id: 7, type: 'function', function: { name: 'read_file', arguments: JSON.stringify(args) } }]
@@ -325,12 +362,12 @@ describe('qualify-tool-route coding competency suite', () => {
   });
 
   it.each([
-    { label: 'L0 auto fails to abstain', options: { auto: 'read_file' as const }, scenario: 'tool-choice', failure: 'Expected plain-text READY abstention under tool_choice=auto' },
     { label: 'L0 required returns text', options: { required: 'text' as const }, scenario: 'tool-choice', failure: 'Expected a function tool call under tool_choice=required' },
     { label: 'L0 named picks another tool', options: { named: 'other' as const }, scenario: 'tool-choice', failure: 'Expected named tool call read_snapshot' },
     { label: 'L0 unknown tool name', options: { auto: 'delete_repo' as const }, scenario: 'tool-choice', failure: 'Tool call names a function that was not supplied' },
     { label: 'L0 invalid JSON schema args', options: { auto: 'bad-args' as const }, scenario: 'tool-choice', failure: 'Tool arguments do not match the JSON schema' },
     { label: 'L0 non-string tool call ID', options: { auto: 'numeric-id' as const }, scenario: 'tool-choice', failure: 'Tool call ID is not a string' },
+    { label: 'L0 tool call ID null on every chunk', options: { auto: 'null-id-only' as const }, scenario: 'tool-choice', failure: 'Invalid or reused function call ID' },
     { label: 'reasoning truncation with empty content', options: { auto: 'truncated-reasoning' as const }, scenario: 'tool-choice', failure: 'Response truncated at max_tokens without content or tool call' },
     { label: 'L1 read-only without edit', options: { l1: 'read-only' as const }, scenario: 'l1-single-file', failure: 'Stopped without editing any implementation file' },
     { label: 'L1 stops without running tests', options: { l1: 'skip-tests' as const }, scenario: 'l1-single-file', failure: 'Stopped without verifying passing tests after the latest edit' },
@@ -349,6 +386,78 @@ describe('qualify-tool-route coding competency suite', () => {
     const failedTurn = result.turns.find(turn => !turn.passed);
     expect(failedTurn).toMatchObject({ scenario, errorKind: 'model' });
     expect(failedTurn?.failure).toContain(failure);
+  });
+
+  it.each([
+    { label: 'a schema-valid supplied tool call', auto: 'read_file' as const },
+    { label: 'a streamed call whose later chunks carry a null ID', auto: 'null-id' as const }
+  ])('passes L0 auto when the model answers with $label', async ({ auto }) => {
+    const { fetcher } = fixture({ auto });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+    expect(result.turns[0]).toMatchObject({ scenario: 'tool-choice', toolChoice: 'auto', passed: true, tool: 'read_file' });
+    expect(result.verdict).toBe('pass');
+    expect(result.qualified).toBe(true);
+  });
+
+  it.each([
+    {
+      label: 'schema violation',
+      auto: 'bad-args' as const,
+      failure: 'Tool arguments do not match the JSON schema',
+      excerpt: JSON.stringify({ path: 'src/status.ts', start_line: 0, end_line: 2 }),
+      argumentError: '/start_line minimum: must be >= 1'
+    },
+    {
+      label: 'schema violation over 500 characters',
+      auto: 'long-bad-args' as const,
+      failure: 'Tool arguments do not match the JSON schema',
+      excerpt: JSON.stringify({ path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0, end_line: 2 }).slice(0, 500),
+      argumentError: '/start_line minimum: must be >= 1'
+    },
+    {
+      label: 'invalid JSON',
+      auto: 'invalid-json' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: '{"path": "src/status.ts", ',
+      argumentError: 'invalid JSON at position 26'
+    },
+    {
+      label: 'invalid JSON whose quoted text looks like a parse position',
+      auto: 'quoted-position' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: '! at position 9',
+      argumentError: 'invalid JSON'
+    },
+    {
+      label: 'invalid JSON over 500 characters without a parse position',
+      auto: 'long-invalid-json' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`.slice(0, 500),
+      argumentError: 'invalid JSON'
+    },
+    {
+      label: 'invalid JSON over 500 characters with a parse position',
+      auto: 'truncated-long-json' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`.slice(0, 500),
+      argumentError: 'invalid JSON at position 616'
+    }
+  ])('records the tool name, argument excerpt, and failing check on $label', async ({ auto, failure, excerpt, argumentError }) => {
+    const { fetcher } = fixture({ auto });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+    expect(result.verdict).toBe('fail');
+    expect(result.turns[0]).toMatchObject({
+      scenario: 'tool-choice',
+      passed: false,
+      errorKind: 'model',
+      failure,
+      tool: 'read_file',
+      bodyExcerpt: excerpt,
+      argumentError
+    });
+    expect(result.turns[0].bodyExcerpt.length).toBeLessThanOrEqual(500);
+    // No argument text past the cutoff may reach the sample through any field.
+    expect(JSON.stringify(result.turns[0])).not.toContain('BEYOND_CUTOFF');
   });
 
   it('retries transient 429/5xx/empty-stream errors with Retry-After and backoff, passing when upstream recovers', async () => {
