@@ -3,14 +3,17 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
 import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
+import { formatResetCountdown } from './provider-error.js';
+import { OBSERVATION_PATH } from './observe.js';
+import type { Observation } from './observe.js';
 import type { MaintenanceEntry } from './maintenance.js';
 
-export const OBSERVATION_PATH = '/v1/observe';
+export { OBSERVATION_PATH } from './observe.js';
 
 export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
@@ -297,7 +300,90 @@ export function parseStatus(value: unknown): PoolSnapshot {
       }
     }
   }
-  return { version: 1, updatedAt: item.updatedAt, ...(poolState ? { poolState } : {}), ...(pool ? { pool } : {}), activeRequests: item.activeRequests, sources };
+  const snapshot: PoolSnapshot = { version: 1, updatedAt: item.updatedAt, activeRequests: item.activeRequests, sources };
+  if (pool) return { ...snapshot, poolState: pool.state, pool };
+  if (poolState) return { ...snapshot, poolState, pool: resolvePoolState({ ...snapshot, poolState }) };
+  // Keep absent wire state distinguishable so callers can use live failover evidence.
+  return snapshot;
+}
+
+export async function fetchStatusObservation(port: number, fetcher: typeof fetch = fetch, signal?: AbortSignal): Promise<Observation | null> {
+  const report = await fetchBoundedJson(
+    `http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=0`, fetcher, 2 * 1024 * 1024, signal
+  ).catch(() => null) as Observation | null;
+  return report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report : null;
+}
+
+export function isStatusRouteRoutable(source: SourceSnapshot, now: number, observed?: Observation['routes'][number]): boolean {
+  if (source.state !== 'ready' && source.state !== 'available' && source.state !== 'answering') return false;
+  if (source.routable !== undefined) {
+    return source.routable || (source.probeFresh === undefined && !observed?.retired);
+  }
+  const retryAt = source.retryAt ?? observed?.cooldown?.until;
+  return !observed?.retired && (retryAt == null || retryAt <= now);
+}
+
+/** Legacy status has no switch metadata. Use live retry evidence when observation is available. */
+export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observation | null): PoolStateInfo {
+  if (snapshot.pool) return snapshot.pool;
+
+  // Observation can arrive later than the status snapshot. Classify cooldowns at snapshot time.
+  const { updatedAt } = snapshot;
+
+  const enabled = snapshot.sources.filter(source => source.state !== 'disabled');
+  const observedRoutes = new Map(observation?.routes?.filter(route => route && typeof route.id === 'string')
+    .map(route => [route.id, route]));
+  let readyCount = 0, exhaustedCount = 0, unconfiguredCount = 0, errorCount = 0;
+  let pending = false;
+  let earliestResetAt: number | undefined;
+  for (const source of enabled) {
+    const observed = observedRoutes.get(source.id);
+    if (isStatusRouteRoutable(source, updatedAt, observed)) readyCount++;
+    else if (source.state === 'connecting' || source.state === 'verifying' || source.state === 'unknown') pending = true;
+    else if (source.state === 'limited') exhaustedCount++;
+    else if (source.state === 'error') errorCount++;
+    else if (source.state === 'unavailable' || source.state === 'approval') {
+      if (!source.failureCause || source.failureCause === 'unconfigured') unconfiguredCount++;
+      else errorCount++;
+    }
+    if (source.state === 'limited' || source.state === 'error') {
+      const retryAt = source.retryAt ?? observed?.cooldown?.until;
+      if (typeof retryAt === 'number' && retryAt > updatedAt) {
+        earliestResetAt = Math.min(earliestResetAt ?? retryAt, retryAt);
+      }
+    }
+  }
+  const counts = {
+    readyCount, exhaustedCount, unconfiguredCount, errorCount,
+    ...(earliestResetAt === undefined ? {} : { earliestResetAt })
+  };
+  if (snapshot.poolState) return { ...counts, state: snapshot.poolState, detail: snapshot.poolState.replaceAll('_', ' ') };
+  if (!readyCount && !pending) {
+    if (earliestResetAt !== undefined && earliestResetAt - updatedAt <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
+      const wait = formatResetCountdown((earliestResetAt - updatedAt) / 1000);
+      return { ...counts, state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.` };
+    }
+    return {
+      ...counts, state: 'globally_exhausted',
+      detail: enabled.length ? `0 of ${enabled.length} configured routes are routable right now` : 'No routes configured yet'
+    };
+  }
+  const active = snapshot.activeRequests;
+  if (active > 0 && observation?.inFlight?.some(request => request?.kind !== 'maintenance' && Array.isArray(request?.attempts)
+    && (request.attempts.length > 1 || (request.state === 'routing' && request.attempts.length > 0)))) {
+    return { ...counts, state: 'switching', detail: 'Failover in progress across healthy providers' };
+  }
+  const limitedNote = exhaustedCount ? `; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} hit quota limits` : '';
+  if (active > 0) {
+    return {
+      ...counts, state: 'working',
+      detail: `${active} active request${active === 1 ? '' : 's'} across ${readyCount} routable provider${readyCount === 1 ? '' : 's'}${limitedNote}`
+    };
+  }
+  return {
+    ...counts, state: 'idle',
+    detail: readyCount ? `${readyCount} routable provider${readyCount === 1 ? '' : 's'} ready${limitedNote}` : 'Idle; routes ready for requests.'
+  };
 }
 
 export async function fetchStatus(options: { port: number; fetcher?: typeof fetch; signal?: AbortSignal; setupComplete?: boolean }): Promise<PoolSnapshot> {

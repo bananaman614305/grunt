@@ -576,7 +576,10 @@ it('keeps automatic discovery and later local opt-in adds working when no-arg in
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
     if (String(input).startsWith(`${base}/`)) return dispatch(new Request(input, init));
     if (String(input) === registryUrl) {
-      return Response.json(serveRestored ? restoredRegistry : initialRegistry, { headers: { etag: serveRestored ? '"restored-2"' : '"inactive-1"' } });
+      const etag = serveRestored ? '"restored-2"' : '"inactive-1"';
+      // A startup refresh of the cached publication must not rewrite it while the fixture publishes the next one.
+      if (new Headers(init?.headers).get('If-None-Match') === etag) return new Response(null, { status: 304 });
+      return Response.json(serveRestored ? restoredRegistry : initialRegistry, { headers: { etag } });
     }
     return new Response(null, { status: 304 });
   });
