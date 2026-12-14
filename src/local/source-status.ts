@@ -1,5 +1,5 @@
 import { evidence, posterior, type Speed } from './bandit.js';
-import { admittedModels, bundledRuntimeRegistry, selectableModels, type Registry } from '../registry.js';
+import { admittedModels, bundledRuntimeRegistry, adapterModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import type { LocalLimitReason, Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
@@ -12,9 +12,10 @@ import { diagnosticErrors, currentDiagnosticContext, isDiagnosticModel, recordAt
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
-import { AccountParkingError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
-import type { ProviderFailureCause } from './provider-error.js';
-import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
+import { AccountParkingError, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
+import type { ProviderFailureCause } from './diagnostic-types.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
+import { isOwnerActionReason, SIGNUP_CAPTCHA_REQUIRED, type OwnerActionReason } from './setup-failure.js';
 
 // Negative admission evidence may delay discovery, never authorize dispatch.
 // Share one bounded window across routing, model-list and recovery metadata reads.
@@ -89,7 +90,7 @@ interface Observation {
   failure?: ErrorCode;
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
-  localLimit?: LocalLimit;
+  localLimit?: LocalLimitReason;
   localRetryAt?: number;
   availabilityQuota?: boolean;
   retryAt?: number;
@@ -106,8 +107,7 @@ const failureCode = (error: unknown): ErrorCode => {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   return typeof code === 'string' && codes.has(code as ErrorCode) ? code as ErrorCode : 'upstream';
 };
-export type LocalLimit = LocalLimitReason;
-function localLimitOf(error: unknown): LocalLimit | undefined {
+function localLimitOf(error: unknown): LocalLimitReason | undefined {
   const reason = error instanceof SourceError ? error.diagnostics?.failureReason : undefined;
   return isLocalLimitReason(reason) ? reason : undefined;
 }
@@ -117,10 +117,21 @@ const detail: Record<SourceState, string> = {
   limited: 'Free quota or rate limit reached', error: 'Source failed; another source may answer', disabled: 'Routing is disabled',
   unavailable: 'Not currently available; run usegrunt setup'
 };
+const ownerActionHints = {
+  [SIGNUP_CAPTCHA_REQUIRED]: 'captcha required',
+  'Squire sign-in required': 'sign in with Trusty Squire',
+  'human verification required': 'browser verification required',
+  'sign-in verification required': 'sign-in verification required',
+  'owner verification required': 'owner verification required',
+  'phone verification required': 'phone verification required',
+  'payment required': 'payment required',
+  'needs Nous login': 'sign-in required',
+  'approval required': 'approval required'
+} satisfies Record<OwnerActionReason, string>;
 
 export function inputLimitModel(id: string, registry: Registry = bundledRuntimeRegistry, modelOverride?: string) {
   const adapter = registry.adapters.find(entry => entry.id === id);
-  const configured = [...new Set(selectableModels(adapter))].sort();
+  const configured = [...new Set(adapterModels(adapter))].sort();
   // Use the pool's admission policy even for named calls.
   const eligible = adapter ? dispatchGate.run({ automatic: true }, () => admittedModels(adapter, registry)) : [];
   const admitted = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
@@ -232,19 +243,21 @@ export class SourceStatus {
     // stale, so the next request probes again instead of reusing it.
     if (reason === undefined && entry.available === false) delete entry.availabilityCheckedAt;
     // Browser diagnostics can append page text. Only use fixed local classifications.
-    switch (reason?.split(';', 1)[0]) {
+    const fixed = reason?.split(';', 1)[0];
+    if (isOwnerActionReason(fixed)) {
+      entry.needsHumanVerification = true;
+      if (fixed === 'needs Nous login') entry.failureCause = 'auth_invalid';
+      const resume = fixed === 'Squire sign-in required' ? ' via npx usegrunt setup' : `; run usegrunt add ${id}`;
+      entry.setupFailure = `setup incomplete: ${ownerActionHints[fixed]}${resume}`;
+      return;
+    }
+    switch (fixed) {
       case undefined: case 'cancelled': case 'quota exhausted': delete entry.setupFailure; break;
       case 'free promotion expired':
         entry.failureCause = 'offer_ended';
         entry.setupFailure = 'free promotion expired; select another free route'; break;
       case 'startup isolation check failed': entry.setupFailure = 'startup isolation check failed; inspect startup config and rerun usegrunt setup'; break;
-      case 'needs human verification': case 'browser requested an approval':
-        entry.needsHumanVerification = true;
-        entry.setupFailure = `setup incomplete: browser verification required; run usegrunt add ${id}`; break;
-      case 'approval required':
-        entry.needsHumanVerification = true;
-        entry.setupFailure = `setup incomplete: approval required; run usegrunt add ${id}`; break;
-      case 'needs Nous login': case 'sign-in required':
+      case 'sign-in required':
         entry.needsHumanVerification = true;
         entry.failureCause = 'auth_invalid';
         entry.setupFailure = `setup incomplete: sign-in required; run usegrunt add ${id}`; break;
@@ -260,13 +273,10 @@ export class SourceStatus {
       case 'timed out':
         entry.failureCause = 'transient';
         entry.setupFailure = 'provider timed out during setup; retry later'; break;
-      case 'Squire sign-in required':
-        entry.needsHumanVerification = true;
-        entry.setupFailure = 'setup incomplete: sign in with Trusty Squire via npx usegrunt setup'; break;
       case 'Squire sign-in browser unavailable':
         entry.setupFailure = 'setup incomplete: Trusty Squire could not open a sign-in browser'; break;
       case 'Squire unavailable': case 'browser could not continue':
-        entry.setupFailure = `setup incomplete: Squire could not finish; run ${SQUIRE_CONNECT_COMMAND} then usegrunt setup`; break;
+        entry.setupFailure = 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect'; break;
       case 'required software unavailable':
         entry.setupFailure = `setup incomplete: required software unavailable; run usegrunt add ${id}`; break;
       case 'requires uv or a newer Python':
@@ -303,12 +313,12 @@ export class SourceStatus {
   }
   localLimit(id: string) { return this.observations.get(id)?.localLimit; }
   // Grunt's own limit on this route and when it lifts, while it still applies.
-  activeLocalLimit(id: string): { reason: LocalLimit; retryAt?: number } | undefined {
+  activeLocalLimit(id: string): { reason: LocalLimitReason; retryAt?: number } | undefined {
     const entry = this.observations.get(id);
     if (!entry?.localLimit || (entry.localRetryAt !== undefined && entry.localRetryAt <= this.now())) return undefined;
     return { reason: entry.localLimit, ...(entry.localRetryAt === undefined ? {} : { retryAt: entry.localRetryAt }) };
   }
-  private markLocal(entry: Observation, local: LocalLimit, error: unknown) {
+  private markLocal(entry: Observation, local: LocalLimitReason, error: unknown) {
     entry.localLimit = local;
     const seconds = error instanceof SourceError ? error.retryAfter : undefined;
     if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) entry.localRetryAt = this.now() + seconds * 1000;

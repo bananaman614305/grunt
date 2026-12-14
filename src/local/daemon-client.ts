@@ -1,4 +1,5 @@
-import { diagnosticErrors } from './diagnostic-types.js';
+import { MAX_DATE_MS } from '../validation-constants.js';
+import { diagnosticErrors, providerFailureCauses, type ProviderFailureCause } from './diagnostic-types.js';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
@@ -9,8 +10,6 @@ import { readPrivateJson } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
-import { providerFailureCauses } from './source-contract.js';
-import type { ProviderFailureCause } from './source-contract.js';
 import { classifyPoolState, POOL_STATES, SOURCE_STATES, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
@@ -212,7 +211,7 @@ export function parseStatus(value: unknown): PoolSnapshot {
     }
     for (const key of ['lastReplyMs', 'lastSuccessAt', 'retryAt'] as const) {
       if (source[key] !== undefined) {
-        if (!nonNegativeFinite(source[key]) || (key === 'lastSuccessAt' && source[key] > 8640000000000000)) throw new Error('Invalid local source status');
+        if (!nonNegativeFinite(source[key]) || (key === 'lastSuccessAt' && source[key] > MAX_DATE_MS)) throw new Error('Invalid local source status');
         result[key] = source[key];
       }
     }
@@ -246,7 +245,7 @@ export function parseStatus(value: unknown): PoolSnapshot {
       pool.toolReadyCount = rawPool.toolReadyCount;
     }
     if (rawPool.earliestResetAt !== undefined) {
-      if (!nonNegativeFinite(rawPool.earliestResetAt) || rawPool.earliestResetAt > 8640000000000000) throw new Error('Invalid local status');
+      if (!nonNegativeFinite(rawPool.earliestResetAt) || rawPool.earliestResetAt > MAX_DATE_MS) throw new Error('Invalid local status');
       pool.earliestResetAt = rawPool.earliestResetAt;
     }
     for (const key of ['switchingFrom', 'switchingTo'] as const) {

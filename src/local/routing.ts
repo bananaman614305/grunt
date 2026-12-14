@@ -4,17 +4,16 @@ import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
-import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
+import type { Completion, ErrorCode, LocalLimitReason, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { PROVIDER_TIMING } from './provider-liveness.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 import { classifySourceError, formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelEvaluations, scoutRetired } from '../registry.js';
 import { eligibleRegistryAdapters } from './provider-selection.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
-import type { LocalLimit } from './source-status.js';
 import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
@@ -63,7 +62,7 @@ const METADATA_DENIED_PENALTY = 0.1;
 const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefined) =>
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
-interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
+interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
 export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
@@ -835,7 +834,6 @@ export class StickyRouter {
         throw error;
       } finally { recovery.close(); }
     };
-    // A wait never runs past the recovery deadline.
     const capWait = (left: number) => Math.min(left, recoveryLeft());
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;

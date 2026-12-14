@@ -1,4 +1,4 @@
-import { qualificationFingerprint, removedAdapters, selectableModels } from '../registry.js';
+import { qualificationFingerprint, removedAdapters, adapterModels } from '../registry.js';
 import { liveOfferIds, servedContext } from '../model-gate.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -371,7 +371,7 @@ export class Sources {
         const adapter = this.routing?.registry().adapters.find(adapter => adapter.id === id);
         // A rotation is a configured set, not an assertion about which model
         // generated the latest answer. Never inspect private adapter configs.
-        const models = selectableModels(adapter);
+        const models = adapterModels(adapter);
         const model = (adapter && !adapter.model && !adapter.models) || models.length > 1 ? 'Free model rotation' : models[0];
         return model && /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,159}$/.test(model) ? model : undefined;
       },
@@ -380,7 +380,7 @@ export class Sources {
         const adapter = router?.adapter(row.id);
         const catalogModels = adapter && !adapter.model && !adapter.models
           ? catalogModelOrder(adapter, liveOfferIds(row.id), this.routing?.registry()) : [];
-        const models = catalogModels.length ? catalogModels : selectableModels(adapter);
+        const models = catalogModels.length ? catalogModels : adapterModels(adapter);
         row.contextWindows = models.map(model => {
           const tokens = servedContext(row.id, model);
           return tokens === undefined ? { model, source: 'unknown' } : { model, tokens, source: 'catalog-advertised' };

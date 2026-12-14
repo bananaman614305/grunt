@@ -10,6 +10,7 @@ import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
 import { SourceRecovery } from './recovery.js';
 import { SourceStatus } from './source-status.js';
+import { OWNER_ACTION_REASONS, setupFailureReason } from './setup-failure.js';
 import { ROUTING_HISTORY_TTL_MS, RoutingHistory } from './routing-history.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -465,17 +466,19 @@ it('keeps an active setup probe verifying until its successful reply is admitted
   expect(sources.status().sources[0]).toMatchObject({ state: 'ready', active: 0 });
 });
 
-it('surfaces providers blocked on human verification as approval state with a usegrunt add resume hint', async () => {
+it.each([...OWNER_ACTION_REASONS])('surfaces %s as approval in GET /v1/status (w5-1)', async reason => {
   const source = fake('darus');
   vi.mocked(source.available).mockResolvedValue(false);
   const sources = new Sources([source], { registry: () => legacyKiloRegistry });
   try {
     await sources.available(source);
-    sources.setSetupFailure('darus', 'needs human verification; Cloudflare challenge');
-    const row = sources.status().sources.find(item => item.id === 'darus')!;
+    const app = createLocalApp(sources);
+    sources.setSetupFailure('darus', `${setupFailureReason(new Error(reason))}; private browser detail`);
+    const response = await app.request('http://127.0.0.1:8788/v1/status');
+    const row = parseStatus(await response.json()).sources.find(item => item.id === 'darus')!;
     expect(row.state).toBe('approval');
-    expect(row.detail).toContain('browser verification required; run usegrunt add darus');
-    expect(row.detail).not.toContain('Cloudflare');
+    expect(row.detail).toContain(reason === 'Squire sign-in required' ? 'npx usegrunt setup' : 'usegrunt add darus');
+    expect(row.detail).not.toContain('private browser detail');
     sources.healthy('darus');
     expect(sources.status().sources.find(item => item.id === 'darus')?.state).toBe('available');
   } finally { await sources.close(); }

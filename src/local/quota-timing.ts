@@ -1,4 +1,5 @@
 import { readBoundedBytes } from './provider-liveness.js';
+import { asRecord } from './plain-object.js';
 
 // Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
 export const TRANSIENT_RETRY_WINDOW_SECONDS = 60;
@@ -53,30 +54,31 @@ export function httpRetryDelay(headers: Headers, status: number, now = Date.now(
 }
 
 export function quotaObject(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  return asRecord(value) ?? {};
 }
 
-// Only documented quota fields may inform timing. Do not trust error prose or
-// retain the provider response. Large error pages must not delay failover.
-export async function readQuotaError(response: Response) {
-  if (!response.body) return {};
+export async function readHttpErrorBody(response: Response): Promise<{ body: Record<string, unknown>; rawText?: string }> {
+  if (!response.body) return { body: {} };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('Quota metadata timed out')), 1000);
+  const timer = setTimeout(() => controller.abort(), 1000);
   try {
-    const text = (await readBoundedBytes(response, controller.signal, 8192)).toString('utf8');
+    const rawText = (await readBoundedBytes(response, controller.signal, 8192, 'prefix')).toString('utf8');
     try {
-      const value: unknown = JSON.parse(text);
-      return response.status === 402 && typeof value === 'string' ? { message: value } : quotaObject(value);
+      const value: unknown = JSON.parse(rawText);
+      const body = response.status === 402 && typeof value === 'string' ? { message: value } : quotaObject(value);
+      return { body, rawText };
     } catch {
-      // Some billing gates return plain text. Keep it only for classification.
-      return response.status === 402 ? { message: text } : {};
+      return { body: response.status === 402 ? { message: rawText } : {}, rawText };
     }
   } catch {
-    // A failed or oversized body read can still carry Retry-After.
-    return {};
+    return { body: {} };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function readQuotaError(response: Response) {
+  return (await readHttpErrorBody(response)).body;
 }
 
 const resetAtDelay = (value: unknown, now: number) => {

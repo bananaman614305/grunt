@@ -250,7 +250,6 @@ export async function writeAtomicPrivateFileUnlocked(
      * published file's identity (a rename or link keeps the inode).
      */
     onRenamed?: ((published: { dev: number; ino: number }) => void) | undefined;
-    /** Flush the temporary file's data to disk before the rename. */
     flush?: boolean | undefined;
     /** Flush the parent directory after the rename so the new name survives a crash. */
     syncDirectory?: boolean | undefined;

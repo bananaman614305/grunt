@@ -1,24 +1,16 @@
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
-import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
-import { classifyHttpFailure, hasAccountNoCreditSignal } from './provider-error.js';
+import { withObservedEnding, SourceError } from './source-contract.js';
+import type { Completion, ModelRequest } from './source-contract.js';
 import { observeServedModel } from './diagnostic-types.js';
-import { quotaRetryAfter, readQuotaError } from './quota-timing.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { decodeOpenAiChoice, openAiHttpFailure } from './http-completion.js';
+import { asRecord } from './plain-object.js';
 
-export const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+export const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 
 export async function selectedStatus(id: string, response: Response) {
   if (response.ok) return;
-  const retry = quotaRetryAfter(response.headers.get('Retry-After'));
-  const status = response.status;
-  const accountNoCredit = (status === 402 || status === 403) && hasAccountNoCreditSignal(await readQuotaError(response), status);
-  if (!response.bodyUsed) await response.body?.cancel();
-  throw classifyHttpFailure({
-    source: id,
-    status,
-    accountNoCredit,
-    ...(retry !== undefined ? { retryAfter: retry } : {}),
+  throw await openAiHttpFailure(response, id, {
+    readErrorBody: response.status === 402 || response.status === 403,
     paymentAsRefusal: true
   });
 }
@@ -31,19 +23,19 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
     throw new SourceError('upstream', `${id} returned an unexpected model or completion`);
   }
   observeServedModel(body.model);
-  const reasoning = extractReasoningText(message);
-  if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
-  const invalidCalls = () => { throw new SourceError('upstream', `${id} returned an invalid native tool call`); };
-  const validators = Array.isArray(message.tool_calls) && message.tool_calls.length
-    ? compileToolSchemas(request.tools, `${id} returned an invalid native tool schema`) : new Map();
-  const calls: ToolCall[] = validateReturnedToolCalls(message.tool_calls, validators, {
-    historyMessages: [request.messages], onInvalidCalls: invalidCalls,
-    onInvalidArguments: () => { throw new SourceError('upstream', `${id} returned malformed tool-call JSON`); }
+  const reply = decodeOpenAiChoice(choice, message, usage, {
+    requireText: true,
+    rejectEmptyToolFinish: true,
+    emptyError: () => new SourceError('upstream', `${id} returned an empty completion`),
+    decodeCalls(rawCalls) {
+      if (!Array.isArray(rawCalls) || !rawCalls.length) return [];
+      const validators = compileToolSchemas(request.tools, `${id} returned an invalid native tool schema`);
+      return validateReturnedToolCalls(rawCalls, validators, {
+        historyMessages: [request.messages],
+        onInvalidCalls: () => { throw new SourceError('upstream', `${id} returned an invalid native tool call`); },
+        onInvalidArguments: () => { throw new SourceError('upstream', `${id} returned malformed tool-call JSON`); }
+      });
+    }
   });
-  const text = typeof message.content === 'string' ? message.content : '';
-  if (!text && !calls.length) throw new SourceError('upstream', `${id} returned an empty completion`);
-  const inputTokens = tokens(usage.prompt_tokens), outputTokens = tokens(usage.completion_tokens);
-  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-  return withObservedEnding({ text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
-        choice.finish_reason, usage, calls.length > 0);
+  return reply.finishReason === 'length' ? reply : withObservedEnding(reply, choice.finish_reason, usage, !!reply.calls?.length);
 }

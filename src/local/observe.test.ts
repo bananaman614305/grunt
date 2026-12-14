@@ -8,7 +8,7 @@ import { DiagnosticsStore, observeAttemptDispatch, observeAttemptQueue } from '.
 import { MAX_OBSERVATION_BYTES } from './daemon-client.js';
 import { observeCommand } from './observe-cli.js';
 import type { Observation } from './observe.js';
-import { readPromotionalStream } from './promotional-api.js';
+import { readOpenAiStream } from './openai-stream.js';
 import { emitStreamText, SourceError, Sources, truncatedCompletion } from './source.js';
 import type { Source } from './source.js';
 
@@ -162,7 +162,7 @@ it('reports the winning upstream model in response headers and observation histo
     observeAttemptDispatch({ model: 'requested-alias' });
     const chunk = JSON.stringify({ model, choices: [{ index: 0, delta: { content: answer }, finish_reason: 'stop' }] });
     const upstream = new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
-    return readPromotionalStream(upstream, 'requested-alias', signal, {
+    return readOpenAiStream(upstream, 'requested-alias', signal, {
       failure: () => {}, cleanup: () => {}, verifyModel: value => value === model,
       ...(request.stream ? { text: emitStreamText } : {})
     });

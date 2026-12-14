@@ -1,9 +1,7 @@
+import { MAX_DATE_MS } from '../validation-constants.js';
 import { findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 import type { QuotaPolicy } from '../quota-policy-schema.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
-
-export { TRANSIENT_RETRY_WINDOW_SECONDS };
 
 // Public policy for the exact free route. Numeric limits describe documented
 // scopes, not a local counter or a promise about live upstream capacity.
@@ -186,7 +184,7 @@ export function observedQuota(value: unknown): ObservedQuota | undefined {
   if (typeof row.unit !== 'string' || !observedUnits.has(row.unit as ObservedQuota['unit'])) return;
   if (typeof row.source !== 'string' || !observedSources.has(row.source as ObservedQuota['source'])) return;
   if (!amount(row.remaining)) return;
-  if (typeof row.observedAt !== 'number' || !Number.isSafeInteger(row.observedAt) || row.observedAt <= 0 || row.observedAt > 8640000000000000) return;
+  if (typeof row.observedAt !== 'number' || !Number.isSafeInteger(row.observedAt) || row.observedAt <= 0 || row.observedAt > MAX_DATE_MS) return;
   const limit = amount(row.limit) ? row.limit : undefined;
   const used = amount(row.used) ? row.used : undefined;
   if (row.limit !== undefined && limit === undefined) return;

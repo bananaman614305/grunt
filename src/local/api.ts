@@ -351,7 +351,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
       const requested = c.req.header('x-grunt-verify-credential') === '1';
       const verifying = new Set(sources.verifying);
-      const versions = path === '/v1/chat/completions' && (requested || verifying.size) ? new Map<string, string>() : undefined;
+      const versions = codec.capturesVerifiedCredentials && (requested || verifying.size) ? new Map<string, string>() : undefined;
       const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => {
         if (local !== undefined) return Promise.resolve({ text: local });
         const dispatch = () => sources.complete(request, signal, onStreamText);

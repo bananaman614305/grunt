@@ -1,4 +1,5 @@
-import { ID_PATTERN } from '../registry.js';
+import { asRecord } from './plain-object.js';
+import { ID_PATTERN, MAX_DATE_MS } from '../validation-constants.js';
 import { providerLiveness } from './provider-liveness.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -213,7 +214,6 @@ export const isDiagnosticMember = <T extends string>(values: readonly T[], n: un
 const integer = isDiagnosticInteger;
 const finite = isDiagnosticFinite;
 const member = isDiagnosticMember;
-const object = (n: unknown): Record<string, unknown> | undefined => n && typeof n === 'object' && !Array.isArray(n) ? n as Record<string, unknown> : undefined;
 
 export function isDiagnosticModel(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -238,14 +238,14 @@ export function extractErrorName(error: unknown): typeof diagnosticErrorNames[nu
 }
 
 export function extractNetworkCode(error: unknown): SafeDiagnosticMetadata['networkCode'] {
-  const value = object(error), cause = object(value?.cause), code = value?.code ?? cause?.code;
+  const value = asRecord(error), cause = asRecord(value?.cause), code = value?.code ?? cause?.code;
   return member(diagnosticNetworks, code) ? code : undefined;
 }
 
 /** Construct an allowlisted projection. Never serialize request/error objects. */
 export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null {
-  const v = object(input);
-  if (!v || v.version !== 1 || typeof v.id !== 'string' || !diagnosticUuid.test(v.id) || !integer(v.at) || v.at > 8640000000000000
+  const v = asRecord(input);
+  if (!v || v.version !== 1 || typeof v.id !== 'string' || !diagnosticUuid.test(v.id) || !integer(v.at) || v.at > MAX_DATE_MS
     || typeof v.requestId !== 'string' || !diagnosticUuid.test(v.requestId) || !member(diagnosticTypes, v.type) || !member(diagnosticKinds, v.kind)) return null;
   const result: DiagnosticEvent = { version: 1, id: v.id, at: v.at, type: v.type, requestId: v.requestId, kind: v.kind };
   if (member(['client', 'worker'] as const, v.actor)) result.actor = v.actor;
@@ -272,7 +272,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (result.type === 'request.start') {
     if (typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
       && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
-    const composition = object(v.requestComposition);
+    const composition = asRecord(v.requestComposition);
     if (result.kind === 'user' && composition && requestCompositionFields.every(field => integer(composition[field]))) {
       result.requestComposition = Object.fromEntries(requestCompositionFields.map(field => [field, composition[field]])) as RequestComposition;
     }
@@ -283,7 +283,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
     if (integer(v.sessionExhaustionMs)) result.sessionExhaustionMs = v.sessionExhaustionMs;
   }
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
-  if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
+  if (integer(v.lastProgressAt) && v.lastProgressAt <= MAX_DATE_MS) result.lastProgressAt = v.lastProgressAt;
   if (result.type === 'attempt.finish' || result.type === 'attempt.usage') {
     if (integer(v.cachedInputTokens) && (result.inputTokens === undefined || v.cachedInputTokens <= result.inputTokens)) {
       result.cachedInputTokens = v.cachedInputTokens;
@@ -360,7 +360,7 @@ export function recordAttemptFailure(source: string, metadata: SafeDiagnosticMet
 }
 
 export function sanitizeSafeDiagnosticMetadata(input: unknown): SafeDiagnosticMetadata {
-  const value = object(input), result: SafeDiagnosticMetadata = {};
+  const value = asRecord(input), result: SafeDiagnosticMetadata = {};
   if (!value) return result;
   if (member(['http', 'cli'] as const, value.transport)) result.transport = value.transport;
   if (member(['GET', 'POST'] as const, value.httpMethod)) result.httpMethod = value.httpMethod;
