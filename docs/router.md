@@ -253,11 +253,12 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   `verdict: "fail"`. Passing routes exit `0` with `verdict: "pass"` and are
   recorded once in `registry/models.json` without periodic re-probing.
   With `--model`, every turn must stream its first content, reasoning or tool
-  delta in under ten seconds. With `--source`, every turn must finish in under
-  thirty seconds. BeatAPI has sixty seconds because it buffers the whole reply,
-  verifies the account balance, and has measured healthy tool replies above
-  forty seconds. Use the report for the exact model and adapter
-  that were tested.
+  delta in under ten seconds by default. With `--source`, every turn must finish
+  in under thirty seconds by default; pass `--latency-limit-seconds <seconds>` to
+  override that limit (for example, `--latency-limit-seconds 60` for BeatAPI,
+  which buffers the whole reply, verifies the account balance, and has measured
+  healthy tool replies above forty seconds). Use the report for the exact model
+  and adapter that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router

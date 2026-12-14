@@ -15,23 +15,31 @@ import uuid
 
 KINDS = {'user', 'setup', 'maintenance', 'diagnostic'}
 ACTORS = {'client', 'worker'}
-TYPES = {'request.start', 'request.finish', 'attempt.start', 'attempt.finish',
-         'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker'}
+TYPES = {
+    'request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'attempt.usage',
+    'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker',
+    'request.output', 'attempt.failure', 'route.eligible', 'account.available',
+    'request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch',
+}
 OUTCOMES = {'passed', 'failed', 'cancelled', 'skipped'}
 ERRORS = {'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'}
-STAGES = {'task', 'queue', 'setup', 'tool', 'verification', 'checkpoint', 'collection', 'capture'}
+STAGES = {'task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'}
 DISPOSITIONS = {'fresh', 'reused', 'deduplicated'}
-OPERATIONS = {'checkpoint_write', 'checkpoint_read', 'checkpoint_resume'}
-FAILURES = {'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context',
-            'response_body',
-            'response_json', 'response_choices', 'response_content', 'response_tools', 'completion_model',
-            'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
-            'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup', 'turn_limit',
-            'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal'}
-PROVIDERS = {'codex', 'opencode', 'kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate',
-             'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch', 'nous', 'kenari',
-             'numes', 'goedel', 'darus', 'aperture-ai', 'crowllm', 'millionseek', 'freepi', 'fikra',
-             'openference', 'reflection-beam', 'antseed-vikey'}
+FAILURES = {
+    'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context', 'request_model',
+    'response_body', 'response_json', 'response_choices', 'response_content', 'response_empty', 'response_tools',
+    'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
+    'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
+    'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal',
+    'local_pacing', 'local_busy',
+}
+PROVIDERS = {
+    'codex', 'opencode', 'kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate',
+    'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch', 'nous', 'kenari',
+    'numes', 'goedel', 'darus', 'aperture-ai', 'crowllm', 'millionseek', 'freepi', 'fikra',
+    'openference', 'reflection-beam', 'antseed-vikey', 'cloudflare', 'gemini', 'ifm',
+    'exaone', 'orcarouter', 'cheapllm', 'hermes', 'freebuff-cli',
+}
 BINS_MS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000)
 SEMVER = re.compile(r'\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,32})?(?:\+[0-9A-Za-z.-]{1,32})?\Z')
 MAX_AGGREGATES = 100000
@@ -86,6 +94,67 @@ def private_file(path):
                 raise ValueError('private_state_required')
 
 
+LEGACY_OPERATIONS = {'checkpoint_write', 'checkpoint_read', 'checkpoint_resume'}
+LEGACY_HOURLY_SQL = '''
+  SELECT hour,dimensions,events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max
+  FROM hourly
+  WHERE dimensions LIKE '%,"none"]' AND length(dimensions) - length(replace(dimensions, ',', '')) > 9
+'''
+
+
+def merge_hourly(g, old):
+    merged = [
+        g[0] + old[0], g[1] + old[1], g[2] + old[2],
+        [x + y for x, y in zip(g[3], json.loads(old[3]))],
+        g[4] + old[4], g[5] + old[5], g[6] + old[6], g[7] + old[7],
+        max(g[8], old[8]) if g[8] is not None and old[8] is not None else (g[8] if g[8] is not None else old[8]),
+    ]
+    saturated = False
+    for index in (2, 5, 7):
+        if merged[index] > MAX_SAFE:
+            merged[index] = MAX_SAFE
+            saturated = True
+    return merged, saturated
+
+
+def migrate_legacy_hourly(con):
+    if not con.execute(LEGACY_HOURLY_SQL + ' LIMIT 1').fetchone():
+        return
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        saturated = False
+        for row in con.execute(LEGACY_HOURLY_SQL).fetchall():
+            hour, dims = row[0], row[1]
+            try:
+                parsed = json.loads(dims)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(parsed, list) or len(parsed) != 11 or parsed[10] != 'none':
+                continue
+            dims10 = json.dumps(parsed[:10], separators=(',', ':'))
+            vals = [row[2], row[3], row[4], json.loads(row[5]), row[6], row[7], row[8], row[9], row[10]]
+            existing = con.execute(
+                'SELECT events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max FROM hourly WHERE hour=? AND dimensions=?',
+                (hour, dims10),
+            ).fetchone()
+            if existing:
+                vals, sat = merge_hourly(vals, existing)
+                saturated = saturated or sat
+            else:
+                for index in (2, 5, 7):
+                    if vals[index] > MAX_SAFE:
+                        vals[index] = MAX_SAFE
+                        saturated = True
+            con.execute('DELETE FROM hourly WHERE hour=? AND dimensions=?', (hour, dims))
+            con.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)', (hour, dims10, vals[0], vals[1], vals[2], json.dumps(vals[3]), *vals[4:]))
+        if saturated:
+            gap(con, int(time.time() * 1000), 'metric_total_saturated')
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+
+
 def open_state(directory):
     path = private_directory(directory) / 'efficiency.sqlite'
     private_file(path)
@@ -107,6 +176,7 @@ def open_state(directory):
     if 'duration_max' not in {r[1] for r in con.execute('PRAGMA table_info(hourly)')}:
         con.execute('ALTER TABLE hourly ADD COLUMN duration_max REAL')
     con.commit()
+    migrate_legacy_hourly(con)
     return con
 
 
@@ -170,8 +240,7 @@ def project_event(raw, row_id, row_at, version, version_since, now):
             v.get('errorCode') if in_enum(v.get('errorCode'), ERRORS) else 'none',
             v.get('failureReason') if in_enum(v.get('failureReason'), FAILURES) else 'none',
             v.get('stage') if in_enum(v.get('stage'), STAGES) else 'none',
-            v.get('workDisposition') if in_enum(v.get('workDisposition'), DISPOSITIONS) else 'none',
-            v.get('workOperation') if in_enum(v.get('workOperation'), OPERATIONS) else 'none')
+            v.get('workDisposition') if in_enum(v.get('workDisposition'), DISPOSITIONS) else 'none')
     return dims, (v.get('durationMs') if finite_number(v.get('durationMs')) else None), \
         (v.get('inputTokens') if v['type'] == 'attempt.finish' and token_count(v.get('inputTokens')) else None), \
         (v.get('outputTokens') if v['type'] == 'attempt.finish' and token_count(v.get('outputTokens')) else None)
@@ -270,14 +339,13 @@ def collect(database, directory, runtime_package=None, max_events=10000, retenti
         for (hour, dims), g in groups.items():
             old = state.execute('SELECT events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max FROM hourly WHERE hour=? AND dimensions=?', (hour, dims)).fetchone()
             if old:
-                g = [g[0] + old[0], g[1] + old[1], g[2] + old[2],
-                     [x + y for x, y in zip(g[3], json.loads(old[3]))],
-                     g[4] + old[4], g[5] + old[5], g[6] + old[6], g[7] + old[7],
-                     max(g[8] or 0, old[8] or 0) if g[8] is not None or old[8] is not None else None]
-            for index in (2, 5, 7):
-                if g[index] > MAX_SAFE:
-                    g[index] = MAX_SAFE
-                    saturated = True
+                g, sat = merge_hourly(g, old)
+                saturated = saturated or sat
+            else:
+                for index in (2, 5, 7):
+                    if g[index] > MAX_SAFE:
+                        g[index] = MAX_SAFE
+                        saturated = True
             state.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)', (hour, dims, g[0], g[1], g[2], json.dumps(g[3]), *g[4:]))
         if saturated:
             gap(state, now, 'metric_total_saturated')
@@ -341,13 +409,17 @@ def marker(directory, kind, version=None, marker_id=None, now=None):
 def report(directory):
     con = open_state(directory)
     try:
-        keys = ('runtimeVersion', 'kind', 'actor', 'provider', 'type', 'outcome', 'errorCode', 'failureReason', 'stage', 'workDisposition', 'workOperation')
+        keys = ('runtimeVersion', 'kind', 'actor', 'provider', 'type', 'outcome', 'errorCode', 'failureReason', 'stage', 'workDisposition')
         rows = []
         for hour, dims, events, dc, ds, hist, ik, isum, ok, osum, dmax in con.execute('SELECT * FROM hourly ORDER BY hour,dimensions'):
-            rows.append({'hourAt': hour, **dict(zip(keys, json.loads(dims))), 'events': events,
+            parsed_dims = json.loads(dims)
+            entry = {'hourAt': hour, **dict(zip(keys, parsed_dims))}
+            if len(parsed_dims) > 10 and parsed_dims[10] in LEGACY_OPERATIONS:
+                entry['workOperation'] = parsed_dims[10]
+            rows.append({**entry, 'events': events,
                          'durationCount': dc, 'durationSumMs': ds, 'durationMaxMs': dmax, 'histogram': json.loads(hist),
-                         'inputTokensKnownEvents': ik, 'inputTokensUnknownEvents': events - ik if json.loads(dims)[4] == 'attempt.finish' else 0, 'inputTokensSum': isum,
-                         'outputTokensKnownEvents': ok, 'outputTokensUnknownEvents': events - ok if json.loads(dims)[4] == 'attempt.finish' else 0, 'outputTokensSum': osum})
+                         'inputTokensKnownEvents': ik, 'inputTokensUnknownEvents': events - ik if parsed_dims[4] == 'attempt.finish' else 0, 'inputTokensSum': isum,
+                         'outputTokensKnownEvents': ok, 'outputTokensUnknownEvents': events - ok if parsed_dims[4] == 'attempt.finish' else 0, 'outputTokensSum': osum})
         floor_row = con.execute("SELECT value FROM meta WHERE key='dedup_floor'").fetchone()
         return {'version': 1, 'deduplicationFloorAt': int(floor_row[0]) if floor_row else None, 'histogramUpperBoundsMs': [*BINS_MS, '+Inf'], 'hourly': rows,
                 'coverageGaps': [dict(zip(('at', 'reason', 'fromSeq', 'toSeq'), r)) for r in con.execute('SELECT at,reason,from_seq,to_seq FROM gaps ORDER BY id')],

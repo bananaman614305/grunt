@@ -26,10 +26,13 @@ export function publicRepositoryLookup(fetcher: typeof fetch = fetch, now = Date
       const response = await fetcher('https://api.github.com/repos/' + repo, {
         redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(3000)
       });
-      if (!response.ok) { await response.body?.cancel(); return false; }
+      if (!response.ok) { await response.body?.cancel().catch(() => {}); return false; }
       const isPublic = (await response.json())?.private === false;
       cache.set(repo, { public: isPublic, expires: now() + cacheLifetime });
       return isPublic;
-    } catch { return false; }
+    } catch {
+      // Fail closed: treat any unverified git or GitHub state as private.
+      return false;
+    }
   };
 }

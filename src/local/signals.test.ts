@@ -17,8 +17,12 @@ it('requires quorum within the fault class and never charges quota to a fleet ro
   expect(kilo.fleetMultiplier).toBe(1);
   expect(kilo.toolMultiplier).toBeLessThan(.1);
   expect(kilo.signupWeight).toBe(0);
+  const nonFinite = overlay({ installs: 4, ok: Number.POSITIVE_INFINITY, transientFail: Number.NEGATIVE_INFINITY, fastLatency: Number.NaN }).routes.kilo;
+  expect(nonFinite.fast.ok).toBe(0);
+  expect(nonFinite.fast.transientFail).toBe(0);
+  expect(nonFinite.fast.ttftP50Ms).toBe(0);
 });
-it('revalidates by ETag and drops missing, expired, malformed or unreachable signals', async () => {
+it('revalidates by ETag, retains valid cached signals across transient errors, and expires after MAX_AGE', async () => {
   let clock = +now, status = 200, body = JSON.stringify(overlay({ installs: 3, transientInstalls: 3, transientFail: 50 }));
   const tags: (string | null)[] = [];
   const signals = new FleetSignals('https://example.invalid', async (_, init) => {
@@ -42,14 +46,13 @@ it('revalidates by ETag and drops missing, expired, malformed or unreachable sig
   expect(signals.signup('kilo')).toBe(1);
   body = populated;
   await signals.refresh();
-  clock += 2 * 60 * 60000 + 1;
-  expect(signals.prior('kilo')).toBeUndefined();
-  clock = +now;
   status = 503;
   await signals.refresh();
-  expect(signals.prior('kilo')).toBeUndefined();
+  expect(signals.prior('kilo')).toEqual(degraded);
   status = 200; body = '{';
   await signals.refresh();
+  expect(signals.prior('kilo')).toEqual(degraded);
+  clock += 2 * 60 * 60000 + 1;
   expect(signals.prior('kilo')).toBeUndefined();
 });
 it('uses a bounded fleet prior at cold start and gives fresh local evidence immediate weight', () => {
@@ -143,17 +146,24 @@ it('revalidates the public R2 object and expires its original timestamp after pu
   expect(reads).toBe(3);
 });
 
-it('drops the prior after a timed-out refresh or a future publication', async () => {
-  let mode = 'valid';
+it('rejects future publications on cold start and preserves cached priors across timeouts until MAX_AGE expires', async () => {
+  let mode = 'future', clock = +now;
   const signals = new FleetSignals(undefined, async () => {
     if (mode === 'timeout') throw new DOMException('deadline', 'TimeoutError');
     return Response.json({ ...overlay({ installs: 3, transientInstalls: 3, transientFail: 20 }),
       generatedAt: new Date(+now + (mode === 'future' ? 60000 : 100)).toISOString() });
-  }, () => +now);
+  }, () => clock);
+  await signals.refresh();
+  expect(signals.prior('kilo')).toBeUndefined();
+  mode = 'valid';
+  await signals.refresh();
+  const cached = signals.prior('kilo');
+  expect(cached).toBeDefined();
   for (const failure of ['timeout', 'future']) {
-    mode = 'valid'; await signals.refresh();
-    expect(signals.prior('kilo')).toBeDefined();
-    mode = failure; await signals.refresh();
-    expect(signals.prior('kilo')).toBeUndefined();
+    mode = failure;
+    await signals.refresh();
+    expect(signals.prior('kilo')).toEqual(cached);
   }
+  clock += 2 * 60 * 60000 + 101;
+  expect(signals.prior('kilo')).toBeUndefined();
 });

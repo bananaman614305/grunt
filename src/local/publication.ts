@@ -2,15 +2,59 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-import { bindReview, parseReviewRecord } from './publication-review.js';
-import type { PublicationReview } from './publication-review.js';
 import { linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
 import type { ProcessLease } from './lease-lock.js';
-export type { PublicationReview } from './publication-review.js';
 
-const sha = /^[a-f0-9]{40}$/, digest = /^[a-f0-9]{64}$/, id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+export const isGitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
+export const isUuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+export const isGithubPagesUrl = (value: unknown): value is string => typeof value === 'string' && /^https:\/\/[a-zA-Z0-9.-]+\.github\.io\/[a-zA-Z0-9._/-]*$/.test(value);
+
+const digest = /^[a-f0-9]{64}$/;
 const branch = /^(?!\/)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}(?<!\/)(?<!\.lock)$/;
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** Review evidence recorded by the builder over the channel (the host runs no reviewer). Records written before that
+ * carry extra reviewer fields; only `verdict` is read from them. */
+export interface PublicationReview {
+  source: 'builder';
+  verdict: 'approve' | 'changes_requested';
+  head: string;
+  gitTree: string;
+  treeDigest: string;
+  artifactDigest: string;
+  summary: string;
+  recordedAt: number;
+}
+export interface ReviewCandidateSnapshot {
+  head: string;
+  gitTree: string;
+  treeDigest: string;
+  artifactDigest: string;
+}
+/** Largest summary the host retains. The builder chooses its text; the host keeps nothing else from the review. */
+export const reviewSummaryLimit = 2000;
+export interface ReviewRecordInput { id: string; head: string; gitTree: string; verdict: PublicationReview['verdict']; summary: string }
+
+/**
+ * The builder reviews its own release (owner decision) and records the outcome through the file channel.
+ * The host cannot confirm who reviewed, so the evidence is labelled `source: "builder"`; what it does enforce is that
+ * the verdict names the exact commit and tree of the candidate it verified. Unknown fields are refused.
+ */
+export function parseReviewRecord(value: unknown): ReviewRecordInput {
+  const v = record(value);
+  if (Object.keys(v).sort().join(',') !== 'gitTree,head,id,summary,verdict' || typeof v.id !== 'string' || !isGitSha(v.head)
+    || !isGitSha(v.gitTree) || v.verdict !== 'approve' && v.verdict !== 'changes_requested'
+    || typeof v.summary !== 'string' || !v.summary.trim() || v.summary.length > reviewSummaryLimit || v.summary.includes('\0')) throw new Error('Invalid review record.');
+  return { id: v.id, head: v.head, gitTree: v.gitTree, verdict: v.verdict, summary: v.summary };
+}
+
+/** Binds a recorded verdict to the release candidate; throws unless it names the exact verified commit and tree. */
+export function bindReview(release: { snapshot: ReviewCandidateSnapshot }, input: ReviewRecordInput, recordedAt: number): PublicationReview {
+  const snapshot = release.snapshot;
+  if (input.head !== snapshot.head || input.gitTree !== snapshot.gitTree) throw new Error('Review does not name the exact release candidate commit and tree.');
+  return { source: 'builder', verdict: input.verdict, head: snapshot.head, gitTree: snapshot.gitTree, treeDigest: snapshot.treeDigest,
+    artifactDigest: snapshot.artifactDigest, summary: input.summary, recordedAt };
+}
 /** An operator-readable refusal whose fixed text is safe to show in worker-visible release status. */
 export class HostRefusal extends Error {}
 /** Commits a release may add beyond the public base before the host refuses to inspect them. */
@@ -75,16 +119,16 @@ export function safeRelative(value: unknown): value is string {
 function request(value: unknown, policy: PublicationPolicy): PublicationRequest {
   const v = record(value);
   if (Object.keys(v).some(x => !['head', 'branch', 'title', 'body', 'verificationIds'].includes(x))
-    || typeof v.head !== 'string' || !sha.test(v.head) || typeof v.branch !== 'string' || !branch.test(v.branch)
+    || !isGitSha(v.head) || typeof v.branch !== 'string' || !branch.test(v.branch)
     || !v.branch.startsWith(policy.headPrefix) || v.branch === policy.base || v.branch === policy.pagesBranch
     || typeof v.title !== 'string' || !v.title.trim() || v.title.length > 160 || /[\r\n\0]/.test(v.title)
     || typeof v.body !== 'string' || !v.body.trim() || v.body.length > 45000 || v.body.includes('\0')
     || !Array.isArray(v.verificationIds) || v.verificationIds.length > 32 || !v.verificationIds.length
-    || v.verificationIds.some(x => typeof x !== 'string' || !id.test(x)) || new Set(v.verificationIds).size !== v.verificationIds.length) throw new Error('Invalid release request; policy and evidence are supplied by the trusted interface.');
+    || v.verificationIds.some(x => !isUuid(x)) || new Set(v.verificationIds).size !== v.verificationIds.length) throw new Error('Invalid release request; policy and evidence are supplied by the trusted interface.');
   return { head: v.head, branch: v.branch, title: v.title, body: v.body, verificationIds: v.verificationIds as string[] };
 }
 function snapshot(value: PublicationSnapshot, policy: PublicationPolicy, merged = false) {
-  if (value.projectRoot !== policy.projectRoot || !sha.test(value.head) || !sha.test(value.baseHead) || !sha.test(value.gitTree)
+  if (value.projectRoot !== policy.projectRoot || !isGitSha(value.head) || !isGitSha(value.baseHead) || !isGitSha(value.gitTree)
     || !digest.test(value.treeDigest) || !digest.test(value.artifactDigest) || value.clean !== true || !merged && value.baseIsAncestor !== true
     || !branch.test(value.branch) || !value.branch.startsWith(policy.headPrefix)) throw new HostRefusal('Publication requires a clean, fully committed project containing the current base.');
   return { projectRoot: value.projectRoot, head: value.head, treeDigest: value.treeDigest, artifactDigest: value.artifactDigest,
@@ -141,7 +185,7 @@ export class PublicationQueue {
     if (await realpath(options.directory) !== options.directory) throw new Error('Publication authority must not traverse symlinks.');
     return new PublicationQueue({ ...options, policy });
   }
-  private path(value: string) { if (!id.test(value)) throw new Error('Provide a release UUID.'); return join(this.options.directory, value + '.json'); }
+  private path(value: string) { if (!isUuid(value)) throw new Error('Provide a release UUID.'); return join(this.options.directory, value + '.json'); }
   private async save(value: PublicationRecord) {
     value.updatedAt = (this.options.now ?? Date.now)();
     const target = this.path(value.id), temp = join(dirname(target), '.release-' + randomUUID());
@@ -232,13 +276,13 @@ export class PublicationQueue {
         if (!this.policy.allowMerge) { value.phase = 'blocked'; value.reason = 'policy_denied'; await this.save(value); return publicationView(value); }
         value.phase = 'merging'; await this.save(value);
         const commit = await this.options.transport.merge(value, this.policy, signal);
-        if (!sha.test(commit)) throw new Error('Invalid merge receipt.');
+        if (!isGitSha(commit)) throw new Error('Invalid merge receipt.');
         value.mergeCommit = commit; value.phase = 'deploying'; await this.save(value); return publicationView(value);
       }
       if (value.phase === 'deploying') {
         if (!this.policy.allowDeploy) { value.phase = 'blocked'; value.reason = 'policy_denied'; await this.save(value); return publicationView(value); }
         const deployed = await this.options.transport.deploy(value, this.policy, signal);
-        if (!sha.test(deployed.commit) || deployed.url !== undefined && !/^https:\/\/[a-zA-Z0-9.-]+\.github\.io\/[a-zA-Z0-9._/-]*$/.test(deployed.url)) throw new Error('Invalid deployment receipt.');
+        if (!isGitSha(deployed.commit) || deployed.url !== undefined && !isGithubPagesUrl(deployed.url)) throw new Error('Invalid deployment receipt.');
         value.pagesCommit = deployed.commit;
         if (deployed.url) { value.deploymentUrl = deployed.url; value.phase = 'deployed'; }
         await this.save(value); return publicationView(value);
