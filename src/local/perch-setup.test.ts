@@ -28,7 +28,8 @@ const plan = (email = 'person@example.test') => ({ version: 1 as const, plan: 'S
   memoryUseEnabled: true as const, memoryLearningEnabled: true as const, checkedAt: new Date().toISOString() });
 async function fixture() {
   const paths = await Perch.preparePerchDirectories(directory);
-  vi.spyOn(Perch, 'verifyPerchStartupIsolation').mockResolvedValue();
+  const verifyWorkspace = vi.fn<typeof Perch.verifyPerchWorkspace>().mockResolvedValue();
+  const createWorkspace = vi.fn(async (_directory: string, prefix?: string) => mkdtemp(join(paths.home, prefix ?? 'login-')));
   const identity = vi.fn<typeof Perch.verifyPerchIdentity>().mockResolvedValueOnce(null).mockResolvedValue({ email: 'person@example.test' });
   const configureMemory = vi.fn<typeof Perch.configurePerchMemory>().mockResolvedValue({ email: 'person@example.test' });
   const verifyMemory = vi.fn<typeof Perch.verifyPerchMemory>().mockResolvedValue({ email: 'person@example.test' });
@@ -42,7 +43,7 @@ async function fixture() {
   const processes = { command, acp: vi.fn<PerchProcesses['acp']>() };
   const squire = { signup: vi.fn(async (_provider: string, _url: string, _goal: string) => {}), cancelSignup: vi.fn(async () => {}) };
   return { paths, identity, configureMemory, verifyMemory, install, command, processes, squire,
-    options: { directory, squire, identity, configureMemory, verifyMemory, install, processes } };
+    options: { directory, squire, identity, configureMemory, verifyMemory, install, processes, verifyWorkspace, createWorkspace } };
 }
 
 it('verifies active Starter before official native pairing and checks the exact native email afterward', async () => {
@@ -190,7 +191,9 @@ it('cancels pending browser work after native completion without closing another
     if (url.includes('/cli-auth/start')) await new Promise<void>(() => {});
   });
   const pending = setupPerch({ ...f.options, signal: controller.signal });
-  const rejected = expect(pending).rejects.toThrow('active Starter verification');
+  const rejected = pending.then(() => { throw new Error('Expected Perch setup to fail'); }, error => {
+    expect((error as Error).message).toContain('active Starter verification');
+  });
   await vi.waitFor(() => expect(f.squire.signup).toHaveBeenCalledTimes(2));
   controller.abort(new Error('private cancellation reason'));
   await rejected;
@@ -344,7 +347,9 @@ it('never writes a late receipt after cancellation while native memory configura
   let release!: (value: { email: string }) => void;
   f.configureMemory.mockImplementation(async () => await new Promise(resolve => { release = resolve; }));
   const pending = setupPerch({ ...f.options, signal: controller.signal });
-  const rejected = expect(pending).rejects.toThrow('active Starter verification');
+  const rejected = pending.then(() => { throw new Error('Expected Perch setup to fail'); }, error => {
+    expect((error as Error).message).toContain('active Starter verification');
+  });
   await vi.waitFor(() => expect(f.configureMemory).toHaveBeenCalledOnce());
   controller.abort(); await rejected;
   release({ email: 'person@example.test' });

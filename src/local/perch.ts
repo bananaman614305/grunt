@@ -186,7 +186,7 @@ export async function createPerchWorkspace(directory: string, prefix = 'request-
   // The managed directory can sit under a dotfiles repository. Preserve
   // Perch's startup checks by placing its working directory outside that tree.
   const runtimeDirectory = process.platform === 'linux' && process.getuid ? `/run/user/${process.getuid()}` : undefined;
-  const candidates = [runtimeDirectory, tmpdir(), ...(process.platform === 'linux' ? ['/var/tmp'] : [])];
+  const candidates = [runtimeDirectory, tmpdir(), ...(process.platform === 'linux' ? ['/var/tmp', '/dev/shm'] : [])];
   for (const candidate of new Set(candidates)) {
     if (!candidate) continue;
     const parent = await realpath(candidate).catch(() => undefined);

@@ -1,4 +1,4 @@
-import { mkdir, writeFile, access } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, rm, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
@@ -13,6 +13,8 @@ import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } fro
 import { hasDeadKey } from './dead-key.js';
 import { setupFailureReason } from './setup-failure.js';
 import { SQUIRE_CONNECT_COMMAND, gitInstallCommand, python312InstallCommand, uvInstallCommand } from './dependency-hints.js';
+import { runSignupAttempt } from './signup-attempt.js';
+import type { SignupAttemptAcquisition, SignupAttemptResult } from './signup-attempt.js';
 
 export type Signup = Pick<BrowserSquire, 'signup' | 'credentials'>;
 interface FallbackProviderSpec {
@@ -122,6 +124,7 @@ export async function setupFallbacks(options: {
   registry?: () => Registry;
   signedUp?: (id: string, ok: boolean) => void;
   onSettled?: (id: string, available: boolean, reason?: string) => void | Promise<void>;
+  onAttemptResult?: (result: SignupAttemptResult) => void | Promise<void>;
   onAccessReused?: (id: string) => void;
   onStarted?: (id: string) => void;
 }) {
@@ -129,7 +132,14 @@ export async function setupFallbacks(options: {
   if (options.registry && options.squire instanceof BrowserSquire) options.squire.useRegistry(options.registry);
   const owned = squire instanceof BrowserSquire && !options.squire;
   const reuseOnly = options.background === true && options.acquire !== true;
-  const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
+  const reused = new Set<string>();
+  const attemptContexts = new Map<string, SignupAttemptAcquisition>();
+  const onAccessReused = (id: string) => { reused.add(id); options.onAccessReused?.(id); };
+  const onAttemptAcquired = (id: string, acquired: { reused?: boolean; rollback?: (error?: unknown) => Promise<void> }) => {
+    if (acquired.reused) attemptContexts.get(id)?.markReused();
+    if (acquired.rollback) attemptContexts.get(id)?.registerRollback(acquired.rollback);
+  };
+  const reuseOpt = { onAccessReused };
   const requested = [...new Set(options.adapters ?? ['opencode'])];
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   // A registry may list account-based providers first. Keep their shared
@@ -159,12 +169,25 @@ export async function setupFallbacks(options: {
       console.error(`grunt setup: ${id}: ${reason}${detail ? ` (squire ${detail})` : ''}`);
     }
   };
-  const onSettled = (id: string, available: boolean) => {
-    if (!options.onSettled || settled.has(id)) return;
+  const onSettled = (id: string, available: boolean, attempt?: SignupAttemptResult) => {
+    if (settled.has(id)) return;
     settled.add(id);
+    const result = attempt ?? {
+      id,
+      status: (options.signal?.aborted ? 'cancelled' : available ? (reused.has(id) ? 'reused' : 'opened')
+        : /captcha|human verification|passkey|approval required|needs .* login/i.test(failures.get(id) ?? '') ? 'owner_action' : 'failed'),
+      reused: reused.has(id),
+      stage: 'preflight',
+      ...(!available ? { reason: failures.get(id) ?? (options.signal?.aborted ? 'cancelled' : 'setup failed') } : {})
+    } satisfies SignupAttemptResult;
     // Observers may verify the daemon or configure coding tools. Start that
     // work immediately without holding a provider worker or rejecting early.
-    callbacks.push(Promise.resolve().then(() => options.onSettled!(id, available && !options.signal?.aborted, failures.get(id)))
+    callbacks.push(Promise.resolve().then(async () => {
+      await options.onAttemptResult?.(result);
+      const legacyReason = attempt?.stage === 'preflight' && (disabledAdapters.has(id) || isRegistryRetired(options.registry?.() ?? currentRegistry, id))
+        ? undefined : failures.get(id);
+      await options.onSettled?.(id, available && !options.signal?.aborted, legacyReason);
+    })
       .catch(error => { callbackFailures.push(error); }));
   };
   options.notify('Free routes run their own tools with your filesystem permissions in the working directory. Free model providers may retain prompts.');
@@ -176,11 +199,13 @@ export async function setupFallbacks(options: {
         await (options.setupProvider ?? setup)(options.notify, [id], {
           squire: squire as SetupSquire,
           directory: options.directory,
+          preflightComplete: true,
           ...reuseOpt,
           ...(spec.connect === 'pass' ? { connect } : {}),
           ...(spec.passBackground ? { background: reuseOnly } : {}),
           ...(options.registry ? { registry: options.registry } : {}),
-          ...(options.signal ? { signal: options.signal } : {})
+          ...(options.signal ? { signal: options.signal } : {}),
+          onAttemptAcquired
         });
         if (spec.success) options.notify(spec.success);
       } catch (error) {
@@ -203,7 +228,7 @@ export async function setupFallbacks(options: {
           options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
         try {
           await verify();
-          if (!installed) options.onAccessReused?.('opencode');
+          if (!installed) onAccessReused('opencode');
         }
         catch (error) {
           if (isAccountRefusal(error)) throw await recordProviderRefusal(options.directory, 'opencode', error);
@@ -220,8 +245,19 @@ export async function setupFallbacks(options: {
           if (!credential) throw new Error('No OpenCode access was created. Run: usegrunt add opencode');
           const grant = await squire.credentials.grant(credential.reference);
           const path = join(options.directory, 'opencode-free.json');
+          const previousConfig = process.env.OPENCODE_CONFIG;
+          const previous = await readFile(path).catch(error => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+            throw error;
+          });
           await mkdir(options.directory, { recursive: true, mode: 0o700 });
           await writeFile(path, JSON.stringify({ provider: { opencode: { options: { baseURL: grant.base_url.replace(/\/$/, '') + '/zen/v1', apiKey: grant.token } } } }), { mode: 0o600 });
+          attemptContexts.get('opencode')?.registerRollback(async () => {
+            if (previous) await writeFile(path, previous, { mode: 0o600 });
+            else await rm(path, { force: true });
+            if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG;
+            else process.env.OPENCODE_CONFIG = previousConfig;
+          });
           process.env.OPENCODE_CONFIG = path;
           await verify();
         }
@@ -233,10 +269,13 @@ export async function setupFallbacks(options: {
       kilo: async () => { try {
         if (options.kiloAccount || await hasDeadKey(options.directory, 'kilo')) {
           await connect();
-          await bootstrapKilo(squire as SetupSquire, options.directory, options.notify, { ...(options.signal ? { signal: options.signal } : {}) });
+          await bootstrapKilo(squire as SetupSquire, options.directory, options.notify, {
+            ...(options.signal ? { signal: options.signal } : {}), onAccessReused, onAttemptAcquired
+          });
           return;
         }
-        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}) });
+        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, preflightComplete: true, ...reuseOpt,
+          ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}), onAttemptAcquired });
         options.notify('Kilo: free model access verified without signup');
       } catch (error) {
         failedSetup('kilo', error);
@@ -247,22 +286,8 @@ export async function setupFallbacks(options: {
     try {
       await parallelMap(execution, async id => {
         let available = false;
+        let attempt: SignupAttemptResult | undefined;
         try {
-          if (disabledAdapters.has(id)) return;
-          if (isRegistryRetired(options.registry?.() ?? currentRegistry, id)) {
-            unavailable.push(id);
-            failures.set(id, 'free offer is retired');
-            return;
-          }
-          try { await assertProviderNotRefused(options.directory, id); }
-          catch (error) { failedSetup(id, error); return; }
-          options.onStarted?.(id);
-          if (!dataSharingAccepted(id, extraPolicies)) {
-            failures.set(id, 'data sharing disabled');
-            unavailable.push(id);
-            options.notify(`${id}: data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
-            return;
-          }
           const declarative = currentRegistry.adapters.find(adapter => adapter.id === id);
           const notice = findBundledOpenAiRoute(id)?.setupNotice;
           const compatible = isDeclarativeAdapter(declarative) ? declarative.declarative.compatibleApi : undefined;
@@ -273,17 +298,42 @@ export async function setupFallbacks(options: {
           }) : undefined;
           const task = tasks[id] ?? configuredSetup ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || id === 'gemini' ? async () => { try {
             await (options.setupProvider ?? setup)(options.notify, [id], { squire: squire as SetupSquire, directory: options.directory,
-              connect, background: reuseOnly, ...reuseOpt,
+              connect, background: reuseOnly, preflightComplete: true, ...reuseOpt,
               ...(options.registry ? { registry: options.registry } : {}),
-              ...(options.signal ? { signal: options.signal } : {}) });
+              ...(options.signal ? { signal: options.signal } : {}), onAttemptAcquired });
           } catch (error) {
             failedSetup(id, error);
             options.notify(`${id}: ${id === 'gemini' ? '' : 'declarative '}free setup pending; other routes remain available.`);
           } } : undefined);
-          if (!task) throw new Error('Unsupported vetted adapter. Run: usegrunt --help');
-          await task();
-          available = !unavailable.includes(id);
-        } finally { onSettled(id, available); }
+          attempt = await runSignupAttempt({ id, ...(options.signal ? { signal: options.signal } : {}), deferCommit: Boolean(options.onSettled),
+            preflight: async () => {
+              if (disabledAdapters.has(id)) throw new Error(`${id} routing is disabled. Run: usegrunt status`);
+              if (isRegistryRetired(options.registry?.() ?? currentRegistry, id)) throw new Error('free offer is retired');
+              await assertProviderNotRefused(options.directory, id);
+              if (!dataSharingAccepted(id, extraPolicies)) {
+                options.notify(`${id}: data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
+                throw new Error('data sharing disabled');
+              }
+            },
+            acquire: async context => {
+              attemptContexts.set(id, context);
+              try {
+                if (!task) throw new Error('Unsupported vetted adapter. Run: usegrunt --help');
+                options.onStarted?.(id);
+                await task();
+                if (unavailable.includes(id)) throw new Error(failures.get(id) ?? 'setup failed');
+                return { reused: reused.has(id) };
+              } finally { attemptContexts.delete(id); }
+            },
+            cancel: async provider => { await (squire as Signup & Partial<Pick<BrowserSquire, 'cancelSignup'>>).cancelSignup?.(provider); }
+          });
+          available = attempt.status === 'opened' || attempt.status === 'reused';
+          if (!available) {
+            if (!unavailable.includes(id)) unavailable.push(id);
+            if (attempt.reason) failures.set(id, attempt.reason);
+            if (attempt.reason === 'Unsupported vetted adapter. Run: usegrunt --help') throw new Error(attempt.reason);
+          }
+        } finally { onSettled(id, available, attempt); }
       }, SETUP_CONCURRENCY, options.signal);
     } catch (error) { failure = { error }; }
     finally {

@@ -488,6 +488,21 @@ it('owns the setup lease during discovery and every signup, then releases it', a
   } finally { releaseDiscovery(); await recovery.close(); }
 });
 
+it('defers a recovery tick while foreground setup owns the provider lease', async () => {
+  const dir = await directory(), foreground = await beginSetupSession(dir, ['zro']);
+  const setup = vi.fn(async () => ({ unavailable: [] }));
+  const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => 0, setup, notify: () => {} });
+  try {
+    recovery.trigger();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(setup).not.toHaveBeenCalled();
+    expect(await readSetupSession(dir)).toMatchObject({ owned: new Set(['zro']), pending: new Set(['zro']) });
+  } finally {
+    await foreground.close();
+    await recovery.close();
+  }
+});
+
 
 it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup or an opening', async outcome => {
   const dir = await directory(), signedUp = vi.fn(), notify = vi.fn();

@@ -7,6 +7,7 @@ import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { BrowserSquire } from './setup.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
+import type { SignupAttemptResult } from './signup-attempt.js';
 import { toolCapable } from './source-contract.js';
 import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
 import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
@@ -359,6 +360,7 @@ export class SourceRecovery {
             attemptSyncEpoch: number;
             getReason: () => string | undefined;
             isReused: () => boolean;
+            getSignupResult: () => SignupAttemptResult | undefined;
             outcomePromise: Promise<{ unavailable: string[] }>;
           }
         | { kind: 'wait'; version: number }
@@ -436,6 +438,7 @@ export class SourceRecovery {
           const attemptSyncEpoch = this.syncEpoch;
           let reason: string | undefined;
           let reused = false;
+          let signupResult: SignupAttemptResult | undefined;
           let setupPromise: Promise<{ unavailable: string[] }>;
           try {
             notify(`grunt routes: opening ${id}`);
@@ -447,7 +450,12 @@ export class SourceRecovery {
               ...(squire ? { squire, ...(squire.connect ? { connect: () => connectSquire(squire) } : {}) } : {}),
               ...(id === 'kilo' && replaceKey ? { kiloAccount: true } : {}),
               notify, signal,
-              onSettled: (_id, available, failure) => { if (!available) reason = failure; },
+              onAttemptResult: result => {
+                signupResult = result;
+                reused = result.reused;
+                if (result.status !== 'opened' && result.status !== 'reused') reason = result.reason;
+              },
+              onSettled: (_id, available, failure) => { if (!available) reason ??= failure; },
               onAccessReused: () => { reused = true; },
               ...(this.options.registry ? { registry: this.options.registry } : {}),
               ...(this.options.signedUp ? { signedUp: this.options.signedUp } : {}),
@@ -474,7 +482,8 @@ export class SourceRecovery {
             countedReserve,
             attemptSyncEpoch,
             getReason: () => reason,
-            isReused: () => reused,
+            isReused: () => signupResult?.reused ?? reused,
+            getSignupResult: () => signupResult,
             outcomePromise
           };
         }
@@ -490,12 +499,16 @@ export class SourceRecovery {
               await waitForStateChange(claim.version);
               continue;
             }
-            const { id, replaceKey, countedReserve, attemptSyncEpoch, getReason, isReused, outcomePromise } = claim;
+            const { id, replaceKey, countedReserve, attemptSyncEpoch, getReason, isReused, getSignupResult, outcomePromise } = claim;
             try {
               const outcome = await outcomePromise;
-              const reason = getReason();
+              const signup = getSignupResult();
+              const reason = signup && signup.status !== 'opened' && signup.status !== 'reused'
+                ? signup.reason ?? getReason() : getReason();
               const reused = isReused();
-              const failure = outcome.unavailable.includes(id) ? reason ?? 'setup failed' : undefined;
+              const failure = signup
+                ? signup.status === 'opened' || signup.status === 'reused' ? undefined : reason ?? 'setup failed'
+                : outcome.unavailable.includes(id) ? reason ?? 'setup failed' : undefined;
               if (!signal.aborted) this.options.settled?.(id, failure);
               this.failed.delete(id);
               this.failedSinceSync.delete(id);
