@@ -122,12 +122,16 @@ async function cliOutput(binary: string, args: string[], cwd: string, signal: Ab
     child.stdin?.end();
   });
 }
-async function readLiveKitSnapshot(paths: ReturnType<typeof livekitPaths>): Promise<{
+async function readLiveKitSnapshot(
+  paths: ReturnType<typeof livekitPaths>,
+  signal?: AbortSignal
+): Promise<{
   receipt: LiveKitFreeBuildReceipt;
   nativeConfigBytes: Buffer;
   credentialVersion: string;
 }> {
   return withLockedPrivateFiles([paths.receipt, paths.nativeConfig], async () => {
+    signal?.throwIfAborted();
     await privateDirectory(paths.home);
     const receiptHandle = await openPrivateFile(paths.receipt, constants.O_RDONLY | constants.O_NOFOLLOW);
     let receiptBytes: Buffer;
@@ -155,7 +159,7 @@ async function readLiveKitSnapshot(paths: ReturnType<typeof livekitPaths>): Prom
       .update(`${hashFileBuffer(receiptBytes) ?? ''}:${hashFileBuffer(nativeConfigBytes) ?? ''}`)
       .digest('hex');
     return { receipt, nativeConfigBytes, credentialVersion };
-  }, { createDir: false });
+  }, { createDir: false, ...(signal ? { signal } : {}) });
 }
 async function inferenceToken(binary: string, receipt: LiveKitFreeBuildReceipt, cwd: string, snapshotHome: string, signal: AbortSignal): Promise<string> {
   const config = join(cwd, 'livekit.toml');
@@ -220,7 +224,7 @@ export class LiveKit implements Source {
       if (request.imageInput) throw new SourceError('upstream', 'LiveKit requires text input');
       if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'LiveKit requires function tools');
       const { paths } = await this.ready(); signal.throwIfAborted();
-      const snapshot = await readLiveKitSnapshot(paths); signal.throwIfAborted();
+      const snapshot = await readLiveKitSnapshot(paths, signal); signal.throwIfAborted();
       const { receipt, nativeConfigBytes, credentialVersion } = snapshot;
       const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt, credentialVersion]);
       let token: string;

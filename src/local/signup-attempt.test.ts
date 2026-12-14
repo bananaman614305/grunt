@@ -18,11 +18,11 @@ import { FreePi, FREEPI_BASE, FREEPI_MODEL } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { LiveKit, LIVEKIT_DEEPSEEK, livekitPaths, writeLiveKitFreeBuildReceipt } from './livekit.js';
-import { Nous, NOUS_FREE_MODEL, nousHermesPaths } from './nous.js';
+import { Nous, NOUS_FREE_MODEL, nousHermesPaths, withNousAuthStoreLock } from './nous.js';
 import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
 import { openCodeApp } from './opencode-app.js';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
-import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
@@ -2409,9 +2409,9 @@ process.stdout.write('eyJhbGciOiJub25lIn0.' + Buffer.from(cfg).toString('base64u
     await symlink(python, paths.python);
     const authPath = join(paths.home, 'auth.json');
     const modeFile = join(dir, 'hermes-mode.txt');
-    const writeNousAuth = (agentKey: string) => writeFile(authPath, JSON.stringify({
+    const writeNousAuth = (token: string, agentKey = token) => writeFile(authPath, JSON.stringify({
       active_provider: 'nous',
-      providers: { nous: { type: 'oauth', agent_key: agentKey, access_token: 'oauth-fallback' } }
+      providers: { nous: { type: 'oauth', access_token: token, agent_key: agentKey } }
     }), { mode: 0o600 });
     await writeNousAuth('hermes-orig-bearer');
     await writeFile(modeFile, 'normal', { mode: 0o600 });
@@ -2428,10 +2428,12 @@ class NousPortalAdapter:
         if mode == 'temp_bearer':
             return {'api_key': 'hermes-temp-bearer'}
         data = json.load(open(os.path.join(os.environ['HERMES_HOME'], 'auth.json')))
-        return {'api_key': data['providers']['nous']['agent_key']}
+        nous_state = data['providers']['nous']
+        return {'api_key': nous_state.get('access_token') or nous_state.get('agent_key')}
     def get_retry_credential(self):
         auth_path = os.path.join(os.environ['HERMES_HOME'], 'auth.json')
         data = json.load(open(auth_path))
+        data['providers']['nous']['access_token'] = 'hermes-refreshed-bearer'
         data['providers']['nous']['agent_key'] = 'hermes-refreshed-bearer'
         with open(auth_path, 'w') as fh:
             json.dump(data, fh)
@@ -2570,7 +2572,186 @@ class web:
       const refreshedAdmitted = await runNousVerify();
       expect(refreshedAdmitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
       expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
+
+      // 4. Changing access_token while leaving agent_key at its verified value under Hermes's auth.lock
+      //    must be detected before release so the unverified access_token is never admitted.
+      await session.hold('nous');
+      await writeFile(modeFile, 'normal', { mode: 0o600 });
+      await writeNousAuth('hermes-verified-tok', 'hermes-verified-tok');
+
+      let releaseHermesLock!: () => void;
+      const hermesLockGate = new Promise<void>(resolve => { releaseHermesLock = resolve; });
+      let hermesLockAcquired!: () => void;
+      const hermesLockReady = new Promise<void>(resolve => { hermesLockAcquired = resolve; });
+
+      const racingSession: SetupSession = {
+        ...session,
+        release: async (id, opts) => {
+          // Hold Hermes's auth.lock across release entry, rewrite ONLY access_token while keeping agent_key verified.
+          const lockHolder = withNousAuthStoreLock(dir, async () => {
+            hermesLockAcquired();
+            await hermesLockGate;
+            await writeNousAuth('hermes-unverified-access-token', 'hermes-verified-tok');
+          }, { env });
+          await hermesLockReady;
+          const releasePromise = session.release(id, opts);
+          // Release stays blocked behind Hermes's auth.lock until the writer finishes.
+          await new Promise(resolve => setTimeout(resolve, 40));
+          expect((await readSetupSession(dir))?.pending.has('nous')).toBe(true);
+          releaseHermesLock();
+          await lockHolder;
+          return releasePromise;
+        }
+      };
+
+      const mismatched = await runSignupAttempt({
+        id: 'nous',
+        directory: dir,
+        session: racingSession,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('nous');
+          sources.verifying.add('nous');
+          try {
+            await sources.complete({
+              model: 'nous',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('nous');
+            sources.pending.delete('nous');
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(mismatched).toEqual({
+        id: 'nous',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(true);
+
+      // 5. Conversely, when access_token matches the verified bearer while agent_key holds a stale value,
+      //    effective invoke-token selection still matches access_token and admits the provider.
+      await writeNousAuth('hermes-verified-tok', 'hermes-stale-agent-key');
+      const effectiveAccessTokenAdmitted = await runNousVerify();
+      expect(effectiveAccessTokenAdmitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
     } finally {
+      await sources.close();
+    }
+  });
+
+  it('cancels LiveKit snapshot lock wait on abort so daemon shutdown completes while a writer still holds the lock', async () => {
+    const dir = await tempDir();
+    const fakeHome = await tempDir('grunt-lk-lock-cancel-');
+    vi.stubEnv('HOME', fakeHome);
+    await recordDataSharingConsent(dir, ['livekit']);
+
+    const paths = livekitPaths(dir);
+    await mkdir(paths.nativeHome, { recursive: true, mode: 0o700 });
+    await writeFile(paths.nativeConfig, 'login: lk-locked\n', { mode: 0o600 });
+    await writeLiveKitFreeBuildReceipt(dir, {
+      version: 1,
+      plan: 'Build',
+      payAsYouGo: false,
+      paymentMethodPresent: false,
+      purchasedCredits: 0,
+      projectSelector: 'test-free-project',
+      projectId: 'p_synthetic',
+      projectURL: 'wss://test-free-project.livekit.cloud',
+      checkedAt: new Date().toISOString()
+    });
+    const fakeLk = join(paths.home, 'fake-lk.mjs');
+    await writeFile(fakeLk, '#!/usr/bin/env node\nprocess.exit(99);\n', { mode: 0o755 });
+
+    const fetcher = vi.fn<typeof fetch>();
+    const livekit = new LiveKit({ directory: dir, binary: fakeLk, fetcher });
+    const sources = new Sources([new RefusalSource(livekit, dir)]);
+    const session = await beginSetupSession(dir, ['livekit']);
+    sessions.push(session);
+
+    let lockAcquired!: () => void;
+    const lockReady = new Promise<void>(resolve => { lockAcquired = resolve; });
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>(resolve => { releaseLock = resolve; });
+    let writerHoldingLock = false;
+
+    const lockHolder = withLockedPrivateFiles([paths.nativeConfig], async () => {
+      writerHoldingLock = true;
+      lockAcquired();
+      await lockGate;
+      writerHoldingLock = false;
+    }, { createDir: false });
+
+    try {
+      await lockReady;
+      const controller = new AbortController();
+      let requestSettled = false;
+
+      const attemptPromise = runSignupAttempt({
+        id: 'livekit',
+        directory: dir,
+        session,
+        signal: controller.signal,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('livekit');
+          sources.verifying.add('livekit');
+          try {
+            await sources.complete({
+              model: 'livekit',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'verify' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+            return { ok: true };
+          } finally {
+            requestSettled = true;
+            sources.verifying.delete('livekit');
+            sources.pending.delete('livekit');
+          }
+        }
+      });
+
+      // Give LiveKit a tick to block on readLiveKitSnapshot's private file lock wait.
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(requestSettled).toBe(false);
+      expect(writerHoldingLock).toBe(true);
+
+      // Cancel setup first: the request's abort signal cancels LiveKit's snapshot lock wait
+      // while the writer still holds the lock, leaving no queued request behind.
+      controller.abort(new Error('setup-cancelled'));
+      const attemptResult = await attemptPromise;
+
+      expect(writerHoldingLock).toBe(true);
+      expect(requestSettled).toBe(true);
+      expect(attemptResult).toEqual({
+        id: 'livekit',
+        status: 'cancelled',
+        reused: false,
+        reason: 'cancelled',
+        stage: 'verify'
+      });
+
+      // Daemon shutdown completes immediately while the writer STILL holds the lock.
+      await sources.close();
+      expect(writerHoldingLock).toBe(true);
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      releaseLock();
+      await lockHolder;
       await sources.close();
     }
   });

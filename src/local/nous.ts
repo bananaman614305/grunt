@@ -372,10 +372,17 @@ function parseExpiryMs(value: unknown): number | undefined {
 }
 
 function pickEffectiveNousBearer(record: Record<string, unknown>, now = Date.now()): string | undefined {
+  // Matches Hermes auth_nous.py (_NousRuntimeResolve / _select_nous_invoke_jwt):
+  // access_token is the authoritative invoke JWT and overrides any cached agent_key copy.
+  if ('access_token' in record) {
+    const accessToken = record.access_token;
+    return typeof accessToken === 'string' && accessToken.trim()
+      ? accessToken.trim()
+      : undefined;
+  }
   const candidates: Array<{ token: string; expired: boolean }> = [];
   for (const [tokenKey, expiryKey] of [
     ['agent_key', 'agent_key_expires_at'],
-    ['access_token', 'expires_at'],
     ['api_key', 'expires_at'],
     ['token', 'expires_at']
   ] as const) {
@@ -397,8 +404,16 @@ function extractStoredNousBearer(raw: unknown): string | undefined {
     ? providers.nous as Record<string, unknown>
     : undefined;
   if (providerNous) {
-    const fromProvider = pickEffectiveNousBearer(providerNous);
-    if (fromProvider) return fromProvider;
+    return pickEffectiveNousBearer(providerNous);
+  }
+  const systems = root.systems && typeof root.systems === 'object' && !Array.isArray(root.systems)
+    ? root.systems as Record<string, unknown>
+    : undefined;
+  const legacyNous = systems?.nous_portal && typeof systems.nous_portal === 'object' && !Array.isArray(systems.nous_portal)
+    ? systems.nous_portal as Record<string, unknown>
+    : undefined;
+  if (legacyNous) {
+    return pickEffectiveNousBearer(legacyNous);
   }
   const pool = root.credential_pool && typeof root.credential_pool === 'object' && !Array.isArray(root.credential_pool)
     ? (root.credential_pool as Record<string, unknown>).nous
@@ -416,6 +431,155 @@ function extractStoredNousBearer(raw: unknown): string | undefined {
 
 export function nousCredentialPath(directory: string, env = process.env): string {
   return join(nousHermesPaths(directory, env).home, authFilename);
+}
+
+/**
+ * Hermes's cross-process advisory lock file for `auth.json`
+ * (`hermes_cli/auth_store_paths.py`: `store_lock_path(auth_path)` -> `auth.lock`).
+ */
+export function nousAuthStoreLockPath(directory: string, env = process.env): string {
+  return join(nousHermesPaths(directory, env).home, 'auth.lock');
+}
+
+const hermesLockHelper = String.raw`
+import errno
+import os
+import sys
+import time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+lock_path = sys.argv[1]
+deadline = time.monotonic() + float(sys.argv[2])
+os.umask(0o077)
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, OSError) as exc:
+                if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    sys.exit(2)
+                time.sleep(0.02)
+    sys.stdout.write("LOCKED\n")
+    sys.stdout.flush()
+    sys.stdin.read()
+finally:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    os.close(fd)
+`;
+
+/**
+ * Holds Hermes's own `flock(LOCK_EX)` on `nous-hermes/auth.lock` across `work`
+ * so credential verification and lease publication serialize with Hermes's
+ * `_auth_store_lock` transactions and abort promptly on `signal`.
+ */
+export async function withNousAuthStoreLock<T>(
+  directory: string,
+  work: () => Promise<T>,
+  options: { signal?: AbortSignal | undefined; env?: NodeJS.ProcessEnv | undefined; timeoutMs?: number | undefined } = {}
+): Promise<T> {
+  options.signal?.throwIfAborted();
+  const paths = nousHermesPaths(directory, options.env);
+  const home = await lstat(paths.home).catch(() => undefined);
+  if (!home?.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)) {
+    return work();
+  }
+  const lockPath = join(paths.home, 'auth.lock');
+  const timeoutSeconds = String(Math.max(1, (options.timeoutMs ?? 15_000) / 1000));
+  const candidates = [...new Set([
+    'python3',
+    '/usr/bin/python3',
+    ...(await access(paths.python, constants.X_OK).then(() => [paths.python], () => []))
+  ])];
+  const runWithCandidate = async (binary: string): Promise<{ ok: true; result: T } | { ok: false; missing: true }> => {
+    const child = spawn(binary, ['-I', '-c', hermesLockHelper, lockPath, timeoutSeconds], {
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    child.on('error', () => {});
+    child.stdin.on('error', () => {});
+    const closed = new Promise<number | null>(resolve => {
+      child.once('close', resolve);
+      child.once('error', () => resolve(null));
+    });
+    const stop = async () => {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      await closed;
+    };
+    let locked = false;
+    try {
+      const acquired = await new Promise<'locked' | 'enoent'>((resolveLock, rejectLock) => {
+        let buffer = '';
+        const cleanupListeners = () => {
+          child.stdout.off('data', onData);
+          child.off('close', onClose);
+          child.off('error', onError);
+          options.signal?.removeEventListener('abort', onAbort);
+        };
+        const onData = (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          if (buffer.includes('LOCKED\n')) {
+            locked = true;
+            cleanupListeners();
+            resolveLock('locked');
+          }
+        };
+        const onClose = (code: number | null) => {
+          cleanupListeners();
+          rejectLock(new Error(code === 2 ? 'Timed out waiting for Nous auth store lock' : 'Nous auth store lock helper exited unexpectedly'));
+        };
+        const onError = (error: NodeJS.ErrnoException) => {
+          cleanupListeners();
+          if (error.code === 'ENOENT') {
+            resolveLock('enoent');
+            return;
+          }
+          rejectLock(error);
+        };
+        const onAbort = () => {
+          cleanupListeners();
+          void stop();
+          rejectLock(options.signal?.reason ?? new Error('Aborted'));
+        };
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        child.stdout.on('data', onData);
+        child.once('close', onClose);
+        child.once('error', onError);
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (acquired === 'enoent') return { ok: false, missing: true };
+      options.signal?.throwIfAborted();
+      return { ok: true, result: await work() };
+    } finally {
+      if (locked) {
+        try { child.stdin.end(); } catch { /* ignore */ }
+        await closed;
+      } else {
+        await stop();
+      }
+    }
+  };
+  for (const binary of candidates) {
+    const attempt = await runWithCandidate(binary);
+    if (attempt.ok) return attempt.result;
+  }
+  throw new Error('Nous auth store lock helper could not locate python3');
 }
 
 export async function readNousCredentialVersion(directory: string, env = process.env): Promise<string | undefined> {

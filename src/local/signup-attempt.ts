@@ -11,7 +11,7 @@ import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
-import { nousCredentialPath, readNousCredentialVersion } from './nous.js';
+import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
 import { hashFileBuffer, hashPrivateFiles, hasOwnerMode, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint } from './provider-grant.js';
@@ -688,9 +688,12 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     const vaultDirs = [...vaultDirSet].sort();
 
     const withCommitLocks = <T>(work: () => Promise<T>): Promise<T> => {
+      const runWithProviderLock = (): Promise<T> => id === 'nous'
+        ? withNousAuthStoreLock(directory, work, { signal: attemptSignal })
+        : work();
       const acquireVault = (index: number): Promise<T> => {
         if (index >= vaultDirs.length) {
-          return withLockedPrivateFiles(lockFileTargets, work, { createDir: false, signal: attemptSignal });
+          return withLockedPrivateFiles(lockFileTargets, runWithProviderLock, { createDir: false, signal: attemptSignal });
         }
         return withVaultLock(vaultDirs[index]!, () => acquireVault(index + 1), { signal: attemptSignal });
       };
