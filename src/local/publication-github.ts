@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { HostRefusal, isGitSha, isGithubPagesUrl, publicationMarker, safeRelative } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationTransport } from './publication.js';
 import { privateProjectPath } from './project-paths.js';
@@ -8,6 +9,11 @@ import { privateProjectPath } from './project-paths.js';
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
 const privateArtifact = (path: string) => privateProjectPath(path) || path.split('/').some(part => part === '.github' || part === '.gitmodules');
+const MAX_ARTIFACT_DIRECTORIES = 4000;
+const MAX_ARTIFACT_DEPTH = 32;
+const MAX_ARTIFACT_FILES = 2000;
+const MAX_ARTIFACT_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_ARTIFACT_TOTAL_BYTES = 100 * 1024 * 1024;
 /** A trusted host supplies fixed-argv gh execution. No auth token, executable, URL or shell comes from a model request. */
 export interface PublicationGithubExec {
   (args: string[], input?: string, signal?: AbortSignal): Promise<{ code: number; stdout: string }>;
@@ -28,7 +34,7 @@ export async function readPublicationArtifacts(policy: PublicationPolicy): Promi
   const at = (handle: FileHandle, name: string) => `${prefix}/${handle.fd}/${name}`;
   const files: PublicationArtifact[] = []; let total = 0, directories = 0;
   const scan = async (dir: FileHandle, parent: string, depth: number) => {
-    if (++directories > 4000 || depth > 32) throw new Error('Deployment directory budget exceeded.');
+    if (++directories > MAX_ARTIFACT_DIRECTORIES || depth > MAX_ARTIFACT_DEPTH) throw new Error('Deployment directory budget exceeded.');
     for (const entry of (await readdir(at(dir, '.'), { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
       const rel = parent ? parent + '/' + entry.name : entry.name;
       if (!safeRelative(rel) || privateArtifact(rel)) throw new Error('Private-looking deployment artifact.');
@@ -40,17 +46,17 @@ export async function readPublicationArtifacts(policy: PublicationPolicy): Promi
       }
       const file = await open(at(dir, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        const st = await file.stat(); if (!st.isFile() || st.size > 20 * 1024 * 1024 || process.getuid && st.uid !== process.getuid()) throw new Error('Unsafe deployment artifact.');
+        const st = await file.stat(); if (!st.isFile() || st.size > MAX_ARTIFACT_FILE_BYTES || process.getuid && st.uid !== process.getuid()) throw new Error('Unsafe deployment artifact.');
         const chunks: Buffer[] = [], buffer = Buffer.alloc(65536); let bytes = 0;
         for (;;) {
           const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
           if (!bytesRead) break;
           bytes += bytesRead;
-          if (bytes > 20 * 1024 * 1024 || total + bytes > 100 * 1024 * 1024) throw new Error('Deployment artifact budget exceeded.');
+          if (bytes > MAX_ARTIFACT_FILE_BYTES || total + bytes > MAX_ARTIFACT_TOTAL_BYTES) throw new Error('Deployment artifact budget exceeded.');
           chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
         }
         const content = Buffer.concat(chunks); total += content.length;
-        if (files.length >= 2000 || total > 100 * 1024 * 1024) throw new Error('Deployment artifact budget exceeded.');
+        if (files.length >= MAX_ARTIFACT_FILES || total > MAX_ARTIFACT_TOTAL_BYTES) throw new Error('Deployment artifact budget exceeded.');
         files.push({ path: rel, content });
       } finally { await file.close(); }
     }
@@ -63,12 +69,6 @@ export async function readPublicationArtifacts(policy: PublicationPolicy): Promi
   if (!files.some(file => file.path === 'index.html')) throw new Error('Pages requires a verified index.html artifact.');
   return files;
 }
-
-const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((done, fail) => {
-  const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); done(); }, ms);
-  const abort = () => { clearTimeout(timer); fail(signal!.reason); };
-  if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
-});
 
 export class GithubPublicationTransport implements PublicationTransport {
   constructor(private options: {
@@ -118,7 +118,11 @@ export class GithubPublicationTransport implements PublicationTransport {
     // pull request by number before concluding the head is wrong; a head that never converges is still refused.
     const settle = this.options.pullRequestSettle, attempts = settle?.attempts ?? 6, delayMs = settle?.delayMs ?? 1500;
     for (let attempt = 1; object(row.head).sha !== value.snapshot.head && Number.isSafeInteger(row.number) && attempt < attempts; attempt++) {
-      await (settle?.sleep ?? pause)(delayMs, signal);
+      if (settle?.sleep) await settle.sleep(delayMs, signal);
+      else await delay(delayMs, undefined, { signal }).catch(error => {
+        signal?.throwIfAborted();
+        throw error;
+      });
       row = object(await this.api(policy, '/pulls/' + Number(row.number), 'GET', undefined, signal));
     }
     const head = object(row.head), base = object(row.base);
@@ -159,13 +163,13 @@ export class GithubPublicationTransport implements PublicationTransport {
     if (value.pagesCommit && head !== value.pagesCommit) throw new Error('Pages advanced while deployment was pending; preserve newer work.');
     if (current.message !== marker) {
       const files = await this.options.artifacts(value, policy);
-      if (!files.length || files.length > 2000) throw new Error('Missing verified deployment artifact.');
+      if (!files.length || files.length > MAX_ARTIFACT_FILES) throw new Error('Missing verified deployment artifact.');
       const paths = new Set<string>(); let bytes = 0;
       for (const file of files) {
         if (!safeRelative(file.path) || privateArtifact(file.path) || paths.has(file.path) || !Buffer.isBuffer(file.content)
-          || file.content.length > 20 * 1024 * 1024) throw new Error('Unsafe deployment artifact path or content.');
+          || file.content.length > MAX_ARTIFACT_FILE_BYTES) throw new Error('Unsafe deployment artifact path or content.');
         paths.add(file.path); bytes += file.content.length;
-        if (bytes > 100 * 1024 * 1024) throw new Error('Deployment artifact budget exceeded.');
+        if (bytes > MAX_ARTIFACT_TOTAL_BYTES) throw new Error('Deployment artifact budget exceeded.');
       }
       if (!paths.has('index.html')) throw new Error('Missing verified index.html.');
       const tree = [];

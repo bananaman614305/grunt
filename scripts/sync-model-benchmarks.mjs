@@ -151,7 +151,7 @@ export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_UR
   }
   const reference = bestByKey.get(REFERENCE_FAMILY_KEY);
   if (!isPercent(reference)) return map;
-  for (const [key, raw] of bestByKey.entries()) {
+  function setScore(key, raw) {
     map.set(key, {
       score: normalizeBenchmarkScore(raw, reference),
       source: {
@@ -162,17 +162,9 @@ export function extractTbenchLeaderboard(html, sourceUrl = DEFAULT_BENCHMARKS_UR
       }
     });
   }
-  for (const [aliasKey, raw] of bestByAlias.entries()) {
-    if (map.has(aliasKey)) continue;
-    map.set(aliasKey, {
-      score: normalizeBenchmarkScore(raw, reference),
-      source: {
-        board: 'terminal-bench',
-        raw,
-        reference,
-        url: sourceUrl
-      }
-    });
+  for (const [key, raw] of bestByKey) setScore(key, raw);
+  for (const [key, raw] of bestByAlias) {
+    if (!map.has(key)) setScore(key, raw);
   }
   return map;
 }
@@ -220,35 +212,19 @@ export function extractBenchmarkUpdates(payload, sourceUrl = DEFAULT_BENCHMARKS_
   return map;
 }
 
-async function fetchJson(url, fetcher) {
+async function fetchSource(url, fetcher, { allowHtml = false } = {}) {
   const safeUrl = assertSafeSourceUrl(url);
   const response = await fetcher(safeUrl, {
     method: 'GET',
     redirect: 'error',
-    headers: { Accept: 'application/json' },
+    headers: { Accept: allowHtml ? 'application/json, text/html' : 'application/json' },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
   });
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error(`HTTP ${response.status} from ${safeUrl}`);
   }
-  return response.json();
-}
-
-async function fetchBenchmarkPayload(url, fetcher) {
-  const safeUrl = assertSafeSourceUrl(url);
-  const response = await fetcher(safeUrl, {
-    method: 'GET',
-    redirect: 'error',
-    headers: { Accept: 'application/json, text/html' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`HTTP ${response.status} from ${safeUrl}`);
-  }
-  const contentType = response.headers.get('content-type') ?? '';
-  if (/\bjson\b/i.test(contentType)) return response.json();
+  if (!allowHtml || /\bjson\b/i.test(response.headers.get('content-type') ?? '')) return response.json();
   return response.text();
 }
 
@@ -276,7 +252,7 @@ export async function syncModelRecords({
       name: 'openrouter',
       url: openRouterUrl,
       load: async () => {
-        const json = await fetchJson(openRouterUrl, fetcher);
+        const json = await fetchSource(openRouterUrl, fetcher);
         openRouterContexts = extractOpenRouterContexts(json, httpsUrl(openRouterUrl) ? openRouterUrl : DEFAULT_OPENROUTER_URL);
       }
     });
@@ -286,7 +262,7 @@ export async function syncModelRecords({
       name: 'models.dev',
       url: modelsDevUrl,
       load: async () => {
-        const json = await fetchJson(modelsDevUrl, fetcher);
+        const json = await fetchSource(modelsDevUrl, fetcher);
         modelsDevContexts = extractModelsDevContexts(json, httpsUrl(modelsDevUrl) ? modelsDevUrl : DEFAULT_MODELS_DEV_URL);
       }
     });
@@ -296,7 +272,7 @@ export async function syncModelRecords({
       name: 'benchmarks',
       url: benchmarksUrl,
       load: async () => {
-        const payload = await fetchBenchmarkPayload(benchmarksUrl, fetcher);
+        const payload = await fetchSource(benchmarksUrl, fetcher, { allowHtml: true });
         benchmarkUpdates = extractBenchmarkUpdates(payload, httpsUrl(benchmarksUrl) ? benchmarksUrl : DEFAULT_BENCHMARKS_URL);
       }
     });
@@ -324,7 +300,6 @@ export async function syncModelRecords({
     const key = modelKey(record.family);
     if (!key) continue;
 
-    // Refresh public context window metadata (OpenRouter preferred, models.dev fallback).
     const contextMatch = openRouterContexts.get(key) ?? modelsDevContexts.get(key);
     if (contextMatch) {
       const current = record.context;
@@ -343,7 +318,6 @@ export async function syncModelRecords({
       }
     }
 
-    // Refresh public benchmark score and provenance when a matching leaderboard entry is available.
     const benchMatch = benchmarkUpdates.get(key);
     if (benchMatch) {
       const currentSource = record.source;
@@ -378,8 +352,6 @@ export async function syncModelRecords({
     }
   }
 
-  // Validate the complete candidate list before returning or writing so partial or
-  // conflicting updates (such as a mismatched same-board reference) can never be emitted.
   const validationErrors = modelRecordErrors(updated);
   if (validationErrors.length) {
     throw new Error(`Invalid candidate model records: ${validationErrors[0]}`);

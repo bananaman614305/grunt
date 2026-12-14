@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { privateProjectPath } from './project-paths.js';
 import { VerificationBroker } from './verification-broker.js';
 import type { VerificationBrokerRunner } from './verification-broker.js';
@@ -10,7 +11,7 @@ import { createVerificationBrokerFileClient, tickVerificationBroker } from './ve
 import { assertVerificationArtifactContents, captureVerificationState, verificationEnvironmentDigest, verificationPlanDigest } from './verification.js';
 import type { VerificationPlan } from './verification.js';
 import { DEFAULT_MAX_SCREENED_COMMITS, HostRefusal, PublicationQueue, isUuid, parseReviewRecord, publicationPolicy } from './publication.js';
-import type { PublicationPolicy, PublicationRecord, PublicationRequest } from './publication.js';
+import type { PublicationPolicy, PublicationRecord } from './publication.js';
 import { GithubPublicationTransport, readPublicationArtifacts } from './publication-github.js';
 import type { PublicationGithubExec } from './publication-github.js';
 import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
@@ -96,7 +97,6 @@ export function executionHostPolicy(input: unknown): ExecutionHostPolicy {
   const argv = policy.sandboxArgv;
   if (argv[0] !== '/usr/bin/bwrap' || !['--unshare-all', '--die-with-parent', '--new-session', '--clearenv'].every(x => argv.includes(x))
     || !['$WORKSPACE', '$PROJECT', '$COMMAND'].every(x => argv.includes(x)) || argv.some(x => x.includes('$') && !['$WORKSPACE', '$PROJECT', '$COMMAND'].includes(x))) throw new Error('Host checks require the fixed isolated bwrap template and whole-argument workspace/project/command substitutions.');
-  // Forbid mounting authority, credentials, original checkout, or an ancestor of them.
   let workspaceBindings = 0;
   for (let i = 1; i < argv.length; i++) {
     if (['--bind', '--ro-bind', '--bind-try', '--ro-bind-try', '--dev-bind', '--dev-bind-try'].includes(argv[i]!)) {
@@ -314,7 +314,6 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
     if (ancestry.code === 0) await publicSource(state.head, baseHead);
     return { ...state, branch: branch.stdout.trim(), gitTree: tree.stdout.trim(), baseHead, baseIsAncestor: ancestry.code === 0 };
   };
-  // The builder records its own review over the channel. The host still refuses private-looking commits and changed paths first.
   const screen = async (record: PublicationRecord) => {
     await publicSource(record.snapshot.head, record.snapshot.baseHead);
     const changed = await git(['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', record.snapshot.baseHead, record.snapshot.head, '--'], undefined, historyOutputBytes);
@@ -374,9 +373,15 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
     try { const pinned = '/proc/self/fd/' + handle.fd; if (await realpath(pinned) !== path) throw failure(); return (await readdir(pinned)).some(name => /^[a-f0-9-]{36}\.json$/.test(name)); }
     finally { await handle.close(); }
   };
-  const launch = async (signal?: AbortSignal) => {
-    if (!verificationRunning && await queued(channel.verificationInbox)) verificationRunning ??= tickVerificationBroker({ broker, projectRoot: policy.projectRoot, inboxDirectory: channel.verificationInbox, resultDirectory: channel.verificationResults, maxRequests: 4, ...(signal ? { signal } : {}) }).finally(() => { verificationRunning = undefined; });
-    if (!publicationRunning && await queued(channel.publicationInbox)) publicationRunning ??= publicationTick(signal).finally(() => { publicationRunning = undefined; });
+  const launch = async (signal?: AbortSignal, onFailure?: () => void) => {
+    if (!verificationRunning && await queued(channel.verificationInbox) && !verificationRunning) {
+      verificationRunning = tickVerificationBroker({ broker, projectRoot: policy.projectRoot, inboxDirectory: channel.verificationInbox, resultDirectory: channel.verificationResults, maxRequests: 4, ...(signal ? { signal } : {}) }).finally(() => { verificationRunning = undefined; });
+      void verificationRunning.catch(onFailure ?? (() => {}));
+    }
+    if (!publicationRunning && await queued(channel.publicationInbox) && !publicationRunning) {
+      publicationRunning = publicationTick(signal).finally(() => { publicationRunning = undefined; });
+      void publicationRunning.catch(onFailure ?? (() => {}));
+    }
     return [verificationRunning, publicationRunning].filter((p): p is Promise<unknown> => !!p);
   };
   const held = async () => {
@@ -399,15 +404,20 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
       if (results.some(result => result.status === 'rejected')) throw new Error('Execution host tick failed; inspect private evidence.');
     },
     async serve(signal: AbortSignal) {
-      // Track failures and all in-flight work. No detached Promise survives shutdown.
       const stop = new AbortController(), managed = AbortSignal.any([signal, stop.signal]);
       let failed = false;
+      const onFailure = () => {
+        if (managed.aborted) return;
+        failed = true;
+        stop.abort();
+      };
       try { while (!managed.aborted) {
         const holding = await held();
-        const running = holding ? [verificationRunning, publicationRunning].filter((p): p is Promise<unknown> => !!p) : await launch(managed);
+        if (!holding) await launch(managed, onFailure);
         await health(holding ? 'held' : verificationRunning || publicationRunning ? 'working' : 'idle');
-        for (const pending of running) void pending.catch(() => { if (!managed.aborted) { failed = true; stop.abort(); } });
-        await new Promise<void>(done => { const timer = setTimeout(finish, 300); function finish() { clearTimeout(timer); managed.removeEventListener('abort', finish); done(); } managed.addEventListener('abort', finish, { once: true }); });
+        await delay(300, undefined, { signal: managed }).catch(error => {
+          if (!managed.aborted) throw error;
+        });
       } } finally { stop.abort(); await health('stopping', true); await Promise.allSettled([verificationRunning, publicationRunning].filter((v): v is Promise<unknown> => !!v)); await health('stopped', true); }
       if (failed) throw new Error('Execution host held after infrastructure failure; inspect private evidence.');
     },
@@ -415,7 +425,6 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
 }
 
 const parseLease = (value: unknown): ProcessLease => parseProcessLease(value, failure);
-const leaseAlive = isProcessLeaseAlive;
 /** A stale process lease is recoverable; interrupted request/evidence records are never rerun or discarded. */
 export async function acquireExecutionHostLease(stateDirectory: string) {
   await directory(stateDirectory);
@@ -456,7 +465,7 @@ export async function executionHostCommand(args: string[]) {
     try {
       const current = object(await read(join(policy.stateDirectory, 'health.json')));
       const owner = parseLease(await read(join(policy.stateDirectory, 'host.lock')));
-      status = { ...current, alive: current.pid === owner.ownerPid && await leaseAlive(owner), policyMatches: current.policyDigest === digest(policy) };
+      status = { ...current, alive: current.pid === owner.ownerPid && await isProcessLeaseAlive(owner), policyMatches: current.policyDigest === digest(policy) };
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     process.stdout.write(JSON.stringify(status) + '\n'); return;
   }
@@ -468,4 +477,4 @@ export async function executionHostCommand(args: string[]) {
   finally { process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); await measurements.close(); await release(); }
 }
 
-export type { PublicationRequest, PublicationRecord };
+export type { PublicationRecord };

@@ -5,14 +5,14 @@ import { resolve } from 'node:path';
 import { promisify, stripVTControlCharacters } from 'node:util';
 
 const execute = promisify(execFile);
-async function git(cwd: string, args: string[], timeout = 1500) {
-  try {
-    return (await execute('git', ['-c', 'core.fsmonitor=false', '--no-pager', ...args], { cwd, timeout, maxBuffer: 4 * 1024 * 1024 })).stdout;
-  } catch (error) {
-    // A missing object is a completed lookup. Timeouts and I/O failures are inconclusive.
-    if (args[0] === 'cat-file' && (error as { code?: unknown }).code === 128) return '';
-    return undefined;
-  }
+async function runGit(cwd: string, args: string[], timeout = 1500) {
+  return (await execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '--no-pager', ...args], {
+    cwd, timeout, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  })).stdout;
+}
+
+function git(cwd: string, args: string[], timeout?: number) {
+  return runGit(cwd, args, timeout).catch(() => undefined);
 }
 
 async function snapshot(cwd: string, sessionFile?: string) {
@@ -155,7 +155,7 @@ export class PiReceipts {
     this.baseline = await diffChanges(cwd, this.baseHead);
   }
 
-  async toolCall(event: ToolEvent, cwd: string) {
+  async toolCall(event: Pick<ToolEvent, 'toolName' | 'toolCallId'>, cwd: string) {
     if (event.toolName !== 'bash') return;
     const fingerprint = (await snapshot(cwd, this.sessionFile?.()))?.fingerprint;
     this.before.set(event.toolCallId, { fingerprint, epoch: this.editEpoch });
@@ -351,7 +351,8 @@ export async function evaluatePiCompletionGate(state: PiReceipts, cwd: string, t
   if ((await git(cwd, ['rev-parse', '--is-inside-work-tree']))?.trim() === 'true') {
     const commits = prose.matchAll(/(?:\b(?:commit|head|sha|pr|merged|pushed|rev)(?:\s*[:=]\s*|\s+)`?([a-f\d]{7,40})(?![\w-])|`([a-f\d]{7,40})`)/gi);
     for (const sha of new Set(Array.from(commits, m => (m[1] ?? m[2])!))) {
-      const type = await git(cwd, ['cat-file', '-t', sha]);
+      // A missing object is a completed lookup. Timeouts and I/O failures are inconclusive.
+      const type = await runGit(cwd, ['cat-file', '-t', sha]).catch(error => error.code === 128 ? '' : undefined);
       if (type !== undefined && type.trim() !== 'commit') issues.push(`Git cannot confirm commit ${sha}. Correct or remove the SHA.`);
     }
     const changes = await diffChanges(cwd, state.baseHead);

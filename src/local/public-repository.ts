@@ -1,7 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-const git = promisify(execFile);
+const execute = promisify(execFile);
+function git(cwd: string, ...args: string[]) {
+  return execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
+    cwd, timeout: 2000, maxBuffer: 8192, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  });
+}
 const cacheLifetime = 60 * 60 * 1000;
 
 function githubRepository(url: string) {
@@ -14,12 +19,11 @@ export function publicRepositoryLookup(fetcher: typeof fetch = fetch, now = Date
   const cache = new Map<string, { public: boolean; expires: number }>();
   return async (cwd: string): Promise<boolean> => {
     try {
-      const options = { cwd, timeout: 2000, maxBuffer: 8192 };
-      if ((await git('git', ['rev-parse', '--is-inside-work-tree'], options)).stdout.trim() !== 'true') return false;
-      const configured = await git('git', ['config', '--get-all', 'remote.origin.url'], options);
+      if ((await git(cwd, 'rev-parse', '--is-inside-work-tree')).stdout.trim() !== 'true') return false;
+      const configured = await git(cwd, 'config', '--get-all', 'remote.origin.url');
       const repo = githubRepository(configured.stdout);
       if (!repo) return false;
-      const effective = await git('git', ['remote', 'get-url', 'origin'], options);
+      const effective = await git(cwd, 'remote', 'get-url', 'origin');
       if (githubRepository(effective.stdout) !== repo) return false;
       const saved = cache.get(repo);
       if (saved && saved.expires > now()) return saved.public;
@@ -31,7 +35,6 @@ export function publicRepositoryLookup(fetcher: typeof fetch = fetch, now = Date
       cache.set(repo, { public: isPublic, expires: now() + cacheLifetime });
       return isPublic;
     } catch {
-      // Fail closed: treat any unverified git or GitHub state as private.
       return false;
     }
   };
