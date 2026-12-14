@@ -181,9 +181,21 @@ export const HARNESSES: Harness[] = [
     launch: () => `claude --settings ${quoted(claudeProfilePath())} --model grunt`, profile: claudeProfilePath, }
 ];
 
-export async function onPath(binary: string, path?: string) {
-  const env = path === undefined ? process.env : { ...process.env, PATH: path };
-  return defaultHasCommand(binary, env);
+export async function onPath(binary: string, path?: string, platform: NodeJS.Platform = process.platform) {
+  const env = { ...process.env };
+  if (path !== undefined) {
+    if (platform === 'win32') {
+      for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
+    }
+    env.PATH = path;
+  } else if (platform !== 'win32') {
+    env.PATH = env.PATH ?? '';
+  }
+  if (platform !== 'win32') {
+    // Keep a trailing space significant despite defaultHasCommand trimming entries.
+    env.PATH = (env.PATH ?? '').split(':').map(entry => entry ? `${entry}/.` : '').join(':');
+  }
+  return defaultHasCommand(binary, env, platform);
 }
 export async function detectHarnesses(harnesses = HARNESSES, path?: string) {
   const found = await Promise.all(harnesses.map(harness => onPath(harness.binary, path)));

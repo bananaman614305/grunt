@@ -281,7 +281,8 @@ function standardTruncateRead(allLines: string[], offset: number | undefined, li
     return textResult(`[Line ${startLineDisplay} is ${firstBytes}B, exceeds ${DEFAULT_READ_MAX_BYTES / 1024}KB limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_READ_MAX_BYTES}]`);
   }
 
-  const window = selectReadLines(selectedLines, DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES);
+  const window = selectReadLines(selectedLines, DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES,
+    count => count < selectedLines.length);
   const out = window.lines;
   const truncatedBy = window.reason;
   const endLineDisplay = startLineDisplay + out.length - 1;
@@ -290,17 +291,20 @@ function standardTruncateRead(allLines: string[], offset: number | undefined, li
   return textResult(`${out.join('\n')}\n\n${notice}`);
 }
 
-function selectReadLines(lines: string[], maxLines: number, maxBytes: number) {
+function selectReadLines(lines: Iterable<string>, maxLines: number, maxBytes: number, hasMore: (selected: number) => boolean) {
   const selected: string[] = [];
   let bytes = 0;
-  for (const line of lines) {
-    if (selected.length >= maxLines) return { lines: selected, reason: 'lines' as const };
+  const iterator = lines[Symbol.iterator]();
+  for (;;) {
+    if (selected.length >= maxLines) return { lines: selected, reason: hasMore(selected.length) ? 'lines' as const : 'none' as const };
+    const next = iterator.next();
+    if (next.done) return { lines: selected, reason: 'none' as const };
+    const line = next.value;
     const lineBytes = Buffer.byteLength(line, 'utf8') + (selected.length ? 1 : 0);
     if (selected.length && bytes + lineBytes > maxBytes) return { lines: selected, reason: 'bytes' as const };
     selected.push(line);
     bytes += lineBytes;
   }
-  return { lines: selected, reason: selected.length < lines.length ? 'lines' as const : 'none' as const };
 }
 
 function formatSizeShort(bytes: number): string {
@@ -789,24 +793,20 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const sourceEnd = limit === undefined ? totalLines : Math.min(totalLines, startIdx + Math.trunc(limit));
       const requestedEnd = !full && limit === undefined ? Math.min(sourceEnd, startIdx + DEFAULT_READ_MAX_LINES) : sourceEnd;
 
-      const formatted: string[] = [];
-      let formattedBytes = 0;
-      let hitByteLimit = false;
       const maxLines = limit === undefined && !full ? DEFAULT_READ_MAX_LINES : Infinity;
       const maxBytes = full ? Infinity : DEFAULT_READ_MAX_BYTES;
-      for (let i = startIdx; i < requestedEnd; i++) {
-        if (formatted.length >= maxLines) break;
-        const line = formatHashLine(i + 1, doc.records[i]!.text);
-        const lineBytes = Buffer.byteLength(line, 'utf8') + (formatted.length ? 1 : 0);
-        if (formatted.length && formattedBytes + lineBytes > maxBytes) { hitByteLimit = true; break; }
-        formatted.push(line);
-        formattedBytes += lineBytes;
-      }
+      const formattedLines = function* () {
+        for (let i = startIdx; i < requestedEnd; i++) yield formatHashLine(i + 1, doc.records[i]!.text);
+      }();
+      const window = selectReadLines(formattedLines, maxLines, maxBytes,
+        count => startIdx + count < sourceEnd);
+      const formatted = window.lines;
+      const hitByteLimit = window.reason === 'bytes';
       const clippedLine = formatted.some((_line, index) => doc.records[startIdx + index]!.text.length > MAX_DISPLAY_LINE_CHARS);
 
       const lastDisplayed = startIdx + formatted.length;
       let body = formatted.join('\n');
-      if (hitByteLimit || (!full && limit === undefined && lastDisplayed < totalLines)) {
+      if (hitByteLimit || window.reason === 'lines' || (!full && limit === undefined && lastDisplayed < totalLines)) {
         const reason = hitByteLimit ? ` (${formatSizeShort(DEFAULT_READ_MAX_BYTES)} limit)` : '';
         body += `\n\n${PI_READ_WINDOW_BANNER(startIdx + 1, lastDisplayed, totalLines, reason)}`;
       } else if (limit !== undefined && lastDisplayed < totalLines) {

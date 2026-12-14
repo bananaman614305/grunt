@@ -955,10 +955,11 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       const baseUrl = resolveGruntBaseUrl(ctx);
       if (!baseUrl) return textResult(NO_VISION_MESSAGE);
 
-      const fullPath = resolveExistingPiPath(imagePath, ctx?.cwd || process.cwd());
+      let fullPath: string;
       let file;
       let bytes;
       try {
+        fullPath = resolveExistingPiPath(imagePath, ctx?.cwd || process.cwd(), { literalFirst: true });
         file = await open(fullPath, OPEN_READ_FLAGS);
         const info = await file.stat();
         if (!info.isFile()) return textResult('Cannot inspect ' + imagePath + ': path is not a file.');

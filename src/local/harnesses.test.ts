@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { cp, mkdtemp, readFile, readdir, rename, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, relative } from 'node:path';
+import { basename, delimiter, dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
@@ -1921,29 +1921,32 @@ it('backs up original config bytes to distinct names during concurrent writes', 
   } finally { clock.mockRestore(); }
 });
 
-it('prunes an inactive pre-session runtime generation after installing the target layout', async () => {
+it('upgrades an installed Pi profile, prunes its managed assets, and preserves an unverified same-name companion', async () => {
   const { env } = await piFixture();
   await configurePi(19878, { env });
   const active = await runtime(dir);
   const files = [PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_TOOLS_MODULE_FILE,
     ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
   const digest = createHash('sha256');
-  const previous = join(dirname(active), 'previous-build');
-  await mkdir(join(previous, '.readers'), { recursive: true });
   for (const name of files) {
     const bytes = await readFile(join(active, name));
     digest.update(`${name}:${bytes.length}:`).update(bytes);
-    const target = join(previous, name);
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, bytes, { mode: 0o600 });
   }
-  await writeFile(join(previous, 'unverified-companion.mjs'), 'keep me', { mode: 0o600 });
   const id = digest.digest('hex');
-  const runtimeRoot = dirname(active);
-  const legacy = join(runtimeRoot, id);
-  await rename(previous, legacy);
-  await configurePi(19878, { env });
-  expect(await readFile(join(legacy, 'unverified-companion.mjs'), 'utf8')).toBe('keep me');
+  const legacy = join(dirname(active), id);
+  const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
+  const installedScript = await readFile(extension, 'utf8');
+  expect(installedScript).toContain(`./grunt-pi-runtime/${basename(active)}/`);
+  await rename(active, legacy);
+  const companion = join(legacy, PI_SESSION_MODULE_FILE);
+  await writeFile(companion, 'unverified session companion', { mode: 0o600 });
+  await writeFile(extension, installedScript.replace(`./grunt-pi-runtime/${basename(active)}/`, `./grunt-pi-runtime/${id}/`));
+  try {
+    staging.newBuild = true;
+    await configurePi(19878, { env });
+  } finally { staging.newBuild = false; }
+  for (const name of files) await expect(stat(join(legacy, name))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(companion, 'utf8')).toBe('unverified session companion');
 });
 it('Claude Code: the profile blanks an exported ANTHROPIC_API_KEY and the check run never forwards one', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-claude-key-test-'));
@@ -1974,6 +1977,25 @@ it('detects harnesses on PATH and checks one with a real non-interactive run', a
   expect(JSON.parse(answer)).toMatchObject({ args: ['-p', '--model', 'grunt', expect.any(String)], base: 'http://127.0.0.1:19878', token: 'local' });
   await writeFile(claude, `#!${process.execPath}\nconsole.error('no route'); process.exit(3);\n`);
   await expect(runHarness('claude', [])).rejects.toThrow('claude exited with code 3');
+});
+
+it('preserves literal POSIX PATH entries and lets explicit Windows PATH overrides win', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-path-literal-'));
+  const spaced = join(dir, 'bin ');
+  await mkdir(spaced);
+  await writeFile(join(spaced, 'spaced-command'), '');
+  await chmod(join(spaced, 'spaced-command'), 0o755);
+  expect(await onPath('spaced-command', spaced, 'linux')).toBe(true);
+
+  const inherited = join(dir, 'inherited');
+  const explicit = join(dir, 'explicit');
+  await mkdir(inherited);
+  await mkdir(explicit);
+  await writeFile(join(inherited, 'inherited-command.exe'), '');
+  await writeFile(join(explicit, 'explicit-command.exe'), '');
+  vi.stubEnv('Path', inherited);
+  expect(await onPath('explicit-command', explicit, 'win32')).toBe(true);
+  expect(await onPath('inherited-command', explicit, 'win32')).toBe(false);
 });
 
 it('stops a harness at once when OpenCode logs its free usage limit', async () => {
@@ -2189,6 +2211,11 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
 
   const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
   await writeFile(join(dir, 'shot.png'), pngBytes);
+  const atPathBytes = Buffer.from(pngBytes);
+  atPathBytes[atPathBytes.length - 1] ^= 1;
+  await writeFile(join(dir, '@photo.png'), atPathBytes);
+  const decomposedSpacePath = join(dir, 're\u0301sume\u0301 today.png');
+  await writeFile(decomposedSpacePath, atPathBytes);
   const narrowSpacePng = Buffer.from(pngBytes);
   narrowSpacePng[narrowSpacePng.length - 1] ^= 1;
   const regularSpacePath = join(dir, 'report 9 AM.png');
@@ -2250,6 +2277,14 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
     await look.execute('call_fallback', { image_path: 'report 9 AM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
     expect((received[3]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
       .toBe(`data:image/png;base64,${narrowSpacePng.toString('base64')}`);
+    await look.execute('call_literal_at', { image_path: '@photo.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[4]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${atPathBytes.toString('base64')}`);
+    await look.execute('call_combined_fallback', { image_path: 'résumé\u202ftoday.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[5]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${atPathBytes.toString('base64')}`);
+    expect((await look.execute('call_bad_url', { image_path: 'file://%', question: 'inspect' }, undefined, undefined, gruntCtx))
+      .content[0]!.text).toMatch(/file could not be read/i);
 
     // HTTP 400 / 402 / 429 / 503 and empty text all degrade cleanly to the plain message.
     for (const status of [400, 402, 429, 503]) {
@@ -3247,6 +3282,8 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
     '</html>',
   ];
   await writeFile(join(dir, 'index.html'), htmlLines.join('\n') + '\n', 'utf8');
+  const unicodePath = join(dir, 're\u0301sume\u0301 today.txt');
+  await writeFile(unicodePath, 'Unicode filename fallback succeeded.', 'utf8');
   const fnLine = htmlLines.findIndex(l => l.includes('function computeGreeting')) + 1;
   const retLine = fnLine + 1;
   const retHash = hashLine('      return "hello " + name;');
@@ -3291,6 +3328,10 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
           }],
         };
       }
+      if (requests.length === 4) return {
+        text: '', finishReason: 'tool_calls',
+        calls: [{ type: 'function', id: 'call_unicode', function: { name: 'read', arguments: JSON.stringify({ path: 'résumé\u202ftoday.txt' }) } }],
+      };
       return { text: 'Updated computeGreeting.' };
     },
   }]);
@@ -3310,7 +3351,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
       const child = execFile('pi', [
         '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
         '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
-        '-p', 'Inspect index.html and update computeGreeting.',
+        '-p', 'Inspect index.html, update computeGreeting, and read résumé today.txt.',
       ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
         if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
         else resolve({ stdout: out, stderr: err });
@@ -3319,7 +3360,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
     });
 
     expect(stdout, stderr).toContain('Updated computeGreeting.');
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(5);
     const toolText = (reqIdx: number, callId: string) =>
       requests[reqIdx]!.messages.find(m => m.role === 'tool' && m.tool_call_id === callId)?.content;
     if (outlineHashline) {
@@ -3333,6 +3374,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
       expect(JSON.stringify(requests[0]!.tools)).not.toContain('startRef');
     }
     expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('return "hi " + name;');
+    expect(toolText(4, 'call_unicode')).toContain('Unicode filename fallback succeeded.');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();

@@ -24,16 +24,24 @@ export function resolvePiPath(input: string, cwd: string): string {
 }
 
 export function piPathFallbacks(path: string): string[] {
-  return [
+  const normalizedSpaces = path.replace(UNICODE_SPACES_RE, ' ');
+  return [...new Set([
     path.replace(/ (AM|PM)\./gi, '\u202F$1.'),
-    path.replace(UNICODE_SPACES_RE, ' '),
+    normalizedSpaces,
     path.normalize('NFD'),
     path.replace(/'/g, '\u2019'),
     path.normalize('NFD').replace(/'/g, '\u2019'),
-  ];
+    normalizedSpaces.normalize('NFD'),
+    normalizedSpaces.replace(/'/g, '\u2019'),
+    normalizedSpaces.normalize('NFD').replace(/'/g, '\u2019'),
+  ])];
 }
 
-export function resolveExistingPiPath(input: string, cwd: string): string {
+export function resolveExistingPiPath(input: string, cwd: string, options: { literalFirst?: boolean } = {}): string {
+  if (options.literalFirst) {
+    const literal = resolve(isAbsolute(input) ? input : join(cwd, input));
+    if (existsSync(literal)) return literal;
+  }
   const resolved = resolvePiPath(input, cwd);
   if (existsSync(resolved)) return resolved;
   return piPathFallbacks(resolved).find(candidate => existsSync(candidate)) ?? resolved;
