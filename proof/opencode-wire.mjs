@@ -200,7 +200,7 @@ async function main() {
       const sourceText = loaded.source.toString();
       let local = sourceText;
       if (fixture) {
-        local = local.replace('OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),', "OPENCODE_AUTH_CONTENT: '{}', OPENCODE_DISABLE_MODELS_FETCH: '1',")
+        local = local.replace('OPENCODE_AUTH_CONTENT: JSON.stringify(auth),', "OPENCODE_AUTH_CONTENT: '{}', OPENCODE_DISABLE_MODELS_FETCH: '1',")
           .replace('provider: { opencode: { whitelist: [model] } },', `provider: { opencode: { whitelist: [model], options: { baseURL: ${JSON.stringify(fixture.origin + '/v1')} } } },`);
         assert.ok(local.includes(fixture.origin) && local.includes('OPENCODE_DISABLE_MODELS_FETCH'), 'Capture endpoint was not installed');
       }
@@ -212,7 +212,8 @@ async function main() {
   try {
     const registry = await import(new URL('registry.js', dist));
     const sandbox = await import(new URL('local/app-sandbox.js', dist));
-    const { openCodeRuntimePlugin } = await import(new URL('local/opencode-app.js', dist));
+    const { loadOpenCodeRuntimePlugin } = await import(new URL('local/opencode-app.js', dist));
+    const openCodeRuntimePlugin = await loadOpenCodeRuntimePlugin();
     const { readOpenCodeCatalog } = await import(new URL('local/opencode-catalog.js', dist));
     const { configure } = await import(new URL('local/source-factory.js', dist));
     const { createLocalApp, decode } = await import(new URL('local/api.js', dist));
