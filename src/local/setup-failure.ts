@@ -1,5 +1,16 @@
 import { SourceError } from './source-contract.js';
 
+export function isSquireUpgradeOrProfileError(error: unknown): boolean {
+  const code = error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : '';
+  if (['broker_upgrade_required', 'profile_unbound', 'invalid_profile', 'account_session_missing', 'account_mismatch', 'profile_mismatch'].includes(code)) {
+    return true;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b(?:does not support TRUSTY_SQUIRE_PROFILE|did not acknowledge TRUSTY_SQUIRE_PROFILE|does not support named profiles|upgrade and restart the broker|Refusing to fall back to the default|Refusing conflicting account pin|has no connected Trusty Squire account)\b/i.test(message);
+}
+
 // Setup can display these fixed messages on screen and in local logs. Upstream
 // error text is only matched in memory and is never copied into either output.
 // A local setup refusal that carries its own fixed reason, so the screen names
@@ -30,7 +41,7 @@ export function setupFailureReason(error: unknown): string {
   if (/needs? uv or Python/i.test(error.message)) return 'requires uv or a newer Python';
   if (/\b(?:not signed in|logged out|authentication|unauthorized|sign-in required)\b/i.test(error.message)) return 'sign-in required';
   if (/\b(?:timed out|timeout|did not answer)\b/i.test(error.message)) return 'timed out';
-  if (/Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony|unshowable/i.test(error.message)) return 'Squire unavailable';
+  if (isSquireUpgradeOrProfileError(error) || /Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony|unshowable/i.test(error.message)) return 'Squire unavailable';
   if (/no verified Kilo credential/i.test(error.message)) return 'no verified Kilo credential';
   if (/release checksum|package integrity/i.test(error.message)) return 'download failed integrity check';
   if (/release download|package download/i.test(error.message)) return 'download failed';

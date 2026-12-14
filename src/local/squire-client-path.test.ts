@@ -526,7 +526,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
       bundled: true,
       packagedDir: null,
       autoUpdate: false
-    })).rejects.toThrow('@trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
+    })).rejects.toThrow(/package=@trusty-squire\/mcp@1\.4\.1-rc\.8.*installBrokerService.*--profile-name=grunt/);
   });
 
   it('stops after an SDK import aborts the caller signal', async () => {

@@ -232,9 +232,13 @@ describe('dependency-hints', () => {
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
     expect(squireConnectCommand()).toBe(SQUIRE_CONNECT_COMMAND);
-    expect(squireConnectCommand()).toBe('npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
+    expect(squireConnectCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+    expect(squireConnectCommand()).toContain('--profile-name=grunt');
+    expect(squireConnectCommand()).toContain('AGENTS');
     expect(squireUpdateCommand()).toBe(SQUIRE_UPDATE_COMMAND);
-    expect(squireUpdateCommand()).toBe('npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
+    expect(squireUpdateCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+    expect(squireUpdateCommand()).toContain('installBrokerService');
+    expect(squireUpdateCommand()).toContain('isRelayProfileAck');
 
     expect(harnessInstallCommand('pi')).toBe('npm install --global @earendil-works/pi-coding-agent');
     expect(harnessInstallCommand('opencode')).toBe('npm install --global opencode-ai');
@@ -312,6 +316,13 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
       expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
+      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+      expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
+      expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
+      expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
+      expect(SQUIRE_UPDATE_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
 
       const winNpmErr = await resolveNpmCommand(['--version'], { platform: 'win32', execPath: 'C:\\nonexistent\\node.exe', env: {} })
         .then(() => undefined, e => e as Error);

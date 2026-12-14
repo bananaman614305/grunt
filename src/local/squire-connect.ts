@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
+import { isSquireUpgradeOrProfileError } from './setup-failure.js';
 import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveSquireCandidates, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
@@ -47,20 +48,50 @@ export function buildGruntSquireEnv(
   return sanitized;
 }
 
-export function isSquireUpgradeOrProfileError(error: unknown): boolean {
-  const code = error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
-    ? (error as { code: string }).code
-    : '';
-  if (['broker_upgrade_required', 'profile_unbound', 'invalid_profile', 'account_session_missing', 'account_mismatch', 'profile_mismatch'].includes(code)) {
-    return true;
+export { isSquireUpgradeOrProfileError };
+
+function extractSquireMcpToolError(name: string, result: { content?: unknown } & Record<string, unknown>): Error {
+  const blocks = Array.isArray(result.content) ? result.content : [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    const text = (block as { type?: unknown; text?: unknown }).type === 'text'
+      && typeof (block as { text?: unknown }).text === 'string'
+      ? (block as { text: string }).text.trim()
+      : '';
+    if (!text) continue;
+    try {
+      const parsed = JSON.parse(text) as {
+        error?: { code?: unknown; message?: unknown } | string;
+        code?: unknown;
+        message?: unknown;
+      };
+      const nested = parsed && typeof parsed === 'object' && parsed.error && typeof parsed.error === 'object'
+        ? parsed.error
+        : parsed;
+      const code = typeof nested?.code === 'string' && nested.code.trim() ? nested.code.trim() : undefined;
+      const message = typeof nested?.message === 'string' && nested.message.trim()
+        ? nested.message.trim()
+        : (typeof parsed?.error === 'string' && parsed.error.trim() ? parsed.error.trim() : undefined);
+      if (code || message) {
+        const err = new Error(message ?? `Squire ${name} failed (${code})`);
+        if (code) (err as Error & { code?: string }).code = code;
+        return err;
+      }
+    } catch {
+      return new Error(text);
+    }
+    return new Error(text);
   }
-  const message = error instanceof Error ? error.message : String(error);
-  return /\b(?:does not support TRUSTY_SQUIRE_PROFILE|did not acknowledge TRUSTY_SQUIRE_PROFILE|does not support named profiles|upgrade and restart the broker|Refusing to fall back to the default|Refusing conflicting account pin|has no connected Trusty Squire account)\b/i.test(message);
+  return new Error(`Squire ${name} did not complete`);
 }
 
-async function openSquireVault(candidate: ResolvedSquirePackage, options: SquireResolutionOptions) {
-  const rawEnv = options.env ?? process.env;
-  const profile = resolveGruntSquireProfile(rawEnv);
+async function openSquireVault(
+  candidate: ResolvedSquirePackage,
+  options: SquireResolutionOptions,
+  fixedProfile?: string
+) {
+  const rawEnv: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
+  const profile = fixedProfile ?? resolveGruntSquireProfile(rawEnv);
   const transport = new StdioClientTransport({
     command: options.execPath ?? process.execPath,
     args: [candidate.binPath, 'server'],
@@ -82,7 +113,9 @@ async function openSquireVault(candidate: ResolvedSquirePackage, options: Squire
     async call(name, args) {
       const result = await client.callTool({ name, arguments: args }, undefined, requestOptions);
       const data = result.structuredContent;
-      if (result.isError || !data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`Squire ${name} did not complete`);
+      if (result.isError || !data || typeof data !== 'object' || Array.isArray(data)) {
+        throw extractSquireMcpToolError(name, result);
+      }
       return { ...data };
     },
     close: () => client.close(),
@@ -365,31 +398,123 @@ async function verifyLiveBrokerCompatibility(
   }
 }
 
-let squireOpenQueue: Promise<void> = Promise.resolve();
+interface SquireDiscoveryModule {
+  defaultBrokerSocket(profileDir: string): string;
+  isUnavailable(error: unknown): boolean;
+  managedBrokerUnitSocket(profileDir: string): string | undefined;
+}
 
-async function withScopedSquireProcessEnv<T>(
-  overrides: Record<string, string | undefined>,
-  work: () => Promise<T>
-): Promise<T> {
-  const previousTurn = squireOpenQueue;
-  let releaseTurn!: () => void;
-  squireOpenQueue = new Promise<void>(resolve => { releaseTurn = resolve; });
-  await previousTurn;
-  const saved = new Map<string, string | undefined>();
-  for (const [key, next] of Object.entries(overrides)) {
-    saved.set(key, process.env[key]);
-    if (next === undefined) delete process.env[key];
-    else process.env[key] = next;
+interface SquireManagedMarkerModule {
+  readBrokerUnitMarkerSync(profileDir: string):
+    | { kind: 'absent' }
+    | { kind: 'invalid' }
+    | { kind: 'valid'; marker: { socket: string } };
+}
+
+interface SquireBrokerConnection {
+  welcome?: Record<string, unknown>;
+  isConnected(): boolean;
+  call(method: string, params: Record<string, unknown>, id?: string, notify?: unknown): Promise<unknown>;
+  abort(requestId: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+interface SquireTransportModule {
+  BrokerClient: {
+    connect(
+      socketPath: string,
+      options?: { handshakeTimeoutMs?: number; signal?: AbortSignal }
+    ): Promise<SquireBrokerConnection>;
+  };
+}
+
+interface SquireForwarderInstance {
+  guard: { bind(): Promise<Record<string, unknown> | null> };
+  connection?: Promise<SquireBrokerConnection>;
+  client?: SquireBrokerConnection;
+  connecting: boolean;
+  connect(profile?: string): Promise<SquireBrokerConnection>;
+  openReplSession(
+    url: string,
+    requestId?: string,
+    signal?: AbortSignal,
+    notifyUser?: unknown,
+    options?: Record<string, unknown>
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}
+
+interface SquireForwarderModule {
+  OperatorForwarder: new (
+    path: string,
+    guard: { bind(): Promise<Record<string, unknown> | null> },
+    options?: Record<string, unknown>
+  ) => SquireForwarderInstance;
+}
+
+function resolveIsolatedBrokerSocket(
+  profileDir: string,
+  explicitSocket: string | undefined,
+  discoveryMod: SquireDiscoveryModule,
+  markerMod: SquireManagedMarkerModule
+): string {
+  if (explicitSocket) return explicitSocket;
+  const marker = markerMod.readBrokerUnitMarkerSync(profileDir);
+  if (marker.kind === 'valid' && marker.marker.socket) {
+    return marker.marker.socket;
   }
-  try {
-    return await work();
-  } finally {
-    for (const [key, prev] of saved) {
-      if (prev === undefined) delete process.env[key];
-      else process.env[key] = prev;
+  const fallback = discoveryMod.defaultBrokerSocket(profileDir);
+  if (existsSync(fallback)) return fallback;
+  const unitSocket = discoveryMod.managedBrokerUnitSocket(profileDir);
+  if (unitSocket) return unitSocket;
+  mkdirSync(dirname(fallback), { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+async function connectIsolatedBrokerSocket(
+  socketPath: string,
+  transportMod: SquireTransportModule,
+  discoveryMod: SquireDiscoveryModule,
+  Refusal: typeof ClientSdk.BrokerRefusal,
+  signal?: AbortSignal
+): Promise<SquireBrokerConnection> {
+  const deadline = Date.now() + 10_000;
+  let waitMs = 100;
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted();
+    const remainingMs = Math.max(1, deadline - Date.now());
+    try {
+      return await transportMod.BrokerClient.connect(socketPath, {
+        handshakeTimeoutMs: Math.min(remainingMs, 5_000),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!discoveryMod.isUnavailable(error)) throw error;
     }
-    releaseTurn();
+    await delay(Math.min(waitMs, Math.max(0, deadline - Date.now())), undefined, signal ? { signal } : undefined);
+    waitMs = Math.min(waitMs * 2, 1_000);
   }
+  throw new Refusal(
+    'broker_unavailable',
+    'Trusty Squire broker not running: socket unavailable after 10 seconds. Start or repair the broker user service, or re-run connect to install it; no operator command was dispatched'
+  );
+}
+
+function createAccountFallbackGuard(account: ClientSdk.OpenClientSessionOptions['account']) {
+  return {
+    bind: async () => account !== undefined
+      ? {
+          account_id: account.accountId,
+          agent_session_token: account.agentSessionToken,
+          api_base_url: account.apiBaseUrl,
+          registry_base_url: '',
+          agent_identity: 'grunt setup',
+          paired_at: new Date().toISOString(),
+          saved_at: new Date().toISOString(),
+        }
+      : null,
+  };
 }
 
 async function readNamedProfileBoundAccount(profilesRootDir: string, slug: string): Promise<string | undefined> {
@@ -416,7 +541,11 @@ function createProfileAwareOpenSession(
   const distDir = dirname(candidate.clientEntry);
   const hasRealRuntime = existsSync(join(distDir, 'session-guard.js'))
     && existsSync(join(distDir, 'session.js'))
-    && existsSync(join(distDir, 'bot', 'broker', 'discovery.js'));
+    && existsSync(join(distDir, 'bot', 'broker', 'forwarder.js'))
+    && existsSync(join(distDir, 'bot', 'broker', 'discovery.js'))
+    && existsSync(join(distDir, 'bot', 'broker', 'managed-marker.js'))
+    && existsSync(join(distDir, 'bot', 'broker', 'transport.js'))
+    && existsSync(join(distDir, 'bot', 'profile.js'));
   const configuredSocket = rawEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() || undefined;
   const homeDir = rawEnv.HOME?.trim() || homedir();
   const xdgConfigHome = rawEnv.XDG_CONFIG_HOME?.trim() || join(homeDir, '.config');
@@ -454,7 +583,7 @@ function createProfileAwareOpenSession(
       return client.openSession(next);
     }
 
-    const [profileEnv, sessionMod, sessionGuardMod] = await Promise.all([
+    const [profileEnv, sessionMod, sessionGuardMod, forwarderMod, discoveryMod, markerMod, transportMod, profileMod] = await Promise.all([
       import(pathToFileURL(join(distDir, 'profile-env.js')).href) as Promise<SquireProfileEnvModule>,
       import(pathToFileURL(join(distDir, 'session.js')).href) as Promise<{
         SessionStore: new (filePath?: string) => { read(accountId?: string): Promise<Record<string, unknown> | null>; listAccounts(): Promise<string[]> };
@@ -466,6 +595,13 @@ function createProfileAwareOpenSession(
           profile?: string | null;
           profilesRootDir?: string;
         }): { bind(): Promise<{ account_id?: string; agent_session_token?: string } | null>; boundAccountId(): string | null };
+      }>,
+      import(pathToFileURL(join(distDir, 'bot', 'broker', 'forwarder.js')).href) as Promise<SquireForwarderModule>,
+      import(pathToFileURL(join(distDir, 'bot', 'broker', 'discovery.js')).href) as Promise<SquireDiscoveryModule>,
+      import(pathToFileURL(join(distDir, 'bot', 'broker', 'managed-marker.js')).href) as Promise<SquireManagedMarkerModule>,
+      import(pathToFileURL(join(distDir, 'bot', 'broker', 'transport.js')).href) as Promise<SquireTransportModule>,
+      import(pathToFileURL(join(distDir, 'bot', 'profile.js')).href) as Promise<{
+        ensureProfileDeviceAnchor(profileDir: string): void;
       }>,
     ]);
 
@@ -551,32 +687,117 @@ function createProfileAwareOpenSession(
       }
     }
 
-    const nextOptions: Record<string, unknown> = { ...session };
-    if (validatedNamedProfile !== undefined) {
-      nextOptions.profile = validatedNamedProfile;
-    } else {
-      delete nextOptions.profile;
-    }
-    if (guard !== undefined) {
-      nextOptions.guard = guard;
-    }
     const effectiveSocket = session.socketPath ?? configuredSocket;
+    const effectiveGuard = (guard ?? createAccountFallbackGuard(session.account)) as {
+      bind(): Promise<Record<string, unknown> | null>;
+    };
+
+    let ownedForwarder: SquireForwarderInstance | undefined;
+    let effectiveTransport = session.transport;
+    if (effectiveTransport === undefined) {
+      const targetSocket = resolveIsolatedBrokerSocket(rootChromeProfileDir, effectiveSocket, discoveryMod, markerMod);
+      class IsolatedOperatorForwarder extends forwarderMod.OperatorForwarder {
+        override connect(_profile?: string) {
+          if (this.connection === undefined) {
+            this.connecting = true;
+            this.connection = (async () => {
+              await this.guard.bind();
+              profileMod.ensureProfileDeviceAnchor(rootChromeProfileDir);
+              const socket = resolveIsolatedBrokerSocket(rootChromeProfileDir, effectiveSocket, discoveryMod, markerMod);
+              const connected = await connectIsolatedBrokerSocket(
+                socket,
+                transportMod,
+                discoveryMod,
+                client.BrokerRefusal,
+                session.signal
+              );
+              this.client = connected;
+              return connected;
+            })().finally(() => {
+              this.connecting = false;
+            });
+          }
+          return this.connection;
+        }
+        override async openReplSession(
+          url: string,
+          requestId?: string,
+          signal?: AbortSignal,
+          notifyUser?: unknown,
+          replOpts?: Record<string, unknown>
+        ) {
+          const cleanOpts = replOpts && replOpts.profile === 'default'
+            ? (() => {
+                const copy = { ...replOpts };
+                delete copy.profile;
+                return copy;
+              })()
+            : replOpts;
+          return super.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
+        }
+      }
+      ownedForwarder = new IsolatedOperatorForwarder(targetSocket, effectiveGuard);
+      effectiveTransport = ownedForwarder as unknown as NonNullable<ClientSdk.OpenClientSessionOptions['transport']>;
+    } else if (effectiveProfile === 'default') {
+      const callerTransport = effectiveTransport;
+      effectiveTransport = {
+        ...callerTransport,
+        openReplSession: (url, requestId, signal, notifyUser, replOpts) => {
+          const cleanOpts = replOpts && replOpts.profile === 'default'
+            ? (() => {
+                const copy = { ...replOpts };
+                delete copy.profile;
+                return copy;
+              })()
+            : replOpts;
+          return callerTransport.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
+        },
+      };
+    }
+
+    const nextOptions: Record<string, unknown> = {
+      ...session,
+      guard: effectiveGuard,
+      transport: effectiveTransport,
+    };
+    if (session.ephemeral === true) {
+      delete nextOptions.profile;
+    } else {
+      // Passing 'default' explicitly keeps client.openSession from consulting process.env.TRUSTY_SQUIRE_PROFILE.
+      nextOptions.profile = validatedNamedProfile ?? 'default';
+    }
     if (effectiveSocket !== undefined) {
       nextOptions.socketPath = effectiveSocket;
     }
 
-    return withScopedSquireProcessEnv(
-      {
-        HOME: homeDir,
-        XDG_CONFIG_HOME: xdgConfigHome,
-        TRUSTY_SQUIRE_PROFILE: validatedNamedProfile ?? 'default',
-        TRUSTY_SQUIRE_ACCOUNT_ID: effectiveProfile === 'default' ? (rawEnv.TRUSTY_SQUIRE_ACCOUNT_ID?.trim() || undefined) : undefined,
-        TRUSTY_SQUIRE_PROFILE_DIR: rootChromeProfileDir,
-        TRUSTY_SQUIRE_PROFILES_DIR: profilesRootDir,
-        TRUSTY_SQUIRE_BROKER_SOCKET: configuredSocket,
+    let opened: ClientSdk.SquireClientSession;
+    try {
+      opened = await client.openSession(nextOptions as unknown as ClientSdk.OpenClientSessionOptions);
+    } catch (error) {
+      await ownedForwarder?.close().catch(() => {});
+      throw error;
+    }
+    if (!ownedForwarder) return opened;
+    const forwarder = ownedForwarder;
+    const origClose = opened.close.bind(opened);
+    const origHandoff = opened.handoff.bind(opened);
+    return {
+      ...opened,
+      handoff: async opts => {
+        try {
+          return await origHandoff(opts);
+        } finally {
+          await forwarder.close().catch(() => {});
+        }
       },
-      () => client.openSession(nextOptions as unknown as ClientSdk.OpenClientSessionOptions)
-    );
+      close: async opts => {
+        try {
+          await origClose(opts);
+        } finally {
+          await forwarder.close().catch(() => {});
+        }
+      },
+    };
   };
 }
 
@@ -589,19 +810,22 @@ export async function connectSignupBrowser(input: {
   options?: SquireResolutionOptions;
 }): Promise<{ openSession: OpenSignupBrowser; state: 'existing' | 'installed'; openVault?: () => Promise<SquireVaultTools> }> {
   const options = { ...input.options, signal: input.signal };
-  const { entry: candidate, client } = await loadSquireClient(input.directory, options);
+  const snapshotEnv: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
+  const resolvedOptions: SquireResolutionOptions = { ...options, env: snapshotEnv };
+  const { entry: candidate, client } = await loadSquireClient(input.directory, resolvedOptions);
   input.signal.throwIfAborted();
-  const rawEnv = options.env ?? process.env;
-  const profile = resolveGruntSquireProfile(rawEnv);
-  const openVault = () => openSquireVault(candidate, options);
-  const openSession = createProfileAwareOpenSession(candidate, client, rawEnv, profile);
-  const socketPath = rawEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() || undefined;
+  const profile = resolveGruntSquireProfile(snapshotEnv);
+  const childEnv = buildGruntSquireEnv(snapshotEnv, profile);
+  const vaultOptions: SquireResolutionOptions = { ...resolvedOptions, env: childEnv };
+  const openVault = () => openSquireVault(candidate, vaultOptions, profile);
+  const openSession = createProfileAwareOpenSession(candidate, client, snapshotEnv, profile);
+  const socketPath = snapshotEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() || undefined;
   if (socketPath) {
-    await verifyLiveBrokerCompatibility(candidate, client, rawEnv, profile, input.signal);
+    await verifyLiveBrokerCompatibility(candidate, client, snapshotEnv, profile, input.signal);
     return { state: 'existing', openSession, openVault };
   }
 
-  await verifyLiveBrokerCompatibility(candidate, client, rawEnv, profile, input.signal);
+  await verifyLiveBrokerCompatibility(candidate, client, snapshotEnv, profile, input.signal);
   input.onBrokerStart?.();
   let notified = false;
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(600000)]);
@@ -610,7 +834,7 @@ export async function connectSignupBrowser(input: {
   while (true) {
     signal.throwIfAborted();
     const env = {
-      ...buildGruntSquireEnv(rawEnv, profile),
+      ...childEnv,
       TRUSTY_SQUIRE_SKIP_VERSION_CHECK: '1',
     };
     const args = [
@@ -620,7 +844,7 @@ export async function connectSignupBrowser(input: {
       '--json',
     ];
     if (input.noHuman) args.push('--skip-browser');
-    const output = await connectOutput(options.execPath ?? process.execPath, args, env, signal).catch(error => {
+    const output = await connectOutput(resolvedOptions.execPath ?? process.execPath, args, env, signal).catch(error => {
       signal.throwIfAborted();
       if (error instanceof SquireNativeCrashError) throw error;
       return '';
@@ -629,7 +853,7 @@ export async function connectSignupBrowser(input: {
       try { return [JSON.parse(line) as ConnectReport]; } catch { return []; }
     });
     if (reports.some(report => report?.state === 'connected' && report.account?.providers?.includes('google'))) {
-      await verifyLiveBrokerCompatibility(candidate, client, rawEnv, profile, signal);
+      await verifyLiveBrokerCompatibility(candidate, client, snapshotEnv, profile, signal);
       return { state: notified ? 'installed' : 'existing', openSession, openVault };
     }
     const last = reports.findLast(report => report?.terminal);

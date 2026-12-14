@@ -681,7 +681,11 @@ export class BrowserSquire implements SetupSquire {
       const raw = error instanceof Error ? error.message : String(error);
       if (/needs human verification/i.test(raw)) throw error;
       const reason = connectionReason(redactVaultSecrets(raw));
-      throw new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
+      const wrapped = new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
+      if (error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+        (wrapped as Error & { code?: string }).code = (error as { code: string }).code;
+      }
+      throw wrapped;
     }
   }
   credentials = {
