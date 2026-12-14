@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { fetchObservation, installedPort, MAX_OBSERVATION_BYTES, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { fetchObservation, fetchStatus, installedPort, MAX_OBSERVATION_BYTES, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
 import { runningRuntimeVersion } from './runtime-version.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { start } from './main.js';
@@ -36,8 +36,7 @@ it('derives declarative display names from registry metadata while keeping built
   expect(providerDisplayName('opencode')).toBe('OpenCode');
   expect(providerDisplayName('tokenharbor')).toBe('TokenHarbor');
   expect(providerDisplayName('millionseek')).toBe('MillionSeek');
-  expect(providerDisplayName('apinex')).toBe('APInex');
-  for (const retired of ['kenari', 'fikra', 'goedel', 'aperture-ai', 'reflection-beam']) {
+  for (const retired of ['apinex', 'kenari', 'fikra', 'goedel', 'aperture-ai', 'reflection-beam']) {
     expect(PROVIDER_DISPLAY_NAMES).not.toHaveProperty(retired);
     expect(providerDisplayName(retired)).toBe(retired);
   }
@@ -123,6 +122,10 @@ it('bounds daemon observation payloads in fetchObservation and runningRuntimeVer
     headers: { 'Content-Length': String(MAX_OBSERVATION_BYTES + 1) }
   });
   await expect(runningRuntimeVersion(8788, undefined, hugeHeader)).resolves.toBeUndefined();
+  await expect(fetchStatus({
+    port: 8788,
+    fetcher: async () => new Response('x'.repeat(200_000), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  })).rejects.toThrow('Local status response too large');
 });
 
 it('accepts only decimal digits in GRUNT_PORT at startup', async () => {

@@ -13,7 +13,7 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRuntimeRegistry, disabledAdapters, ID_PATTERN, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, ID_PATTERN, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, isHybridAnonymousProvider, isPublicContextProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
 import { AUTOMATIC_POOL_FILE, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
@@ -51,7 +51,6 @@ import {
 } from './dependency-hints.js';
 import type { DependencyEnv } from './dependency-hints.js';
 
-export const configDir = (env = process.env) => configRoot(env);
 export async function command(binary: string, args: string[], interactive = false, signal?: AbortSignal, env?: NodeJS.ProcessEnv) {
   signal?.throwIfAborted();
   const run = () => new Promise<void>((resolve, reject) => {
@@ -504,6 +503,8 @@ export async function checkService(port = 8788, totalMs = 90000, signal?: AbortS
     const limit = AbortSignal.timeout(timeout);
     try {
       const response = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      // Only the status matters; release the connection instead of leaving the body unread.
+      await response.body?.cancel().catch(() => {});
       if (response.ok) return;
     } catch { signal?.throwIfAborted(); }
     await delay(Math.max(0, Math.min(1000, deadline - Date.now())), undefined, { signal });
@@ -607,7 +608,6 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
-export { configurePi };
 export type RegistryOrigin = 'remote' | 'cache' | 'bundled';
 // Same URL and validation as the daemon's RegistrySync; says where the list came from.
 export async function loadRegistry(options: { url?: string; fetcher?: typeof fetch } = {}) {
@@ -639,29 +639,6 @@ export async function chooseSetupHarness(
     return undefined;
   }
 }
-// A text reply can pass on a source that cannot drive an MCP tool. Require
-// an actual, correctly formed tool call from the exact newly admitted source.
-// Fixed probe outcomes. Model text and upstream bodies are never copied.
-export class OperatorProbeFailure extends Error {}
-// Resolves true when the source answers the tool-call probe itself; throws
-// with the reason otherwise, so setup can say why a source cannot drive.
-export async function probeSetupOperator(port: number, source: string, signal: AbortSignal, registry = readEffectiveRegistry(configRoot())) {
-  const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextProvider(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
-    body: JSON.stringify({ model: source, max_tokens: 256, messages: [
-      { role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }
-    ], tools: [{ type: 'function', function: { name: 'setup_ready', parameters: { type: 'object', properties: {}, additionalProperties: false } } }] })
-  });
-  if (response.status === 429 || response.status === 402) throw new OperatorProbeFailure('quota exhausted');
-  if (!response.ok) throw new OperatorProbeFailure(`tool-call probe returned HTTP ${response.status}`);
-  const answered = response.headers.get('x-grunt-source');
-  if (answered !== source) throw new OperatorProbeFailure(`tool-call probe was answered by ${answered && /^[a-z0-9-]{1,40}$/.test(answered) ? answered : 'another source'}`);
-  const result = await response.json() as { choices?: { message?: { tool_calls?: unknown[] } }[] };
-  const calls = result.choices?.[0]?.message?.tool_calls;
-  if (validSetupCall(calls)) return true;
-  throw new OperatorProbeFailure(calls?.length ? 'model made the wrong tool call' : 'model answered without a tool call');
-}
 function invalidSetupReply() {
   return new SetupRefusal('invalid tool reply', 'Grunt did not return the expected setup_ready tool call');
 }
@@ -687,7 +664,7 @@ export async function smokeTest(port: number, signal: AbortSignal) {
 export async function resumeBackground(port: number) {
   await fetchStatus({ port, setupComplete: true }).catch(() => {});
 }
-type HarnessOptions = { harnesses?: Harness[]; choose?: (found: Harness[]) => Promise<Harness[]>; run?: typeof runHarness; table?: SetupTable };
+type HarnessOptions = { harnesses?: Harness[]; run?: typeof runHarness; table?: SetupTable };
 type HarnessPlan = (() => Promise<Harness[]>) & { discoverLater?: true };
 export async function prepareHarnesses(port: number, options: HarnessOptions = {}): Promise<HarnessPlan> {
   const found = await detectHarnesses(options.harnesses);
@@ -711,11 +688,11 @@ export async function prepareHarnesses(port: number, options: HarnessOptions = {
 export async function connectHarnesses(port: number, options: HarnessOptions = {}) {
   return (await prepareHarnesses(port, options))();
 }
-const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, installedSources,
+const wizardActions = { smokeTest, resumeBackground, chooseHarness: chooseSetupHarness, connectHarness, installedSources,
   createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void, onBrokerStart: () => void) =>
     new BrowserSquire({ directory: configRoot(), onSignInOpen, onBrokerStart }),
   banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
-type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
+type Optional = 'chooseHarness' | 'connectHarness' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
 export const TELEMETRY_NOTICE = 'Telemetry & data sharing on (no prompts/keys)';
 export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
@@ -828,7 +805,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     if (add) {
       table.set('source', add, 'connecting');
-      if (!['nous', 'antseed-vikey'].includes(add) && !isAnonymousProvider(add, registry, { allowAnonymousKilo: false })) {
+      const addEntry = registry.adapters.find(adapter => adapter.id === add);
+      // Account-path adapters, such as Cloudflare, read a local key and never use Squire.
+      const localAccount = isDeclarativeAdapter(addEntry) && Boolean(addEntry.declarative.compatibleApi?.accountPath);
+      if (!['nous', 'antseed-vikey'].includes(add) && !localAccount && !isAnonymousProvider(add, registry, { allowAnonymousKilo: false })) {
         await connect(`Connecting Trusty Squire for ${add}`);
         console.log(ui.success('Signed in with Trusty Squire'));
       }
@@ -901,7 +881,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     let readyCount = 0;
     let firstReadyId: string | undefined;
     let tableStarted = false;
-    let harnessReady = false;
     // Foreground setup ends at the first ready route that also answers a real
     // request through model grunt. The daemon's route pass opens the rest.
     let smoked = false, passes = 0, smokedAt = 0;
@@ -1087,7 +1066,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       firstReady = table.wait('Configuring coding tools', () => actions.connectHarnesses!(port, { table }));
     }
     for (const connected of (await firstReady) ?? []) configured.set(connected.id, connected);
-    if (harnessReady && harness) configured.set(harness.id, harness);
     // The daemon's route pass continues the sources setup did not reach.
     const background = [...new Set(ids.filter(id => !settled.has(id)))];
     pendingBackgroundCount = background.length;
@@ -1103,12 +1081,11 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       console.log(ui.success(`First free provider ready (${firstReadyId})`));
     }
     emitDisclosure();
-    // Setup ended before a route drove signups: point the chosen coding tool at grunt now.
-    if (revised && smoked && harness && !harnessReady) {
+    // Point the chosen coding tool at grunt once a live reply has passed.
+    if (revised && smoked && harness) {
       try {
         await table.wait(`Configuring ${harness.name}`, () => (actions.connectHarness ?? connectHarness)(harness, port,
           (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
-        harnessReady = true;
         configured.set(harness.id, harness);
       } catch (error) {
         session.signal.throwIfAborted();
@@ -1125,13 +1102,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         session.signal.throwIfAborted();
         if (error instanceof SquireNativeCrashError) {
           squireNativeCrashed = true;
-          const detail = error.signal
-            ? `${error.signal} / Node ABI mismatch`
-            : error.abiMismatch
-              ? 'Node ABI mismatch'
-              : 'native crash / Node ABI mismatch';
           console.log(ui.warn('Trusty Squire native addon crashed'));
-          console.log(ui.indent(`(${detail})`));
+          console.log(ui.indent(`(${error.detail})`));
           console.log(ui.indent('Reset cache and reconnect:'));
           for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) {
             console.log(ui.indent(step));

@@ -3436,3 +3436,44 @@ process.stdin.on('data', chunk => {
     await source.close();
   }
 }, 45000);
+
+it('throws generic MCP transport mismatch on non-config-file oneshot MCP and delegates Freebuff refusals to hook', async () => {
+  const dir = await makeTemp('grunt-session-mismatch-');
+  const session = new McpSessionManager('freebuff-cli');
+  const adapter: DeclarativeAppAdapter = {
+    id: 'freebuff-cli',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'npm', package: 'freebuff', version: '0.2.38', bin: 'freebuff' },
+      auth: { type: 'none' },
+      mcpToolProxy: { type: 'freebuff-client' },
+      transport: { type: 'oneshot-exec', args: [], output: { type: 'stdout-text' } },
+      disclosure: 'Session mismatch check.',
+      policyUrl: 'https://freebuff.example/privacy',
+      policyVersion: '2026-12-03'
+    }
+  };
+  await expect(session.startOneshotMcp({
+    request: {
+      model: 'freebuff-cli',
+      cwd: dir,
+      stream: false,
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }],
+      messages: [{ role: 'user', content: 'hi' }]
+    },
+    signal: AbortSignal.timeout(1000),
+    timeoutMs: 1000,
+    adapter,
+    reqDir: dir,
+    visibleWork: dir,
+    run: async () => 'ok'
+  })).rejects.toThrow('MCP entry does not match its transport');
+
+  const transport = new PtyMcpAppTransport('freebuff-cli', [hermesRuntimeHook, freebuffRuntimeHook]);
+  const refused = transport.classifyCliError('Free mode is only available through the freebuff CLI. Calling the API directly is not supported.');
+  expect(refused).toMatchObject({ code: 'refused', replay: 'unsafe' });
+});

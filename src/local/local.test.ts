@@ -3,10 +3,12 @@ import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
-import { createLocalApp, decode, encode } from './api.js';
-import { Gateway, Sources, SourceError } from './source.js';
+import { createLocalApp, decode } from './api.js';
+import { encode } from './api-codecs.js';
+import { Sources, SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
-import { configure, HOST } from './main.js';
+import { HOST } from './main.js';
+import { configure } from './source-factory.js';
 import { DiagnosticsStore } from './diagnostics.js';
 const fixture = async (name: string) => JSON.parse(await readFile(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'));
 const fake = (id = 'second-app'): Source => ({ id, supportsFunctionTools: true, available: async () => true, complete: async r => ({ text: r.messages.at(-1)!.content }) });
@@ -82,18 +84,6 @@ it('advertises the grunt model and its configured sources', async () => {
   for (const model of ['grunt', 'custom-app']) {
     expect(await sources.complete(decode({ input: 'hello', model }, 'responses', '/tmp'), new AbortController().signal)).toEqual({ text: 'hello' });
   }
-});
-it('gateway only calls configured origin, preserves tools, rejects redirects and fails over availability errors', async () => {
-  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ choices: [{ message: { content: 'gateway reply' } }] }));
-  const gateway = new Gateway('https://configured.invalid/v1', 'synthetic', fetcher);
-  const request = decode(await fixture('pi'), 'chat', '/tmp');
-  expect(await gateway.complete(request, new AbortController().signal)).toMatchObject({ text: 'gateway reply' });
-  expect(fetcher.mock.calls[0]![0]).toBe('https://configured.invalid/v1/chat/completions');
-  expect(fetcher.mock.calls[0]![1]).toMatchObject({ redirect: 'error', headers: { Authorization: 'Bearer synthetic' } });
-  expect(JSON.parse(String(fetcher.mock.calls[0]![1]!.body)).model).toBe('grunt');
-  expect(JSON.parse(String(fetcher.mock.calls[0]![1]!.body)).tools).toEqual(request.tools);
-  const bad = new Gateway('https://configured.invalid/v1', '', async () => { throw new Error('offline'); });
-  expect(await new Sources([bad, fake()]).complete(request, new AbortController().signal)).toMatchObject({ text: request.messages.at(-1)!.content });
 });
 it('cwd inference validates absolute paths and falls back cleanly', async () => {
   expect(decode(await fixture('claude'), 'messages', '/fallback').cwd).toBe('/tmp/grunt-harness-cwd');
@@ -204,11 +194,6 @@ it('prefers first absolute Primary working directory and ignores relative hints'
   expect(request('Working directory: /other\nPrimary working directory: /first\nPrimary working directory: /last')).toBe('/first');
   expect(request('Working directory: relative')).toBe('/fallback');
   expect(request('Working directory: /first\nWorking directory: /last')).toBe('/first');
-});
-it('caps gateway completions when max tokens are omitted and preserves explicit limits',async()=>{
-  const fetcher=vi.fn<typeof fetch>(async()=>Response.json({choices:[{message:{content:'ok'}}]}));
-  const gateway=new Gateway('https://configured.invalid/v1','synthetic',fetcher);
-  for(const maxTokens of [undefined,123]) {await gateway.complete({...decode({input:'hi'},'responses','/tmp'),maxTokens},new AbortController().signal);expect(JSON.parse(String(fetcher.mock.calls.at(-1)![1]!.body)).max_tokens).toBe(maxTokens);}
 });
 it('starts the daemon through the grunt-local bin symlink',async ()=>{
   const bin = 'grunt-local';

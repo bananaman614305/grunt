@@ -363,6 +363,46 @@ globalThis.fetch = async (url, init) => {
       status: 400, headers: { 'content-type': 'text/plain', 'x-opencode-log-id': 'log-plain-cf' }
     });
   }
+  if (mode === 'content-policy-so') {
+    return new Response(JSON.stringify({ error: { message: 'Blocked by content policy: stream_options is unsupported' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-so' }
+    });
+  }
+  if (mode === 'prompt-policy-so') {
+    return new Response(JSON.stringify({ error: { message: 'Blocked by prompt policy: stream_options is unsupported' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-prompt-policy-so' }
+    });
+  }
+  if (mode === 'content-policy-violating') {
+    return new Response(JSON.stringify({ error: { message: 'Request rejected for violating our content policy (stream_options)' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-violating' }
+    });
+  }
+  if (mode === 'content-policy-comply') {
+    return new Response(JSON.stringify({ error: { message: 'Request blocked because it does not comply with our content policy; stream_options not supported' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-comply' }
+    });
+  }
+  if (mode === 'content-policy-breach') {
+    return new Response(JSON.stringify({ error: { message: 'This request breaches our content policy (stream_options)' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-breach' }
+    });
+  }
+  if (mode === 'content-policy-object-blocked') {
+    return new Response(JSON.stringify({ error: { message: 'We blocked this request under our content policy (stream_options)' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-object-blocked' }
+    });
+  }
+  if (mode === 'field-rejected-policy-doc') {
+    if (body.stream_options?.include_usage === true) {
+      return new Response(JSON.stringify({ error: { message: 'Unsupported stream_options: see our content policy to see which fields are rejected.' } }), {
+        status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-field-rejected-400' }
+      });
+    }
+    return new Response('data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":7}}\\n\\ndata: [DONE]\\n\\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream', 'x-opencode-log-id': 'log-field-rejected-200' }
+    });
+  }
   if (mode === 'oversized-so') {
     if (body.stream_options?.include_usage === true) {
       return new Response(new ReadableStream({
@@ -414,6 +454,56 @@ if (plainCfRes.status !== 400) throw new Error('expected 400 for plain content f
 if ((await plainCfRes.text()) !== 'ContentFilterError: unsupported stream_options') throw new Error('wrong plain content filter body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
+// 1c. JSON content-policy and prompt-policy refusals mentioning stream_options must NOT retry.
+mode = 'content-policy-so';
+const cpRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpRes.status !== 400) throw new Error('expected 400 for content-policy refusal, got ' + cpRes.status);
+const cpBody = await cpRes.json();
+if (cpBody.error?.message !== 'Blocked by content policy: stream_options is unsupported') throw new Error('wrong content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'prompt-policy-so';
+const ppRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (ppRes.status !== 400) throw new Error('expected 400 for prompt-policy refusal, got ' + ppRes.status);
+const ppBody = await ppRes.json();
+if (ppBody.error?.message !== 'Blocked by prompt policy: stream_options is unsupported') throw new Error('wrong prompt-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'content-policy-violating';
+const cpViolatingRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpViolatingRes.status !== 400) throw new Error('expected 400 for violating-content-policy refusal, got ' + cpViolatingRes.status);
+const cpViolatingBody = await cpViolatingRes.json();
+if (cpViolatingBody.error?.message !== 'Request rejected for violating our content policy (stream_options)') throw new Error('wrong violating-content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'content-policy-comply';
+const cpComplyRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpComplyRes.status !== 400) throw new Error('expected 400 for comply-content-policy refusal, got ' + cpComplyRes.status);
+const cpComplyBody = await cpComplyRes.json();
+if (cpComplyBody.error?.message !== 'Request blocked because it does not comply with our content policy; stream_options not supported') throw new Error('wrong comply-content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'content-policy-breach';
+const cpBreachRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpBreachRes.status !== 400) throw new Error('expected 400 for breach-content-policy refusal, got ' + cpBreachRes.status);
+const cpBreachBody = await cpBreachRes.json();
+if (cpBreachBody.error?.message !== 'This request breaches our content policy (stream_options)') throw new Error('wrong breach-content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'content-policy-object-blocked';
+const cpObjBlockedRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpObjBlockedRes.status !== 400) throw new Error('expected 400 for object-blocked content-policy refusal, got ' + cpObjBlockedRes.status);
+const cpObjBlockedBody = await cpObjBlockedRes.json();
+if (cpObjBlockedBody.error?.message !== 'We blocked this request under our content policy (stream_options)') throw new Error('wrong object-blocked content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+// 1d. stream_options rejection pointing to content policy for rejected fields MUST retry.
+mode = 'field-rejected-policy-doc';
+const fieldRejectedRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (fieldRejectedRes.status !== 200) throw new Error('expected 200 after retry for field-rejected-policy-doc, got ' + fieldRejectedRes.status);
+await fieldRejectedRes.text();
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
 // 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
 mode = 'oversized-so';
 const retryRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
@@ -438,18 +528,34 @@ process.stdout.write(JSON.stringify(calls));
     expect(JSON.parse(run.stdout)).toEqual([
       { mode: 'policy-400', hasStreamOptions: true },
       { mode: 'plain-content-filter', hasStreamOptions: true },
+      { mode: 'content-policy-so', hasStreamOptions: true },
+      { mode: 'prompt-policy-so', hasStreamOptions: true },
+      { mode: 'content-policy-violating', hasStreamOptions: true },
+      { mode: 'content-policy-comply', hasStreamOptions: true },
+      { mode: 'content-policy-breach', hasStreamOptions: true },
+      { mode: 'content-policy-object-blocked', hasStreamOptions: true },
+      { mode: 'field-rejected-policy-doc', hasStreamOptions: true },
+      { mode: 'field-rejected-policy-doc', hasStreamOptions: false },
       { mode: 'oversized-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: false },
       { mode: 'large-json', hasStreamOptions: false }
     ]);
     const usages = run.stderr.split('\n').map(parseAcpUsage).filter(Boolean);
     expect(usages).toEqual([
+      { inputTokens: 50, outputTokens: 7 },
       { inputTokens: 140, outputTokens: 18 },
       { inputTokens: 1800, outputTokens: 420, cachedInputTokens: 600 }
     ]);
     expect(recorder.receipts).toEqual([
       { status: 400, logId: 'log-policy', errorType: 'ContentFilterError' },
       { status: 400, logId: 'log-plain-cf' },
+      { status: 400, logId: 'log-content-policy-so' },
+      { status: 400, logId: 'log-prompt-policy-so' },
+      { status: 400, logId: 'log-content-policy-violating' },
+      { status: 400, logId: 'log-content-policy-comply' },
+      { status: 400, logId: 'log-content-policy-breach' },
+      { status: 400, logId: 'log-content-policy-object-blocked' },
+      { status: 200, logId: 'log-field-rejected-200' },
       { status: 200, logId: 'log-so-200' },
       { status: 200, logId: 'log-large-json' }
     ]);

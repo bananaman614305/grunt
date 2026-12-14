@@ -444,11 +444,13 @@ it('does not retry a 400 error that merely echoes stream_options in the request 
 it('ignores echoed prompt text in truncated 400s, handles malformed validation arrays and structured policy refusals without retry, retries string-valued error rejections, and parses escaped SSE usage keys', async () => {
   const seenUsage: unknown[] = [];
   const calls: Record<string, unknown>[] = [];
-  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'policy-doc-plain' | 'policy-doc-param' | 'string-error' = 'truncated-echo';
+  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'policy-breach' | 'policy-object-blocked' | 'policy-doc-plain' | 'policy-doc-param' | 'content-policy-doc-plain' | 'content-policy-doc-param' | 'field-rejected-policy-plain' | 'field-rejected-policy-param' | 'string-error' = 'truncated-echo';
   const malformedCompleteContextBody = '{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"';
   const malformedCompleteJsonCtBody = 'malformed: context length exceeded (Unknown field: stream_options)';
   const bomJsonBody = '\uFEFF{"error":{"param":"stream_options","message":"Unknown field: stream_options"}}';
   const policyDocText = 'Unsupported stream_options. See the prompt policy documentation for supported settings.';
+  const contentPolicyDocText = 'Unsupported stream_options. See the content policy documentation for supported settings.';
+  const fieldRejectedPolicyText = 'Unsupported stream_options: see our content policy to see which fields are rejected.';
   const encoder = new TextEncoder();
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init?.body));
@@ -488,11 +490,29 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     if (mode === 'policy-type') {
       return Response.json({ error: { type: 'content_policy', message: 'stream_options is unsupported' } }, { status: 400 });
     }
+    if (mode === 'policy-breach') {
+      return Response.json({ error: { message: 'This request breaches our content policy (stream_options)' } }, { status: 400 });
+    }
+    if (mode === 'policy-object-blocked') {
+      return Response.json({ error: { message: 'We blocked this request under our content policy (stream_options)' } }, { status: 400 });
+    }
     if (mode === 'policy-doc-plain' && body.stream_options?.include_usage === true) {
       return new Response(policyDocText, { status: 400, headers: { 'content-type': 'text/plain' } });
     }
     if (mode === 'policy-doc-param' && body.stream_options?.include_usage === true) {
       return Response.json({ error: { param: 'stream_options', message: policyDocText } }, { status: 400 });
+    }
+    if (mode === 'content-policy-doc-plain' && body.stream_options?.include_usage === true) {
+      return new Response(contentPolicyDocText, { status: 400, headers: { 'content-type': 'text/plain' } });
+    }
+    if (mode === 'content-policy-doc-param' && body.stream_options?.include_usage === true) {
+      return Response.json({ error: { param: 'stream_options', message: contentPolicyDocText } }, { status: 400 });
+    }
+    if (mode === 'field-rejected-policy-plain' && body.stream_options?.include_usage === true) {
+      return new Response(fieldRejectedPolicyText, { status: 400, headers: { 'content-type': 'text/plain' } });
+    }
+    if (mode === 'field-rejected-policy-param' && body.stream_options?.include_usage === true) {
+      return Response.json({ error: { param: 'stream_options', message: fieldRejectedPolicyText } }, { status: 400 });
     }
     if (body.stream_options?.include_usage === true) {
       return Response.json({ error: 'Unknown field: stream_options' }, { status: 400 });
@@ -538,7 +558,7 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
       expect(calls.length - before).toBe(1);
     }
 
-    for (const retryMode of ['string-error', 'policy-doc-plain', 'policy-doc-param'] as const) {
+    for (const retryMode of ['string-error', 'policy-doc-plain', 'policy-doc-param', 'content-policy-doc-plain', 'content-policy-doc-param', 'field-rejected-policy-plain', 'field-rejected-policy-param'] as const) {
       mode = retryMode;
       const before = calls.length;
       const retried = await fetch(`${base}/chat/completions`, {
@@ -551,20 +571,32 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     }
   }, fetcher);
 
-  expect(calls).toHaveLength(12);
+  expect(calls).toHaveLength(20);
   for (let idx = 0; idx < 7; idx++) expect(calls[idx]).toMatchObject({ stream_options: { include_usage: true } });
   expect(calls[7]).not.toHaveProperty('stream_options');
   expect(calls[8]).toMatchObject({ stream_options: { include_usage: true } });
   expect(calls[9]).not.toHaveProperty('stream_options');
   expect(calls[10]).toMatchObject({ stream_options: { include_usage: true } });
   expect(calls[11]).not.toHaveProperty('stream_options');
+  expect(calls[12]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[13]).not.toHaveProperty('stream_options');
+  expect(calls[14]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[15]).not.toHaveProperty('stream_options');
+  expect(calls[16]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[17]).not.toHaveProperty('stream_options');
+  expect(calls[18]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[19]).not.toHaveProperty('stream_options');
   expect(seenUsage).toEqual([
+    { inputTokens: 77, outputTokens: 11 },
+    { inputTokens: 77, outputTokens: 11 },
+    { inputTokens: 77, outputTokens: 11 },
+    { inputTokens: 77, outputTokens: 11 },
     { inputTokens: 77, outputTokens: 11 },
     { inputTokens: 77, outputTokens: 11 },
     { inputTokens: 77, outputTokens: 11 }
   ]);
 
-  for (const policyMode of ['policy-code', 'policy-type'] as const) {
+  for (const policyMode of ['policy-code', 'policy-type', 'policy-breach', 'policy-object-blocked'] as const) {
     mode = policyMode;
     const before = calls.length;
     await expect(withCliToolChoice({

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
-import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, openPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, readPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
 import { stripAnsi } from './process-utils.js';
 import { configRoot } from '../brand.js';
@@ -85,13 +85,15 @@ async function privateDirectory(path: string, create = false) {
 }
 async function receiptSnapshot(paths: ReturnType<typeof livekitPaths>) {
   await privateDirectory(paths.home);
-  const file = await openPrivateFile(paths.receipt, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let receiptBytes: Buffer | undefined;
   try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 4096) throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
-    const receiptBytes = await file.readFile();
-    return { receipt: validateReceipt(JSON.parse(receiptBytes.toString('utf8'))), receiptBytes };
-  } finally { await file.close(); }
+    receiptBytes = await readPrivateFile(paths.receipt, { maxBytes: 4096, rawOpenErrors: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code) throw error;
+    throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
+  }
+  if (!receiptBytes) throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
+  return { receipt: validateReceipt(JSON.parse(receiptBytes.toString('utf8'))), receiptBytes };
 }
 export async function readLiveKitFreeBuildReceipt(directory = configDirectory()) {
   return (await receiptSnapshot(livekitPaths(directory))).receipt;
@@ -142,15 +144,16 @@ async function readLiveKitSnapshot(
     signal?.throwIfAborted();
     const { receipt, receiptBytes } = await receiptSnapshot(paths);
     await validateLiveKitNativeConfig(paths.nativeHome);
-    const configHandle = await openPrivateFile(paths.nativeConfig, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    let nativeConfigBytes: Buffer;
+    let nativeConfigBytes: Buffer | undefined;
     try {
-      const stat = await configHandle.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size === 0 || stat.size > 1024 * 1024) {
-        throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
-      }
-      nativeConfigBytes = await configHandle.readFile();
-    } finally { await configHandle.close(); }
+      nativeConfigBytes = await readPrivateFile(paths.nativeConfig, { maxBytes: 1024 * 1024, rawOpenErrors: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code) throw error;
+      throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
+    }
+    if (!nativeConfigBytes?.length) {
+      throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
+    }
 
     const credentialVersion = createHash('sha256')
       .update(`${hashFileBuffer(receiptBytes) ?? ''}:${hashFileBuffer(nativeConfigBytes) ?? ''}`)

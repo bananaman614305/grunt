@@ -8,7 +8,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';

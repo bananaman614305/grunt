@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { writeAutomaticPool } from './automatic-pool.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { answeredBy, SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';

@@ -12,7 +12,7 @@ import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { clearDeadKeysIfUnchanged, clearSupersededDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, readDeadKeyHash, readDeadKeys, recordDeadKey } from './dead-key.js';
+import { clearDeadKeysIfUnchanged, hasDeadKey, isDeadGrant, isDeadReference, readDeadKeyHash, recordDeadKey } from './dead-key.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { FreePi, FREEPI_BASE, FREEPI_MODEL } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
@@ -1811,18 +1811,15 @@ describe('SignupAttempt unified lifecycle owner', () => {
     // 3. Renewed rejection recording the exact same Squire reference again must NOT be removed by stale cleanup.
     const dir3 = await tempDir();
     await recordDeadKey(dir3, 'kilo', { reference: 'vault://renewed-ref', httpStatus: 401 });
-    const snapshotRecord = await readDeadKeys(dir3, 'kilo');
     const snapshotHash = await readDeadKeyHash(dir3, 'kilo');
-    expect(snapshotRecord).toBeDefined();
     expect(snapshotHash).toBeDefined();
     // Renew the exact same Squire reference (even within the same millisecond).
     await recordDeadKey(dir3, 'kilo', { reference: 'vault://renewed-ref', httpStatus: 401 });
-    expect(await clearSupersededDeadKeys(dir3, 'kilo', snapshotRecord)).toBe(false);
     expect(await clearDeadKeysIfUnchanged(dir3, 'kilo', snapshotHash)).toBe(false);
     expect(await isDeadReference(dir3, 'kilo', 'vault://renewed-ref')).toBe(true);
     // Clearing with the current unchanged version removes it cleanly.
-    const latestRecord = await readDeadKeys(dir3, 'kilo');
-    expect(await clearSupersededDeadKeys(dir3, 'kilo', latestRecord)).toBe(true);
+    const latestHash = await readDeadKeyHash(dir3, 'kilo');
+    expect(await clearDeadKeysIfUnchanged(dir3, 'kilo', latestHash)).toBe(true);
     expect(await hasDeadKey(dir3, 'kilo')).toBe(false);
   });
 

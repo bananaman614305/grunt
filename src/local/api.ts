@@ -8,7 +8,7 @@ import { mkdir } from 'node:fs/promises';
 import { stateRoot } from '../brand.js';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
@@ -20,8 +20,6 @@ import { DiagnosticInputError, currentDiagnosticContext, withDiagnosticContext }
 import type { DiagnosticContext } from './diagnostic-types.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
-
-export { encode, events } from './api-codecs.js';
 
 type Obj = Record<string, unknown>;
 // Retry times for pool exhaustion when the router has no future reset to report.
@@ -402,7 +400,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const err = e instanceof SourceError ? e : new SourceError('upstream', 'grunt source failed');
         if (context) context.errorCode = signal.aborted ? 'cancelled' : err.code;
         const reason = err.diagnostics?.failureReason;
-        if (context && !signal.aborted && err.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy')) context.localLimit = reason;
+        if (context && !signal.aborted && err.code === 'quota' && isLocalLimitReason(reason)) context.localLimit = reason;
         return err;
       };
       const bufferedReply = (completion: Completion) => {

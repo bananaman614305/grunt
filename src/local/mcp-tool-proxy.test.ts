@@ -2,7 +2,8 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpToolProxy, type McpToolEndpoint } from './mcp-tool-proxy.js';
-import { decode, encode, events } from './api.js';
+import { decode } from './api.js';
+import { encode, events } from './api-codecs.js';
 import type { ModelRequest } from './source-contract.js';
 
 const signal = new AbortController().signal;

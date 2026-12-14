@@ -7,7 +7,7 @@ import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registr
 import { AccountParkingError } from './provider-error.js';
 
 import { SetupOwnerAction } from './setup-failure.js';
-import { logSetupDebug } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -208,7 +208,7 @@ export async function resolveSquireGrant(
       // The owner must approve the export; an egress grant would bypass that choice.
       if (error instanceof SetupOwnerAction) throw error;
       // Any other export failure keeps setup going on the Squire egress grant below.
-      logSetupDebug(`${provider} vault export`, error);
+      logRecoveredError('setup', `${provider} vault export`, error);
     }
   }
   const grant = validateProviderGrant(await squire.credentials.grant(reference));

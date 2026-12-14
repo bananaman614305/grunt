@@ -654,8 +654,6 @@ export async function buildBwrapInvocation(
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
-export { openCodeApiKeyVersion } from './opencode-catalog.js';
-
 export async function sandboxInvocation(
   program: string,
   args: string[],

@@ -26,7 +26,7 @@ import {
 import { isPublicResolvedAddress } from './http-transport.js';
 import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContext } from '../model-gate.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
 import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { squireStore } from './setup.js';

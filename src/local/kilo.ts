@@ -1,4 +1,4 @@
-import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { COST_KEYS, executeOpenAiHttpCompletion, hasNonZeroCostKeys, openAiHttpFailure, throwEmbeddedHttpError } from './http-completion.js';
 import { catalogTokenLimits } from './model-catalog.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
@@ -12,10 +12,9 @@ import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant
 import { abortable, createActivityTimeout, readBoundedJson, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import type { ActivityTimeout } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
-import { httpRetryDelay } from './quota-timing.js';
-import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
+import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import { hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import { AccountBanError, AccountParkingError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, ProviderConsentRequiredError } from './provider-error.js';
+import { AccountBanError, AccountParkingError, hasAccountBanSignal, observeAvailabilityFailure, PromptPolicyRefusal, ProviderConsentRequiredError } from './provider-error.js';
 import { currentDiagnosticContext, diagnosticFetch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
@@ -459,16 +458,15 @@ export class Kilo implements Source {
       recordAttemptFailure(this.id, { ...failure.diagnostics, failureReason: reason }, true);
       return failure;
     };
-    const costKeys = ['cost', 'total_cost', 'credits_charged'] as const;
     const upstreamCostKeys = ['upstream_inference_cost', 'upstream_inference_prompt_cost', 'upstream_inference_completions_cost'] as const;
     const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
     const assertZeroCost = (record: Record<string, unknown>, keys: readonly string[], requireAll: boolean) => {
-      if (keys.some(key => (requireAll || key in record) && record[key] !== 0)) {
+      if (hasNonZeroCostKeys(record, keys, requireAll)) {
         throw fail('refused', unverifiedUsage, 'completion_billing');
       }
     };
     const validateUsage = (usage: Record<string, unknown>, container: Record<string, unknown> = {}) => {
-      assertZeroCost(container, costKeys, false);
+      assertZeroCost(container, COST_KEYS, false);
       assertZeroCost(usage, ['cost'], true);
       assertZeroCost(usage, ['total_cost', 'credits_charged'], false);
       assertZeroCost(object(usage.cost_details), upstreamCostKeys, true);
@@ -524,10 +522,10 @@ export class Kilo implements Source {
           jsonLimit: 2 * 1024 * 1024,
           stream: { strictToolArgs: false, allowAnyFinishReason: true },
           event: container => {
-            assertZeroCost(container, costKeys, false);
+            assertZeroCost(container, COST_KEYS, false);
             if (container.usage !== undefined && container.usage !== null) {
               const chunkUsage = object(container.usage);
-              assertZeroCost(chunkUsage, costKeys, false);
+              assertZeroCost(chunkUsage, COST_KEYS, false);
               assertZeroCost(object(chunkUsage.cost_details), upstreamCostKeys, false);
             }
           },
@@ -540,13 +538,12 @@ export class Kilo implements Source {
           json: (result, response) => {
             const usage = object(result.usage);
             if (result.error !== undefined && result.error !== null) {
-              if (hasPromptPolicySignal(result.error)) throw policyRefusal();
-              const errObj = object(result.error);
-              if (errObj.code === 429 || errObj.code === '429') {
-                throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', httpRetryDelay(response.headers, 429), undefined,
-                  { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' }));
-              }
-              throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
+              throwEmbeddedHttpError('Kilo', result, {
+                headers: response.headers,
+                httpStatus,
+                includeTransportLabels: true,
+                refusalDiagnostics: { transport: 'http', endpointLabel: 'chat.completions', httpStatus, failureReason: 'refusal' }
+              });
             }
             if (result.model !== model) throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
             validateUsage(usage, result);

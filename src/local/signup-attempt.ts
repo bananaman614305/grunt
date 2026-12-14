@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,15 +13,16 @@ import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from 
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
 import { opencodeNativeAuthPath, readOpenCodeEffectiveVersion } from './opencode-app.js';
-import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, openPrivateFile, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, publishPrivateFileIfCurrent, readPrivateFile, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
 import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
-import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
+import { classifyOwnerActionStop, isOwnerActionError, isPreservableAcquireFailure, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
 import { sanitizeSquireReason } from './setup-squire.js';
-import { logSetupDebug } from './setup-debug.js';
+import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
+import { logRecoveredError } from './debug-log.js';
 import { SourceError } from './source-contract.js';
 import { isVaultProvider, readVaultEntry, restoreVaultEntryIfCurrent, sameVaultEntryValue, withVaultLock, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
@@ -131,15 +131,6 @@ function isCancelledError(error: unknown): boolean {
   return false;
 }
 
-function isPreservableAcquireFailure(error: unknown): boolean {
-  if (error instanceof SourceError) {
-    if (error.code === 'quota') return true;
-    if (error.code === 'timeout') return true;
-    if (error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500)) return true;
-  }
-  return error instanceof Error && error.name === 'TimeoutError';
-}
-
 const EXCLUDED_STATE_FILES = new Set([
   'vault.json',
   'kilo-route.json',
@@ -147,7 +138,9 @@ const EXCLUDED_STATE_FILES = new Set([
   'registry.json',
   'installed-sources.json',
   'automatic-pool.json',
-  'telemetry-setup.json'
+  'telemetry-setup.json',
+  'installed-port.json',
+  GRUNT_SIGNUP_SESSION_FILE
 ]);
 
 const EXCLUDED_STATE_DIRS = new Set([
@@ -318,22 +311,8 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
   // Credential files must be regular files this user owns, opened without
   // following symlinks or blocking on a FIFO, so staging and publish never copy
   // another file into place. `mask` lists permission bits that must be clear.
-  const readOwnedCredential = async (path: string, message: string, mask: number): Promise<Buffer | undefined> => {
-    let file;
-    try {
-      file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw new Error(message, { cause: error });
-    }
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0, mask)) throw new Error(message);
-      return await file.readFile();
-    } finally {
-      await file.close();
-    }
-  };
+  const readOwnedCredential = (path: string, message: string, mask: number): Promise<Buffer | undefined> =>
+    readPrivateFile(path, { mode: 0, mask, message, maxBytes: Number.POSITIVE_INFINITY });
   const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async (livePath, options = {}) => {
     const target = resolve(livePath);
     if (!declared.has(target)) throw new Error('Only a provider-declared credential file can be staged');
@@ -360,7 +339,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
   };
   const discardStaging = async () => {
     for (const directory of stagingDirectories.splice(0)) {
-      await rm(directory, { recursive: true, force: true }).catch(error => logSetupDebug('discard signup staging', error));
+      await rm(directory, { recursive: true, force: true }).catch(error => logRecoveredError('setup', 'discard signup staging', error));
     }
   };
 
@@ -430,7 +409,6 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
     for (const entry of vaultRecords.values()) {
       if (sameVaultEntryValue(entry.prior, entry.written)) continue;
       try {
-        // Compare and restore atomically under the vault's own write lock.
         await restoreVaultEntryIfCurrent(entry.provider, entry.written, entry.prior, entry.directory);
       } catch { /* Ignore cleanup errors on already-removed directories. */ }
     }

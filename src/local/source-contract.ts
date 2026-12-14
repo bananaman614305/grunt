@@ -1,27 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
-import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
-import type { diagnosticErrors, SafeDiagnosticMetadata } from './diagnostic-types.js';
+import { currentDiagnosticContext, diagnosticFinishReasons, providerFailureCauses, providerFinishReasons } from './diagnostic-types.js';
+import type { diagnosticErrors, ProviderFailureCause, SafeDiagnosticMetadata } from './diagnostic-types.js';
 
+export { providerFailureCauses };
+export type { ProviderFailureCause };
 export type ErrorCode = typeof diagnosticErrors[number];
-
-export type ProviderFailureCause =
-  | 'transient'
-  | 'exhausted'
-  | 'auth_invalid'
-  | 'banned'
-  | 'offer_ended'
-  | 'unconfigured';
-
-export const providerFailureCauses = new Set<ProviderFailureCause>([
-  'transient',
-  'exhausted',
-  'auth_invalid',
-  'banned',
-  'offer_ended',
-  'unconfigured'
-]);
 
 export class SourceError extends Error {
   retryReason?: 'recovery_timeout';
@@ -103,7 +88,7 @@ export function withSkippedRoutes(error: SourceError, skipped: Map<string, Route
 // Log label for a failure: Grunt's own pacing or busy guard is named as such instead of 'quota'.
 export function failureLabel(error: SourceError): string {
   const reason = error.diagnostics?.failureReason;
-  return error.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy') ? reason : error.code;
+  return error.code === 'quota' && isLocalLimitReason(reason) ? reason : error.code;
 }
 
 export function canReplay(error: SourceError) {
@@ -636,8 +621,12 @@ export function withObservedEnding<T extends Completion>(reply: T, finish: unkno
   return withEnding(reply, observed);
 }
 export function completionEnding(finish: unknown, usage: unknown, toolCalls: boolean): CompletionEnding {
-  const known = typeof finish === 'string' ? (diagnosticFinishReasons as readonly string[]).includes(finish) ? finish as typeof diagnosticFinishReasons[number]
-    : finish === 'max_tokens' ? 'length' : 'other' : finish === undefined || finish === null ? undefined : 'other';
+  const known = typeof finish === 'string'
+    ? (diagnosticFinishReasons as readonly string[]).includes(finish) ? finish as typeof diagnosticFinishReasons[number]
+      : lengthLimited(finish) ? 'length'
+      : claimsToolCallFinish(finish) ? 'tool_calls'
+      : 'other'
+    : finish === undefined || finish === null ? undefined : 'other';
   const reasoning = extractReasoningTokens(usage);
   const providerFinish = providerFinishReasons.find(reason => reason === finish);
   return { ...(known ? { finish: known } : {}), ...(providerFinish ? { providerFinish } : {}), toolCalls,
@@ -666,6 +655,9 @@ export const answeredBy = new WeakMap<Completion, string>();
 export const answeredModel = new WeakMap<Completion, string>();
 
 export type LocalLimitReason = 'local_pacing' | 'local_busy';
+export function isLocalLimitReason(reason: unknown): reason is LocalLimitReason {
+  return reason === 'local_pacing' || reason === 'local_busy';
+}
 export interface SourceLocalLimit {
   reason: LocalLimitReason;
   retryAt?: number;

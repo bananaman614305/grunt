@@ -9,10 +9,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
-import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
+import { RETIRE_AFTER_FAILURES } from './routing-history.js';
 import { providerLiveness } from './provider-liveness.js';
-import { SourceStatus } from './source-status.js';
-import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
+import { AVAILABILITY_POSITIVE_MS, SourceStatus } from './source-status.js';
 import type { ModelRequest, Source } from './source.js';
 import { isDeclarativeAppAdapter, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
@@ -1920,18 +1920,18 @@ it('unpins session stickiness and rotates away after a length-truncated reply, f
   const observation = new SourceStatus([a.id, b.id], () => now);
   let activeRegistry = launchRegistry;
   const router = new StickyRouter([a, b], { registry: () => activeRegistry, random: () => 0, now: () => now, observation });
-  const succeededSpy = vi.spyOn(router, 'succeeded');
+  const healthySpy = vi.spyOn(router, 'healthy');
   try {
     const turn1 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
     expect(turn1).toEqual({ text: 'partial', finishReason: 'length' });
     expect(observation.localEvidence(a.id).wins).toBe(0);
-    expect(succeededSpy).not.toHaveBeenCalled();
+    expect(healthySpy).not.toHaveBeenCalled();
 
     // Turn 2 on the same session rotates to b even though random() === 0 would pick a.
     now += 1000;
     const turn2 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
     expect(turn2).toEqual({ text: 'kilo clean', finishReason: 'stop' });
-    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith(b.id);
+    expect(healthySpy).toHaveBeenCalledExactlyOnceWith(b.id);
     expect(observation.localEvidence(b.id).wins).toBeGreaterThan(0);
 
     // Turn 3 stays sticky-pinned to b after its clean completion.
@@ -1959,14 +1959,14 @@ it('keeps explicitly named routes reachable after returning a length-truncated r
     .mockResolvedValueOnce({ text: 'partial explicit', finishReason: 'length' })
     .mockResolvedValueOnce({ text: 'second explicit', finishReason: 'stop' });
   const router = new StickyRouter([a, b], { registry: () => launchRegistry, random: () => 0 });
-  const succeededSpy = vi.spyOn(router, 'succeeded');
+  const healthySpy = vi.spyOn(router, 'healthy');
   try {
     expect(await router.complete({ ...request, model: 'opencode', sessionId: 'explicit-trunc' }, AbortSignal.timeout(1000)))
       .toEqual({ text: 'partial explicit', finishReason: 'length' });
-    expect(succeededSpy).not.toHaveBeenCalled();
+    expect(healthySpy).not.toHaveBeenCalled();
     expect(await router.complete({ ...request, model: 'opencode', sessionId: 'explicit-trunc' }, AbortSignal.timeout(1000)))
       .toEqual({ text: 'second explicit', finishReason: 'stop' });
-    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith('opencode');
+    expect(healthySpy).toHaveBeenCalledExactlyOnceWith('opencode');
     expect(b.complete).not.toHaveBeenCalled();
   } finally { await router.close(); }
 });
@@ -1982,17 +1982,17 @@ it('does not promote a trial-gated route out of its refusal hold on a length-tru
   await observation.failureBackoff(trialRoute.id, new SourceError('refused', 'trial hold'), 10, false);
   now += 11_000;
   const router = new StickyRouter([trialRoute], { registry: () => singleRegistry, random: () => 0, now: () => now, observation });
-  const succeededSpy = vi.spyOn(router, 'succeeded');
+  const healthySpy = vi.spyOn(router, 'healthy');
   try {
     expect(await router.complete({ ...request, sessionId: 'trial-trunc' }, AbortSignal.timeout(1000)))
       .toEqual({ text: 'partial trial', finishReason: 'length' });
-    expect(succeededSpy).not.toHaveBeenCalled();
+    expect(healthySpy).not.toHaveBeenCalled();
     expect(observation.routingBackoff(trialRoute.id)).toBeDefined();
 
     now += 1000;
     expect(await router.complete({ ...request, sessionId: 'trial-trunc' }, AbortSignal.timeout(1000)))
       .toEqual({ text: 'clean trial', finishReason: 'stop' });
-    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith(trialRoute.id);
+    expect(healthySpy).toHaveBeenCalledExactlyOnceWith(trialRoute.id);
     expect(observation.routingBackoff(trialRoute.id)).toBeUndefined();
   } finally { await router.close(); }
 });

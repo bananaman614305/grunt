@@ -14,7 +14,7 @@ import { compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-co
 const registryPins: Readonly<Record<string, { model: string; prefix: string }>> =
   Object.fromEntries(bundledRegistry.adapters.flatMap(adapter => {
     const api = bundledRegistry.openAiMigrations?.[adapter.id];
-    return findBundledOpenAiRoute(adapter.id) && adapter.model && api
+    return (findBundledOpenAiRoute(adapter.id) || adapter.id === 'cloudflare') && adapter.model && api
       ? [[adapter.id, { model: adapter.model, prefix: api.apiPath.replace(/\/chat\/completions$/u, '') }]]
       : [];
   }));
@@ -24,8 +24,6 @@ const standalonePins = {
   nous: { model: 'qwen/qwen4-max:free', prefix: '/v1' },
   crowllm: { model: 'glm-5.3-flash:free', prefix: '/v1' },
   numes: { model: 'z-ai/glm-5.3-flash:free', prefix: '/api/v1' },
-  // The Cloudflare source supplies a base that already names the account.
-  cloudflare: { model: '@cf/google/gemma-4-26b-a4b-it', prefix: '/v1' },
   gemini: { model: 'gemini-3.5-flash-lite', prefix: '/v1beta/openai' }
 } as const;
 export const FREE_API_PROVIDERS = Object.assign({}, registryPins, standalonePins);

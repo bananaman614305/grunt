@@ -37,6 +37,20 @@ it('stages a new key privately until the provider grant can be verified', async 
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+it('stages a legacy goedel machines capture under its canonical goedel vault provider and API origin', async () => {
+  const service = 'goedel machines', provider = 'goedel', field = 'goedel_api_key';
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-legacy-stage-test-'));
+  const storeInMemory = vi.fn();
+  try {
+    const result = await persistCapturedCredential({
+      provider: service, directory, stageInMemory: true, storeInMemory,
+      credential: { kind: 'api_key', service, url: 'https://provider-signup.example/keys', fields: { [field]: fakeToken } },
+    });
+    expect(result).toMatchObject({ provider, origin: defaultProviderOrigin(provider), storedInVault: false });
+    expect(storeInMemory.mock.calls[0]?.[0]).toMatchObject({ provider, token: fakeToken, base_url: defaultProviderOrigin(provider) });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 it('pins OpenCode access without writing a Grunt provider vault entry', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-native-opencode-capture-test-'));
   const storeInMemory = vi.fn();

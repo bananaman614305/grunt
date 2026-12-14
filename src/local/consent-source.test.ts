@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { RegistrySource } from './registry-source.js';
 import { ConsentSource } from './consent-source.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { RefusalSource } from './provider-refusal.js';
 import type { ModelRequest } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { CrowLLM } from './crowllm.js';
 import { Sources } from './source.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { createLocalApp } from './api.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 

@@ -382,3 +382,38 @@ it('ignores keys during the steps before the table appears and restores the term
   table.captureKeys();
   expect(keys.setRawMode).toHaveBeenCalledTimes(2);
 });
+
+it('writes non-live steps to its own output and aligns ANSI and wide row names by printed width', () => {
+  const written: string[] = [];
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const quiet = new SetupTable({ isTTY: false, write: (data: string) => { written.push(data); return true; } }, { live: false });
+  quiet.step('Checking data sharing settings');
+  expect(written).toEqual(['Checking data sharing settings\n']);
+  expect(log).not.toHaveBeenCalled();
+
+});
+
+// Status column per row, in printed cells: the two-cell glyphs take one string index each.
+const readyColumns = (lines: string[]) => lines.filter(line => line.includes('ready')).map(line => {
+  const index = line.indexOf('ready');
+  return index + (line.slice(0, index).includes('模型') ? 2 : 0);
+});
+const alignedNames: [string, string][] = [['\x1b[1mkilo\x1b[22m', 'ready'], ['模型', 'ready'], ['pollinations', 'ready']];
+
+it.each([40, 100])('aligns ANSI and wide row names by printed width in a live %i-column terminal', columns => {
+  const screen = new Screen(columns);
+  const table = new SetupTable(screen);
+  for (const [name, status] of alignedNames) table.set('source', name, status);
+  const statusColumns = readyColumns(screen.text());
+  expect(statusColumns).toHaveLength(3);
+  expect(new Set(statusColumns).size).toBe(1);
+});
+
+it.each([false, true])('aligns ANSI and wide row names by printed width in piped output (rail %s)', rail => {
+  const written: string[] = [];
+  const table = new SetupTable({ isTTY: false, write: (data: string) => { written.push(data); return true; } }, { rail });
+  for (const [name, status] of alignedNames) table.set('source', name, status);
+  const statusColumns = readyColumns(stripVTControlCharacters(written.join('')).split('\n'));
+  expect(statusColumns).toHaveLength(3);
+  expect(new Set(statusColumns).size).toBe(1);
+});

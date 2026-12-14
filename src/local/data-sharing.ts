@@ -13,6 +13,8 @@ export interface DataSharingPolicy {
   url: string;
   // Only scopes the setup opt-out (GRUNT_SETUP_NO_DATA_SHARING=1). It never asks for a separate approval.
   approval?: 'explicit' | 'material';
+  // Group setup for the parent provider automatically includes this companion policy.
+  companionOf?: string;
 }
 
 export const NUMES_DEEPSEEK_FLASH_CONSENT = 'numes-deepseek-flash';
@@ -69,7 +71,8 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   provider: NUMES_DEEPSEEK_FLASH_CONSENT, name: 'Numes DeepSeek V4.1 Flash Free', version: '2026-11-19',
   disclosure: 'Numes records request, usage and routing metadata and says it does not store prompts or responses. The Amazee.ai inference endpoint receives messages and tool context. Its retention, review and training policies are unverified.',
   url: 'https://numes.ai/docs/privacy/data-retention',
-  approval: 'explicit'
+  approval: 'explicit',
+  companionOf: 'numes'
 }, ...bundledMigrationPolicy('aperture-ai'), ...bundledMigrationPolicy('darus'), ...bundledMigrationPolicy('fikra'), ...bundledMigrationPolicy('openference'), {
   provider: 'crowllm', name: 'CrowLLM GLM 5.3 Flash Free', version: '2026-11-20',
   disclosure: 'Prompts, code, tool definitions and tool results pass through CrowLLM and its inference upstream. Retention, staff review, training and deletion guarantees have not been verified. Grunt uses only the exact model with a zero price in the live catalog.',
@@ -91,7 +94,10 @@ const fileName = 'data-sharing-consent.json';
 type Approval = { policy: string; approvedAt: string };
 type Receipt = { version: 1; approved: Record<string, Approval> };
 const emptyReceipt = (): Receipt => ({ version: 1, approved: {} });
-const fingerprint = (policy: DataSharingPolicy) => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
+const fingerprint = (policy: DataSharingPolicy) => {
+  const { companionOf: _companionOf, ...receiptFields } = policy;
+  return createHash('sha256').update(JSON.stringify(receiptFields)).digest('hex');
+};
 
 function bundledMigrationPolicy(id: string): DataSharingPolicy[] {
   const config = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
@@ -212,7 +218,11 @@ export interface DataSharingApprovalOptions {
 
 // Setup records current policies automatically unless the existing opt-out applies.
 export async function approveDataSharing(options: DataSharingApprovalOptions): Promise<{ approved: string[]; skipped: string[] }> {
-  const providers = options.providers.includes('numes') ? [...options.providers, NUMES_DEEPSEEK_FLASH_CONSENT] : options.providers;
+  const selected = new Set(options.providers);
+  const companions = allDataSharingPolicies(options.extraPolicies)
+    .filter(policy => policy.companionOf !== undefined && selected.has(policy.companionOf) && !selected.has(policy.provider))
+    .map(policy => policy.provider);
+  const providers = companions.length ? [...options.providers, ...companions] : options.providers;
   const policies = dataSharingPolicies(providers, options.extraPolicies);
   const saved = new Set(await readDataSharingConsent(options.directory, providers, options.extraPolicies));
   const optOut = gruntEnv('SETUP_NO_DATA_SHARING', options.env) === '1';

@@ -1,11 +1,8 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { runSafeGit } from './git.js';
+import { readBoundedJson } from './http-transport.js';
 
-const execute = promisify(execFile);
 function git(cwd: string, ...args: string[]) {
-  return execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
-    cwd, timeout: 2000, maxBuffer: 8192, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
-  });
+  return runSafeGit(args, { cwd, timeoutMs: 2000, maxBufferBytes: 8192, optionalLocks: false });
 }
 const cacheLifetime = 60 * 60 * 1000;
 
@@ -27,11 +24,12 @@ export function publicRepositoryLookup(fetcher: typeof fetch = fetch, now = Date
       if (githubRepository(effective.stdout) !== repo) return false;
       const saved = cache.get(repo);
       if (saved && saved.expires > now()) return saved.public;
+      const signal = AbortSignal.timeout(3000);
       const response = await fetcher('https://api.github.com/repos/' + repo, {
-        redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(3000)
+        redirect: 'error', credentials: 'omit', signal
       });
       if (!response.ok) { await response.body?.cancel().catch(() => {}); return false; }
-      const isPublic = (await response.json())?.private === false;
+      const isPublic = (await readBoundedJson(response, signal, 256 * 1024)).private === false;
       cache.set(repo, { public: isPublic, expires: now() + cacheLifetime });
       return isPublic;
     } catch {

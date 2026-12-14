@@ -1,17 +1,20 @@
 import { gruntEnv } from '../brand.js';
+import { diagnosticErrorNames, diagnosticErrors, diagnosticNetworks } from './diagnostic-types.js';
 
 // Error text, names and codes from providers, runners and native processes are
 // untrusted and can carry credentials, so only these known values are printed.
-const KNOWN_NAMES = new Set([
-  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
-  'SourceError', 'SetupFailure', 'SetupRefusal', 'SetupOwnerAction', 'SignupCaptchaRequired',
+const KNOWN_NAMES = new Set<string>([
+  ...diagnosticErrorNames.filter(name => name !== 'other'),
+  'ResponseTooLarge',
+  'SourceError', 'AccountParkingError', 'AccountBanError', 'PromptPolicyRefusal',
+  'SetupFailure', 'SetupRefusal', 'SetupOwnerAction', 'SignupCaptchaRequired',
   'GrantVerificationError', 'ProviderRefusedError', 'ProviderConsentRequiredError', 'SquireNativeCrashError'
 ]);
-const KNOWN_CODES = new Set([
+const KNOWN_CODES = new Set<string>([
   'ENOENT', 'ENOTDIR', 'EISDIR', 'EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM', 'ELOOP', 'EBUSY', 'EAGAIN',
-  'EMFILE', 'ENOSPC', 'EROFS', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN',
-  'ABORT_ERR', 'SQLITE_BUSY',
-  'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'
+  'EMFILE', 'ENOSPC', 'EROFS', 'EPIPE', 'ABORT_ERR', 'SQLITE_BUSY', 'SQLITE_LOCKED',
+  ...diagnosticNetworks,
+  ...diagnosticErrors
 ]);
 
 function readOnce(error: Error, key: 'name' | 'code'): unknown {

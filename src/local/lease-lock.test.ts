@@ -142,3 +142,61 @@ it('aborts or times out before publishing a recovered lease and cleans up any mi
   expect(sawPublishedOnDisk).toBe(true);
   expect(await readJson(lockPath)).toBeUndefined();
 });
+
+it('retries single-shot acquisition when a previous holder unlinks between EEXIST and readJson, and fails after bounded retries', async () => {
+  const dir = await tempDir();
+  const lockPath = join(dir, 'worker.lock');
+  const claimsDirectory = join(dir, 'claims');
+  const messages = {
+    liveOwner: 'lease busy',
+    liveRecovery: 'lease recovering',
+    recoveryLimit: 'recovery limit',
+    ownerChanged: 'owner changed'
+  };
+
+  for (const throwEnoent of [false, true]) {
+    await writeFile(lockPath, JSON.stringify({ ownerPid: process.pid, token: randomUUID() }), { mode: 0o600 });
+    let unlinked = false;
+    const release = await acquireProcessLease({
+      lockPath,
+      claimsDirectory,
+      ensureClaimsDir: async target => { await mkdir(target, { recursive: true, mode: 0o700 }); },
+      readJson: async path => {
+        if (!unlinked) {
+          unlinked = true;
+          await rm(path);
+        }
+        return throwEnoent ? JSON.parse(await readFile(path, 'utf8')) as unknown : readJson(path);
+      },
+      invalidLease: () => new Error('invalid lease'),
+      messages
+    });
+    expect(unlinked).toBe(true);
+    expect(await readJson(lockPath)).toMatchObject({ ownerPid: process.pid });
+    await release();
+    expect(await readJson(lockPath)).toBeUndefined();
+  }
+
+  // Three consecutive EEXIST -> missing-file races bound retries and fail with ownerChanged.
+  await writeFile(lockPath, JSON.stringify({ ownerPid: process.pid, token: randomUUID() }), { mode: 0o600 });
+  let vanishes = 0;
+  await expect(acquireProcessLease({
+    lockPath,
+    claimsDirectory,
+    ensureClaimsDir: async target => { await mkdir(target, { recursive: true, mode: 0o700 }); },
+    readJson: async path => {
+      if (vanishes < 3) {
+        vanishes++;
+        const saved = await readFile(path);
+        await rm(path);
+        // Re-stage right before the next link attempt when readJson returns undefined.
+        await writeFile(path, saved, { mode: 0o600 });
+        return undefined;
+      }
+      return readJson(path);
+    },
+    invalidLease: () => new Error('invalid lease'),
+    messages
+  })).rejects.toThrow('owner changed');
+  expect(vanishes).toBe(3);
+});

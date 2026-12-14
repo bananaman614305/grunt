@@ -15,8 +15,9 @@ import { SetupTable } from './setup-table.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
-import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest, probeSetupOperator } from './wizard.js';
+import { chooseSetupHarness, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest } from './wizard.js';
 import { createLocalApp } from './api.js';
+import { configurePi } from './harnesses.js';
 import { Sources, SourceError } from './source.js';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
@@ -253,6 +254,8 @@ it.each(['invalid tool reply', 'quota exhausted'])('reports %s when the routed s
   })), { registry: () => registry, random: () => 0 });
   const live = await service(sources);
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const written: string[] = [];
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { written.push(String(chunk)); return true; });
   vi.stubEnv('GRUNT_PORT', String(live.port));
   try {
     const running = wizard(undefined, { ...stubActions([]), smokeTest,
@@ -260,8 +263,8 @@ it.each(['invalid tool reply', 'quota exhausted'])('reports %s when the routed s
       chooseHarness: async () => undefined, installedSources: async () => '' });
     await expect(running).rejects.toThrow('Chat available, coding unavailable');
     expect(new Set(attempts)).toEqual(new Set(ids));
-    expect(log).toHaveBeenCalledWith(`│  · Smoke test failed (${reason}); retrying`);
-    expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic quota');
+    expect(written).toContain(`│  · Smoke test failed (${reason}); retrying\n`);
+    expect(JSON.stringify([log.mock.calls, written])).not.toContain('synthetic quota');
   } finally { await live.close(); await sources.close(); }
 });
 it.each([
@@ -387,6 +390,26 @@ it('passes the live check when the model list takes longer than one second', asy
   try { await checkService(live.port, 10000); } finally { await live.close(); }
 }, 15000);
 
+it('releases each model-list response body instead of leaving the connection open', async () => {
+  const { createServer } = await import('node:http');
+  let closed!: () => void;
+  const released = new Promise<void>(resolve => { closed = resolve; });
+  // Sends the status and part of a body, then never finishes it.
+  const server = createServer((_request, response) => {
+    response.once('close', closed);
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.write('{"data":[');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await checkService((server.address() as AddressInfo).port, 5000);
+    await expect(Promise.race([released.then(() => 'released'), new Promise(resolve => setTimeout(resolve, 2000, 'open'))])).resolves.toBe('released');
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}, 10000);
+
 it('still reports a service that never answers', async () => {
   const live = await service(new Sources([fake('opencode')]));
   await live.close();
@@ -507,12 +530,12 @@ it.each(['reflection-beam', 'pollinations'])('refuses setup for retired %s', asy
   await expect(wizard(id, actions)).rejects.toThrow('retired');
   expect(actions.setup).not.toHaveBeenCalled();
 });
-it('adds the portable Antseed source without an unrelated browser sign-in', async () => {
+it.each(['antseed-vikey', 'cloudflare'])('adds the local %s source without an unrelated browser sign-in', async id => {
   const actions = stubActions([]);
-  await wizard('antseed-vikey', actions);
+  await wizard(id, actions);
   expect(actions.connectSquire).not.toHaveBeenCalled();
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['antseed-vikey'], expect.any(Object));
-  expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['antseed-vikey'], expect.any(Object));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), [id], expect.any(Object));
+  expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), [id], expect.any(Object));
 });
 it.each([['quota', 'quota exhausted'], ['timeout', 'provider timed out']] as const)(
   'reports a configured route when its first completion fails with %s', async (code, reason) => {
@@ -742,9 +765,8 @@ it('marks only the fixed Free-Pi setup probes as public context', async () => {
   const unavailable: string[] = [];
   try {
     await checkFallbackServices(unavailable, live.port, () => {}, ['freepi']);
-    await expect(probeSetupOperator(live.port, 'freepi', new AbortController().signal)).resolves.toBe(true);
     expect(unavailable).toEqual([]);
-    expect(observed).toEqual([true, true]);
+    expect(observed).toEqual([true]);
   } finally { await live.close(); }
 });
 

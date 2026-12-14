@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { bundledDeclarativeEntry, DeclarativeApi } from './declarative-api.js';
 import { MAX_BENCH_SECONDS } from './routing-history.js';

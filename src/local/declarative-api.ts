@@ -33,7 +33,12 @@ import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from '
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { isPublicResolvedAddress, readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { removePrivateFile } from './private-file.js';
-import { buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import {
+  buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion,
+  hasNonZeroMonetaryField, isUsageZeroCost, isZeroPriceValue, MONETARY_KEY_PATTERN,
+  openAiHttpFailure, PRICING_METADATA_KEYS
+} from './http-completion.js';
+export { hasNonZeroMonetaryField, isUsageZeroCost, isZeroPriceValue };
 import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
   ProviderGrantError,
@@ -64,9 +69,6 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
-const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
-const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
-const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
@@ -193,44 +195,10 @@ export function createPublicHttpsFetcher(options: {
   };
 }
 
-export function isZeroPriceValue(value: unknown): boolean {
-  return value === 0 || typeof value === 'string' && /^0(?:\.0+)?$/.test(value.trim());
-}
-
 export function declarativeRetired(adapter: Pick<Adapter, 'status' | 'expires'> & { id?: string }, now = Date.now()): boolean {
   return scoutRetired(adapter, now)
     || (adapter.expires === undefined ? !adapter.id || !migratedAdapters.has(adapter.id)
       : !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires)));
-}
-
-// Recursively reject any nonzero monetary field in catalog offers, completions,
-// or stream events, even when accompanied by a `free` / `is_free` flag.
-export function hasNonZeroMonetaryField(value: unknown, insideMonetary = false, depth = 0): boolean {
-  if (depth > 8) return true;
-  if (value === undefined || value === null) return false;
-  if (Array.isArray(value)) {
-    return value.some(item => hasNonZeroMonetaryField(item, insideMonetary, depth + 1));
-  }
-  if (typeof value !== 'object') {
-    return insideMonetary && !isZeroPriceValue(value);
-  }
-  for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
-    if (fieldValue === undefined || fieldValue === null) continue;
-    const monetary = insideMonetary || !NON_MONETARY_RATE_KEYS.has(key.toLowerCase()) && MONETARY_KEY_PATTERN.test(key);
-    if (typeof fieldValue === 'object') {
-      if (hasNonZeroMonetaryField(fieldValue, monetary, depth + 1)) return true;
-      continue;
-    }
-    if (monetary) {
-      if (PRICING_METADATA_KEYS.has(key) && typeof fieldValue === 'string') continue;
-      if (!isZeroPriceValue(fieldValue)) return true;
-    }
-  }
-  return false;
-}
-
-export function isUsageZeroCost(record: Record<string, unknown>): boolean {
-  return !hasNonZeroMonetaryField(record);
 }
 
 // A model list row that publishes a context size below the shared floor cannot

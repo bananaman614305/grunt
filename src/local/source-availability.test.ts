@@ -2,9 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { StickyRouter } from './routing.js';
-import { AVAILABILITY_NEGATIVE_MS, SourceAvailability } from './source-availability.js';
+import { SourceAvailability } from './source-availability.js';
 import { SourceError } from './source-contract.js';
-import { SourceStatus } from './source-status.js';
+import { AVAILABILITY_NEGATIVE_MS, SourceStatus } from './source-status.js';
 import type { Source } from './source.js';
 
 afterEach(() => vi.useRealTimers());

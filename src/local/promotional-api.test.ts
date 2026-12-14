@@ -8,7 +8,7 @@ import { MAX_REASONING_ONLY_MS, readPromotionalStream } from './promotional-api.
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent } from './diagnostics.js';

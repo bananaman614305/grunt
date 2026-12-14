@@ -3,8 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { admitListed } from './fixtures/admitted-models.js';
 import type { Registry } from '../registry.js';
 import { validateToolConversation } from './tool-schema.js';
-import { MAX_BENCH_SECONDS, nextRoutingBackoff, type RoutingBackoff } from './routing-history.js';
-import { RETIRE_AFTER_FAILURES } from './routing.js';
+import { MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, nextRoutingBackoff, type RoutingBackoff } from './routing-history.js';
 import { SourceError, Sources, requestRefusal } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 

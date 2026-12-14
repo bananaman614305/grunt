@@ -11,7 +11,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
 import { ensurePrivateDirectory, readPrivateJson } from './private-file.js';
-import { isSquireUpgradeOrProfileError } from './setup-failure.js';
+import { runProcessGroup } from './process-utils.js';
 import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveSquireCandidates, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
@@ -48,8 +48,6 @@ export function buildGruntSquireEnv(
   sanitized.TRUSTY_SQUIRE_PROFILE = profile;
   return sanitized;
 }
-
-export { isSquireUpgradeOrProfileError };
 
 function extractSquireMcpToolError(name: string, result: { content?: unknown } & Record<string, unknown>): Error {
   const blocks = Array.isArray(result.content) ? result.content : [];
@@ -209,42 +207,26 @@ function skipHarnessPreloadUrl(agentsModulePath: string): string {
   return `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
 }
 
+const CONNECT_TIMEOUT_MS = 30000;
+const CONNECT_MAX_STDOUT_BYTES = 65536;
+
 async function connectOutput(binary: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const child = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  let stderrTail = '';
-  let force: ReturnType<typeof setTimeout> | undefined;
-  const stop = () => {
-    if (force || child.exitCode !== null || child.signalCode !== null) return;
-    child.kill('SIGTERM');
-    force = setTimeout(() => child.kill('SIGKILL'), 1500);
-  };
-  const timer = setTimeout(stop, 30000);
-  signal.addEventListener('abort', stop, { once: true });
-  if (signal.aborted) stop();
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    if (Buffer.byteLength(output) + Buffer.byteLength(chunk) > 65536) stop();
-    else output += chunk;
+  const result = await runProcessGroup(binary, args, {
+    env,
+    signal,
+    timeoutMs: CONNECT_TIMEOUT_MS,
+    maxStdoutBytes: CONNECT_MAX_STDOUT_BYTES,
+    maxStderrBytes: 16384,
+    killGraceMs: 1500
   });
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => { stderrTail = (stderrTail + chunk).slice(-16384); });
-  try {
-    await new Promise<void>((resolve, reject) => {
-      child.once('close', () => resolve());
-      child.once('error', reject);
-    });
-    signal.throwIfAborted();
-    const crash = classifyNativeCrashExit(child.exitCode, child.signalCode);
-    const abiMismatch = isNodeAbiMismatchText(stderrTail);
-    if (!force && (crash.crashed || abiMismatch)) throw new SquireNativeCrashError(crash.signal, crash.exitCode, { abiMismatch });
-    return output;
-  } finally {
-    clearTimeout(timer);
-    clearTimeout(force);
-    signal.removeEventListener('abort', stop);
+  signal.throwIfAborted();
+  if (result.timedOut) throw new Error(`Squire connect did not finish within ${CONNECT_TIMEOUT_MS / 1000} seconds`);
+  if (result.oversized) throw new Error(`Squire connect printed more than ${CONNECT_MAX_STDOUT_BYTES / 1024} KiB`);
+  const crash = classifyNativeCrashExit(result.code, result.exitSignal);
+  if (crash.crashed || isNodeAbiMismatchText(result.stderr)) {
+    throw new SquireNativeCrashError(crash.signal, crash.exitCode, { abiMismatch: isNodeAbiMismatchText(result.stderr) });
   }
+  return result.stdout;
 }
 
 async function probeMcpSocketHandshake(
@@ -1259,12 +1241,8 @@ export async function connectSignupBrowser(input: {
     resolvedOptions.execPath ?? process.execPath
   );
   const socketPath = snapshotEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() || undefined;
-  if (socketPath) {
-    await verifyLiveBrokerCompatibility(candidate, client, snapshotEnv, profile, input.signal);
-    return { state: 'existing', openSession, openVault };
-  }
-
   await verifyLiveBrokerCompatibility(candidate, client, snapshotEnv, profile, input.signal);
+  if (socketPath) return { state: 'existing', openSession, openVault };
   input.onBrokerStart?.();
   let notified = false;
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(600000)]);

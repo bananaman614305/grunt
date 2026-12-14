@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { DeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppErrorPatterns } from '../registry.js';
 import {
   readAppHomeOutput,
   registerAppTransport,
@@ -9,7 +9,7 @@ import {
   withAppLock
 } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
-import { freebuffRuntimeHook, hasFreebuffCliRefusal } from './declarative-app-freebuff.js';
+import { freebuffRuntimeHook } from './declarative-app-freebuff.js';
 import { hermesRuntimeHook } from './declarative-app-hermes.js';
 import type {
   PreparedProviderTurn,
@@ -22,7 +22,6 @@ import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } 
 import { withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
-import { PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
@@ -108,7 +107,8 @@ export async function runTui(
   prompt: string,
   signal: AbortSignal,
   dispatch: () => void,
-  fallbackTimeoutMs?: number
+  fallbackTimeoutMs?: number,
+  hooks: readonly ProviderRuntimeHook[] = DEFAULT_PROVIDER_RUNTIME_HOOKS
 ): Promise<string> {
   if (terminalPasteText(prompt) !== prompt) {
     throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
@@ -155,12 +155,15 @@ export async function runTui(
     return cleaned;
   };
   const terminalError = (sample: string) =>
-    classifyCliError(id, stripConversationText(sample).slice(-16384), transport.errors);
-  // Live persisted-json screen checks match provider status/modal errors (auth/quota/CLI-only)
+    classifyCliError(id, stripConversationText(sample).slice(-16384), transport.errors, hooks);
+  // Live persisted-json screen checks match provider status/modal errors (auth/quota/hook refusals)
   // against screen text outside conversation text; prompt refusals arrive via errorPath or exit.
   const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
     const statusText = stripConversationText(sample);
-    if (hasFreebuffCliRefusal(statusText)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+    for (const hook of hooks) {
+      const classified = hook.classifyCliError?.(id, statusText);
+      if (classified) return classified;
+    }
     const patterns = transport.errors;
     if (!patterns) return undefined;
     if (patterns.quota && new RegExp(patterns.quota, 'i').test(statusText)) {
@@ -262,7 +265,7 @@ export async function runTui(
         } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
       }
       if (reportedError !== undefined) {
-        const classified = classifyCliError(id, reportedError, transport.errors);
+        const classified = classifyCliError(id, reportedError, transport.errors, hooks);
         throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
       }
       if (out.type === 'persisted-json' && (screenIdle >= settle || state.exited)) {
@@ -421,6 +424,10 @@ export class PtyMcpAppTransport {
     return this.hooks.some(hook => hook.replaysHistory?.(adapter) === true);
   }
 
+  classifyCliError(sample: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
+    return classifyCliError(this.id, sample, patterns, this.hooks);
+  }
+
   prepareTurn(options: {
     adapter: DeclarativeAppAdapter;
     request: ModelRequest;
@@ -511,7 +518,8 @@ export class PtyMcpAppTransport {
           tuiOptions.prompt,
           tuiOptions.signal,
           options.dispatch,
-          fallbackTimeoutMs
+          fallbackTimeoutMs,
+          this.hooks
         );
 
         const startHttpMcpSession = (launch: (endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>

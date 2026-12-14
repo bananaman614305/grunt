@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { serve } from '@hono/node-server';
 import { tmpdir } from 'node:os';
-import { createLocalApp, decode, encode, events } from './api.js';
+import { createLocalApp, decode } from './api.js';
+import { encode, events } from './api-codecs.js';
 import { Sources, emitStreamReasoning, emitStreamText, withEnding } from './source.js';
 import type { Completion } from './source.js';
 

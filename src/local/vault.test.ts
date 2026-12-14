@@ -31,8 +31,8 @@ import { setupPollinations } from './pollinations-setup.js';
 import { materializeDirectGrant, readPrivateProviderGrant, validatePinnedProviderGrant, writePrivateProviderGrant } from './provider-grant.js';
 import { BrowserSquire, setup, setupProviders } from './setup.js';
 import { wizard } from './wizard.js';
+import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import {
-  SQUIRE_EGRESS_ORIGIN,
   credentialFingerprint,
   deleteVaultEntry,
   listVaultEntries,

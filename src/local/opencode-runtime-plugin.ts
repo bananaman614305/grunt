@@ -56,12 +56,6 @@ const defaultReport = (line: string): void => {
 };
 const defaultNativeToolNames: ReadonlySet<string> = new Set(ACP_NATIVE_TOOL_NAMES);
 const maxErrorInspectBytes = 65536;
-const openCodePolicySignalRe = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy/i;
-
-const hasOpenCodePolicySignal = (value: unknown): boolean => {
-  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return openCodePolicySignalRe.test(text);
-};
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -251,7 +245,6 @@ export default async function createOpenCodeRuntimePlugin({
         const { response: fetched, inspected } = await fetchWithStreamOptionsFallback({
           injected: injectedStreamOptions,
           maxInspectBytes: maxErrorInspectBytes,
-          rejectionOptions: { hasExtraPolicySignal: hasOpenCodePolicySignal },
           send: withIncludeUsage => doFetch(input, withIncludeUsage ? requestInit : init)
         });
         let response = inspected

@@ -1,4 +1,4 @@
-import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { executeOpenAiHttpCompletion, hasNonZeroCostKeys, openAiHttpFailure } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
@@ -7,7 +7,6 @@ import { configRoot } from '../brand.js';
 import { isSquireEgressEndpoint } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptQueue } from './diagnostic-types.js';
-import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaDuration } from './quota-timing.js';
@@ -226,10 +225,8 @@ export class Ifm implements Source {
     // IFM recommends temperature 1.0 and top_p 0.95; reasoning effort "high" is the only level and the default.
     const payload = JSON.stringify({ model: IFM_MODEL, messages, stream: true, stream_options: { include_usage: true }, ...(tools.length ? { tools } : {}), temperature: 1.0, top_p: 0.95, ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}) });
     if (Buffer.byteLength(payload) > 32 * 1024 * 1024) throw new SourceError('refused', 'IFM request is larger than grunt will send');
-    let streamFailure: SafeDiagnosticMetadata['failureReason'];
-    let streamCause: SafeDiagnosticMetadata['streamCause'];
     const usable = (usage: Record<string, unknown>) => {
-      if (['cost', 'total_cost', 'credits_charged'].some(k => k in usage && usage[k] !== 0)) throw new SourceError('refused', 'IFM reported a charge; grunt will not continue');
+      if (hasNonZeroCostKeys(usage)) throw new SourceError('refused', 'IFM reported a charge; grunt will not continue');
       return integer(usage.prompt_tokens) && integer(usage.completion_tokens) && (maxTokens === undefined || usage.completion_tokens <= maxTokens);
     };
     try {
@@ -265,7 +262,7 @@ export class Ifm implements Source {
           return openAiHttpFailure(response, 'IFM', {
             grant,
             readErrorBody: false,
-            parseQuotaDelay: async res => res.status === 429 ? ifmRetryAfter(res.headers, this.now) : quotaRetryAfter(res.headers.get('retry-after'), this.now)
+            parseQuotaDelay: async res => ifmRetryAfter(res.headers, this.now)
           });
         },
         acceptResponse: response => {
@@ -329,8 +326,8 @@ export class Ifm implements Source {
       if (signal.aborted) throw new SourceError('timeout', 'IFM response timed out');
       if (e instanceof SourceError) throw e;
       const networkCode = extractNetworkCode(e);
-      throw new SourceError('upstream', 'IFM returned an invalid completion', undefined, undefined, streamFailure || networkCode
-        ? { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', ...(streamFailure ? { failureReason: streamFailure } : {}), ...(streamCause ? { streamCause } : {}), ...(networkCode ? { networkCode } : {}) } : undefined);
+      throw new SourceError('upstream', 'IFM returned an invalid completion', undefined, undefined, networkCode
+        ? { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', networkCode } : undefined);
     }
   }
   async close() { this.shutdown.abort(); }

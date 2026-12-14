@@ -2,6 +2,7 @@ import { nousQuotaDelay } from './nous.js';
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapterIds } from '../registry.js';
+import type { DeclarativeOpenAiConfig } from '../registry.js';
 import { publishedV5Registry } from '../registry-publish.js';
 import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor } from './quota-policy.js';
 import { parseStatus } from './daemon-client.js';
@@ -48,8 +49,10 @@ it('uses calendar resets only for named daily allowances', () => {
   const now = Date.parse('2026-12-07T18:00:00Z');
   expect(dailyQuotaErrorDelay('millionseek', 'daily_quota_exceeded', null, now, bundledRegistry.declarativeMigrations?.millionseek)?.retryAfter).toBe(6 * 3600);
   expect(dailyQuotaErrorDelay('kenari', null, 'free_quota_daily', now, bundledRegistry.declarativeMigrations?.kenari)?.retryAfter).toBe(6 * 3600);
-  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now)?.retryAfter).toBe(6 * 3600);
-  expect(dailyQuotaErrorDelay('anyapi', 'upstream_rate_limit', undefined, now)).toBeUndefined();
+  const anyapiConfig = { dailyQuotaError: 'free_daily_limit' } as DeclarativeOpenAiConfig;
+  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now, anyapiConfig)?.retryAfter).toBe(6 * 3600);
+  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now)).toBeUndefined();
+  expect(dailyQuotaErrorDelay('anyapi', 'upstream_rate_limit', undefined, now, anyapiConfig)).toBeUndefined();
   expect(dailyQuotaErrorDelay('inferall', 'billing_required', undefined, now)).toBeUndefined();
 });
 

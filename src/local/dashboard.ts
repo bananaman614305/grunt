@@ -17,8 +17,6 @@ import {
   sanitizeTerminalText as safe
 } from './daemon-client.js';
 
-export { fetchStatus, installedPort, parseStatus } from './daemon-client.js';
-
 // Terminal symbols, and the shorter terminal wording where it differs from the web labels.
 const symbols: Record<string, string> = {
   available: '~', ready: '✓', answering: '→', connecting: '~', verifying: '~', limited: '!', error: '×',

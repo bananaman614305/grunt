@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Codex } from './codex.js';
 import { Sources } from './source.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 

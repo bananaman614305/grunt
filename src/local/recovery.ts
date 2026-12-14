@@ -10,11 +10,9 @@ import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
 import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
-import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
+import { isQuotaLow } from './quota-policy.js';
 import { isHybridAnonymousProvider } from './provider-selection.js';
 import type { Adapter, Registry } from '../registry.js';
-
-export { LOW_QUOTA_RATIO, isQuotaLow };
 
 const exec = promisify(execFile);
 const RUN_TIMEOUT_MS = 10 * 60000;

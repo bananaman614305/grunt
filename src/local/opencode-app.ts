@@ -1,4 +1,3 @@
-import { constants } from 'node:fs';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +12,7 @@ import { executable } from './multiplexer.js';
 import { openCodeApiKeyVersion, readOpenCodeCatalog } from './opencode-catalog.js';
 import { bundleOpenCodeRuntimePlugin } from './opencode-runtime-bundle.mjs';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { readPrivateJson } from './private-file.js';
 import { noModelRefusal, SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { Sources } from './source.js';
@@ -57,30 +56,24 @@ export async function verifyOpenCode(source: Source, signal = AbortSignal.timeou
 }
 
 async function readPrivateJsonc(path: string, requireOwner0600: boolean): Promise<Record<string, unknown> | undefined> {
-  let file: Awaited<ReturnType<typeof openPrivateFile>> | undefined;
   try {
-    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const parsed: unknown = await readPrivateJson(path, {
+      ...(requireOwner0600 ? { mode: 0o600 } : { mode: 0, mask: 0o077 }),
+      rawOpenErrors: true,
+      parse: text => parse(text)
+    });
+    return asRecord(parsed);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return undefined;
     if (requireOwner0600 && (code === 'EACCES' || code === 'EPERM')) return undefined;
-    if (process.platform === 'win32' && error instanceof Error && error.message === 'Expected a regular file in the Grunt configuration directory') {
+    if (error instanceof Error && (
+      error.message === 'Unsafe private file'
+      || (process.platform === 'win32' && error.message === 'Expected a regular file in the Grunt configuration directory')
+    )) {
       return undefined;
     }
     throw error;
-  }
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
-    if (requireOwner0600 ? !hasOwnerMode(stat, 0o600) : !hasOwnerMode(stat, 0, 0o077)) {
-      return undefined;
-    }
-    const parsed: unknown = parse(await file.readFile('utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : undefined;
-  } finally {
-    await file.close();
   }
 }
 

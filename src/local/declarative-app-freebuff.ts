@@ -1,6 +1,7 @@
 import type { DeclarativeAppAdapter } from '../registry.js';
 import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-hook.js';
 import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
+import { PromptPolicyRefusal } from './provider-error.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
@@ -26,6 +27,9 @@ export const freebuffRuntimeHook: ProviderRuntimeHook = {
     if (usesFreebuffClientRoute(adapter)) {
       adapter.declarativeApp.mcpToolProxy ??= { type: 'freebuff-client' };
     }
+  },
+  classifyCliError(id, sample) {
+    return hasFreebuffCliRefusal(sample) ? new PromptPolicyRefusal(`${id} refused the prompt`) : undefined;
   },
   prepareTurn({ adapter, request }) {
     if (!usesFreebuffClientTools(adapter, request)) return undefined;

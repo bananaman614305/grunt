@@ -2,8 +2,6 @@ import { isDeadReference } from './dead-key.js';
 import { isApiKeyFieldName, redactVaultSecrets } from './vault.js';
 import type { SquireGrantSource } from './provider-grant.js';
 
-export type { SquireGrantSource };
-
 export interface ProvisionInput {
   service: string;
   plan: string;
@@ -72,7 +70,6 @@ export interface SquireBrowserCapabilities {
 export type SquireSetupClient = SetupSquire & {
   call?: SquireBrowserCapabilities['call'];
   signup?: SquireBrowserCapabilities['signup'];
-  cancelSignup?(provider: string): Promise<void>;
 };
 
 /**
@@ -91,12 +88,32 @@ export function matchApiKeyCredential(
   return credential.field_names.find((field): field is string => typeof field === 'string' && acceptsField(field));
 }
 
-export function sanitizeSquireReason(value: string): string {
-  return redactVaultSecrets(value)
-    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
-    .replace(/\p{Cc}|\p{Cf}/gu, ' ')
+export interface UntrustedTextRedaction {
+  /** Replaces http(s) links; links are kept when unset. */
+  link?: string;
+  /** Replaces email addresses; addresses are kept when unset. */
+  email?: string;
+  /** Replaces opaque runs of at least `minSecretLength` key-like characters. */
+  secret?: string;
+  minSecretLength?: number;
+}
+
+/**
+ * Removes vault secrets, long opaque values and control characters from
+ * provider, browser or Squire text before setup shows or logs it.
+ */
+export function redactUntrustedText(value: string, options: UntrustedTextRedaction = {}): string {
+  let text = redactVaultSecrets(value.normalize('NFKC')).replace(/\p{C}/gu, ' ');
+  if (options.email) text = text.replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, options.email);
+  if (options.link) text = text.replace(/https?:\/\/\S+/gi, options.link);
+  return text
+    .replace(new RegExp(`[A-Za-z0-9_+/=-]{${options.minSecretLength ?? 32},}`, 'g'), options.secret ?? '[redacted]')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function sanitizeSquireReason(value: string): string {
+  return redactUntrustedText(value);
 }
 
 export interface SquireApiKeyLookup {

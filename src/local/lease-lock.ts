@@ -119,10 +119,22 @@ export async function recoverProcessLease(options: RecoverProcessLeaseOptions): 
       }
     }
     checkCanProceed();
-    const current = parseProcessLease(await readJson(lockPath), invalidLease);
+    let rawCurrent: unknown;
+    try {
+      rawCurrent = await readJson(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (rawCurrent === undefined) throw new Error(messages.ownerChanged);
+    const current = parseProcessLease(rawCurrent, invalidLease);
     if (current.token !== previous.token || await isProcessLeaseAlive(current)) throw new Error(messages.ownerChanged);
     checkCanProceed();
-    await unlink(lockPath);
+    try {
+      await unlink(lockPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(messages.ownerChanged);
+      throw error;
+    }
     unlinkedPrevious = true;
     await linkExclusiveJson(lockPath, next, stagedPrefix);
   } catch (error) {
@@ -169,9 +181,17 @@ export async function acquireProcessLease(options: AcquireProcessLeaseOptions): 
     ...(startTicks ? { startTicks } : {})
   };
   const stagedPrefix = options.stagedPrefix ?? '.lease-';
+  const readLockJson = async (target: string): Promise<unknown> => {
+    try {
+      return await options.readJson(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
   const releaseIfOwned = async () => {
     try {
-      const raw = await options.readJson(options.lockPath);
+      const raw = await readLockJson(options.lockPath);
       if (raw === undefined) return;
       const current = parseProcessLease(raw, options.invalidLease);
       if (current.token === next.token) await unlink(options.lockPath).catch(() => {});
@@ -181,12 +201,21 @@ export async function acquireProcessLease(options: AcquireProcessLeaseOptions): 
   try {
     checkActive();
     if (options.retryDeadlineMs === undefined) {
-      try {
-        await linkExclusiveJson(options.lockPath, next, stagedPrefix);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      for (let attempt = 0; attempt < 3; attempt++) {
         checkActive();
-        const previous = parseProcessLease(await options.readJson(options.lockPath), options.invalidLease);
+        try {
+          await linkExclusiveJson(options.lockPath, next, stagedPrefix);
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        }
+        checkActive();
+        const raw = await readLockJson(options.lockPath);
+        if (raw === undefined) {
+          if (attempt === 2) throw new Error(options.messages.ownerChanged);
+          continue;
+        }
+        const previous = parseProcessLease(raw, options.invalidLease);
         await recoverProcessLease({
           claimsDirectory: options.claimsDirectory,
           lockPath: options.lockPath,
@@ -200,6 +229,7 @@ export async function acquireProcessLease(options: AcquireProcessLeaseOptions): 
           signal: options.signal,
           beforePublish: checkActive
         });
+        break;
       }
     } else {
       const retryMessages = new Set([
@@ -216,7 +246,7 @@ export async function acquireProcessLease(options: AcquireProcessLeaseOptions): 
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         }
         checkActive();
-        const raw = await options.readJson(options.lockPath);
+        const raw = await readLockJson(options.lockPath);
         checkActive();
         if (raw !== undefined) {
           const previous = parseProcessLease(raw, options.invalidLease);
@@ -256,7 +286,7 @@ export async function acquireProcessLease(options: AcquireProcessLeaseOptions): 
   }
 
   return async () => {
-    const raw = await options.readJson(options.lockPath);
+    const raw = await readLockJson(options.lockPath);
     if (raw === undefined) {
       if (options.messages.releaseChanged) throw new Error(options.messages.releaseChanged);
       return;

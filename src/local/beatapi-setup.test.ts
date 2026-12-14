@@ -229,7 +229,7 @@ it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discover
 
 it("reuses a saved Grunt-owned BeatAPI key in Squire's real summary shape when it passes the free checks, without a signup", async () => {
   const f = fixture();
-  f.squire.call.mockResolvedValue({ credentials: [credential] });
+  f.squire.call.mockResolvedValue({ credentials: [{ service: 123 } as never, credential] });
   await setupBeatAPI({ directory, ...f });
   expect(f.squire.signup).not.toHaveBeenCalled();
   expect(f.squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(credential.reference);

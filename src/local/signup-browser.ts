@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
@@ -7,6 +6,7 @@ import { isDiagnosticModel } from './diagnostic-types.js';
 import { ensurePrivateDirectory, writePrivateFileAtomic } from './private-file.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { SetupRefusal } from './setup-failure.js';
+import { redactUntrustedText } from './setup-squire.js';
 import { guardedSignupChoice } from './signup-mcp.js';
 import type { GuardedSignupChoiceOptions } from './signup-mcp.js';
 import type { SignupModelChoice } from './signup-models.js';
@@ -72,12 +72,7 @@ function pageState(result: Record<string, unknown>): Page {
 }
 
 function safeLabel(value: string) {
-  return redactVaultSecrets(value)
-    .replace(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi, '[email omitted]')
-    .replace(/https?:\/\/\S+/gi, '[link omitted]')
-    .replace(/\b[A-Za-z0-9_+=/-]{24,}\b/g, '[value omitted]')
-    .replace(/\p{C}/gu, ' ')
-    .trim().slice(0, 160);
+  return redactUntrustedText(value, { email: '[email omitted]', link: '[link omitted]', secret: '[value omitted]', minSecretLength: 24 }).slice(0, 160);
 }
 
 function publicGoal(goal: string, facts: Readonly<Record<string, string>>) {
@@ -155,11 +150,9 @@ function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, contro
 
 async function writeSignupDiagnostic(directory: string, progress: SignupProgress, detail?: SignupDiagnosticDetail) {
   const folder = resolve(directory, 'diagnostics');
-  try { await ensurePrivateDirectory(folder, { create: true }); }
+  try { await ensurePrivateDirectory(folder, { create: true, canonical: true }); }
   catch { return; }
-  const canonical = await realpath(folder);
-  if (process.platform === 'win32' ? canonical.toLowerCase() !== folder.toLowerCase() : canonical !== folder) return;
-  const file = join(canonical, `signup-stall-${randomUUID()}.json`);
+  const file = join(folder, `signup-stall-${randomUUID()}.json`);
   const { observations, lastAction, modelChoices } = progress;
   await writePrivateFileAtomic(file, `${JSON.stringify({ observations, lastAction: lastAction ?? null, modelChoices, ...detail }, null, 2)}\n`);
   return file;
@@ -249,6 +242,19 @@ function changedTarget(reply: ClientRpcReply<unknown>) {
     || (code === 'broker_execution_failed' && /^(?:target_occluded|target_stale|stale_doc_gen):/.test(message));
 }
 
+/**
+ * A provider key-list page whose empty state and key form only appear in the
+ * full DOM observation. When the list is empty the driver opens the form with
+ * `openButton`, types the `key_name` fact, then submits with `submitButton`.
+ */
+export interface SignupKeyListPage {
+  origin: string;
+  path: string;
+  emptyText: RegExp;
+  openButton: RegExp;
+  submitButton: RegExp;
+}
+
 export interface SignupBrowserInput {
   browser: Browser;
   provider: string;
@@ -261,6 +267,7 @@ export interface SignupBrowserInput {
   replacementKeyNames?: readonly string[];
   expectsKey: boolean;
   oauth?: 'google' | 'github';
+  keyListPage?: SignupKeyListPage;
   choose(request: ModelRequest, signal: AbortSignal): Promise<SignupModelChoice>;
   onSlow?(phase: SignupPhase, file: string | undefined): void;
   signal: AbortSignal;
@@ -356,10 +363,10 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const path = publicPagePath(page.url);
     const googlePage = page.origin === 'https://accounts.google.com';
     const googleConsent = googlePage && /\/oauth\/(?:legacy\/)?consent(?:\/|$)/.test(path);
-    const tokenHarborKeys = capturePage && input.expectsKey && input.provider === 'tokenharbor'
-      && page.origin === 'https://tokenharbor.ai' && path === '/dashboard/api-keys';
+    const keyListPage = capturePage && input.expectsKey && input.keyListPage?.origin === page.origin
+      && input.keyListPage.path === path ? input.keyListPage : undefined;
     progress.waitingFor = 'observing the signup page';
-    const observationReply = await browser.observe({ ...scope, mode: googleConsent || tokenHarborKeys ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
+    const observationReply = await browser.observe({ ...scope, mode: googleConsent || keyListPage ? 'full' : 'ax', settlePage: true, maxElements: 100, maxFieldBytes: 300 }, call);
     if (await reobserveAfterChange(observationReply)) continue;
     const observation = getResult(observationReply);
     const scrub = diagnosticTextScrubber(observation, formFacts);
@@ -376,8 +383,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     const justVerified = widget === 'succeeded' || lastVerifiedDocument === document;
     lastVerifiedDocument = widget === 'succeeded' ? document : undefined;
     if (verificationWait?.page !== verificationPage || widget === 'succeeded') verificationWait = undefined;
-    // The empty-state text and the key dialog are missing from Token Harbor's AX view.
-    const emptyKeyList = tokenHarborKeys && visiblePageText(observation.root, /^no keys yet\b/i);
+    const emptyKeyList = keyListPage && visiblePageText(observation.root, keyListPage.emptyText) ? keyListPage : undefined;
     const controls = observation.elements.flatMap(control => {
       const rawLabel = rawControlLabel(control);
       const label = safeLabel(rawLabel);
@@ -437,13 +443,13 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
 
     const clickKey = (label: string) => JSON.stringify([page.pageId, page.origin, path, label]);
     const available = providerPage ? controls.filter(({ label }) => !automaticClicks.has(clickKey(label))) : [];
-    const tokenHarborKeyName = emptyKeyList ? input.facts.key_name : undefined;
-    const tokenHarborKeyNamed = tokenHarborKeyName && controls.some(({ control }) =>
-      control.tag === 'input' && control.inputType === 'text' && control.value === tokenHarborKeyName);
-    const tokenHarborKeyButton = tokenHarborKeyNamed ? /^\W*create key\W*$/i : /^\W*new key\W*$/i;
+    const listKeyName = emptyKeyList ? input.facts.key_name : undefined;
+    const keyNamed = listKeyName && controls.some(({ control }) =>
+      control.tag === 'input' && control.inputType === 'text' && control.value === listKeyName);
+    const keyListButton = keyNamed ? emptyKeyList?.submitButton : emptyKeyList?.openButton;
     const automatic = available.find(({ control, label }) => consentControl(control, label))
       ?? available.find(({ control, label }) => oauthLabel?.test(label) && ['button', 'link'].includes(control.role ?? control.tag))
-      ?? (emptyKeyList ? available.find(({ control, label }) => control.tag === 'button' && tokenHarborKeyButton.test(label)) : undefined);
+      ?? (keyListButton ? available.find(({ control, label }) => control.tag === 'button' && keyListButton.test(label)) : undefined);
     if (automatic) {
       if (await click(automatic)) automaticClicks.add(clickKey(automatic.label));
       continue;

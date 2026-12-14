@@ -6,7 +6,7 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
 import { modifyPrivateFileAtomic } from './private-file.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { bundledRegistry } from '../registry.js';
 import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 

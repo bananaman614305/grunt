@@ -19,6 +19,93 @@ import {
 import type { Completion, ModelRequest, ModelTokenLimits, Tool, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 
 export const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
+export const COST_KEYS = ['cost', 'total_cost', 'credits_charged'] as const;
+export const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
+const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
+export const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
+
+export function isZeroPriceValue(value: unknown): boolean {
+  return value === 0 || typeof value === 'string' && /^0(?:\.0+)?$/.test(value.trim());
+}
+
+// Recursively reject any nonzero monetary field in catalog offers, completions,
+// or stream events, even when accompanied by a `free` / `is_free` flag.
+export function hasNonZeroMonetaryField(value: unknown, insideMonetary = false, depth = 0): boolean {
+  if (depth > 8) return true;
+  if (value === undefined || value === null) return false;
+  if (Array.isArray(value)) {
+    return value.some(item => hasNonZeroMonetaryField(item, insideMonetary, depth + 1));
+  }
+  if (typeof value !== 'object') {
+    return insideMonetary && !isZeroPriceValue(value);
+  }
+  for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
+    if (fieldValue === undefined || fieldValue === null) continue;
+    const monetary = insideMonetary || !NON_MONETARY_RATE_KEYS.has(key.toLowerCase()) && MONETARY_KEY_PATTERN.test(key);
+    if (typeof fieldValue === 'object') {
+      if (hasNonZeroMonetaryField(fieldValue, monetary, depth + 1)) return true;
+      continue;
+    }
+    if (monetary) {
+      if (PRICING_METADATA_KEYS.has(key) && typeof fieldValue === 'string') continue;
+      if (!isZeroPriceValue(fieldValue)) return true;
+    }
+  }
+  return false;
+}
+
+export function isUsageZeroCost(record: Record<string, unknown>): boolean {
+  return !hasNonZeroMonetaryField(record);
+}
+
+export function hasNonZeroCostKeys(
+  record: Record<string, unknown>,
+  keys: readonly string[] = COST_KEYS,
+  requireAll = false
+): boolean {
+  return keys.some(key => (requireAll || key in record) && record[key] !== 0);
+}
+
+export function throwEmbeddedHttpError(
+  source: string,
+  body: Record<string, unknown>,
+  options: {
+    headers?: Headers | undefined;
+    httpStatus?: number | undefined;
+    includeBodyQuotaDelay?: boolean | undefined;
+    includeTransportLabels?: boolean | undefined;
+    refusalDiagnostics?: SafeDiagnosticMetadata | undefined;
+    onRateLimit?: ((retryAfter: number | undefined) => void) | undefined;
+  } = {}
+): never {
+  const status = options.httpStatus ?? 200;
+  const transportFields = options.includeTransportLabels ? labels : {};
+  if (hasPromptPolicySignal(body.error)) {
+    throw new PromptPolicyRefusal(`${source} refused the prompt`, options.refusalDiagnostics);
+  }
+  const errCode = object(body.error).code;
+  if (errCode === 429 || errCode === '429') {
+    const headerDelay = options.headers ? httpRetryDelay(options.headers, 429) : undefined;
+    const retry = options.includeBodyQuotaDelay
+      ? (Math.max(headerDelay ?? 0, quotaBodyDelay(body) ?? 0) || undefined)
+      : headerDelay;
+    options.onRateLimit?.(retry);
+    throw rateLimit(new SourceError(
+      'quota',
+      `${source} returned an upstream rate limit error in HTTP 200 response`,
+      retry,
+      undefined,
+      { ...transportFields, httpStatus: 200, failureReason: 'response_body' }
+    ));
+  }
+  throw new SourceError(
+    'upstream',
+    `${source} returned an upstream error in HTTP 200 response`,
+    undefined,
+    undefined,
+    { ...transportFields, httpStatus: status, failureReason: 'response_body' }
+  );
+}
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
 type StreamCause = SafeDiagnosticMetadata['streamCause'];
