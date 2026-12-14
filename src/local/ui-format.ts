@@ -1,4 +1,17 @@
-import type { UiSnapshot } from './ui-data.js';
+import type { DiagnosticTokenCounts } from './diagnostic-metrics.js';
+
+/** The snapshot fields these helpers read; UiSnapshot satisfies it. */
+interface UiSnapshotFields {
+  poolState: string;
+  poolReason: string;
+  activeRequests: number;
+  routableCount: number;
+  coolingDownCount: number;
+  quotaLimitedCount: number;
+  erroredCooldownCount: number;
+  earliestResetAt: number | null;
+  earliestResetRoute: string | null;
+}
 
 // The dashboard script runs these same functions in the browser: ui-assets.ts
 // embeds them with Function.prototype.toString. Each one must therefore stay
@@ -68,7 +81,7 @@ export interface UiCacheStats {
   pctRounded: string;
 }
 
-type CacheTokens = Pick<UiSnapshot['totals'], 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>;
+type CacheTokens = Pick<DiagnosticTokenCounts, 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>;
 
 export function analyzeCacheStats(t: CacheTokens, lowSampleTokens: number): UiCacheStats {
   const attempts = t.attempts || 0;
@@ -98,7 +111,7 @@ export interface UiCooldownCounts {
 }
 
 /** Reads the cooldown counts collectUiSnapshot computed at observation time. */
-export function cooldownCounts(snap: Pick<UiSnapshot, 'coolingDownCount' | 'quotaLimitedCount' | 'erroredCooldownCount'>): UiCooldownCounts {
+export function cooldownCounts(snap: Pick<UiSnapshotFields, 'coolingDownCount' | 'quotaLimitedCount' | 'erroredCooldownCount'>): UiCooldownCounts {
   const quotaLimited = snap.quotaLimitedCount || 0;
   const errored = snap.erroredCooldownCount || 0;
   return {
@@ -109,10 +122,10 @@ export function cooldownCounts(snap: Pick<UiSnapshot, 'coolingDownCount' | 'quot
   };
 }
 
-type PoolCardSnapshot = Pick<UiSnapshot, 'poolState' | 'poolReason' | 'routableCount' | 'activeRequests' | 'earliestResetAt'>;
+type PoolCardSnapshot = Pick<UiSnapshotFields, 'poolState' | 'poolReason' | 'routableCount' | 'activeRequests' | 'earliestResetAt'>;
 
 /** The pool card's ready state, before any stale-snapshot override. */
-export function poolCardMeta(snap: Pick<UiSnapshot, 'poolState' | 'routableCount'>, poolMetaFor: (state: string) => UiTone): UiTone {
+export function poolCardMeta(snap: Pick<UiSnapshotFields, 'poolState' | 'routableCount'>, poolMetaFor: (state: string) => UiTone): UiTone {
   if (snap.poolState === 'idle' && snap.routableCount > 0) return { tone: 'success', label: 'Ready' };
   return poolMetaFor(snap.poolState);
 }
@@ -166,7 +179,7 @@ export interface UiCooldownCard {
 
 /** The cooldown summary card's content, shared by the live page and the static snapshot. */
 export function cooldownCard(
-  snap: Pick<UiSnapshot, 'routableCount' | 'earliestResetAt' | 'earliestResetRoute'>,
+  snap: Pick<UiSnapshotFields, 'routableCount' | 'earliestResetAt' | 'earliestResetRoute'>,
   cc: UiCooldownCounts,
   now: number,
   countdown: (epochMs: number, nowMs: number) => string,
