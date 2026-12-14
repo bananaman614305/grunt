@@ -49,7 +49,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     detail: 'The personal Free tier currently advertises 25,000 input and 5,000 output tokens per rolling hour per account. An HTTP 429 can also indicate that the account already has a request running.',
     documentation: 'https://cheapllm.shop/docs#limits' },
   nararouter: { refill: 'daily', limits: [{ amount: 50, unit: 'requests', period: 'minute', scope: 'account' }],
-    detail: 'Tier 1 includes 7M combined input/output tokens per day per model class, with five concurrent requests. Each class has an independent daily allowance; the reset timezone is unpublished. Grunt pins glm-5.3-flash-free and verifies the Free plan plus zero available, held, spendable and USD-equivalent credit through /v1/me before each request. Never add a card or top up: the catalog advertises PAYG prices and a funded balance can cover paid usage after free quota is exhausted.',
+    detail: 'Tier 1 includes 7M combined input/output tokens per day per model class, with five concurrent requests. Each class has an independent daily allowance. Grunt pins glm-5.3-flash-free and verifies the Free plan plus zero available, held, spendable and USD-equivalent credit through /v1/me before each request. Never add a card or top up: the catalog advertises PAYG prices and a funded balance can cover paid usage after free quota is exhausted.',
     documentation: 'https://router.bynara.id/docs' },
   crowllm: { refill: 'provider-reported', detail: 'Grunt requires zero pricing for the pinned GLM route in the live catalog. Request caps and reset schedules are unpublished. Grunt does not rely on welcome account credit.',
     documentation: 'https://crowllm.com/models/glm-5.3-flash:free' },
