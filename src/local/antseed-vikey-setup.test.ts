@@ -1,6 +1,6 @@
 import type * as fsPromises from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, symlink, lstat, readlink } from 'node:fs/promises';
-import { readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -14,18 +14,21 @@ import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 // Lets a test act between installer steps or fail one removal; both pass through otherwise.
 const fsHooks = vi.hoisted(() => ({
   beforeSymlink: undefined as (() => Promise<void>) | undefined,
+  afterSymlink: undefined as (() => void) | undefined,
   beforeRm: undefined as ((path: string) => void) | undefined
 }));
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fsPromises>();
   return { ...actual,
-    symlink: async (...args: Parameters<typeof actual.symlink>) => { await fsHooks.beforeSymlink?.(); return actual.symlink(...args); },
+    symlink: async (...args: Parameters<typeof actual.symlink>) => {
+      await fsHooks.beforeSymlink?.(); await actual.symlink(...args); fsHooks.afterSymlink?.();
+    },
     rm: async (...args: Parameters<typeof actual.rm>) => { fsHooks.beforeRm?.(String(args[0])); return actual.rm(...args); } };
 });
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-antseed-setup-')); await chmod(directory, 0o700); });
-afterEach(async () => { fsHooks.beforeSymlink = undefined; fsHooks.beforeRm = undefined; vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { fsHooks.beforeSymlink = undefined; fsHooks.afterSymlink = undefined; fsHooks.beforeRm = undefined; vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
 const native = Buffer.from('synthetic pinned native archive');
 const nativeAsset = { url: 'https://github.com/synthetic/asset', size: native.length, sha256: createHash('sha256').update(native).digest('hex') };
 async function put(path: string, body: string | Buffer) { await mkdir(dirname(path), { recursive: true }); await writeFile(path, body, { mode: 0o600 }); }
@@ -227,7 +230,11 @@ it('removes a config it published even when cleaning up its temporary file fails
   fsHooks.beforeRm = undefined;
   for (const path of [p.config, p.runtime, p.receipt, join(p.nativeHome, '.antseed')]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
 });
-it('leaves a config and plugin link another operation put in place of its own, even with identical contents', async () => {
+it.each([
+  ['renamed over the path', (link: string, target: string) => { symlinkSync(target, `${link}.other`); renameSync(`${link}.other`, link); }],
+  // Unlinking frees the inode number, which ext4 can hand straight to the new link.
+  ['unlinked and recreated', (link: string, target: string) => { unlinkSync(link); symlinkSync(target, link); }]
+])('leaves a config and a plugin link another operation %s in place of its own, even with identical contents', async (_name, replaceLink) => {
   const f = fixture(), p = antseedVikeyPaths(directory), link = join(p.nativeHome, '.antseed/plugins/node_modules');
   let replaced = false;
   fsHooks.beforeRm = path => {
@@ -237,13 +244,23 @@ it('leaves a config and plugin link another operation put in place of its own, e
     // copies of the config and plugin link, and writes the receipt first.
     const identical = readFileSync(p.config);
     writeFileSync(`${p.config}.other`, identical, { mode: 0o600 }); renameSync(`${p.config}.other`, p.config);
-    // Replaced atomically, as a rename over the path, so it is a distinct file;
-    // an unlinked inode number can be reused at once and cannot prove ownership.
-    symlinkSync(join(p.runtime, 'node_modules'), `${link}.other`); renameSync(`${link}.other`, link);
+    replaceLink(link, join(p.runtime, 'node_modules'));
     writeFileSync(p.receipt, 'other operation receipt', { mode: 0o600 });
   };
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
   expect(JSON.parse(await readFile(p.config, 'utf8'))).toEqual(antseedBuyerConfig());
   expect((await lstat(link)).isSymbolicLink()).toBe(true);
   expect(await readFile(p.receipt, 'utf8')).toBe('other operation receipt');
+});
+it('leaves a plugin link another operation renames into place while the installer creates its own', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory), link = join(p.nativeHome, '.antseed/plugins/node_modules');
+  let replaced = false, other: number | undefined;
+  fsHooks.afterSymlink = () => {
+    if (replaced) return;
+    replaced = true;
+    symlinkSync(join(p.runtime, 'node_modules'), `${link}.other`); renameSync(`${link}.other`, link);
+    other = lstatSync(link).ino;
+  };
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  expect(lstatSync(link).ino).toBe(other);
 });

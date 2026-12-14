@@ -184,6 +184,23 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
 // Stops that must end setup as they are, never be retried through the browser.
 const isTypedStop = (error: unknown) => isAbortError(error) || error instanceof SetupRefusal || error instanceof PerchPlanRequired;
+// Squire browser refusals this setup recognizes, by error code, with the
+// fixed reason each reports. Any other code gets the generic fallback.
+const SQUIRE_REFUSAL_REASONS: Readonly<Record<string, string>> = {
+  broker_upgrade_required: 'Squire unavailable',
+  broker_execution_failed: 'Squire unavailable',
+  profile_unbound: 'Squire unavailable',
+  invalid_profile: 'Squire unavailable',
+  profile_mismatch: 'Squire unavailable',
+  account_session_missing: 'Squire sign-in required',
+  account_mismatch: 'Squire sign-in required'
+};
+function squireRefusalReason(reason: string): string | undefined {
+  if (reason === 'Squire browser response was missing') return reason;
+  const code = /^Squire browser request failed \(([a-z_]{1,32})\)$/.exec(reason)?.[1];
+  return code && Object.hasOwn(SQUIRE_REFUSAL_REASONS, code) ? SQUIRE_REFUSAL_REASONS[code] : undefined;
+}
+
 /**
  * Keeps a refusal's type but never its upstream text: recognized reasons map
  * to their fixed local form and anything else to a fixed fallback.
@@ -192,8 +209,7 @@ function sanitizedRefusal(error: SetupRefusal): SetupRefusal {
   const ownerAction = classifyOwnerActionStop(error.reason);
   if (ownerAction === SIGNUP_CAPTCHA_REQUIRED) return new SignupCaptchaRequired();
   if (ownerAction || error instanceof SetupOwnerAction) return new SetupOwnerAction(ownerAction ?? 'owner verification required');
-  // Squire's own browser refusals carry only a validated error code.
-  const reason = /^(?:Squire browser request failed \([a-z_]{1,32}\)|Squire browser response was missing)$/.test(error.reason) ? error.reason : 'Perch setup refused';
+  const reason = squireRefusalReason(error.reason) ?? 'Perch setup refused';
   return new SetupRefusal(reason, reason);
 }
 

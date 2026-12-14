@@ -185,13 +185,16 @@ it('keeps owner-action refusals and cancellation typed without exposing upstream
   expect((refusal as SetupOwnerAction).message).not.toContain('private-native-token');
   for (const [raw, type, reason] of [
     [new SetupOwnerAction('private-native-token'), SetupOwnerAction, 'owner verification required'],
-    [new SetupRefusal('private-native-token', 'private-native-token'), SetupRefusal, 'Perch setup refused']
+    [new SetupRefusal('private-native-token', 'private-native-token'), SetupRefusal, 'Perch setup refused'],
+    [new SetupRefusal('Squire browser request failed (private_native_token)', 'Squire browser request failed (private_native_token)'), SetupRefusal, 'Perch setup refused'],
+    [new SetupRefusal('Squire browser request failed (account_mismatch)', 'Squire browser request failed (account_mismatch)'), SetupRefusal, 'Squire sign-in required']
   ] as const) {
     f.squire.signup.mockRejectedValueOnce(raw);
     const stopped = await setupPerch(f.options).then(() => null, (error: unknown) => error as SetupRefusal);
     expect(stopped).toBeInstanceOf(type);
     expect(stopped?.reason).toBe(reason);
-    expect(`${stopped?.reason} ${stopped?.message}`).not.toContain('private-native-token');
+    expect(stopped?.message).toBe(reason);
+    expect(`${stopped?.reason} ${stopped?.message}`).not.toMatch(/private.native.token|account_mismatch/);
   }
   f.squire.signup.mockRejectedValueOnce(new DOMException('private upstream cancellation text', 'AbortError'));
   const cancelled = await setupPerch(f.options).then(() => null, (error: unknown) => error as Error);

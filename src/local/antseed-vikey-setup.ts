@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link as hardLink, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -213,11 +213,18 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     const pluginRoot = join(paths.nativeHome, '.antseed', 'plugins');
     await createDirectory(join(paths.nativeHome, '.antseed')); await createDirectory(pluginRoot);
     const pluginModules = join(pluginRoot, 'node_modules'), pluginTarget = join(paths.runtime, 'node_modules');
-    await symlink(pluginTarget, pluginModules);
-    const link = await lstat(pluginModules);
+    // The link is made in the private install directory, its identity recorded,
+    // and only then hard-linked into place (never replacing an existing entry).
+    // The staged name keeps that inode alive until the install directory is
+    // removed after rollback, so a link recreated at the path cannot reuse its
+    // number and be mistaken for this one.
+    const stagedLink = join(temporary, 'plugin-modules-link');
+    await symlink(pluginTarget, stagedLink);
+    const link = await lstat(stagedLink);
+    await hardLink(stagedLink, pluginModules);
     created.push(async () => {
       const current = await lstat(pluginModules);
-      if (current.isSymbolicLink() && sameFile(current, link) && await readlink(pluginModules) === pluginTarget) await rm(pluginModules);
+      if (current.isSymbolicLink() && sameFile(current, link)) await rm(pluginModules);
     });
     // Atomic and exclusive: an existing config or receipt is never replaced.
     // Each published file is removed only while it is still that same file
