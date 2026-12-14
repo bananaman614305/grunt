@@ -135,6 +135,47 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
+it.each(['ready', 'quota', 'payment', 'nonzero-usage', 'paid-request'] as const)(
+  'dispatches only the fixed NaraRouter free model without opening the PAYG catalog (%s)', async scenario => {
+    const adapter = bundledDeclarativeEntry('nararouter')!;
+    expect(adapter).toBeDefined();
+    await approve(adapter);
+    const calls: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      expect(new URL(url).origin).toBe('https://router.bynara.id');
+      expect(url).toBe('https://router.bynara.id/v1/chat/completions');
+      const body = JSON.parse(String(init?.body));
+      calls.push(body.model);
+      expect(body.model).toBe('glm-5.3-flash-free');
+      expect(body.tools).toEqual([sampleTool]);
+      if (scenario === 'quota' || scenario === 'payment') return Response.json({
+        error: { type: scenario === 'quota' ? 'rate_limited' : 'insufficient_balance' }
+      }, { status: scenario === 'quota' ? 429 : 402 });
+      return new Response([
+        { model: body.model, choices: [{ index: 0, delta: { content: 'READY.' }, finish_reason: 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 4, completion_tokens: 2, total_cost: scenario === 'nonzero-usage' ? 0.01 : 0 } }
+      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    });
+    const source = new DeclarativeApi(adapter.id, {
+      directory, adapter: () => adapter, fetcher, now: () => Date.parse('2026-12-14T12:00:00Z'),
+      loadGrant: async () => ({ base_url: adapter.declarative.baseUrl, token: 'synthetic-nararouter-key' })
+    });
+    try {
+      const completion = dispatchGate.run({ automatic: true }, () => source.complete(
+        sampleRequest(scenario === 'paid-request' ? 'glm-5.4' : 'grunt', [sampleTool]), AbortSignal.timeout(2000)
+      ));
+      if (scenario === 'ready') await expect(completion).resolves.toMatchObject({ text: 'READY.' });
+      else await expect(completion).rejects.toMatchObject({
+        code: scenario === 'quota' || scenario === 'payment' ? 'quota' : 'refused'
+      });
+      expect(calls).toEqual(['ready', 'quota', 'payment', 'nonzero-usage'].includes(scenario) ? ['glm-5.3-flash-free'] : []);
+    } finally { await source.close(); }
+  }
+);
+
 it.each(['consent_required', 'data_consent_required', 'free_consent_required'])('keeps setup available after a provider returns %s', async code => {
   const adapter = promoAdapter({ declarative: withoutCatalog() });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({

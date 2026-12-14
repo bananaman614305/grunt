@@ -36,6 +36,20 @@ it('computes exact UTC refills only for schedules with a published UTC cutoff', 
   for (const id of ['runcrate', 'zro', 'livekit', 'tokenharbor', 'numes']) expect(calendarQuotaDelay(id, now)).toBeUndefined();
 });
 
+it('documents NaraRouter usage-tier limits without inventing a UTC refill', () => {
+  expect(providerQuotaPolicy('nararouter')).toMatchObject({
+    refill: 'daily',
+    limits: [
+      { amount: 50, unit: 'requests', period: 'minute', scope: 'account' }
+    ],
+    documentation: 'https://router.bynara.id/docs'
+  });
+  expect(providerQuotaPolicy('nararouter')?.detail).toContain('class');
+  expect(providerQuotaPolicy('nararouter')?.detail).toContain('7M');
+  expect(providerQuotaPolicy('nararouter')?.detail).toContain('five concurrent');
+  expect(calendarQuotaDelay('nararouter', Date.parse('2026-12-14T12:00:00Z'))).toBeUndefined();
+});
+
 it('uses bounded structured Nous dates and ignores arbitrary messages and malformed Retry-After values', () => {
   const now = Date.parse('2026-11-19T09:00:00Z');
   expect(nousQuotaDelay(new Headers(), { error: { resets_at: '2026-11-19T04:05:00-05:00' } }, now)).toBe(300);
