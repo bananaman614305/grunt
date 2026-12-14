@@ -3,7 +3,7 @@ import { gruntEnv } from '../brand.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import { Chalk } from 'chalk';
 import type { PoolSnapshot, PoolState, SourceSnapshot } from './source-status.js';
-import { fitAnsi, visibleLength } from './setup-ui.js';
+import { DASHBOARD_COLOR_POLICY, fitAnsi, supportsColor, visibleLength } from './setup-ui.js';
 import { formatLatency, poolMeta, routeMeta } from './ui-format.js';
 import type { Harness } from './harnesses.js';
 import {
@@ -192,7 +192,7 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
   const paint = () => {
     if (closed || paused) { leave(); return; }
     if (!screen) { output.write('\u001b[?1049h\u001b[?25l'); screen = true; }
-    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: env.NO_COLOR === undefined && env.TERM !== 'dumb', selected, details, offline, interactive, showDisabled, notice }));
+    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), selected, details, offline, interactive, showDisabled, notice }));
   };
   const close = () => {
     if (closed) return;
@@ -295,7 +295,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
   }
   if (watch) {
     snapshot = await resolveWatchSnapshot(snapshot, port, options.fetcher, options.signal);
-    output.write(renderDashboard(snapshot, { width: output.columns ?? 80, color: output.isTTY === true && env.NO_COLOR === undefined && env.TERM !== 'dumb', interactive: false }) + '\n');
+    output.write(renderDashboard(snapshot, { width: output.columns ?? 80, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), interactive: false }) + '\n');
   } else {
     const { statusReport } = await import('./status-report.js');
     output.write(await statusReport(snapshot, port, options.fetcher ?? fetch, options.signal) + '\n');

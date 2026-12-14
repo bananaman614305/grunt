@@ -892,13 +892,21 @@ function createAccountFallbackGuard(account: ClientSdk.OpenClientSessionOptions[
 /** The account a named profile is bound to; undefined only when the profile has no binding file. */
 async function readNamedProfileBoundAccount(profilesRootDir: string, slug: string): Promise<string | undefined> {
   const invalid = () => new Error(`Profile "${slug}" has an invalid Trusty Squire account binding`);
+  const unsafe = `Profile "${slug}" has an unsafe Trusty Squire account binding`;
+  const missing = Symbol('missing');
   const raw = await readPrivateJson(join(profilesRootDir, slug, 'trusty-squire-broker-account.json'), {
     mode: 0,
     mask: 0o077,
     maxBytes: 4096,
-    message: `Profile "${slug}" has an unsafe Trusty Squire account binding`,
-  }).catch(error => { throw error instanceof SyntaxError ? invalid() : error; });
-  if (raw === undefined) return undefined;
+    message: unsafe,
+    rawOpenErrors: true,
+  }).catch(error => {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return missing;
+    if (error instanceof SyntaxError) throw invalid();
+    throw code === undefined ? error : new Error(unsafe, { cause: error });
+  });
+  if (raw === missing) return undefined;
   const binding = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as { version?: unknown; accountId?: unknown } : {};
   if (binding.version !== 1 || typeof binding.accountId !== 'string' || !binding.accountId) throw invalid();
   return binding.accountId;

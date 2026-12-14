@@ -79,9 +79,15 @@ export class VerificationBroker {
     return { plan, check };
   }
   private path(id: string) { if (!ids.test(id)) throw safeError(); return join(this.authorityDirectory, 'requests', id); }
-  status(id: string): Promise<VerificationBrokerStatus | undefined> { return this.readStatus(id, true); }
-  /** With `authenticate` false the caller must authenticate any returned receipt itself. */
-  private async readStatus(id: string, authenticate: boolean): Promise<VerificationBrokerStatus | undefined> {
+  /** Receipts this broker has already authenticated, so plan verification checks each signature once. */
+  private readonly authenticated = new WeakSet<VerificationReceipt>();
+  private async authenticReceipt(path: string, id: string) {
+    const receipt = await readVerificationReceipt(path);
+    if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError();
+    this.authenticated.add(receipt);
+    return receipt;
+  }
+  async status(id: string): Promise<VerificationBrokerStatus | undefined> {
     const path = this.path(id); await directory(join(this.authorityDirectory, 'requests'));
     try { const st = await lstat(path); if (!st.isDirectory() || st.isSymbolicLink()) throw safeError(); }
     catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
@@ -89,18 +95,19 @@ export class VerificationBroker {
     try { raw = object(await readJSON(join(path, 'status.json'))); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw e; }
     if (raw.version !== 1 || raw.id !== id || !['queued', 'running', 'completed', 'failed'].includes(String(raw.state)) || typeof raw.checkId !== 'string' || !names.test(raw.checkId) || typeof raw.planId !== 'string' || !names.test(raw.planId)) throw safeError();
     let state = raw as unknown as VerificationBrokerStatus;
+    let recovered: VerificationReceipt | undefined;
     if (state.state === 'running') {
       if (!Number.isSafeInteger(state.ownerPid) || Number(state.ownerPid) < 1 || state.ownerStartTicks !== undefined && (typeof state.ownerStartTicks !== 'string' || !/^\d+$/.test(state.ownerStartTicks))) throw safeError();
       if (!await ownerAlive(state.ownerPid!, state.ownerStartTicks)) {
-        let receipt: VerificationReceipt | undefined;
-        try { receipt = await readVerificationReceipt(path); if (!authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); }
+        try { recovered = await this.authenticReceipt(path, id); }
         catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+        const receipt = recovered;
         state = { version: 1, id, planId: state.planId, checkId: state.checkId, state: receipt?.state === 'completed' ? 'completed' : 'failed', ...(receipt?.state === 'completed' ? {} : { code: 'interrupted' as const }), completedAt: receipt?.completedAt ?? (this.options.now ?? Date.now)() };
         await atomic(join(path, 'status.json'), state);
       }
     }
     if (state.state === 'completed' || state.state === 'failed') {
-      try { const receipt = await readVerificationReceipt(path); if (authenticate && !authenticVerificationReceipt(receipt, this.key) || receipt.id !== id) throw safeError(); return { ...state, receipt }; }
+      try { return { ...state, receipt: recovered ?? await this.authenticReceipt(path, id) }; }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
     return state;
@@ -174,9 +181,9 @@ export class VerificationBroker {
       await atomic(join(path, 'status.json'), result); return result;
     } finally { await rm(workspace, { recursive: true, force: true }); }
   }
-  /** A completed receipt from the current trusted environment; authenticated unless the caller checks it. */
-  private async completedReceipt(id: string, authenticate = true) {
-    const status = await this.readStatus(id, authenticate), receipt = status?.receipt;
+  /** An authenticated completed receipt from the current trusted environment. */
+  private async completedReceipt(id: string) {
+    const status = await this.status(id), receipt = status?.receipt;
     if (!receipt || status.state !== 'completed' || receipt.environmentDigest !== this.options.environmentDigest) throw safeError();
     return receipt;
   }
@@ -204,9 +211,9 @@ export class VerificationBroker {
   }
   async verifyPlan(planId: string, receiptIds: readonly string[]) {
     const plan = this.plans.find(p => p.id === planId); if (!plan) throw safeError();
-    // verifyReleaseReceipts authenticates each receipt, checks it against the
-    // plan, and captures each distinct artifact set once.
-    const receipts = await Promise.all(receiptIds.map(id => this.completedReceipt(id, false)));
-    return verifyReleaseReceipts(receipts, plan, this.project, this.key, (this.options.now ?? Date.now)());
+    // status() already authenticated each receipt; verifyReleaseReceipts checks
+    // it against the plan and captures each distinct artifact set once.
+    const receipts = await Promise.all(receiptIds.map(id => this.completedReceipt(id)));
+    return verifyReleaseReceipts(receipts, plan, this.project, this.key, (this.options.now ?? Date.now)(), receipt => this.authenticated.has(receipt));
   }
 }

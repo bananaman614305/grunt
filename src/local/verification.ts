@@ -213,14 +213,15 @@ export function passedReleaseReceipt(r: VerificationReceipt, check: Verification
     && r.state === 'completed' && r.exitCode === 0 && r.unchanged && r.before.clean && r.after.clean
     && r.after.missingArtifacts.length === 0 && sameVerificationState(r.before, r.after) && r.completedAt <= now;
 }
-export async function verifyReleaseReceipts(receipts: readonly VerificationReceipt[], plan: VerificationPlan, cwd: string, key: Uint8Array, now = Date.now()) {
+/** `authenticated` names receipts the caller already authenticated with `key`; every other receipt is checked here. */
+export async function verifyReleaseReceipts(receipts: readonly VerificationReceipt[], plan: VerificationPlan, cwd: string, key: Uint8Array, now = Date.now(), authenticated: (receipt: VerificationReceipt) => boolean = () => false) {
   const planDigest = verificationPlanDigest(plan);
   if (receipts.length !== plan.checks.length) throw new Error('Every required release check needs its own authenticated receipt.');
   const ids = new Set<string>();
   for (const check of plan.checks) {
     const matches = receipts.filter(r => r.checkId === check.id); if (matches.length !== 1) throw new Error('Missing or duplicate release check receipt.');
     const r = matches[0]!;
-    if (ids.has(r.id) || !passedReleaseReceipt(r, check, planDigest, now) || !authenticVerificationReceipt(r, key)) throw new Error('Release verification is stale, failed, scoped or unauthenticated.');
+    if (ids.has(r.id) || !passedReleaseReceipt(r, check, planDigest, now) || !authenticated(r) && !authenticVerificationReceipt(r, key)) throw new Error('Release verification is stale, failed, scoped or unauthenticated.');
     ids.add(r.id);
   }
   // Checks with the same artifact roots authorize the same full input snapshot.

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { fetchStatus, parseStatus, renderDashboard, startDashboard, statusCommand } from './dashboard.js';
+import { supportsColor } from './setup-ui.js';
 import type { PoolSnapshot } from './source-status.js';
 
 const now = Date.now();
@@ -125,6 +126,15 @@ it('prints one structured snapshot, honors explicit ports, and never starts watc
   expect(output.write).toHaveBeenCalledOnce(); expect(output.write.mock.calls[0]![0]).not.toContain('\u001b');
   await expect(statusCommand(['--port', '123abc'], { input, output, fetcher: stub })).rejects.toThrow('Invalid Grunt port');
   await expect(statusCommand(['--watch', '--json'], { input, output, fetcher: stub })).rejects.toThrow('one snapshot');
+});
+it.each([
+  { label: 'FORCE_COLOR=0', env: { FORCE_COLOR: '0' }, dashboard: true, setup: false },
+  { label: 'empty NO_COLOR', env: { NO_COLOR: '' }, dashboard: false, setup: true },
+])('keeps each color policy for $label', async ({ env, dashboard, setup }) => {
+  const output = new Output(), input = new Input(); output.isTTY = true; input.isTTY = false;
+  await statusCommand(['--watch', '--port', '8792'], { env, input, output, fetcher: fetcher() });
+  expect(output.write.mock.calls[0]![0].includes('\u001b')).toBe(dashboard);
+  expect(supportsColor({ isTTY: true }, env)).toBe(setup);
 });
 it('keeps a legacy cooldown transient when observation arrives after it expires', async () => {
   const output = new Output();
