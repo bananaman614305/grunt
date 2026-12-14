@@ -1,5 +1,5 @@
 import type { DeclarativeAppAdapter } from '../registry.js';
-import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-pty.js';
+import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-hook.js';
 import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';

@@ -5,7 +5,7 @@ import { SANDBOX_HOME, createAppHomeTempDir } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend } from './app-sandbox.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import type { CliConversation } from './cli-tool-choice.js';
-import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-pty.js';
+import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-hook.js';
 import { withHermesProfileConfig } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { terminalPasteText } from './multiplexer.js';
