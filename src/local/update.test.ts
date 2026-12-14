@@ -10,7 +10,7 @@ import { runCommand, updateRuntime } from './update.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import type { UpdateRun, UpdateOptions } from './update.js';
 import { beginSetupSession } from './setup-session.js';
-import { PI_MODEL_COMPAT } from './harnesses.js';
+import { PI_MODEL_COMPAT } from './pi-setup.js';
 import { writeWindowsLauncher } from './windows-service.js';
 
 const cleanup = vi.hoisted(() => ({ fail: false }));
@@ -24,7 +24,7 @@ vi.mock('node:fs/promises', async original => {
 
 const execute = promisify(execFile), directories: string[] = [];
 afterEach(async () => { cleanup.fail = false; vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
-type Settings = { active?: boolean; platform?: 'linux' | 'darwin' | 'win32'; bundled?: boolean; badReady?: boolean; stopError?: boolean; rollbackStopError?: boolean; portEnv?: string; envFile?: string; unsafeNames?: boolean; unsafeLink?: boolean; wrongExec?: boolean; corrupt?: boolean; abort?: AbortController; cancelNpm?: boolean; abortOnStop?: boolean; failBootstrap?: boolean; configMismatch?: boolean; configMissing?: boolean; legacyStatus?: boolean; automaticPool?: boolean };
+type Settings = { active?: boolean; platform?: 'linux' | 'darwin' | 'win32'; bundled?: boolean; badReady?: boolean; stopError?: boolean; rollbackStopError?: boolean; portEnv?: string; envFile?: string; unsetEnv?: string; unsafeNames?: boolean; unsafeLink?: boolean; wrongExec?: boolean; corrupt?: boolean; abort?: AbortController; cancelNpm?: boolean; abortOnStop?: boolean; failBootstrap?: boolean; configMismatch?: boolean; configMissing?: boolean; legacyStatus?: boolean; automaticPool?: boolean };
 async function fixture(settings: Settings = {}) {
   const base = await mkdtemp(join(tmpdir(), 'grunt-update-test-')); directories.push(base);
   const directory = join(base, 'grunt'), runtime = join(directory, 'runtime'), remote = join(base, 'remote'), pkg = join(remote, 'package'), piDirectory = join(base, 'pi');
@@ -73,7 +73,7 @@ async function fixture(settings: Settings = {}) {
         const name = args[args.indexOf('-p') + 1];
         if (!args.includes('grunt.service')) return name === 'LoadState' ? 'not-found' : '';
         return ({ FragmentPath: unit, UnitFileState: 'enabled', LoadState: 'loaded', ExecStart: `{ path=${process.execPath} ; argv[]=${process.execPath} ${settings.wrongExec ? '/unrelated/project/main.js' : entry} ; ignore_errors=no ; }`,
-          Environment: settings.portEnv ? `${settings.portEnv} GRUNT_CONFIG_DIR=${directory}` : Object.entries(installedEnvironment()).map(([key, value]) => `${key}=${value}`).join(' '), EnvironmentFiles: settings.envFile ?? '', UnsetEnvironment: '', ActiveState: active ? 'active' : 'inactive' } as Record<string, string>)[name!] ?? '';
+          Environment: settings.portEnv ? `${settings.portEnv} GRUNT_CONFIG_DIR=${directory}` : Object.entries(installedEnvironment()).map(([key, value]) => `${key}=${value}`).join(' '), EnvironmentFiles: settings.envFile ?? '', UnsetEnvironment: settings.unsetEnv ?? '', ActiveState: active ? 'active' : 'inactive' } as Record<string, string>)[name!] ?? '';
       }
       if (args.includes('stop')) {
         stops++;
@@ -340,10 +340,15 @@ it('rejects a loaded but non-running macOS KeepAlive job before a filesystem swa
   await expect(updateRuntime(f.options)).rejects.toThrow('Start the installed Grunt macOS service');
   expect(f.urls).toEqual([]); expect(f.counts().stops).toBe(0); await f.preserved();
 });
-it.each([{ corrupt: true }, { unsafeNames: true }, { unsafeLink: true }, { wrongExec: true }, { envFile: '/some/environment.conf' }])('refuses unsafe update input before stopping the service: %j', async settings => {
+it.each([{ corrupt: true }, { unsafeNames: true }, { unsafeLink: true }, { wrongExec: true }, { envFile: '/some/environment.conf' }, { unsetEnv: 'GRUNT_PORT' }, { unsetEnv: 'GRUNT_PORT=18792' }])('refuses unsafe update input before stopping the service: %j', async settings => {
   const f = await fixture(settings); await expect(updateRuntime(f.options)).rejects.toThrow();
   expect(f.counts()).toEqual({ stops: 0, starts: 0, active: true });
   expect(await readFile(join(f.runtime, 'dist/local/main.js'), 'utf8')).toBe('original runtime'); await f.preserved();
+});
+it('keeps the configured port when systemd UnsetEnvironment specifies a non-matching value', async () => {
+  const f = await fixture({ unsetEnv: 'GRUNT_PORT=1' });
+  expect((await updateRuntime(f.options)).port).toBe(18792);
+  await f.preserved();
 });
 it('refuses a tarball outside the official exact-version npm location', async () => {
   const f = await fixture(); f.metadata.dist.tarball = 'https://unrelated.invalid/payload.tgz';

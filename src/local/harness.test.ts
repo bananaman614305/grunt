@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { decode } from './api.js';
-import { cliPrompt, housekeeping, projectInstructions } from './harness.js';
+import { cliPrompt, HARNESS_NAMES, harnessReadinessPrompt, housekeeping, projectInstructions } from './harness.js';
 import fixture from './fixtures/project-instructions.json' with { type: 'json' };
 
 const codexRules = '  Root rule.  \n\n\n\n\n  Keep café spacing.  \r\n';
@@ -67,4 +67,10 @@ it.each([
   expect(projectInstructions(request)).toBe(example + '  Root rule.  \n\n\n  Keep café spacing.  \r\n');
   expect(cliPrompt(request)).toBe('Greet me in one short sentence.');
   expect(projectInstructions(decode({ messages: [{ role: 'user', content: fixture.pi }] }, 'chat'))).toBe('');
+});
+
+it.each(HARNESS_NAMES)('recognizes generated readiness prompt for %s as housekeeping', tool => {
+  const prompt = harnessReadinessPrompt(tool);
+  const request = decode({ messages: [{ role: 'system', content: prompt }, { role: 'user', content: '' }] }, 'chat');
+  expect(housekeeping(request)).toBe('Ready');
 });

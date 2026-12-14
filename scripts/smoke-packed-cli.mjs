@@ -20,8 +20,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [pkgDir, profileDir, fixturesDir, mode] = process.argv.slice(1);
-const harnessesUrl = pathToFileURL(join(pkgDir, 'dist/local/harnesses.js')).href;
-const req = createRequire(join(pkgDir, 'dist/local/harnesses.js'));
+const piSetupUrl = pathToFileURL(join(pkgDir, 'dist/local/pi-setup.js')).href;
+const req = createRequire(join(pkgDir, 'dist/local/pi-setup.js'));
 
 // Prove dev-only bundling dependencies are unreachable from the packed install.
 assert.throws(
@@ -33,7 +33,7 @@ assert.throws(
   'packed install must not resolve devDependency web-tree-sitter'
 );
 
-const { configurePi, PI_SESSION_EXTENSION_FILE } = await import(harnessesUrl);
+const { configurePi, PI_SESSION_EXTENSION_FILE } = await import(piSetupUrl);
 
 if (mode === 'expect-fail-configure') {
   await assert.rejects(

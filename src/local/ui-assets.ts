@@ -1,6 +1,6 @@
 import type { UiSnapshot } from './ui-data.js';
 import { UI_WINDOWS } from './ui-data.js';
-import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cacheCardView, cacheRouteView, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, formatLatency, poolCardSub, poolMeta, routeMeta } from './ui-format.js';
+import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cacheCardView, cacheChartView, cacheRouteView, cooldownCard, fmtCompactTokens, fmtCountdown, fmtExactInt, fmtNum, fmtQuotaRemaining, fmtTokenSplit, fmtUtc, formatLatency, poolCardSub, poolMeta, routeMeta } from './ui-format.js';
 import type { UiCacheStats, UiCacheView, UiTextPart } from './ui-format.js';
 
 export const GRUNT_LOGO_SVG = `<svg class="brand-svg" viewBox="0 0 30 8" shape-rendering="crispEdges" aria-label="grunt"><g fill="#7a4f06"><rect x="2" y="1" width="4" height="1"/><rect x="1" y="2" width="1" height="5"/><rect x="4" y="4" width="2" height="1"/><rect x="5" y="5" width="1" height="2"/><rect x="2" y="7" width="3" height="1"/><rect x="7" y="1" width="4" height="1"/><rect x="7" y="2" width="1" height="6"/><rect x="11" y="2" width="1" height="2"/><rect x="8" y="4" width="3" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="6"/><rect x="17" y="1" width="1" height="6"/><rect x="14" y="7" width="3" height="1"/><rect x="19" y="1" width="1" height="7"/><rect x="23" y="1" width="1" height="7"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="25" y="1" width="5" height="1"/><rect x="27" y="2" width="1" height="6"/></g><g fill="#f2b531"><rect x="1" y="0" width="4" height="1"/><rect x="0" y="1" width="1" height="5"/><rect x="3" y="3" width="2" height="1"/><rect x="4" y="4" width="1" height="2"/><rect x="1" y="6" width="3" height="1"/><rect x="6" y="0" width="4" height="1"/><rect x="6" y="1" width="1" height="6"/><rect x="10" y="1" width="1" height="2"/><rect x="7" y="3" width="3" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="6"/><rect x="16" y="0" width="1" height="6"/><rect x="13" y="6" width="3" height="1"/><rect x="18" y="0" width="1" height="7"/><rect x="22" y="0" width="1" height="7"/><rect x="19" y="1" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="24" y="0" width="5" height="1"/><rect x="26" y="1" width="1" height="6"/></g></svg>`;
@@ -811,6 +811,10 @@ export const UI_CLIENT_JS = `(function () {
   const cooldownCardWith = ${cooldownCard.toString()};
   const cacheCardView = ${cacheCardView.toString()};
   const cacheRouteView = ${cacheRouteView.toString()};
+  const cacheChartView = ${cacheChartView.toString()};
+  const fmtTokenSplit = ${fmtTokenSplit.toString()};
+  const fmtCompactTokens = ${fmtCompactTokens.toString()};
+  const fmtQuotaRemaining = ${fmtQuotaRemaining.toString()};
 
   function analyzeCacheStats(t) {
     return analyzeCacheStatsWith(t, CACHE_LOW_SAMPLE_TOKENS);
@@ -1068,7 +1072,7 @@ export const UI_CLIENT_JS = `(function () {
       ], false));
     }
     document.getElementById('sumTokSplit').textContent = snap.metricsAvailable
-      ? 'In ' + fmtNum(t.input) + ' · Out ' + fmtNum(t.output) + (t.reasoning > 0 ? ' (incl. ' + fmtNum(t.reasoning) + ' rsn)' : '')
+      ? fmtTokenSplit(t, fmtNum)
       : 'Diagnostics metrics unavailable';
 
     const cacheBox = document.getElementById('sumTokCache');
@@ -1218,16 +1222,12 @@ export const UI_CLIENT_JS = `(function () {
     const curPartial = isCurrentUtcHour(cur.hour, refNow);
     const baseText = new Date(cur.hour).toISOString().slice(5, 16) + ' UTC' + (curPartial ? ' (in progress)' : '') + ' · ' + fmtNum(curTot) + ' tok (in ' + fmtNum(cur.input) + ' · out ' + fmtNum(cur.output) + (cur.reasoning > 0 ? ', incl. ' + fmtNum(cur.reasoning) + ' rsn' : '') + ')';
     readout.appendChild(el('span', null, baseText));
-    const curCs = analyzeCacheStats(cur);
-    const curOlder = curCs.unmeasuredInput > 0 ? ' · ' + fmtNum(curCs.unmeasuredInput) + ' older/unreported' : '';
-    if (curCs.kind === 'measured') {
-      readout.appendChild(el('span', { class: 'hit-pill' }, curCs.pctExact + '% hit'));
-      readout.appendChild(el('span', { class: 'text-sec' }, fmtExactInt(curCs.cached) + ' / ' + fmtExactInt(curCs.paired) + ' measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)' + curOlder));
-    } else if (curCs.kind === 'low_sample') {
-      readout.appendChild(el('span', { class: 'hit-pill low' }, 'Low sample'));
-      readout.appendChild(el('span', { class: 'text-sec' }, fmtExactInt(curCs.cached) + ' / ' + fmtExactInt(curCs.paired) + ' tok measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)' + curOlder));
-    } else if (curCs.kind === 'unreported') {
-      readout.appendChild(el('span', { class: 'text-sec' }, '· Cache unreported (0/' + curCs.attempts + ' att)'));
+    const curView = cacheChartView(analyzeCacheStats(cur), fmtNum, fmtExactInt);
+    if (curView.pill) {
+      readout.appendChild(el('span', { class: curView.pill.low ? 'hit-pill low' : 'hit-pill' }, curView.pill.text));
+      readout.appendChild(el('span', { class: 'text-sec' }, curView.value));
+    } else if (curView.meta) {
+      readout.appendChild(el('span', { class: 'text-sec' }, curView.meta));
     }
   }
 
@@ -1236,10 +1236,9 @@ export const UI_CLIENT_JS = `(function () {
     const row = el('div', { class: 'quota-row' });
     const q = r.remaining;
     if (q.tier === 'verified') {
-      const unit = q.unit === 'tokens' ? 'tok' : q.unit || '';
       const hasLimit = typeof q.limit === 'number' && q.limit > 0;
       const pct = hasLimit ? Math.max(0, Math.min(100, Math.round((q.remaining / q.limit) * 100))) : null;
-      row.appendChild(el('span', { class: 'mono' }, hasLimit ? fmtNum(q.remaining) + ' / ' + fmtNum(q.limit) + ' ' + unit : fmtNum(q.remaining) + ' ' + unit));
+      row.appendChild(el('span', { class: 'mono' }, fmtQuotaRemaining(q, fmtNum, true)));
       row.appendChild(el('span', { class: 'tier-lbl verified' }, 'Reported'));
       td.appendChild(row);
       if (pct !== null) {
@@ -1254,9 +1253,8 @@ export const UI_CLIENT_JS = `(function () {
       else ageLine.textContent = prefix + 'provider metadata';
       td.appendChild(ageLine);
     } else if (q.tier === 'estimate') {
-      const unit = q.unit === 'tokens' ? 'tok' : 'req';
       const pct = q.limit > 0 ? Math.max(0, Math.min(100, Math.round((q.remaining / q.limit) * 100))) : 0;
-      row.appendChild(el('span', { class: 'mono' }, '~' + fmtNum(q.remaining) + ' / ' + fmtNum(q.limit) + ' ' + unit));
+      row.appendChild(el('span', { class: 'mono' }, fmtQuotaRemaining(q, fmtNum, true)));
       row.appendChild(el('span', { class: 'tier-lbl estimate' }, 'Estimated'));
       td.appendChild(row);
       const track = el('div', { class: 'meter-track' });
@@ -1334,7 +1332,7 @@ export const UI_CLIENT_JS = `(function () {
       const td4 = el('td', { class: 'mono' });
       const tot = r.tokens.input + r.tokens.output;
       td4.appendChild(el('div', null, fmtNum(tot)));
-      td4.appendChild(el('div', { class: 'sub-line mono' }, tot > 0 ? fmtNum(r.tokens.input) + 'i · ' + fmtNum(r.tokens.output) + 'o' + (r.tokens.reasoning ? ' (' + fmtNum(r.tokens.reasoning) + 'r)' : '') : 'No spend in window'));
+      td4.appendChild(el('div', { class: 'sub-line mono' }, tot > 0 ? fmtCompactTokens(r.tokens.input, r.tokens.output, r.tokens.reasoning, fmtNum) : 'No spend in window'));
       const rView = cacheRouteView(r.cacheSummary, fmtNum, fmtExactInt);
       if (rView.pill) {
         const line = el('div', { class: 'sub-line mono cache-inline' });
@@ -1418,7 +1416,7 @@ export const UI_CLIENT_JS = `(function () {
           ? ' · ' + fmtNum(req.tokens.cachedInput) + 'c/' + fmtNum(req.tokens.uncachedInput) + 'u'
           : '';
         td4.appendChild(el('div', null, fmtNum(ti + to)));
-        td4.appendChild(el('div', { class: 'sub-line mono' }, fmtNum(ti) + 'i · ' + fmtNum(to) + 'o' + (trsn ? ' (' + fmtNum(trsn) + 'r)' : '') + cachePart));
+        td4.appendChild(el('div', { class: 'sub-line mono' }, fmtCompactTokens(ti, to, trsn, fmtNum) + cachePart));
       } else {
         td4.appendChild(el('div', { class: 'sub-line' }, req.live ? 'In progress' : 'Unreported'));
       }
@@ -1780,9 +1778,9 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   const rows = snapshot.routes.map(r => {
     const tot = r.tokens.input + r.tokens.output;
     const rem = r.remaining.tier === 'verified'
-      ? `${fmtNum(r.remaining.remaining ?? 0)}${r.remaining.limit ? ` / ${fmtNum(r.remaining.limit)}` : ''} ${r.remaining.unit ?? ''} (Reported)`
+      ? `${fmtQuotaRemaining(r.remaining, fmtNum, false)} (Reported)`
       : r.remaining.tier === 'estimate'
-        ? `~${fmtNum(r.remaining.remaining ?? 0)} / ${fmtNum(r.remaining.limit ?? 0)} ${r.remaining.unit ?? ''} (Estimated)`
+        ? `${fmtQuotaRemaining(r.remaining, fmtNum, false)} (Estimated)`
         : 'Not reported';
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
     const routeCacheHtml = renderStaticRouteCacheHtml(r.cacheSummary);
@@ -1791,7 +1789,7 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
       <td data-label="Route"><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
       <td data-label="State &amp; cause"><span class="state-pill ${meta.tone}">${escapeHtml(meta.label)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
       <td data-label="Remaining usage" class="mono">${escapeHtml(rem)}</td>
-      <td data-label="Tokens spent" class="mono">${escapeHtml(fmtNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtNum(r.tokens.input)}i · ${fmtNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
+      <td data-label="Tokens spent" class="mono">${escapeHtml(fmtNum(tot))}<div class="sub-line mono">${escapeHtml(fmtCompactTokens(r.tokens.input, r.tokens.output, r.tokens.reasoning, fmtNum))}</div>${routeCacheHtml}</td>
       <td data-label="Comes back" class="mono">${escapeHtml(reset)}</td>
     </tr>`;
   }).join('\n');
@@ -1815,7 +1813,7 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   </div>
   <section class="summary-strip">
     <div class="summary-cell"><div class="summary-k"><span>Pool state</span><span class="mono">${snapshot.activeRequests} active</span></div><div class="summary-v"><span class="dot ${pm.tone}"></span><span>${escapeHtml(pm.label)}</span></div><div class="summary-sub">${escapeHtml(poolSub)}</div></div>
-    <div class="summary-cell"><div class="summary-k"><span>Tokens spent</span><span class="mono">${escapeHtml(snapshot.window.toUpperCase())}</span></div><div class="summary-v mono">${escapeHtml(fmtNum(totalTok))}</div><div class="summary-sub mono">${escapeHtml(`In ${fmtNum(snapshot.totals.input)} · Out ${fmtNum(snapshot.totals.output)}${snapshot.totals.reasoning > 0 ? ` (incl. ${fmtNum(snapshot.totals.reasoning)} rsn)` : ''}`)}</div>${totalCacheHtml}</div>
+    <div class="summary-cell"><div class="summary-k"><span>Tokens spent</span><span class="mono">${escapeHtml(snapshot.window.toUpperCase())}</span></div><div class="summary-v mono">${escapeHtml(fmtNum(totalTok))}</div><div class="summary-sub mono">${escapeHtml(fmtTokenSplit(snapshot.totals, fmtNum))}</div>${totalCacheHtml}</div>
     ${cooldownCardHtml}
     <div class="summary-cell"><div class="summary-k"><span>Requests</span></div><div class="summary-v mono">${escapeHtml(fmtNum(snapshot.totals.requests))}</div><div class="summary-sub">${escapeHtml(`${snapshot.totals.requestsPassed} passed · ${snapshot.totals.failovers} failovers`)}</div></div>
   </section>

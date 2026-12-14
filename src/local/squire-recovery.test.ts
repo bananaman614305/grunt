@@ -12,7 +12,7 @@ it.each([
   ['Agree to data sharing', true],
   ['Accept all cookies', true]
 ])('allows signup terms and consent unless they pay: %s', (label, allowed) => {
-  expect(guardedSignupChoice('terms', label)).toBe(allowed);
+  expect(guardedSignupChoice(label)).toBe(allowed);
 });
 
 // Provider key pages call API keys "secret keys" (Pollinations) and sign-up
@@ -28,5 +28,5 @@ it.each([
   ['Enter password', true],
   ['Done', true]
 ])('lets the operator choose provider key and captcha controls: %s', (label, allowed) => {
-  expect(guardedSignupChoice('control', label)).toBe(allowed);
+  expect(guardedSignupChoice(label)).toBe(allowed);
 });

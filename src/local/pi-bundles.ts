@@ -30,11 +30,6 @@ export function stampPiModuleReferences(source: string): string {
   return (Object.entries(PI_BUNDLES) as Array<[PiBundleName, (typeof PI_BUNDLES)[PiBundleName]]>)
     .reduce((output, [name, bundle]) => output.replaceAll(`__PI_${name.toUpperCase()}_MODULE_FILE__`, bundle.file), source);
 }
-export const PI_AUDIT_MODULE_FILE = PI_BUNDLES.audit.file;
-export const PI_CONTEXT_MODULE_FILE = PI_BUNDLES.context.file;
-export const PI_RECEIPTS_MODULE_FILE = PI_BUNDLES.receipts.file;
-export const PI_TOOLS_MODULE_FILE = PI_BUNDLES.tools.file;
-export const PI_SESSION_MODULE_FILE = PI_BUNDLES.session.file;
 const packageDir = fileURLToPath(new URL('../../', import.meta.url));
 const req = createRequire(import.meta.url);
 
