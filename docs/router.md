@@ -235,7 +235,8 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   key. For an account limited to one request per minute, pass
   `--cooldown-seconds 61` to space out requests with the same per-turn deadline.
   The deterministic `coding-v1` suite checks compact `L0` `tool_choice` obedience
-  (`auto` plain-text abstention, `required`, and named `read_snapshot`) followed
+  (`auto` plain-text READY or a schema-valid supplied call, `required`, and named
+  `read_snapshot`) followed
   by real `read_file` / `apply_edit` / `run_tests` execution on fixed coding bugs
   (`L1` single-file range merger, `L2` two-file sliding-window limiter, and `L3`
   two-file topological scheduler) inside an isolated child process (no scout

@@ -883,7 +883,9 @@ async function readTurn(response, startedAt, source, sample) {
     }
     for (const part of delta.tool_calls ?? []) {
       check(Number.isSafeInteger(part.index) && part.index >= 0, 'Tool call has no valid stream index', 'model');
-      check(part.id === undefined || typeof part.id === 'string', 'Tool call ID is not a string', 'model');
+      // Some providers send `"id": null` on continuation chunks. The assembled call must still
+      // carry a non-empty string ID, which parseAnswer checks.
+      check(part.id == null || typeof part.id === 'string', 'Tool call ID is not a string', 'model');
       const call = calls.get(part.index) ?? { id: '', type: undefined, function: { name: '', arguments: '' } };
       call.id += part.id ?? '';
       call.type = part.type ?? call.type;
@@ -905,6 +907,16 @@ async function readTurn(response, startedAt, source, sample) {
   return message;
 }
 
+// The prompts are synthetic, so tool arguments carry no secrets and a bounded excerpt is safe to keep.
+// The excerpt and the failing check show whether a provider mangled the call or the model wrote it badly.
+const ARGUMENT_EXCERPT_CHARS = 500;
+
+function recordArgumentEvidence(sample, call, argumentError) {
+  sample.tool = call.function.name;
+  sample.bodyExcerpt = call.function.arguments.slice(0, ARGUMENT_EXCERPT_CHARS);
+  sample.argumentError = argumentError;
+}
+
 function parseAnswer(message, tools, history, sample) {
   if (!message.tool_calls) {
     if (sample.finishReason === 'length' && !message.content.trim()) {
@@ -924,8 +936,18 @@ function parseAnswer(message, tools, history, sample) {
       && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID', 'model');
     check(supplied.has(call.function.name), 'Tool call names a function that was not supplied', 'model');
     let args;
-    try { args = JSON.parse(call.function.arguments); } catch { throw new ProbeError('Tool arguments are not valid JSON', 'model'); }
-    check(validators.get(call.function.name)(args), 'Tool arguments do not match the JSON schema', 'model');
+    try {
+      args = JSON.parse(call.function.arguments);
+    } catch (error) {
+      recordArgumentEvidence(sample, call, `invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+      throw new ProbeError('Tool arguments are not valid JSON', 'model');
+    }
+    const validate = validators.get(call.function.name);
+    if (!validate(args)) {
+      const [first] = validate.errors ?? [];
+      recordArgumentEvidence(sample, call, first ? `${first.instancePath || '/'} ${first.keyword}: ${first.message}` : 'schema validation failed');
+      throw new ProbeError('Tool arguments do not match the JSON schema', 'model');
+    }
     ids.push(call.id);
     parsedCalls.push({ call, args });
   }
@@ -1106,7 +1128,9 @@ export async function qualifyToolRoute({
       assertConsistentAttestation(sample);
       const parsedCalls = parseAnswer(message, choiceTools, messages, sample);
       if (control.choice === 'auto') {
-        check(parsedCalls.length === 0 && /\bREADY\b/.test(message.content), 'Expected plain-text READY abstention under tool_choice=auto', 'model');
+        // auto lets the model choose: a plain-text READY or a schema-valid call to a supplied tool
+        // (parseAnswer already rejected unknown tools and invalid arguments).
+        check(parsedCalls.length > 0 || /\bREADY\b/.test(message.content), 'Expected plain-text READY or a supplied function call under tool_choice=auto', 'model');
       } else if (control.choice === 'required') {
         check(parsedCalls.length > 0, 'Expected a function tool call under tool_choice=required', 'model');
       } else {
