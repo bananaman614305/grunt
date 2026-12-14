@@ -234,15 +234,15 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. For an account limited to one request per minute, pass
   `--cooldown-seconds 61` to space out requests with the same per-turn deadline.
-  The deterministic `coding-v1` suite checks compact `L0` `tool_choice` obedience
-  (`auto` plain-text READY or a schema-valid supplied call, `required`, and named
-  `read_snapshot`) followed
-  by real `read_file` / `apply_edit` / `run_tests` execution on fixed coding bugs
-  (`L1` single-file range merger, `L2` two-file sliding-window limiter, and `L3`
-  two-file topological scheduler) inside an isolated child process (no scout
-  credentials, host files, or network, with wall-clock and memory limits across
-  the full test run), with strict JSON schema validation, documented-spec hidden
-  checks, and a clean-stop check after green tests (`max_tokens: 8192`). On
+  The deterministic `coding-v1` suite runs `tool_choice: "auto"` across three real
+  `read_file` / flat `apply_edit` (`{ path, old_text, new_text }`) / `run_tests`
+  execution tasks (`L1` single-file range merger, `L2` two-file sliding-window
+  limiter, and `L3` two-file topological scheduler) inside an isolated child
+  process (no scout credentials, host files, or network, with wall-clock and
+  memory limits across the full test run), returning harness-style `role: "tool"`
+  error feedback on unknown tools or invalid tool arguments so the model can
+  self-correct within each task's turn budget, alongside documented-spec hidden
+  checks and a clean-stop check after green tests (`max_tokens: 8192`). On
   `--source` runs, every turn must attest one consistent `x-grunt-model` and
   `x-grunt-adapter-sha256` before a pass is issued. Explicit truncation
   (`finish_reason: "length"`) fails fast without retrying. Transient upstream

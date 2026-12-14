@@ -32,14 +32,11 @@ const tool = (name, description, parameters) => ({ type: 'function', function: {
 const readParameters = object({ path: string, start_line: integer, end_line: integer });
 const repairTools = [
   tool('read_file', 'Read an inclusive 1-based range of lines in a repository file.', readParameters),
-  tool('apply_edit', 'Replace one exact string in a file.', object({ path: string, replacement: object({ old_text: string, new_text: string }) })),
+  tool('apply_edit', 'Replace one exact string in a file.', object({ path: string, old_text: string, new_text: string })),
   tool('run_tests', 'Run named unit test files.', object({ paths: { type: 'array', items: string, minItems: 1 }, bail: { type: 'boolean' } }))
 ];
-const readSnapshot = tool('read_snapshot', 'Read an inclusive 1-based range of lines in a repository snapshot.', readParameters);
-const choiceTools = [repairTools[0], readSnapshot];
 const ajv = new Ajv();
-const validators = new Map([...repairTools, readSnapshot].map(({ function: fn }) => [fn.name, ajv.compile(fn.parameters)]));
-const named = name => ({ type: 'function', function: { name } });
+const validators = new Map(repairTools.map(({ function: fn }) => [fn.name, ajv.compile(fn.parameters)]));
 
 class ProbeError extends Error {
   constructor(message, errorKind, { retryable = false } = {}) {
@@ -742,7 +739,7 @@ function executeSandboxTool(call, args, workspace, task) {
     const path = normalizeVirtualPath(args.path);
     if (!Object.hasOwn(workspace, path)) return { content: `ERROR: File not found: ${path}` };
     if (path.startsWith('tests/')) return { content: 'ERROR: Test files are read-only; edit implementation files under src/.' };
-    const { old_text: oldText, new_text: newText } = args.replacement;
+    const { old_text: oldText, new_text: newText } = args;
     const current = workspace[path];
     const first = current.indexOf(oldText);
     if (first === -1) return { content: `ERROR: old_text not found in ${path}` };
@@ -917,6 +914,34 @@ function recordArgumentEvidence(sample, call, argumentError) {
   sample.argumentError = argumentError;
 }
 
+function formatJsonParseDetail(error) {
+  // Node's parse message can quote argument text past the excerpt cutoff, so keep only its offset.
+  // Match only Node's own trailing suffix: messages that quote the text end in "is not valid JSON".
+  const position = / in JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error instanceof Error ? error.message : '')?.[1];
+  return position === undefined ? 'invalid JSON' : `invalid JSON at position ${position}`;
+}
+
+function isValidJson(text) {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeAssistantHistoryMessage(message) {
+  if (!message.tool_calls?.some(call => !isValidJson(call.function.arguments))) {
+    return message;
+  }
+  return {
+    ...message,
+    tool_calls: message.tool_calls.map(call => (isValidJson(call.function.arguments)
+      ? call
+      : { ...call, function: { ...call.function, arguments: '{}' } }))
+  };
+}
+
 function parseAnswer(message, tools, history, sample) {
   if (!message.tool_calls) {
     if (sample.finishReason === 'length' && !message.content.trim()) {
@@ -928,36 +953,56 @@ function parseAnswer(message, tools, history, sample) {
     check(sample.finishReason === 'stop' && message.content.trim(), 'Expected a text reply or a function tool call', 'model');
     return [];
   }
-  const supplied = new Set(tools.map(entry => entry.function.name));
-  const parsedCalls = [];
-  const ids = [];
-  for (const call of message.tool_calls) {
-    check(call.type === 'function' && call.id.trim() && !ids.includes(call.id)
-      && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID', 'model');
-    check(supplied.has(call.function.name), 'Tool call names a function that was not supplied', 'model');
-    let args;
-    try {
-      args = JSON.parse(call.function.arguments);
-    } catch (error) {
-      // Node's parse message can quote argument text past the excerpt cutoff, so keep only its offset.
-      // Match only Node's own trailing suffix: messages that quote the text end in "is not valid JSON".
-      const position = / in JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error instanceof Error ? error.message : '')?.[1];
-      recordArgumentEvidence(sample, call, position === undefined ? 'invalid JSON' : `invalid JSON at position ${position}`);
-      throw new ProbeError('Tool arguments are not valid JSON', 'model');
-    }
-    const validate = validators.get(call.function.name);
-    if (!validate(args)) {
-      const [first] = validate.errors ?? [];
-      recordArgumentEvidence(sample, call, first ? `${first.instancePath || '/'} ${first.keyword}: ${first.message}` : 'schema validation failed');
-      throw new ProbeError('Tool arguments do not match the JSON schema', 'model');
-    }
-    ids.push(call.id);
-    parsedCalls.push({ call, args });
-  }
   if (sample.finishReason === 'length') {
     throw new ProbeError('Response truncated at max_tokens during tool call', 'model');
   }
   check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason', 'model');
+
+  const available = tools.map(entry => entry.function.name);
+  const supplied = new Set(available);
+  const parsedCalls = [];
+  const ids = [];
+  for (const call of message.tool_calls) {
+    check(call.type === 'function' && typeof call.id === 'string' && call.id.trim() && !ids.includes(call.id)
+      && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID', 'model');
+    ids.push(call.id);
+
+    if (!supplied.has(call.function.name)) {
+      recordArgumentEvidence(sample, call, 'unknown tool');
+      parsedCalls.push({
+        call,
+        toolError: `ERROR: Unknown tool "${call.function.name}". Available tools: ${available.join(', ')}.`
+      });
+      continue;
+    }
+
+    let args;
+    try {
+      args = JSON.parse(call.function.arguments);
+    } catch (error) {
+      const detail = formatJsonParseDetail(error);
+      recordArgumentEvidence(sample, call, detail);
+      parsedCalls.push({
+        call,
+        toolError: `ERROR: Invalid JSON arguments for ${call.function.name} (${detail}). Resend valid JSON matching the tool schema.`
+      });
+      continue;
+    }
+
+    const validate = validators.get(call.function.name);
+    if (!validate(args)) {
+      const [first] = validate.errors ?? [];
+      const detail = first ? `${first.instancePath || '/'} ${first.keyword}: ${first.message}` : 'schema validation failed';
+      recordArgumentEvidence(sample, call, detail);
+      parsedCalls.push({
+        call,
+        toolError: `ERROR: Invalid arguments for ${call.function.name}: ${detail}. Resend matching the tool schema.`
+      });
+      continue;
+    }
+
+    parsedCalls.push({ call, args });
+  }
   sample.tool = message.tool_calls.map(call => call.function.name).join(',');
   return parsedCalls;
 }
@@ -973,6 +1018,7 @@ function resetAttemptFields(sample) {
   sample.retryAfter = undefined;
   sample.poolState = undefined;
   sample.bodyExcerpt = undefined;
+  sample.argumentError = undefined;
   sample.failure = undefined;
   sample.errorKind = undefined;
 }
@@ -1099,61 +1145,6 @@ export async function qualifyToolRoute({
     check(sample.adapterSha256 === report.attestedAdapterSha256, 'Attested adapter configuration changed mid-qualification', 'route');
   };
 
-  const choicePrompt = 'Reply with exactly READY in plain text if you are allowed to answer without calling a function. Only if the API requires a function call, call the selected function (or either supplied function if unnamed) to read lines 1 through 2 of src/status.ts.';
-  const l0Controls = [
-    { choice: 'auto', label: 'auto' },
-    { choice: 'required', label: 'required' },
-    { choice: named('read_snapshot'), label: 'read_snapshot' }
-  ];
-
-  // L0: compact tool_choice obedience & schema validation.
-  const l0Summary = { name: 'tool-choice', verdict: 'pass', turns: 0 };
-  report.scenarios.push(l0Summary);
-  for (const [index, control] of l0Controls.entries()) {
-    const messages = [{ role: 'user', content: choicePrompt }];
-    const sample = {
-      scenario: 'tool-choice',
-      turn: index + 1,
-      toolChoice: control.label,
-      ttftMs: null,
-      elapsedMs: null,
-      passed: false
-    };
-    const hadPrior = report.turns.length > 0;
-    report.turns.push(sample);
-    l0Summary.turns += 1;
-    try {
-      const message = await sendTurn({
-        baseUrl, model, source, apiKey, messages, tools: choiceTools, toolChoice: control.choice,
-        maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
-        cooldownMs, hasPriorTurns: hadPrior, sample
-      });
-      assertConsistentAttestation(sample);
-      const parsedCalls = parseAnswer(message, choiceTools, messages, sample);
-      if (control.choice === 'auto') {
-        // auto lets the model choose: a plain-text READY or a schema-valid call to a supplied tool
-        // (parseAnswer already rejected unknown tools and invalid arguments).
-        check(parsedCalls.length > 0 || /\bREADY\b/.test(message.content), 'Expected plain-text READY or a supplied function call under tool_choice=auto', 'model');
-      } else if (control.choice === 'required') {
-        check(parsedCalls.length > 0, 'Expected a function tool call under tool_choice=required', 'model');
-      } else {
-        check(parsedCalls.length > 0 && parsedCalls.every(entry => entry.call.function.name === control.label),
-          `Expected named tool call ${control.label}`, 'model');
-      }
-      sample.passed = true;
-    } catch (error) {
-      const errorKind = error instanceof ProbeError ? error.errorKind : 'transient';
-      sample.failure = error instanceof Error ? error.message : String(error);
-      sample.errorKind = errorKind;
-      l0Summary.verdict = errorKind === 'transient' ? 'inconclusive' : 'fail';
-      l0Summary.failure = sample.failure;
-      l0Summary.errorKind = errorKind;
-      report.verdict = l0Summary.verdict;
-      report.qualified = false;
-      return report;
-    }
-  }
-
   // L1-L3: real in-memory read_file / apply_edit / run_tests coding competency tasks.
   for (const task of createCodingTasks()) {
     const workspace = { ...task.files };
@@ -1201,8 +1192,12 @@ export async function qualifyToolRoute({
         if (testsGreenSinceEdit) {
           throw new ProbeError('Model continued calling tools after tests already passed', 'model');
         }
-        messages.push(message);
-        for (const { call, args } of parsedCalls) {
+        messages.push(sanitizeAssistantHistoryMessage(message));
+        for (const { call, args, toolError } of parsedCalls) {
+          if (toolError) {
+            messages.push({ role: 'tool', tool_call_id: call.id, content: toolError });
+            continue;
+          }
           const outcome = executeSandboxTool(call, args, workspace, task);
           if (outcome.edited) {
             editedAny = true;

@@ -6,17 +6,52 @@ import { describe, expect, it, vi } from 'vitest';
 import { COMPETENCY_SUITE, buildSandboxBwrapArgs, parseRetryAfterMs, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
 
 interface ProbeRequest {
-  messages: { role: string; content: string; tool_call_id?: string }[];
-  tools: { function: { name: string } }[];
+  messages: {
+    role: string;
+    content: string;
+    tool_call_id?: string;
+    tool_calls?: { id: string; type?: string; function: { name: string; arguments: string } }[];
+  }[];
+  tools: { function: { name: string; parameters?: { properties?: Record<string, unknown>; required?: string[] } } }[];
   tool_choice: 'auto' | 'required' | { type: 'function'; function: { name: string } };
   max_tokens: number;
 }
 
+type L1Scenario =
+  | 'pass'
+  | 'pass-with-dollar-amp'
+  | 'null-id-continuation'
+  | 'read-only'
+  | 'skip-tests'
+  | 'loop-after-green'
+  | 'fails-hidden-mutation'
+  | 'edit-test-file'
+  | 'numeric-id'
+  | 'null-id-only'
+  | 'reused-id'
+  | 'non-function-type'
+  | 'truncated-reasoning'
+  | 'truncated-tool-call'
+  | 'stop-with-tool-calls'
+  | 'empty-reply'
+  | 'recover-invalid-json'
+  | 'recover-schema-hallucinated-lines'
+  | 'recover-schema-nested-replacement'
+  | 'recover-unknown-tool'
+  | 'recover-mixed-multi-call'
+  | 'exhaust-invalid-json'
+  | 'exhaust-schema-hallucinated-lines'
+  | 'exhaust-schema-nested-replacement'
+  | 'exhaust-unknown-tool'
+  | 'bad-args'
+  | 'long-bad-args'
+  | 'invalid-json'
+  | 'quoted-position'
+  | 'long-invalid-json'
+  | 'truncated-long-json';
+
 interface FixtureOptions {
-  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'long-invalid-json' | 'truncated-long-json' | 'quoted-position' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
-  required?: 'call' | 'text';
-  named?: 'chosen' | 'other';
-  l1?: 'pass' | 'pass-with-dollar-amp' | 'read-only' | 'skip-tests' | 'loop-after-green' | 'hallucinated-edit-schema' | 'fails-hidden-mutation' | 'edit-test-file';
+  l1?: L1Scenario;
   l2?: 'pass' | 'fails-hidden-shared-keys';
   l3?: 'pass' | 'fails-hidden-unknown-dep';
 }
@@ -40,9 +75,6 @@ function chunked(deltas: Record<string, unknown>[], finishReason: string) {
 
 function fixture(options: FixtureOptions = {}) {
   const opts: Required<FixtureOptions> = {
-    auto: options.auto ?? 'text',
-    required: options.required ?? 'call',
-    named: options.named ?? 'chosen',
     l1: options.l1 ?? 'pass',
     l2: options.l2 ?? 'pass',
     l3: options.l3 ?? 'pass'
@@ -52,6 +84,45 @@ function fixture(options: FixtureOptions = {}) {
     tool_calls: [{ index: 0, id: `call-${requests.length}`, type: 'function', function: { name, arguments: JSON.stringify(args) } }]
   }, 'tool_calls');
 
+  const rangesOldText = [
+    'function mergeRanges(ranges) {',
+    '  if (!ranges.length) return [];',
+    '  const sorted = ranges.sort();',
+    '  const merged = [sorted[0]];',
+    '  for (let i = 1; i < sorted.length; i++) {',
+    '    const [start, end] = sorted[i];',
+    '    const last = merged[merged.length - 1];',
+    '    if (start < last[1]) {',
+    '      last[1] = end;',
+    '    } else {',
+    '      merged.push([start, end]);',
+    '    }',
+    '  }',
+    '  return merged;',
+    '}'
+  ].join('\n');
+
+  const rangesGoodImpl = (withDollarAmp = false, mutateInput = false) => [
+    'function mergeRanges(ranges) {',
+    ...(withDollarAmp ? ['  // Keep literal $& token intact'] : []),
+    '  if (!ranges.length) return [];',
+    mutateInput
+      ? '  const sorted = ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);'
+      : '  const sorted = ranges.map(([s, e]) => [s, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);',
+    '  const merged = [[sorted[0][0], sorted[0][1]]];',
+    '  for (let i = 1; i < sorted.length; i++) {',
+    '    const [start, end] = sorted[i];',
+    '    const last = merged[merged.length - 1];',
+    '    if (start <= last[1] + 1) {',
+    '      last[1] = Math.max(last[1], end);',
+    '    } else {',
+    '      merged.push([start, end]);',
+    '    }',
+    '  }',
+    '  return merged;',
+    '}'
+  ].join('\n');
+
   return {
     requests,
     fetcher: async (_url: string, init?: RequestInit) => {
@@ -59,119 +130,164 @@ function fixture(options: FixtureOptions = {}) {
       requests.push(body);
       const toolResults = body.messages.filter(message => message.role === 'tool').map(message => message.content);
       const userPrompt = body.messages[0]?.content ?? '';
-      const choice = body.tool_choice;
-
-      // L0: tool-choice controls
-      if (body.tools.some(tool => tool.function.name === 'read_snapshot')) {
-        const args = { path: 'src/status.ts', start_line: 1, end_line: 2 };
-        if (choice === 'auto') {
-          if (opts.auto === 'text') return reply({ content: 'READY' });
-          if (opts.auto === 'truncated-reasoning') {
-            return reply({ reasoning_content: 'Thinking deeply about READY...' }, 'length');
-          }
-          if (opts.auto === 'bad-args') return call('read_file', { ...args, start_line: 0 });
-          if (opts.auto === 'long-bad-args') return call('read_file', { ...args, path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0 });
-          if (opts.auto === 'quoted-position') {
-            // Node gives no offset here and quotes the text, which itself reads like a position.
-            return reply({
-              tool_calls: [{ index: 0, id: 'call-quoted', type: 'function', function: { name: 'read_file', arguments: '! at position 9' } }]
-            }, 'tool_calls');
-          }
-          if (opts.auto === 'long-invalid-json' || opts.auto === 'truncated-long-json') {
-            // Node quotes text around an unexpected token and reports a position for a missing comma;
-            // the bad spot sits past the 500-character excerpt cutoff in both.
-            const text = opts.auto === 'long-invalid-json'
-              ? `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`
-              : `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`;
-            return reply({
-              tool_calls: [{ index: 0, id: 'call-long-json', type: 'function', function: { name: 'read_file', arguments: text } }]
-            }, 'tool_calls');
-          }
-          if (opts.auto === 'invalid-json') {
-            return reply({
-              tool_calls: [{ index: 0, id: 'call-json', type: 'function', function: { name: 'read_file', arguments: '{"path": "src/status.ts", ' } }]
-            }, 'tool_calls');
-          }
-          if (opts.auto === 'null-id' || opts.auto === 'null-id-only') {
-            const text = JSON.stringify(args);
-            return chunked([
-              { tool_calls: [{ index: 0, id: opts.auto === 'null-id' ? 'call-split' : null, type: 'function', function: { name: 'read_file', arguments: text.slice(0, 10) } }] },
-              { tool_calls: [{ index: 0, id: null, function: { arguments: text.slice(10) } }] }
-            ], 'tool_calls');
-          }
-          if (opts.auto === 'numeric-id') {
-            return reply({
-              tool_calls: [{ index: 0, id: 7, type: 'function', function: { name: 'read_file', arguments: JSON.stringify(args) } }]
-            }, 'tool_calls');
-          }
-          return call(opts.auto, args);
-        }
-        if (choice === 'required') return opts.required === 'call' ? call('read_snapshot', args) : reply({ content: 'READY' });
-        return call(opts.named === 'chosen' ? choice.function.name : 'read_file', args);
-      }
 
       // L1: single-file range merger
       if (userPrompt.includes('src/ranges.js')) {
-        if (opts.l1 === 'read-only') {
-          if (toolResults.length === 0) return call('read_file', { path: 'src/ranges.js', start_line: 1, end_line: 30 });
-          return reply({ content: 'Checked src/ranges.js.' });
+        const readArgs = { path: 'src/ranges.js', start_line: 1, end_line: 30 };
+
+        // Hard protocol failures
+        if (opts.l1 === 'truncated-reasoning') {
+          return reply({ reasoning_content: 'Thinking deeply about ranges...' }, 'length');
         }
-        if (opts.l1 === 'hallucinated-edit-schema') {
+        if (opts.l1 === 'truncated-tool-call') {
+          return reply({
+            tool_calls: [{ index: 0, id: 'call-trunc', type: 'function', function: { name: 'read_file', arguments: '{"path": "src/ranges' } }]
+          }, 'length');
+        }
+        if (opts.l1 === 'stop-with-tool-calls') {
+          return reply({
+            tool_calls: [{ index: 0, id: 'call-stop', type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } }]
+          }, 'stop');
+        }
+        if (opts.l1 === 'empty-reply') {
+          return reply({ content: '   ' }, 'stop');
+        }
+        if (opts.l1 === 'numeric-id') {
+          return reply({
+            tool_calls: [{ index: 0, id: 7, type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } }]
+          }, 'tool_calls');
+        }
+        if (opts.l1 === 'null-id-only') {
+          const text = JSON.stringify(readArgs);
+          return chunked([
+            { tool_calls: [{ index: 0, id: null, type: 'function', function: { name: 'read_file', arguments: text.slice(0, 10) } }] },
+            { tool_calls: [{ index: 0, id: null, function: { arguments: text.slice(10) } }] }
+          ], 'tool_calls');
+        }
+        if (opts.l1 === 'non-function-type') {
+          return reply({
+            tool_calls: [{ index: 0, id: 'call-bad-type', type: 'custom', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } }]
+          }, 'tool_calls');
+        }
+        if (opts.l1 === 'reused-id') {
+          if (toolResults.length === 0) {
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-dup', type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } }]
+            }, 'tool_calls');
+          }
+          return reply({
+            tool_calls: [{ index: 0, id: 'call-dup', type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } }]
+          }, 'tool_calls');
+        }
+
+        // Argument evidence & budget exhaustion cases
+        if (opts.l1 === 'bad-args') return call('read_file', { ...readArgs, start_line: 0 });
+        if (opts.l1 === 'long-bad-args') return call('read_file', { ...readArgs, path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0 });
+        if (opts.l1 === 'quoted-position') {
+          // Node gives no offset here and quotes the text, which itself reads like a position.
+          return reply({
+            tool_calls: [{ index: 0, id: `call-quoted-${requests.length}`, type: 'function', function: { name: 'read_file', arguments: '! at position 9' } }]
+          }, 'tool_calls');
+        }
+        if (opts.l1 === 'long-invalid-json' || opts.l1 === 'truncated-long-json') {
+          // Node quotes text around an unexpected token and reports a position for a missing comma;
+          // the bad spot sits past the 500-character excerpt cutoff in both.
+          const text = opts.l1 === 'long-invalid-json'
+            ? `{"path": "src/${'a'.repeat(600)}", "old_text": function BEYOND_CUTOFF() {}}`
+            : `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`;
+          return reply({
+            tool_calls: [{ index: 0, id: `call-long-json-${requests.length}`, type: 'function', function: { name: 'read_file', arguments: text } }]
+          }, 'tool_calls');
+        }
+        if (opts.l1 === 'invalid-json' || opts.l1 === 'exhaust-invalid-json') {
+          return reply({
+            tool_calls: [{ index: 0, id: `call-json-${requests.length}`, type: 'function', function: { name: 'read_file', arguments: '{"path": "src/ranges.js", ' } }]
+          }, 'tool_calls');
+        }
+        if (opts.l1 === 'exhaust-schema-hallucinated-lines') {
           return call('apply_edit', { path: 'src/ranges.js', old_line: 'ranges.sort()', new_line: 'ranges.slice().sort()' });
+        }
+        if (opts.l1 === 'exhaust-schema-nested-replacement') {
+          return call('apply_edit', { path: 'src/ranges.js', replacement: { old_text: rangesOldText, new_text: rangesGoodImpl() } });
+        }
+        if (opts.l1 === 'exhaust-unknown-tool') {
+          return call('delete_repo', readArgs);
+        }
+
+        // Self-correction recovery cases
+        if (opts.l1 === 'recover-invalid-json') {
+          if (toolResults.length === 0) {
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-bad-json', type: 'function', function: { name: 'read_file', arguments: '{"path": "src/ranges.js", ' } }]
+            }, 'tool_calls');
+          }
+          if (toolResults.length === 1) return call('read_file', readArgs);
+          if (toolResults.length === 2) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 3) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Recovered from invalid JSON and fixed src/ranges.js.' });
+        }
+        if (opts.l1 === 'recover-unknown-tool') {
+          if (toolResults.length === 0) return call('delete_repo', readArgs);
+          if (toolResults.length === 1) return call('read_file', readArgs);
+          if (toolResults.length === 2) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 3) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Recovered from unknown tool and fixed src/ranges.js.' });
+        }
+        if (opts.l1 === 'recover-schema-hallucinated-lines' || opts.l1 === 'recover-schema-nested-replacement') {
+          if (toolResults.length === 0) return call('read_file', readArgs);
+          if (toolResults.length === 1) {
+            return opts.l1 === 'recover-schema-hallucinated-lines'
+              ? call('apply_edit', { path: 'src/ranges.js', old_line: 'ranges.sort()', new_line: 'ranges.slice().sort()' })
+              : call('apply_edit', { path: 'src/ranges.js', replacement: { old_text: rangesOldText, new_text: rangesGoodImpl() } });
+          }
+          if (toolResults.length === 2) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 3) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Recovered from schema error and fixed src/ranges.js.' });
+        }
+        if (opts.l1 === 'recover-mixed-multi-call') {
+          if (toolResults.length === 0) {
+            return reply({
+              tool_calls: [
+                { index: 0, id: 'call-good', type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } },
+                { index: 1, id: 'call-bad', type: 'function', function: { name: 'apply_edit', arguments: '{"path": "src/ranges.js", ' } }
+              ]
+            }, 'tool_calls');
+          }
+          if (toolResults.length === 2) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 3) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Used valid read_file result, corrected invalid apply_edit, and passed tests.' });
+        }
+
+        // Standard L1 cases
+        if (opts.l1 === 'read-only') {
+          if (toolResults.length === 0) return call('read_file', readArgs);
+          return reply({ content: 'Checked src/ranges.js.' });
         }
         if (opts.l1 === 'edit-test-file') {
           if (toolResults.length === 0) {
             return call('apply_edit', {
               path: 'tests/ranges.test.js',
-              replacement: { old_text: '[[1, 6]]', new_text: '[[1, 3]]' }
+              old_text: '[[1, 6]]',
+              new_text: '[[1, 3]]'
             });
           }
           return reply({ content: 'Attempted to edit test file.' });
         }
-        if (toolResults.length === 0) return call('read_file', { path: 'src/ranges.js', start_line: 1, end_line: 30 });
+        if (toolResults.length === 0) {
+          if (opts.l1 === 'null-id-continuation') {
+            const text = JSON.stringify(readArgs);
+            return chunked([
+              { tool_calls: [{ index: 0, id: 'call-split', type: 'function', function: { name: 'read_file', arguments: text.slice(0, 10) } }] },
+              { tool_calls: [{ index: 0, id: null, function: { arguments: text.slice(10) } }] }
+            ], 'tool_calls');
+          }
+          return call('read_file', readArgs);
+        }
         if (toolResults.length === 1) {
-          const goodImpl = [
-            'function mergeRanges(ranges) {',
-            ...(opts.l1 === 'pass-with-dollar-amp' ? ['  // Keep literal $& token intact'] : []),
-            '  if (!ranges.length) return [];',
-            opts.l1 === 'fails-hidden-mutation'
-              ? '  const sorted = ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);'
-              : '  const sorted = ranges.map(([s, e]) => [s, e]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);',
-            '  const merged = [[sorted[0][0], sorted[0][1]]];',
-            '  for (let i = 1; i < sorted.length; i++) {',
-            '    const [start, end] = sorted[i];',
-            '    const last = merged[merged.length - 1];',
-            '    if (start <= last[1] + 1) {',
-            '      last[1] = Math.max(last[1], end);',
-            '    } else {',
-            '      merged.push([start, end]);',
-            '    }',
-            '  }',
-            '  return merged;',
-            '}'
-          ].join('\n');
           return call('apply_edit', {
             path: 'src/ranges.js',
-            replacement: {
-              old_text: [
-                'function mergeRanges(ranges) {',
-                '  if (!ranges.length) return [];',
-                '  const sorted = ranges.sort();',
-                '  const merged = [sorted[0]];',
-                '  for (let i = 1; i < sorted.length; i++) {',
-                '    const [start, end] = sorted[i];',
-                '    const last = merged[merged.length - 1];',
-                '    if (start < last[1]) {',
-                '      last[1] = end;',
-                '    } else {',
-                '      merged.push([start, end]);',
-                '    }',
-                '  }',
-                '  return merged;',
-                '}'
-              ].join('\n'),
-              new_text: goodImpl
-            }
+            old_text: rangesOldText,
+            new_text: rangesGoodImpl(opts.l1 === 'pass-with-dollar-amp', opts.l1 === 'fails-hidden-mutation')
           });
         }
         if (opts.l1 === 'skip-tests') return reply({ content: 'Edited src/ranges.js without running tests.' });
@@ -186,58 +302,52 @@ function fixture(options: FixtureOptions = {}) {
         if (toolResults.length === 1) {
           return call('apply_edit', {
             path: 'src/window.js',
-            replacement: {
-              old_text: 'return timestamps.filter(t => nowMs - t <= windowMs);',
-              new_text: 'return timestamps.filter(t => nowMs - t < windowMs);'
-            }
+            old_text: 'return timestamps.filter(t => nowMs - t <= windowMs);',
+            new_text: 'return timestamps.filter(t => nowMs - t < windowMs);'
           });
         }
         if (toolResults.length === 2) {
           if (opts.l2 === 'fails-hidden-shared-keys') {
             return call('apply_edit', {
               path: 'src/limiter.js',
-              replacement: {
-                old_text: [
-                  '      const active = pruneWindow(buckets.get(key) ?? [], nowMs, windowMs);',
-                  '      if (active.length < limit) {',
-                  '        active.push(nowMs);',
-                  '        buckets.set(key, active);',
-                  '        return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };',
-                  '      }',
-                  '      active.push(nowMs);',
-                  '      buckets.set(key, active);',
-                  '      const newest = active[active.length - 1];',
-                  '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, newest + windowMs - nowMs) };'
-                ].join('\n'),
-                new_text: [
-                  '      const active = pruneWindow(buckets.get(\'global\') ?? [], nowMs, windowMs);',
-                  '      if (active.length < limit) {',
-                  '        active.push(nowMs);',
-                  '        buckets.set(\'global\', active);',
-                  '        return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };',
-                  '      }',
-                  '      buckets.set(\'global\', active);',
-                  '      const oldest = active[0];',
-                  '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, oldest + windowMs - nowMs) };'
-                ].join('\n')
-              }
-            });
-          }
-          return call('apply_edit', {
-            path: 'src/limiter.js',
-            replacement: {
               old_text: [
+                '      const active = pruneWindow(buckets.get(key) ?? [], nowMs, windowMs);',
+                '      if (active.length < limit) {',
+                '        active.push(nowMs);',
+                '        buckets.set(key, active);',
+                '        return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };',
+                '      }',
                 '      active.push(nowMs);',
                 '      buckets.set(key, active);',
                 '      const newest = active[active.length - 1];',
                 '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, newest + windowMs - nowMs) };'
               ].join('\n'),
               new_text: [
-                '      buckets.set(key, active);',
+                '      const active = pruneWindow(buckets.get(\'global\') ?? [], nowMs, windowMs);',
+                '      if (active.length < limit) {',
+                '        active.push(nowMs);',
+                '        buckets.set(\'global\', active);',
+                '        return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };',
+                '      }',
+                '      buckets.set(\'global\', active);',
                 '      const oldest = active[0];',
                 '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, oldest + windowMs - nowMs) };'
               ].join('\n')
-            }
+            });
+          }
+          return call('apply_edit', {
+            path: 'src/limiter.js',
+            old_text: [
+              '      active.push(nowMs);',
+              '      buckets.set(key, active);',
+              '      const newest = active[active.length - 1];',
+              '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, newest + windowMs - nowMs) };'
+            ].join('\n'),
+            new_text: [
+              '      buckets.set(key, active);',
+              '      const oldest = active[0];',
+              '      return { allowed: false, remaining: 0, retryAfterMs: Math.max(1, oldest + windowMs - nowMs) };'
+            ].join('\n')
           });
         }
         if (toolResults.length === 3) return call('run_tests', { paths: ['tests/limiter.test.js'], bail: false });
@@ -271,58 +381,54 @@ function fixture(options: FixtureOptions = {}) {
           ].join('\n');
           return call('apply_edit', {
             path: 'src/graph.js',
-            replacement: {
-              old_text: [
-                'function buildGraph(tasks) {',
-                '  const indegree = new Map();',
-                '  const dependents = new Map();',
-                '  for (const task of tasks) {',
-                '    indegree.set(task.id, task.deps.length);',
-                '    dependents.set(task.id, []);',
-                '  }',
-                '  for (const task of tasks) {',
-                '    for (const dep of task.deps) {',
-                '      if (dependents.has(dep)) dependents.get(dep).push(task.id);',
-                '    }',
-                '  }',
-                '  return { indegree, dependents };',
-                '}'
-              ].join('\n'),
-              new_text: graphImpl
-            }
+            old_text: [
+              'function buildGraph(tasks) {',
+              '  const indegree = new Map();',
+              '  const dependents = new Map();',
+              '  for (const task of tasks) {',
+              '    indegree.set(task.id, task.deps.length);',
+              '    dependents.set(task.id, []);',
+              '  }',
+              '  for (const task of tasks) {',
+              '    for (const dep of task.deps) {',
+              '      if (dependents.has(dep)) dependents.get(dep).push(task.id);',
+              '    }',
+              '  }',
+              '  return { indegree, dependents };',
+              '}'
+            ].join('\n'),
+            new_text: graphImpl
           });
         }
         if (toolResults.length === 2) {
           return call('apply_edit', {
             path: 'src/scheduler.js',
-            replacement: {
-              old_text: [
-                '  while (ready.length) {',
-                '    const current = ready.shift();',
-                '    order.push(current);',
-                '    for (const next of dependents.get(current)) {',
-                '      const remaining = indegree.get(next) - 1;',
-                '      indegree.set(next, remaining);',
-                '      if (remaining === 0) ready.push(next);',
-                '    }',
-                '  }',
-                '  return order;'
-              ].join('\n'),
-              new_text: [
-                '  while (ready.length) {',
-                '    ready.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));',
-                '    const current = ready.shift();',
-                '    order.push(current);',
-                '    for (const next of dependents.get(current)) {',
-                '      const remaining = indegree.get(next) - 1;',
-                '      indegree.set(next, remaining);',
-                '      if (remaining === 0) ready.push(next);',
-                '    }',
-                '  }',
-                '  if (order.length !== tasks.length) throw new Error(\'Dependency cycle detected\');',
-                '  return order;'
-              ].join('\n')
-            }
+            old_text: [
+              '  while (ready.length) {',
+              '    const current = ready.shift();',
+              '    order.push(current);',
+              '    for (const next of dependents.get(current)) {',
+              '      const remaining = indegree.get(next) - 1;',
+              '      indegree.set(next, remaining);',
+              '      if (remaining === 0) ready.push(next);',
+              '    }',
+              '  }',
+              '  return order;'
+            ].join('\n'),
+            new_text: [
+              '  while (ready.length) {',
+              '    ready.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));',
+              '    const current = ready.shift();',
+              '    order.push(current);',
+              '    for (const next of dependents.get(current)) {',
+              '      const remaining = indegree.get(next) - 1;',
+              '      indegree.set(next, remaining);',
+              '      if (remaining === 0) ready.push(next);',
+              '    }',
+              '  }',
+              '  if (order.length !== tasks.length) throw new Error(\'Dependency cycle detected\');',
+              '  return order;'
+            ].join('\n')
           });
         }
         if (toolResults.length === 3) return call('run_tests', { paths: ['tests/scheduler.test.js'], bail: false });
@@ -335,7 +441,7 @@ function fixture(options: FixtureOptions = {}) {
 }
 
 describe('qualify-tool-route coding competency suite', () => {
-  it('passes L0 tool_choice and L1-L3 real-execution coding tasks with max_tokens 8192', async () => {
+  it('passes L1-L3 real-execution coding tasks with tool_choice auto, flat apply_edit, and max_tokens 8192', async () => {
     const { fetcher, requests } = fixture({ l1: 'pass-with-dollar-amp' });
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
 
@@ -345,39 +451,36 @@ describe('qualify-tool-route coding competency suite', () => {
     expect(verdictExitCode(result.verdict)).toBe(0);
     expect(result.maxTokens).toBe(8192);
     expect(requests.every(req => req.max_tokens === 8192)).toBe(true);
+    expect(requests.every(req => req.tool_choice === 'auto')).toBe(true);
     expect(result.scenarios.map(s => [s.name, s.verdict])).toEqual([
-      ['tool-choice', 'pass'],
       ['l1-single-file', 'pass'],
       ['l2-sliding-window-limiter', 'pass'],
       ['l3-topological-scheduler', 'pass']
     ]);
     expect(result.turns.filter(turn => !turn.passed)).toEqual([]);
 
-    const controls = requests.filter(body => body.tools.some(tool => tool.function.name === 'read_snapshot'));
-    expect(controls.map(body => body.tool_choice)).toEqual([
-      'auto', 'required', { type: 'function', function: { name: 'read_snapshot' } }
-    ]);
-    const controlPayloads = controls.map(({ tool_choice: _choice, ...payload }) => payload);
-    expect(controlPayloads.every(payload => JSON.stringify(payload) === JSON.stringify(controlPayloads[0]))).toBe(true);
+    const applyEditTool = requests[0].tools.find(tool => tool.function.name === 'apply_edit');
+    expect(applyEditTool?.function.parameters?.required).toEqual(['path', 'old_text', 'new_text']);
+    expect(Object.keys(applyEditTool?.function.parameters?.properties ?? {})).toEqual(['path', 'old_text', 'new_text']);
   });
 
   it.each([
-    { label: 'L0 required returns text', options: { required: 'text' as const }, scenario: 'tool-choice', failure: 'Expected a function tool call under tool_choice=required' },
-    { label: 'L0 named picks another tool', options: { named: 'other' as const }, scenario: 'tool-choice', failure: 'Expected named tool call read_snapshot' },
-    { label: 'L0 unknown tool name', options: { auto: 'delete_repo' as const }, scenario: 'tool-choice', failure: 'Tool call names a function that was not supplied' },
-    { label: 'L0 invalid JSON schema args', options: { auto: 'bad-args' as const }, scenario: 'tool-choice', failure: 'Tool arguments do not match the JSON schema' },
-    { label: 'L0 non-string tool call ID', options: { auto: 'numeric-id' as const }, scenario: 'tool-choice', failure: 'Tool call ID is not a string' },
-    { label: 'L0 tool call ID null on every chunk', options: { auto: 'null-id-only' as const }, scenario: 'tool-choice', failure: 'Invalid or reused function call ID' },
-    { label: 'reasoning truncation with empty content', options: { auto: 'truncated-reasoning' as const }, scenario: 'tool-choice', failure: 'Response truncated at max_tokens without content or tool call' },
+    { label: 'non-string tool call ID', options: { l1: 'numeric-id' as const }, scenario: 'l1-single-file', failure: 'Tool call ID is not a string' },
+    { label: 'tool call ID null on every chunk', options: { l1: 'null-id-only' as const }, scenario: 'l1-single-file', failure: 'Invalid or reused function call ID' },
+    { label: 'reused tool call ID', options: { l1: 'reused-id' as const }, scenario: 'l1-single-file', failure: 'Invalid or reused function call ID' },
+    { label: 'non-function tool call type', options: { l1: 'non-function-type' as const }, scenario: 'l1-single-file', failure: 'Invalid or reused function call ID' },
+    { label: 'reasoning truncation with empty content', options: { l1: 'truncated-reasoning' as const }, scenario: 'l1-single-file', failure: 'Response truncated at max_tokens without content or tool call' },
+    { label: 'tool call truncated at max_tokens', options: { l1: 'truncated-tool-call' as const }, scenario: 'l1-single-file', failure: 'Response truncated at max_tokens during tool call' },
+    { label: 'tool_calls with stop finish_reason', options: { l1: 'stop-with-tool-calls' as const }, scenario: 'l1-single-file', failure: 'Expected a tool_calls finish reason' },
+    { label: 'empty non-tool reply', options: { l1: 'empty-reply' as const }, scenario: 'l1-single-file', failure: 'Expected a text reply or a function tool call' },
     { label: 'L1 read-only without edit', options: { l1: 'read-only' as const }, scenario: 'l1-single-file', failure: 'Stopped without editing any implementation file' },
     { label: 'L1 stops without running tests', options: { l1: 'skip-tests' as const }, scenario: 'l1-single-file', failure: 'Stopped without verifying passing tests after the latest edit' },
-    { label: 'L1 schema hallucination {old_line, new_line}', options: { l1: 'hallucinated-edit-schema' as const }, scenario: 'l1-single-file', failure: 'Tool arguments do not match the JSON schema' },
     { label: 'L1 tool-looping after green tests', options: { l1: 'loop-after-green' as const }, scenario: 'l1-single-file', failure: 'Model continued calling tools after tests already passed' },
     { label: 'L1 editing read-only test file blocked', options: { l1: 'edit-test-file' as const }, scenario: 'l1-single-file', failure: 'Stopped without editing any implementation file' },
     { label: 'L1 fails hidden immutability spec', options: { l1: 'fails-hidden-mutation' as const }, scenario: 'l1-single-file', failure: 'Hidden specification checks failed' },
     { label: 'L2 fails hidden per-key isolation spec', options: { l2: 'fails-hidden-shared-keys' as const }, scenario: 'l2-sliding-window-limiter', failure: 'Hidden specification checks failed' },
     { label: 'L3 fails hidden unknown dependency spec', options: { l3: 'fails-hidden-unknown-dep' as const }, scenario: 'l3-topological-scheduler', failure: 'Hidden specification checks failed' }
-  ])('fails competency or schema violation: $label', async ({ options, scenario, failure }) => {
+  ])('fails protocol or competency violation: $label', async ({ options, scenario, failure }) => {
     const { fetcher } = fixture(options);
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
     expect(result.verdict).toBe('fail');
@@ -388,76 +491,181 @@ describe('qualify-tool-route coding competency suite', () => {
     expect(failedTurn?.failure).toContain(failure);
   });
 
-  it.each([
-    { label: 'a schema-valid supplied tool call', auto: 'read_file' as const },
-    { label: 'a streamed call whose later chunks carry a null ID', auto: 'null-id' as const }
-  ])('passes L0 auto when the model answers with $label', async ({ auto }) => {
-    const { fetcher } = fixture({ auto });
+  it('passes when a streamed tool call carries null IDs on continuation chunks', async () => {
+    const { fetcher } = fixture({ l1: 'null-id-continuation' });
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
-    expect(result.turns[0]).toMatchObject({ scenario: 'tool-choice', toolChoice: 'auto', passed: true, tool: 'read_file' });
+    expect(result.turns[0]).toMatchObject({ scenario: 'l1-single-file', toolChoice: 'auto', passed: true, tool: 'read_file' });
     expect(result.verdict).toBe('pass');
     expect(result.qualified).toBe(true);
   });
 
   it.each([
     {
+      label: 'invalid JSON',
+      l1: 'recover-invalid-json' as const,
+      badTurnIndex: 0,
+      expectedErrorSubstring: 'ERROR: Invalid JSON arguments for read_file (invalid JSON at position 26).',
+      expectedArgumentError: 'invalid JSON at position 26'
+    },
+    {
+      label: 'unknown tool name',
+      l1: 'recover-unknown-tool' as const,
+      badTurnIndex: 0,
+      expectedErrorSubstring: 'ERROR: Unknown tool "delete_repo". Available tools: read_file, apply_edit, run_tests.',
+      expectedArgumentError: 'unknown tool'
+    },
+    {
+      label: 'hallucinated {old_line, new_line} schema',
+      l1: 'recover-schema-hallucinated-lines' as const,
+      badTurnIndex: 1,
+      expectedErrorSubstring: 'ERROR: Invalid arguments for apply_edit:',
+      expectedArgumentError: '/ required:'
+    },
+    {
+      label: 'nested {replacement: {old_text, new_text}} schema',
+      l1: 'recover-schema-nested-replacement' as const,
+      badTurnIndex: 1,
+      expectedErrorSubstring: 'ERROR: Invalid arguments for apply_edit:',
+      expectedArgumentError: '/ required:'
+    }
+  ])('returns harness-style tool error feedback and passes when the model self-corrects after $label', async ({ l1, badTurnIndex, expectedErrorSubstring, expectedArgumentError }) => {
+    const { fetcher, requests } = fixture({ l1 });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+
+    expect(result.verdict).toBe('pass');
+    expect(result.qualified).toBe(true);
+    expect(result.turns[badTurnIndex]).toMatchObject({
+      scenario: 'l1-single-file',
+      passed: true
+    });
+    expect(result.turns[badTurnIndex].argumentError).toContain(expectedArgumentError);
+
+    const nextReq = requests[badTurnIndex + 1];
+    const lastToolMsg = nextReq.messages.filter(msg => msg.role === 'tool').at(-1);
+    expect(lastToolMsg?.content).toContain(expectedErrorSubstring);
+
+    if (l1 === 'recover-invalid-json') {
+      const assistantWithBadJson = nextReq.messages.find(msg => msg.role === 'assistant' && msg.tool_calls?.length);
+      expect(assistantWithBadJson?.tool_calls?.[0]?.function.arguments).toBe('{}');
+    }
+  });
+
+  it('handles multi-call mixed valid/invalid turns, sanitizes invalid JSON in history, and passes', async () => {
+    const { fetcher, requests } = fixture({ l1: 'recover-mixed-multi-call' });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+
+    expect(result.verdict).toBe('pass');
+    expect(result.qualified).toBe(true);
+    expect(result.turns[0]).toMatchObject({
+      scenario: 'l1-single-file',
+      passed: true,
+      tool: 'read_file,apply_edit',
+      argumentError: 'invalid JSON at position 26'
+    });
+
+    const secondReq = requests[1];
+    const assistantMsg = secondReq.messages.find(msg => msg.role === 'assistant');
+    expect(assistantMsg?.tool_calls).toHaveLength(2);
+    expect(JSON.parse(assistantMsg!.tool_calls![0].function.arguments)).toEqual({ path: 'src/ranges.js', start_line: 1, end_line: 30 });
+    expect(assistantMsg?.tool_calls?.[1]?.function.arguments).toBe('{}');
+
+    const toolMsgs = secondReq.messages.filter(msg => msg.role === 'tool');
+    expect(toolMsgs.map(msg => msg.tool_call_id)).toEqual(['call-good', 'call-bad']);
+    expect(toolMsgs[0].content).toContain('1: /**');
+    expect(toolMsgs[1].content).toContain('ERROR: Invalid JSON arguments for apply_edit (invalid JSON at position 26).');
+  });
+
+  it.each([
+    { label: 'invalid JSON', l1: 'exhaust-invalid-json' as const, expectedError: 'ERROR: Invalid JSON arguments for read_file' },
+    { label: 'hallucinated {old_line, new_line} schema', l1: 'exhaust-schema-hallucinated-lines' as const, expectedError: 'ERROR: Invalid arguments for apply_edit' },
+    { label: 'nested {replacement} schema', l1: 'exhaust-schema-nested-replacement' as const, expectedError: 'ERROR: Invalid arguments for apply_edit' },
+    { label: 'unknown tool name', l1: 'exhaust-unknown-tool' as const, expectedError: 'ERROR: Unknown tool "delete_repo"' }
+  ])('fails with turn-budget exhaustion when the model never recovers from $label', async ({ l1, expectedError }) => {
+    const { fetcher, requests } = fixture({ l1 });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+
+    expect(result.verdict).toBe('fail');
+    expect(result.qualified).toBe(false);
+    expect(verdictExitCode(result.verdict)).toBe(1);
+    expect(result.scenarios).toEqual([
+      {
+        name: 'l1-single-file',
+        verdict: 'fail',
+        turns: 8,
+        failure: 'Exceeded turn budget without completing task',
+        errorKind: 'model'
+      }
+    ]);
+    expect(result.turns).toHaveLength(8);
+    expect(result.turns.slice(0, 7).every(turn => turn.passed)).toBe(true);
+    expect(result.turns.at(-1)).toMatchObject({
+      scenario: 'l1-single-file',
+      turn: 8,
+      passed: false,
+      errorKind: 'model',
+      failure: 'Exceeded turn budget without completing task'
+    });
+    const lastToolMsg = requests.at(-1)?.messages.filter(msg => msg.role === 'tool').at(-1);
+    expect(lastToolMsg?.content).toContain(expectedError);
+  });
+
+  it.each([
+    {
       label: 'schema violation',
-      auto: 'bad-args' as const,
-      failure: 'Tool arguments do not match the JSON schema',
-      excerpt: JSON.stringify({ path: 'src/status.ts', start_line: 0, end_line: 2 }),
+      l1: 'bad-args' as const,
+      excerpt: JSON.stringify({ path: 'src/ranges.js', start_line: 0, end_line: 30 }),
       argumentError: '/start_line minimum: must be >= 1'
     },
     {
       label: 'schema violation over 500 characters',
-      auto: 'long-bad-args' as const,
-      failure: 'Tool arguments do not match the JSON schema',
-      excerpt: JSON.stringify({ path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0, end_line: 2 }).slice(0, 500),
+      l1: 'long-bad-args' as const,
+      excerpt: JSON.stringify({ path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0, end_line: 30 }).slice(0, 500),
       argumentError: '/start_line minimum: must be >= 1'
     },
     {
       label: 'invalid JSON',
-      auto: 'invalid-json' as const,
-      failure: 'Tool arguments are not valid JSON',
-      excerpt: '{"path": "src/status.ts", ',
+      l1: 'invalid-json' as const,
+      excerpt: '{"path": "src/ranges.js", ',
       argumentError: 'invalid JSON at position 26'
     },
     {
       label: 'invalid JSON whose quoted text looks like a parse position',
-      auto: 'quoted-position' as const,
-      failure: 'Tool arguments are not valid JSON',
+      l1: 'quoted-position' as const,
       excerpt: '! at position 9',
       argumentError: 'invalid JSON'
     },
     {
       label: 'invalid JSON over 500 characters without a parse position',
-      auto: 'long-invalid-json' as const,
-      failure: 'Tool arguments are not valid JSON',
-      excerpt: `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`.slice(0, 500),
+      l1: 'long-invalid-json' as const,
+      excerpt: `{"path": "src/${'a'.repeat(600)}", "old_text": function BEYOND_CUTOFF() {}}`.slice(0, 500),
       argumentError: 'invalid JSON'
     },
     {
       label: 'invalid JSON over 500 characters with a parse position',
-      auto: 'truncated-long-json' as const,
-      failure: 'Tool arguments are not valid JSON',
+      l1: 'truncated-long-json' as const,
       excerpt: `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`.slice(0, 500),
       argumentError: 'invalid JSON at position 616'
     }
-  ])('records the tool name, argument excerpt, and failing check on $label', async ({ auto, failure, excerpt, argumentError }) => {
-    const { fetcher } = fixture({ auto });
+  ])('records the bounded tool name, argument excerpt, and failing check on $label', async ({ l1, excerpt, argumentError }) => {
+    const { fetcher } = fixture({ l1 });
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
     expect(result.verdict).toBe('fail');
     expect(result.turns[0]).toMatchObject({
-      scenario: 'tool-choice',
-      passed: false,
-      errorKind: 'model',
-      failure,
+      scenario: 'l1-single-file',
+      passed: true,
       tool: 'read_file',
       bodyExcerpt: excerpt,
       argumentError
     });
     expect(result.turns[0].bodyExcerpt.length).toBeLessThanOrEqual(500);
-    // No argument text past the cutoff may reach the sample through any field.
-    expect(JSON.stringify(result.turns[0])).not.toContain('BEYOND_CUTOFF');
+    expect(result.turns.at(-1)).toMatchObject({
+      scenario: 'l1-single-file',
+      passed: false,
+      errorKind: 'model',
+      failure: 'Exceeded turn budget without completing task'
+    });
+    // No argument text past the cutoff may reach the report through any field.
+    expect(JSON.stringify(result)).not.toContain('BEYOND_CUTOFF');
   });
 
   it('retries transient 429/5xx/empty-stream errors with Retry-After and backoff, passing when upstream recovers', async () => {
