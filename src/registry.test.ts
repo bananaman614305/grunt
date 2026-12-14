@@ -77,7 +77,7 @@ it('ships NaraRouter with only the qualified free model and a cardless zero-spen
   expect(adapter.hints).toContain('Lifetime spend limit');
   expect(adapter.hints).toContain('0');
   expect(adapter.hints).toContain('Never add a card');
-  expect(publishedRegistry(bundledRegistry).adapters).toContainEqual(adapter);
+  expect(publishedRegistry(bundledRegistry, Date.parse('2026-12-14T12:00:00Z')).adapters).toContainEqual(adapter);
   expect(effectiveModelScore(adapter.id, adapter.model!, bundledRegistry.modelScores!)).toBe(96.1);
   expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, [
     'glm-5.4', 'glm-5.3-flash', 'glm-5.3-flash-free'
