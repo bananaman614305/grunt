@@ -580,11 +580,11 @@ export class SourceStatus {
     result: boolean,
     problem?: SourceError,
     onRecovered?: () => void
-  ) {
+  ): boolean {
     const entry = this.entry(id);
     // A reply or explicit recovery observed after this probe started is
     // newer evidence. The caller still receives the actual probe result.
-    if (entry.revision !== snapshot.revision) return;
+    if (entry.revision !== snapshot.revision) return false;
     const wasOpen = snapshot.wasOpenBefore || this.routeOpen(id);
     const local = result ? undefined : localLimitOf(problem);
     if (!result) {
@@ -627,26 +627,29 @@ export class SourceStatus {
     if (result) for (const observe of this.availabilityObservers) {
       try { observe(id, checkedAt); } catch { /* Observation cannot change admission. */ }
     }
+    return true;
   }
   recordAvailabilityError(
     id: string,
     snapshot: { revision: number; wasOpenBefore: boolean },
     error: unknown
-  ): boolean {
+  ): { quota: boolean; applied: boolean } {
     // Caller/shutdown cancellation says nothing about provider availability.
     if (error instanceof SourceError && error.code === 'cancelled'
-      || error instanceof Error && error.name === 'AbortError') return false;
+      || error instanceof Error && error.name === 'AbortError') return { quota: false, applied: false };
     const entry = this.entry(id);
     if (error instanceof SourceError && error.code === 'quota') {
       // Preserve a live completion throttle, but accept new evidence after it expires.
+      let applied = false;
       if (entry.revision === snapshot.revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
         this.failed(id, 'quota', error.retryAfter, classifySourceError(error), error.diagnostics?.httpStatus, snapshot.wasOpenBefore);
         const local = localLimitOf(error);
         if (local) this.markLocal(entry, local, error);
         entry.availabilityQuota = true;
         entry.availabilityCheckedAt = this.now();
+        applied = true;
       }
-      return true;
+      return { quota: true, applied };
     }
     if (entry.revision === snapshot.revision) {
       const wasOpen = snapshot.wasOpenBefore || this.routeOpen(id);
@@ -662,8 +665,9 @@ export class SourceStatus {
       if (code === 'logged_out' || code === 'not_installed') delete entry.availabilityCheckedAt;
       else entry.availabilityCheckedAt = this.now();
       this.notifyClosed(id, wasOpen);
+      return { quota: false, applied: true };
     }
-    return false;
+    return { quota: false, applied: false };
   }
   async available(source: Source, healthCheck = false, onRecovered?: () => void, signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
@@ -679,7 +683,7 @@ export class SourceStatus {
       return result;
     } catch (error) {
       signal?.throwIfAborted();
-      if (this.recordAvailabilityError(source.id, snapshot, error)) return false;
+      if (this.recordAvailabilityError(source.id, snapshot, error).quota) return false;
       throw error;
     }
   }

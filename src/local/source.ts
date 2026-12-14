@@ -559,9 +559,11 @@ export class Sources {
         if (metadataOnly && !probeTools) {
           guard = this.observation.guard(id);
           // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-          const { available, problem } = await this.availability.readMetadata(source, {
+          const { available, problem, notifiedPositive } = await this.availability.readMetadata(source, {
             signal,
-            read: flightSignal => source.healthCheck?.(flightSignal) ?? source.available(flightSignal)
+            timeoutMs: MAINTENANCE_CHECK_TIMEOUT,
+            read: flightSignal => source.healthCheck?.(flightSignal) ?? source.available(flightSignal),
+            onSettledRevision: revision => { guard!.revision = revision; }
           });
           signal.throwIfAborted();
           const newer = newerEvidence();
@@ -576,7 +578,7 @@ export class Sources {
             throw problem ?? new SourceError('not_installed', `${id} read-only metadata is unavailable`);
           }
           this.observation.metadata(id, guard);
-          if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
+          if (!notifiedPositive && isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
           return { outcome: 'passed', evidence: 'metadata' };
         }
         cwd = await mkdtemp(join(tmpdir(), 'grunt-maintenance-'));

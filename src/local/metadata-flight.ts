@@ -5,6 +5,7 @@ interface Flight {
   result: Promise<unknown>;
   waiters: number;
   settled: boolean;
+  timeoutError: () => SourceError;
 }
 
 /** Share only overlapping metadata reads; settled access evidence is never cached. */
@@ -19,16 +20,16 @@ export class MetadataFlights {
     let flight = this.flights.get(key);
     if (!flight) {
       const controller = new AbortController();
-      flight = { controller, result: Promise.resolve(), waiters: 0, settled: false };
+      flight = {
+        controller,
+        result: Promise.resolve(),
+        waiters: 0,
+        settled: false,
+        timeoutError: timeoutError ?? (() => new SourceError('timeout', 'Metadata check timed out'))
+      };
       const owned = flight;
-      const timer = setTimeout(() => controller.abort(timeoutError?.() ?? new SourceError('timeout', 'Metadata check timed out')), timeoutMs);
-      timer.unref();
-      const clearDeadline = () => clearTimeout(timer);
-      controller.signal.addEventListener('abort', clearDeadline, { once: true });
       owned.result = Promise.resolve().then(() => { controller.signal.throwIfAborted(); return read(controller.signal); });
       const settled = () => {
-        clearDeadline();
-        controller.signal.removeEventListener('abort', clearDeadline);
         owned.settled = true;
         if (this.flights.get(key) === owned) this.flights.delete(key);
       };
@@ -44,13 +45,21 @@ export class MetadataFlights {
     shared.waiters++;
     return new Promise<T>((resolve, reject) => {
       let done = false;
-      const finish = (ok: boolean, value: unknown) => {
+      const timer = setTimeout(() => {
+        const error = shared.timeoutError();
+        finish(false, error, error);
+      }, timeoutMs);
+      timer.unref();
+      const finish = (ok: boolean, value: unknown, abortReason?: unknown) => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
         caller?.removeEventListener('abort', cancelled);
         shared.controller.signal.removeEventListener('abort', stopped);
         shared.waiters--;
-        if (!shared.waiters && !shared.settled) shared.controller.abort(new SourceError('cancelled', 'Metadata check has no waiters'));
+        if (!shared.waiters && !shared.settled) {
+          shared.controller.abort(abortReason ?? new SourceError('cancelled', 'Metadata check has no waiters'));
+        }
         if (ok) resolve(value as T); else reject(value);
       };
       const cancelled = () => finish(false, caller!.reason);

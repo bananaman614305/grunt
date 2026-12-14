@@ -228,3 +228,44 @@ it('gives source.availabilityTimeoutMs precedence over a longer fallback timeout
   await fallbackTimeout;
   await availability.close();
 });
+
+it('closes in the same tick before scheduled admission or reserve callbacks start', async () => {
+  const source: Source = {
+    id: 'kilo',
+    available: vi.fn(async () => true),
+    complete: vi.fn()
+  };
+  const availability = new SourceAvailability(new SourceStatus([source.id]));
+  expect(availability.start([source])).toBe(1);
+  const reserve = availability.probeMetadata(source);
+  const reserveRejected = expect(reserve).rejects.toMatchObject({ code: 'cancelled' });
+
+  await availability.close();
+  await reserveRejected;
+  expect(source.available).not.toHaveBeenCalled();
+  expect(availability.hasPending()).toBe(false);
+});
+
+it('propagates quota-shaped caller abort reasons instead of mapping them to false on metadata and health probes', async () => {
+  const source: Source = {
+    id: 'kilo',
+    available: vi.fn(() => new Promise<boolean>(() => {})),
+    healthCheck: vi.fn(() => new Promise<boolean>(() => {})),
+    complete: vi.fn()
+  };
+  const availability = new SourceAvailability(new SourceStatus([source.id]));
+
+  const metaAbort = new AbortController();
+  const metaProbe = availability.probeMetadata(source, { signal: metaAbort.signal });
+  await turn();
+  metaAbort.abort(new SourceError('quota', 'caller aborted with quota'));
+  await expect(metaProbe).rejects.toMatchObject({ code: 'quota', message: 'caller aborted with quota' });
+
+  const healthAbort = new AbortController();
+  const healthProbe = availability.probeHealth(source, { signal: healthAbort.signal });
+  await turn();
+  healthAbort.abort(new SourceError('quota', 'health caller aborted with quota'));
+  await expect(healthProbe).rejects.toMatchObject({ code: 'quota', message: 'health caller aborted with quota' });
+
+  await availability.close();
+});

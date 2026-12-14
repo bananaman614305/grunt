@@ -858,3 +858,101 @@ it('does not let a late shared waiter overwrite newer reply readiness and emits 
     expect(lowSource.available).toHaveBeenCalledOnce();
   } finally { await lowPool.close(); }
 });
+
+it('preserves live upstream failures across joined maintenance, avoids busy on shared negative reads, and emits one low_quota with maintenance', async () => {
+  const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+
+  // 1. Maintenance joining an older reserve read after a live upstream failure preserves upstream.
+  let releaseReserve!: (available: boolean) => void;
+  const upstreamSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseReserve = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => { throw new SourceError('upstream', 'live failure'); })
+  };
+  const poolA = new Sources([upstreamSource], { registry: () => beatapiOnly });
+  try {
+    const reserve = poolA.available(upstreamSource);
+    await vi.waitFor(() => expect(upstreamSource.available).toHaveBeenCalledOnce());
+    await expect(poolA.complete({ ...request, model: 'beatapi' }, new AbortController().signal)).rejects.toThrow('live failure');
+    const maint = poolA.check('beatapi', new AbortController().signal);
+    releaseReserve(false);
+    expect(await reserve).toBe(false);
+    expect(await maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+    expect(poolA.status().sources[0]).toMatchObject({ state: 'error', errorCode: 'upstream' });
+  } finally { await poolA.close(); }
+
+  // 2. Shared negative read does not cause maintenance to treat the flight's own update as newer/busy.
+  let releaseNeg!: (available: boolean) => void;
+  const negSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseNeg = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const poolB = new Sources([negSource], { registry: () => beatapiOnly });
+  try {
+    const reserve = poolB.available(negSource);
+    const maint = poolB.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(negSource.available).toHaveBeenCalledOnce());
+    releaseNeg(false);
+    expect(await reserve).toBe(false);
+    expect(await maint).toEqual({ outcome: 'failed', code: 'not_installed' });
+  } finally { await poolB.close(); }
+
+  // 3. Shared positive read across models(), reserve, and metadata-only maintenance emits exactly one low_quota notification.
+  let releasePos!: (available: boolean) => void;
+  const lowEvents: string[] = [];
+  const lowSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    quotaObserved: () => ({ unit: 'tokens', limit: 1000, remaining: 100, observedAt: Date.now(), source: 'provider_header' }),
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releasePos = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const poolC = new Sources([lowSource], { registry: () => beatapiOnly });
+  poolC.setDemandPressure(event => { if (event.reason === 'low_quota') lowEvents.push(event.source.id); });
+  try {
+    const models = poolC.models();
+    const reserve = poolC.available(lowSource);
+    const maint = poolC.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(lowSource.available).toHaveBeenCalledOnce());
+    releasePos(true);
+    expect(await models).toEqual(['grunt', 'beatapi']);
+    expect(await reserve).toBe(true);
+    expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect(lowEvents).toEqual(['beatapi']);
+  } finally { await poolC.close(); }
+});
+
+it('preserves the maintenance deadline above 5s while letting shorter metadata callers time out independently', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), 5200);
+      })),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const maint = sources.check('beatapi', new AbortController().signal);
+      const shortProbe = sources.available(source);
+      const shortTimedOut = expect(shortProbe).rejects.toMatchObject({ code: 'timeout' });
+
+      await vi.advanceTimersByTimeAsync(5001);
+      await shortTimedOut;
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+      expect(source.available).toHaveBeenCalledOnce();
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
