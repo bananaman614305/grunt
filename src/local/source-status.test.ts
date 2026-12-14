@@ -670,3 +670,105 @@ it('shares stalled availability across routed requests, /v1/models, and reserve 
     await expect(refused.json()).resolves.toMatchObject({ error: { code: 'refused' } });
   } finally { await sources.close(); }
 });
+
+it.each(['models_timeout', 'cancelled_reserve'] as const)(
+  'keeps an unsettled %s read in-slot without blocking a healthy route on completion',
+  async mode => {
+    let releaseAvailability!: (available: boolean) => void;
+    const kilo: Source = {
+      id: 'kilo',
+      supportsFunctionTools: true,
+      availabilityTimeoutMs: mode === 'models_timeout' ? 15 : 5000,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'healthy answer' }))
+    };
+    const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+    const sources = new Sources([kilo], { registry: () => kiloOnly });
+    const app = createLocalApp(sources);
+    try {
+      if (mode === 'models_timeout') {
+        const models = await app.request('http://127.0.0.1:8788/v1/models');
+        expect(models.status).toBe(200);
+        expect((await models.json() as { data: { id: string }[] }).data.map(entry => entry.id)).toEqual(['grunt']);
+      } else {
+        const caller = new AbortController();
+        const reserve = sources.available(kilo, caller.signal);
+        await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+        caller.abort(new Error('reserve cancelled'));
+        await expect(reserve).rejects.toThrow('reserve cancelled');
+      }
+
+      const reply = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'route through completion guards' }] })
+      });
+      expect(reply.status).toBe(200);
+      expect(kilo.available).toHaveBeenCalledOnce();
+      expect(kilo.complete).toHaveBeenCalledOnce();
+      releaseAvailability(true);
+    } finally { await sources.close(); }
+  }
+);
+
+it('shares one metadata read across /v1/models, reserve counting, and metadata-only idle maintenance while preserving ObservationGuard', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  try {
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(kilo);
+    const maintenance = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+    expect(kilo.complete).not.toHaveBeenCalled();
+
+    releaseAvailability(true);
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'kilo']);
+    expect(await reserve).toBe(true);
+    expect(await maintenance).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect(kilo.available).toHaveBeenCalledOnce();
+
+    // If a live request fails while the shared metadata-only check is in flight, ObservationGuard preserves the failure.
+    let releaseLate!: (available: boolean) => void;
+    vi.mocked(kilo.available).mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseLate = resolve; }));
+    const guardedMaintenance = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledTimes(2));
+    vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('upstream', 'live outage'));
+    await expect(sources.complete({ ...request, model: 'kilo' }, new AbortController().signal)).rejects.toThrow('live outage');
+    releaseLate(true);
+    expect(await guardedMaintenance).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+    expect(sources.status().sources[0]).toMatchObject({ state: 'error', errorCode: 'upstream' });
+  } finally { await sources.close(); }
+});
+
+it('cancels a waiting request with HTTP 503 instead of route exhaustion when the pool closes during stalled admission', async () => {
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(() => {})),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'should not dispatch' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  const waiting = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'waiting during shutdown' }] })
+  });
+  await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+  await sources.close();
+
+  const response = await waiting;
+  expect(response.status).toBe(503);
+  await expect(response.json()).resolves.toMatchObject({ error: { code: 'cancelled' } });
+  expect(kilo.complete).not.toHaveBeenCalled();
+});

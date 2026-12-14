@@ -962,7 +962,10 @@ export class StickyRouter {
             eligible.push(candidate);
             if (available === true) reportEligible(source.id, this.now());
           }
-          else if (available === undefined) unknownCandidates.push(candidate);
+          else if (available === undefined) {
+            if (this.availability.isUnsettled(source.id)) eligible.push({ ...candidate, metadataDenied: true });
+            else unknownCandidates.push(candidate);
+          }
           else if (metadataOnlyDenial(observation.errorCode(source.id), observation.failureCause(source.id))) {
             // Metadata orders routes but never blocks one: only a real request can bench a route.
             eligible.push({ ...candidate, metadataDenied: !observation.servedSinceFailure(source.id) });

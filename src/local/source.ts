@@ -559,10 +559,12 @@ export class Sources {
         if (metadataOnly && !probeTools) {
           guard = this.observation.guard(id);
           // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-          const { available, problem } = await withAvailabilityFailureCapture(async slot => ({
-            available: await (source.healthCheck?.(signal) ?? source.available(signal)),
-            problem: slot.error
-          }));
+          const { available, problem } = source.healthCheck
+            ? await withAvailabilityFailureCapture(async slot => ({
+                available: await source.healthCheck!(signal),
+                problem: slot.error
+              }))
+            : await this.availability.readMetadata(source, { signal });
           signal.throwIfAborted();
           const newer = newerEvidence();
           if (newer) return newer;
@@ -982,8 +984,8 @@ export class Sources {
     throw finalError;
   }
   async close() {
-    await this.availability.close();
     await Promise.all([this.router?.close(), this.chainRouter?.close()]);
+    await this.availability.close();
     await Promise.allSettled(this.sources.map(s => s.close?.()));
     await this.flushRoutingHistory();
   }

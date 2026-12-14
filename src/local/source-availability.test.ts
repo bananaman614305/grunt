@@ -191,3 +191,40 @@ it('keeps shared coordinator open when StickyRouter.close() runs and makes coord
   await availability.close();
   await expect(availability.probeMetadata(source)).rejects.toThrowError(SourceError);
 });
+
+it('gives source.availabilityTimeoutMs precedence over a longer fallback timeout on probeMetadata and probeHealth', async () => {
+  vi.useFakeTimers();
+  let releaseMeta!: (value: boolean) => void;
+  let releaseHealth!: (value: boolean) => void;
+  const bounded: Source = {
+    id: 'kilo',
+    availabilityTimeoutMs: 15,
+    available: vi.fn(() => new Promise<boolean>(resolve => { releaseMeta = resolve; })),
+    healthCheck: vi.fn(() => new Promise<boolean>(resolve => { releaseHealth = resolve; })),
+    complete: vi.fn()
+  };
+  const fallbackOnly: Source = {
+    id: 'opencode',
+    available: vi.fn(() => new Promise<boolean>(() => {})),
+    complete: vi.fn()
+  };
+  const availability = new SourceAvailability(new SourceStatus([bounded.id, fallbackOnly.id]), 500);
+
+  const metaTimeout = expect(availability.probeMetadata(bounded, { timeoutMs: 250 })).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(16);
+  await metaTimeout;
+  releaseMeta(true);
+  await vi.advanceTimersByTimeAsync(0);
+
+  const healthTimeout = expect(availability.probeHealth(bounded, { timeoutMs: 250 })).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(16);
+  await healthTimeout;
+  releaseHealth(true);
+  await vi.advanceTimersByTimeAsync(0);
+
+  // Without an adapter deadline, the caller-supplied fallback timeout applies.
+  const fallbackTimeout = expect(availability.probeMetadata(fallbackOnly, { timeoutMs: 40 })).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(41);
+  await fallbackTimeout;
+  await availability.close();
+});
