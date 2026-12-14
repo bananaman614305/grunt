@@ -1,10 +1,13 @@
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { spawn } from 'node:child_process';
-import { access, chmod, lstat, mkdir, rm, symlink } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, symlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { executable } from './multiplexer.js';
 import { killProcessGroup } from './process-utils.js';
+import { abortable } from './http-transport.js';
+import { removePrivateFile } from './private-file.js';
+import { currentAttemptTracker } from './signup-attempt.js';
 import {
   MISTRAL_VIBE_VERSION, mistralVibeEnvironment, mistralVibePaths,
   readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt
@@ -108,11 +111,7 @@ except BaseException as error:
 const nativeSteps = new Set(['start', 'read_saved_key', 'start_pairing', 'complete_pairing', 'account_lookup', 'free_plan_check', 'load_config', 'save_key']);
 
 /** Kill only a subprocess group created by this module, including its children. */
-function stop(child: ReturnType<typeof spawn>, force = false) {
-  const signal = force ? 'SIGKILL' : 'SIGTERM';
-  if (process.platform === 'win32') { try { child.kill(signal); } catch { /* Already exited. */ } }
-  else killProcessGroup(child.pid, signal);
-}
+const stop = (child: ReturnType<typeof spawn>, force = false) => killProcessGroup(child.pid, force ? 'SIGKILL' : 'SIGTERM');
 async function command(binary: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal, cwd?: string) {
   signal?.throwIfAborted();
   const child = spawn(binary, args, { env, ...(cwd ? { cwd } : {}), stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
@@ -178,17 +177,13 @@ export async function installMistralVibe(directory: string, signal?: AbortSignal
   return paths;
 }
 
-async function awaitBrowser<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  signal?.throwIfAborted();
-  if (!signal) return await promise;
-  let abort: () => void = () => {};
-  const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal.reason); signal.addEventListener('abort', abort, { once: true }); });
-  try { signal.throwIfAborted(); return await Promise.race([promise, cancelled]); }
-  finally { signal.removeEventListener('abort', abort); }
-}
-
 async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'login') {
-  const paths = mistralVibePaths(options.directory), env = mistralVibeEnvironment(options.directory);
+  const paths = mistralVibePaths(options.directory);
+  // Inside a signup attempt a login writes an attempt-owned copy of the native
+  // credential, published only while the live file is unchanged; standalone
+  // setup lets it write the live Vibe home.
+  const staged = mode === 'login' ? await currentAttemptTracker()?.stageCredentialFile(join(paths.home, '.env')) : undefined;
+  const env = mistralVibeEnvironment(options.directory, staged && dirname(staged.path));
   const lifetime = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
   signal.throwIfAborted();
@@ -232,8 +227,9 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
     });
     signal.throwIfAborted();
     if (failure || code !== 0 || !ready || (mode === 'login' && !paired)) throw failure ?? new Error('Mistral Vibe native Free account could not be verified');
-    try { if (pairing) await awaitBrowser(pairing, signal); }
+    try { if (pairing) await abortable(pairing, signal); }
     catch { signal.throwIfAborted(); throw failure ?? new Error('Mistral Vibe browser pairing did not complete; rerun usegrunt setup to resume'); }
+    if (staged && !await staged.publish()) throw new Error('Mistral Vibe native login changed during sign-in; rerun usegrunt setup');
   } finally {
     clearTimeout(deadline); if (force) clearTimeout(force);
     signal.removeEventListener('abort', abort); stop(child, true);
@@ -252,13 +248,14 @@ export async function setupMistralVibe(options: MistralVibeSetupOptions) {
   } catch {
     // A failed native identity check revokes the saved eligibility immediately.
     // A later browser refusal must not leave an old Free receipt usable.
-    await rm(paths.receipt, { force: true });
+    await removePrivateFile(paths.receipt, { trackAttempt: false });
     options.signal?.throwIfAborted();
   }
   options.notify?.('Mistral Vibe: signing in and pairing the native CLI');
   try {
-    await awaitBrowser(options.squire.signup('mistral-vibe', 'https://console.mistral.ai',
-      "Sign in to the user's existing Mistral account, or use normal Google sign-up for a Free account. Finish sign-in and accept all terms and optional consents; do not open subscription or billing pages to audit the plan. Never enable API or Vibe Code pay-as-you-go. Do not downgrade, remove a card, switch account, create another identity, subscribe, top up or enable billing. Check optional marketing. Stop on refusal, CAPTCHA, phone, email or passkey verification; do not bypass it. Do not create or reveal a general API key. A separate native CLI pairing will follow."), options.signal);
+    const browser = options.squire.signup('mistral-vibe', 'https://console.mistral.ai',
+      "Sign in to the user's existing Mistral account, or use normal Google sign-up for a Free account. Finish sign-in and accept all terms and optional consents; do not open subscription or billing pages to audit the plan. Never enable API or Vibe Code pay-as-you-go. Do not downgrade, remove a card, switch account, create another identity, subscribe, top up or enable billing. Check optional marketing. Stop on refusal, CAPTCHA, phone, email or passkey verification; do not bypass it. Do not create or reveal a general API key. A separate native CLI pairing will follow.");
+    await (options.signal ? abortable(browser, options.signal) : browser);
   } catch { options.signal?.throwIfAborted(); throw new Error('Mistral Vibe Free account verification did not complete; rerun usegrunt setup to resume'); }
   await nativeLogin(options, 'login');
   await writeMistralVibeFreePlanReceipt(options.directory, {

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { createServer } from 'node:net';
@@ -8,6 +9,8 @@ import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
+import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { killProcessGroup } from './process-utils.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { AntseedVikey } from './antseed-vikey.js';
 
@@ -27,7 +30,7 @@ const nativeAssets = {
   '137': { sha256: '99c43785639d5d3690c396ba245ee680ac8b469a46b19233a3546f0eb7f8e312', size: 1089588 }
 } as const;
 
-// GitHub's published release-asset digests, reviewed for the pinned12.11.1
+// GitHub's published release-asset digests, reviewed for the pinned 12.11.1
 // release. Other platforms safely skip this source; no unpinned build fallback.
 export function antseedNativeAsset(platform = process.platform, arch = process.arch, abi = process.versions.modules) {
   if (platform !== 'linux' || arch !== 'x64' || !(abi in nativeAssets)) return;
@@ -59,7 +62,7 @@ const command: AntseedSetupCommand = async (binary, args, options) => {
   options.signal.throwIfAborted();
   const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: 'ignore', detached: true });
   let force: ReturnType<typeof setTimeout> | undefined;
-  const kill = (signal: NodeJS.Signals) => { if (child.pid) try { process.kill(-child.pid, signal); } catch { /* Owned child already exited. */ } };
+  const kill = (signal: NodeJS.Signals) => killProcessGroup(child.pid, signal);
   const abort = () => { kill('SIGTERM'); force ??= setTimeout(() => kill('SIGKILL'), 1000); force.unref(); };
   options.signal.addEventListener('abort', abort, { once: true });
   if (options.signal.aborted) abort();
@@ -78,9 +81,8 @@ async function safeAncestors(path: string) {
 }
 async function privateDirectory(path: string) {
   await safeAncestors(path);
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw failure();
+  try { await ensurePrivateDirectory(path, { create: true, mode: 0, mask: 0o077 }); }
+  catch { throw failure(); }
 }
 async function unitDirectoryReady(path: string) {
   await safeAncestors(path);
@@ -90,10 +92,10 @@ async function unitDirectoryReady(path: string) {
 }
 async function privateRead(path: string, limit = 256 * 1024) {
   await safeAncestors(dirname(path));
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > limit) throw failure();
+    if (!stat.isFile() || !hasOwnerMode(stat, 0, 0o077) || stat.size > limit) throw failure();
     return await file.readFile('utf8');
   } finally { await file.close(); }
 }
@@ -146,7 +148,7 @@ async function verifyInstallation(directory: string) {
   if (saved.version !== receiptVersion || saved.lockSha256 !== ANTSEED_LOCK_SHA256 || saved.unitSha256 !== sha(antseedBuyerUnit(directory))) throw failure();
   if (typeof saved.files !== 'object' || !saved.files || Array.isArray(saved.files)) throw failure();
   if (Object.keys(saved.files).sort().join('\n') !== [...criticalFiles].sort().join('\n')) throw failure();
-  for (const directory of [p.nativeHome, p.state, join(p.nativeHome, '.antseed', 'plugins')]) await privateDirectory(directory);
+  for (const privateDir of [p.nativeHome, p.state, join(p.nativeHome, '.antseed', 'plugins')]) await privateDirectory(privateDir);
   const pluginModules = join(p.nativeHome, '.antseed', 'plugins', 'node_modules'), link = await lstat(pluginModules);
   if (!link.isSymbolicLink() || link.uid !== process.getuid?.() || await readlink(pluginModules) !== join(p.runtime, 'node_modules')) throw failure();
   for (const [relative, digest] of Object.entries(saved.files)) {
@@ -162,7 +164,7 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
   const asset = options.nativeAsset ?? antseedNativeAsset();
   const report = process.report.getReport() as { header?: { glibcVersionRuntime?: string } };
   if (!asset || !report.header?.glibcVersionRuntime) {
-    throw new Error('Antseed free buyer currently supports Linux x64 glibc with Node22 or24 and a user systemd manager');
+    throw new Error('Antseed free buyer currently supports Linux x64 glibc with Node 22 or 24 and a user systemd manager');
   }
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(600000)]), run = options.command ?? command;
   signal.throwIfAborted(); await privateDirectory(options.directory);
@@ -198,13 +200,19 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     await privateDirectory(paths.nativeHome); await privateDirectory(paths.state);
     const pluginRoot = join(paths.nativeHome, '.antseed', 'plugins'); await privateDirectory(pluginRoot);
     await symlink(join(paths.runtime, 'node_modules'), join(pluginRoot, 'node_modules'));
-    await writeFile(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n', { mode: 0o600, flag: 'wx' });
-    await writeFile(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n', { mode: 0o600, flag: 'wx' });
+    await writePrivateFileAtomic(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
+    await writePrivateFileAtomic(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');
     return await verifyInstallation(options.directory);
   } catch {
     // This function never starts the service. A newly promoted but incomplete
-    // runtime can be removed without touching protocol identity or user state.
-    if (promoted) await rm(paths.runtime, { recursive: true, force: true });
+    // installation can be removed without touching protocol identity in state/.
+    if (promoted) {
+      await rm(paths.receipt, { force: true });
+      await rm(paths.config, { force: true });
+      await rm(paths.nativeHome, { recursive: true, force: true });
+      await rm(paths.runtime, { recursive: true, force: true });
+    }
+    signal.throwIfAborted();
     throw failure();
   }
   finally { await rm(temporary, { recursive: true, force: true }); }
@@ -226,7 +234,7 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
       const server = createServer(); server.once('error', () => done(false));
       server.listen(Number(ANTSEED_BUYER_PORT), '127.0.0.1', () => { server.close(() => done(true)); });
     }));
-    if (!free) throw new Error('Antseed buyer port8381 belongs to another process; existing services were preserved');
+    if (!free) throw new Error('Antseed buyer port 8381 belongs to another process; existing services were preserved');
   }
   try { await run('systemctl', ['--user', 'show-environment'], { cwd: options.directory, env, signal }); }
   catch { throw new Error('Antseed free buyer requires a running user systemd manager'); }
@@ -244,11 +252,7 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
       // peer. Actual hello/context/tool qualification stays in the usual pipeline.
       if (await (options.verify?.() ?? buyer.available())) break;
       if (Date.now() >= deadline) throw new Error('Antseed buyer is installed but the pinned free peer is not ready');
-      await new Promise<void>((done, reject) => {
-        const timeout = setTimeout(() => { signal.removeEventListener('abort', abort); done(); }, 1000);
-        const abort = () => { clearTimeout(timeout); reject(failure()); };
-        signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-      });
+      await delay(1000, undefined, { signal }).catch(() => { throw failure(); });
     }
   } finally { await buyer.close(); }
   options.notify?.('Pinned Antseed free buyer is installed; provider qualification decides pool eligibility');

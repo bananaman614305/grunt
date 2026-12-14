@@ -1,12 +1,15 @@
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as Perch from './perch.js';
 import { PerchPlanRequired, runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { removeGroupWrite } from './private-file.js';
+import { removeGroupWrite, removePrivateFile } from './private-file.js';
+import { abortable } from './http-transport.js';
+import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
+import { currentAttemptTracker } from './signup-attempt.js';
 import { SetupRefusal } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
 
@@ -20,19 +23,16 @@ export interface PerchInstallOptions {
   command?: typeof runPerchCommand;
 }
 const setupFailure = () => new Error('Perch active Starter verification or native login did not complete; rerun usegrunt setup');
+// Upstream error text never leaves this module; plan, refusal and abort
+// errors keep their type so callers can tell them apart.
 async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  let abort: (() => void) | undefined;
   try {
-    return await Promise.race([Promise.resolve().then(() => {
-      if (signal.aborted) throw setupFailure();
-      return operation();
-    }), new Promise<never>((_resolve, reject) => {
-      abort = () => reject(setupFailure());
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-    })]);
-  } catch (error) { if (error instanceof PerchPlanRequired) throw error; throw setupFailure(); }
-  finally { if (abort) signal.removeEventListener('abort', abort); }
+    signal.throwIfAborted();
+    return await abortable(operation(), signal);
+  } catch (error) {
+    if (error instanceof PerchPlanRequired || error instanceof SetupRefusal || (error instanceof Error && error.name === 'AbortError')) throw error;
+    throw setupFailure();
+  }
 }
 async function archiveBytes(response: Response, signal: AbortSignal) {
   const limit = 32 * 1024 * 1024;
@@ -107,7 +107,7 @@ export async function installPerch(directory: string, options: PerchInstallOptio
     } catch (error) {
       if (installed) await rm(paths.package, { recursive: true, force: true });
       if (moved) { await rename(previous, paths.package); moved = false; }
-      await rm(paths.installReceipt, { force: true });
+      await removePrivateFile(paths.installReceipt, { trackAttempt: false });
       throw error;
     } finally { if (moved) await rm(previous, { recursive: true, force: true }); }
     return paths;
@@ -138,6 +138,10 @@ async function browser(options: PerchSetupOptions, url: string, goal: string, si
 }
 async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expectedEmail?: string) {
   const paths = Perch.perchPaths(options.directory), run = options.processes?.command ?? runPerchCommand;
+  // Inside a signup attempt the CLI writes an attempt-owned copy of its auth
+  // file, published only while the live file is unchanged; standalone setup
+  // lets it write the live auth directory.
+  const staged = await currentAttemptTracker()?.stageCredentialFile(paths.authFile);
   const temporary = await Perch.createPerchWorkspace(options.directory, 'login-');
   const lifetime = new AbortController(), combined = AbortSignal.any([signal, lifetime.signal]);
   let pairing: Promise<void> | undefined, pairingURL: string | undefined;
@@ -145,12 +149,12 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
     for (const name of ['settings', 'state', 'grants', 'telemetry', 'nativeHome', 'consent', 'splash', 'background']) await mkdir(join(temporary, name), { mode: 0o700 });
     // The unmodified CLI executes platform opener commands. Squire owns the
     // actual trusted HTTPS pairing page; suppress only the unmanaged launch.
-    for (const name of ['open', 'xdg-open', 'x-www-browser', 'www-browser']) await writeFile(join(temporary, name), '#!/bin/sh\nexit 0\n', { mode: 0o700, flag: 'wx' });
+    await writeBrowserOpenerShims(temporary, '#!/bin/sh\nexit 0\n', 0o700);
     const result = await run(process.execPath, [paths.binary, 'login', 'google'], {
-      cwd: temporary, env: { ...Perch.perchEnvironment(options.directory, temporary), PATH: `${temporary}:${process.env.PATH ?? '/usr/bin:/bin'}` },
+      cwd: temporary, env: { ...Perch.perchEnvironment(options.directory, temporary, staged && dirname(staged.path)), PATH: `${temporary}:${process.env.PATH ?? '/usr/bin:/bin'}` },
       signal: combined, timeoutMs: 600000, maxOutputBytes: 65536,
       onLine(line) {
-        const match = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').match(/https:\/\/[^\s"'<>`]+/);
+        const match = stripAnsi(line).match(/https:\/\/[^\s"'<>`]+/);
         if (!match) return;
         // The official login command first prints its application homepage as
         // prose, before emitting the actual scoped native authorization URL.
@@ -167,6 +171,7 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
     if (result.code !== 0 || !pairing) throw setupFailure();
     await pairing;
     if (signal.aborted) throw setupFailure();
+    if (staged && !await staged.publish()) throw setupFailure();
   } finally { lifetime.abort(); await rm(temporary, { recursive: true, force: true }); }
 }
 
@@ -201,7 +206,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       let memory: Awaited<ReturnType<typeof Perch.verifyPerchMemory>> | undefined;
       try {
         memory = await bounded(() => readMemory(options.directory, signal, options.processes), signal);
-      } catch (error) { if (signal.aborted || options.background) throw error; }
+      } catch (error) { if (signal.aborted) throw error; }
       if (memory) {
         if (!sameEmail(identity.email, email(memory.email))) throw setupFailure();
         completed = true; options.notify?.('Perch: existing Starter native login and memory settings verified'); return 'reused';

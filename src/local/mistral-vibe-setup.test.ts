@@ -5,6 +5,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { installMistralVibe, setupMistralVibe } from './mistral-vibe-setup.js';
 import { mistralVibePaths, readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt } from './mistral-vibe.js';
 import { planSteps } from './fixtures/key-only-goal.js';
+import { recordDataSharingConsent } from './data-sharing.js';
+import { runSignupAttempt } from './signup-attempt.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-vibe-setup-test-')); });
@@ -21,7 +23,8 @@ async function installed(mode: 'success' | 'untrusted-url' | 'hang' | 'paid' = '
   await script(paths.binary, 'console.log("Mistral Vibe 3.1.2");');
   await script(paths.python, `
 const fs=require('node:fs'),path=require('node:path');
-const home=process.env.VIBE_HOME, mode=${JSON.stringify(mode)}, action=process.argv.at(-1);
+const home=process.env.VIBE_HOME, live=${JSON.stringify(paths.home)}, mode=${JSON.stringify(mode)}, action=process.argv.at(-1);
+fs.appendFileSync(path.join(live,'vibe-homes.log'),home+'\\n');
 fs.appendFileSync(path.join(home,'auth-invocations.jsonl'),JSON.stringify({action,keyPresent:!!process.env.MISTRAL_API_KEY,keyring:process.env.VIBE_TEST_DISABLE_KEYRING})+'\\n');
 if(action==='check'){
  if(mode==='paid'||!fs.existsSync(path.join(home,'.env')))process.exit(1);
@@ -32,7 +35,7 @@ if(action==='check'){
   process.on('SIGTERM',()=>{}); fs.writeFileSync(path.join(home,'owned-child.pid'),String(process.pid)); setInterval(()=>{},1000);
  }else{
   const timer=setInterval(()=>{
-   if(!fs.existsSync(path.join(home,'browser-approved')))return;
+   if(!fs.existsSync(path.join(live,'browser-approved')))return;
    clearInterval(timer);
    if(mode==='paid')process.exit(1);
    fs.writeFileSync(path.join(home,'.env'),'MISTRAL_API_KEY=synthetic-native-key\\n',{mode:0o600});
@@ -173,4 +176,43 @@ it('invalidates an existing Free receipt when native identity fails and browser 
   expect(JSON.parse((await readFile(join(paths.home, 'auth-invocations.jsonl'), 'utf8')).trim()).action).toBe('check');
   await expect(readFile(paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(readMistralVibeFreePlanReceipt(directory)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+const approvePairing = (paths: ReturnType<typeof mistralVibePaths>, beforeApproval?: () => Promise<void>) => ({ signup: vi.fn(async (_service: string, url: string) => {
+  if (new URL(url).pathname !== '/codestral/cli/authenticate') return;
+  await beforeApproval?.();
+  await writeFile(join(paths.home, 'browser-approved'), 'yes');
+}) });
+
+it('stages native login inside a signup attempt and rolls back the published credential when verification fails', async () => {
+  const paths = await installed();
+  await recordDataSharingConsent(directory, ['mistral-vibe']);
+  let published = '';
+  const result = await runSignupAttempt({
+    id: 'mistral-vibe', directory,
+    acquire: async () => {
+      await setupMistralVibe({ directory, squire: approvePairing(paths), signal: AbortSignal.timeout(5000) });
+      published = await readFile(join(paths.home, '.env'), 'utf8');
+    },
+    verify: async () => ({ ok: false, reason: 'key test failed' })
+  });
+  expect(result.status).toBe('failed');
+  const [loginHome] = (await readFile(join(paths.home, 'vibe-homes.log'), 'utf8')).trim().split('\n');
+  expect(loginHome!.startsWith(join(directory, '.signup-staging-'))).toBe(true);
+  expect(published).toBe('MISTRAL_API_KEY=synthetic-native-key\n');
+  await expect(readFile(join(paths.home, '.env'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('does not publish a staged native login over a credential another process wrote during sign-in', async () => {
+  const paths = await installed();
+  await recordDataSharingConsent(directory, ['mistral-vibe']);
+  const squire = approvePairing(paths, () => writeFile(join(paths.home, '.env'), 'MISTRAL_API_KEY=newer-native-key\n', { mode: 0o600 }));
+  const result = await runSignupAttempt({
+    id: 'mistral-vibe', directory,
+    acquire: async () => { await setupMistralVibe({ directory, squire, signal: AbortSignal.timeout(5000) }); }
+  });
+  expect(result.status).toBe('failed');
+  expect(await readFile(join(paths.home, '.env'), 'utf8')).toBe('MISTRAL_API_KEY=newer-native-key\n');
+  await expect(readFile(paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 });

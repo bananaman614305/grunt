@@ -1,5 +1,5 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { constants, lstatSync, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
+import { hasOwnerMode, openPrivateFile, readPrivateJsonSync, writePrivateFileAtomic } from './private-file.js';
+import { constants, lstatSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -22,24 +22,14 @@ const serialized = (serviceSources: readonly string[], selectedSources: readonly
 };
 
 function readValidatedAutomaticPool(directory: string): AutomaticPool | undefined {
-  let fd: number | undefined;
   try {
     const parent = lstatSync(directory);
     if (!parent.isDirectory() || !owned(parent, 0o700)) return;
-    const path = join(directory, AUTOMATIC_POOL_FILE);
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = fstatSync(fd);
-    if (!info.isFile() || !owned(info, 0o600) || info.size > 16384) return;
-    if (process.platform === 'win32') {
-      const current = lstatSync(path);
-      if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return;
-    }
-    const value = JSON.parse(readFileSync(fd, 'utf8')) as Partial<AutomaticPool>;
-    if (value.version !== 1 || value.mode !== 'automatic' || !idList(value.serviceSources)) return;
+    const value = readPrivateJsonSync(join(directory, AUTOMATIC_POOL_FILE), { maxBytes: 16384 }) as Partial<AutomaticPool> | undefined;
+    if (value?.version !== 1 || value.mode !== 'automatic' || !idList(value.serviceSources)) return;
     if (value.selectedSources !== undefined && !idList(value.selectedSources)) return;
     return value as AutomaticPool;
   } catch { return; }
-  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 /**

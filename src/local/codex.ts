@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { userTurns } from './harness.js';
 import { executable } from './multiplexer.js';
+import { killProcessGroup } from './process-utils.js';
 import { preventReplay, replayTimeout, SourceError } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
@@ -24,23 +25,29 @@ export class Codex {
     const binary = await executable('codex');
     signal.throwIfAborted();
     return await new Promise<string>((resolve, reject) => {
-      const child = spawn(binary, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+      // A private process group lets cancellation reach Codex's own children.
+      const child = spawn(binary, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
       let stdout = '', stderr = '', oversized = false;
       let force: ReturnType<typeof setTimeout> | undefined;
-      const abort = () => { child.kill(); force = setTimeout(() => child.kill('SIGKILL'), 1000); };
+      const abort = () => { killProcessGroup(child.pid, 'SIGTERM'); force ??= setTimeout(() => killProcessGroup(child.pid), 1000); };
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) abort();
       child.stdout.on('data', (chunk: Buffer) => {
         if (input && chunk.length) providerLiveness()?.activity();
         stdout += chunk.toString();
-        if (stdout.length > 8 * 1024 * 1024) { oversized = true; stdout = ''; child.kill('SIGKILL'); }
+        if (stdout.length > 8 * 1024 * 1024) { oversized = true; stdout = ''; killProcessGroup(child.pid); }
       });
       child.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-65536); });
       child.stdin.on('error', () => {});
       child.stdin.end(input);
-      child.once('error', () => {});
+      child.once('error', () => {
+        signal.removeEventListener('abort', abort); if (force) clearTimeout(force);
+        reject(new SourceError('not_installed', 'Codex CLI could not start. Install Codex, then run: codex login'));
+      });
       child.once('close', code => {
         signal.removeEventListener('abort', abort); if (force) clearTimeout(force);
+        // A wrapper may exit before its children; reap only the group we launched.
+        if (signal.aborted || oversized) killProcessGroup(child.pid);
         if (signal.aborted) reject(new SourceError('timeout', 'Codex request timed out or was cancelled'));
         else if (code !== 0 || oversized) reject(failure(stdout + stderr));
         else resolve(stdout + (args[0] === 'login' ? stderr : ''));
@@ -86,7 +93,6 @@ export class Codex {
       }
       if (!text) throw new SourceError('upstream', 'Codex returned no assistant text');
       if (thread || session) this.sessions.set(key(turns), thread ?? session!);
-      console.error('grunt source: codex');
       return { text };
     } catch (error) {
       caller.throwIfAborted();

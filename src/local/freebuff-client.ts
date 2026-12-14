@@ -130,19 +130,24 @@ export async function prepareFreebuffClient(options: { home: string; pkg: string
   const source = patchFreebuffBundle(modules[entry]!.contents.toString('utf8'), assets);
   await rm(join(options.pkg, BUNDLE_DIR), { recursive: true, force: true });
   const staging = `${hostDir}.tmp-${randomBytes(4).toString('hex')}`;
-  await mkdir(staging, { recursive: true, mode: 0o700 });
-  for (const [index, module] of modules.entries()) {
-    if (index === entry) continue;
-    const file = join(staging, module.name.slice(BUNFS_ROOT.length));
-    await writeFile(file, module.contents, { mode: 0o600 });
-    // Freebuff runs its bundled ripgrep and loads its native terminal library from these files.
-    if (module.contents.length >= 4 && [0x464c457f, 0xfeedfacf].includes(module.contents.readUInt32LE(0))) {
-      await chmod(file, 0o700);
+  try {
+    await mkdir(staging, { recursive: true, mode: 0o700 });
+    for (const [index, module] of modules.entries()) {
+      if (index === entry) continue;
+      const file = join(staging, module.name.slice(BUNFS_ROOT.length));
+      await writeFile(file, module.contents, { mode: 0o600 });
+      // Freebuff runs its bundled ripgrep and loads its native terminal library from these files.
+      if (module.contents.length >= 4 && [0x464c457f, 0xfeedfacf].includes(module.contents.readUInt32LE(0))) {
+        await chmod(file, 0o700);
+      }
     }
+    await writeFile(join(staging, 'freebuff.js'), source, { mode: 0o600 });
+    await writeFile(join(staging, '.complete'), '', { mode: 0o600 });
+    await rename(staging, hostDir);
+  } finally {
+    // After a successful rename this path no longer exists.
+    await rm(staging, { recursive: true, force: true });
   }
-  await writeFile(join(staging, 'freebuff.js'), source, { mode: 0o600 });
-  await writeFile(join(staging, '.complete'), '', { mode: 0o600 });
-  await rename(staging, hostDir);
   return { bundle };
 }
 
@@ -722,6 +727,8 @@ export async function withFreebuffBridge<T>(endpoint: NativeToolEndpoint, projec
       else chunks.push(chunk);
     });
     req.on('end', () => {
+      // An oversized body was already refused by destroying the request.
+      if (req.destroyed) return;
       void (async () => {
         const body = record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         const plan = body.kind === 'files' || body.kind === 'optional' ? map.readFiles(body.filePaths, body.fileWindows, body.kind === 'optional')

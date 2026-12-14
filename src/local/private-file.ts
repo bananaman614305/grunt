@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
@@ -49,7 +49,8 @@ export async function hashPrivateFiles(paths: readonly string[]): Promise<string
   return createHash('sha256').update(hashes.map(hash => hash ?? '').join(':')).digest('hex');
 }
 
-function isSqliteBusy(error: unknown): boolean {
+/** True for SQLite lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`). */
+export function isSqliteBusy(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const code = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
   const message = 'message' in error ? String((error as { message?: unknown }).message ?? '') : '';
@@ -130,6 +131,11 @@ export interface SqliteLockOptions {
   timeoutMessage?: string | undefined;
   /** Error message when the lock database is not a private regular file. */
   unsafeMessage?: string | undefined;
+  /**
+   * Fail at once with the SQLite busy error (see `isSqliteBusy`) instead of
+   * waiting when another holder, in this process or another, has the lock.
+   */
+  nonBlocking?: boolean | undefined;
 }
 
 async function acquireSqliteLock<T>(
@@ -156,7 +162,7 @@ async function acquireSqliteLock<T>(
         }
         transaction = await db.transaction('write');
       } catch (error) {
-        if (!isSqliteBusy(error)) throw error;
+        if (!isSqliteBusy(error) || options.nonBlocking) throw error;
         if (Date.now() >= deadline) {
           throw new Error(options.timeoutMessage ?? 'Timed out waiting for private file lock');
         }
@@ -238,6 +244,9 @@ export async function withSqliteLockFile<T>(
   // Canonicalize only the directory so a symlinked lock database is opened (and
   // rejected) as itself rather than through its target.
   const queueKey = join(await canonicalizeLockTarget(dirname(resolve(lockPath))), basename(lockPath));
+  if (options.nonBlocking && lockChains.has(queueKey)) {
+    throw Object.assign(new Error('SQLITE_BUSY: lock is held in this process'), { code: 'SQLITE_BUSY' });
+  }
   return serializeLockKey(queueKey, () => acquireSqliteLock(lockPath, work, options), options);
 }
 
@@ -302,31 +311,29 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
 
 /**
  * Creates `directory` (mode 0700) when asked and fails with `message` unless it
- * is a real directory, not a symlink, owned by this user with mode 0700.
+ * is a real directory, not a symlink, owned by this user with mode 0700. Pass
+ * `mode: 0` with `mask: 0o077` to accept any owner-only mode.
  */
 export async function ensurePrivateDirectory(
   directory: string,
-  options: { create?: boolean | undefined; message?: string | undefined } = {}
+  options: { create?: boolean | undefined; message?: string | undefined; mode?: number | undefined; mask?: number | undefined } = {}
 ): Promise<void> {
   if (options.create) await mkdir(directory, { recursive: true, mode: 0o700 });
   const stat = await lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, options.mode ?? 0o700, options.mask)) {
     throw new Error(options.message ?? 'Unsafe private directory');
   }
 }
 
 /**
  * Reads and parses a small private JSON file without following symlinks or
- * blocking on FIFOs. Returns undefined when the file is absent; throws `message`
- * when it is not a private regular file within `maxBytes`. `mode` is the exact
- * permission the file must carry (default 0600); pass `mask: 0o077` with
- * `mode: 0` to accept any owner-only mode.
- */
-/**
- * Reads a small owner-only JSON file without following symlinks. A missing
- * file reads as undefined and other open failures throw `message`, unless
- * `rawOpenErrors` rethrows every open failure unchanged. `afterOpen` runs once
- * the file is open and before it is checked or parsed.
+ * blocking on FIFOs. A missing file reads as undefined; other open failures
+ * throw `message`, unless `rawOpenErrors` rethrows every open failure
+ * unchanged. Throws `message` when the file is not a private regular file
+ * within `maxBytes`. `mode` is the exact permission the file must carry
+ * (default 0600); pass `mask: 0o077` with `mode: 0` to accept any owner-only
+ * mode. `afterOpen` runs once the file is open and before it is checked or
+ * parsed.
  */
 export async function readPrivateJson(
   path: string,
@@ -354,6 +361,45 @@ export async function readPrivateJson(
 }
 
 /**
+ * Synchronous `readPrivateJson` for callers that cannot await. A missing file
+ * reads as undefined; any other unsafe or unreadable file throws `message`.
+ */
+export function readPrivateJsonSync(
+  path: string,
+  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined } = {}
+): unknown {
+  const message = options.message ?? 'Unsafe private file';
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (isMissing(error)) return undefined;
+    throw new Error(message, { cause: error });
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > (options.maxBytes ?? 1024 * 1024)) {
+      throw new Error(message);
+    }
+    // Windows has no O_NOFOLLOW; confirm the opened file is still the path's file.
+    if (process.platform === 'win32') {
+      const current = lstatSync(path);
+      if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error(message);
+    }
+    return JSON.parse(readFileSync(fd, 'utf8')) as unknown;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  // Windows cannot open a directory for fsync through Node's file API.
+  if (process.platform === 'win32') return;
+  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await directory.sync(); } finally { await directory.close(); }
+}
+
+/**
  * Writes `content` to a sibling temporary file and renames it over `path`.
  * Does not take the cross-process lock; callers either hold their own lock or
  * own the file exclusively.
@@ -369,16 +415,21 @@ export async function writeAtomicPrivateFileUnlocked(
     beforeRename?: (() => Promise<boolean> | boolean) | undefined;
     /** Runs synchronously right after the rename publishes the file. */
     onRenamed?: (() => void) | undefined;
+    /** Flush the temporary file's data to disk before the rename. */
+    flush?: boolean | undefined;
+    /** Flush the parent directory after the rename so the new name survives a crash. */
+    syncDirectory?: boolean | undefined;
   } = {}
 ): Promise<boolean> {
   if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx' });
+    await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx', flush: options.flush === true });
     options.signal?.throwIfAborted();
     if (options.beforeRename && !await options.beforeRename()) return false;
     await rename(temporary, path);
     options.onRenamed?.();
+    if (options.syncDirectory) await syncDirectory(dirname(path));
     return true;
   } finally {
     await rm(temporary, { force: true });
@@ -401,8 +452,13 @@ export async function writePrivateFileAtomic(
   }, { createDir: true, signal: options.signal });
 }
 
-export async function removePrivateFile(path: string): Promise<void> {
-  const observer = privateFileObserverStorage.getStore();
+/**
+ * Removes a private file under its cross-process lock. An active signup
+ * attempt records the removal for rollback unless `trackAttempt` is false;
+ * pass false for an intentional revocation that rollback must not undo.
+ */
+export async function removePrivateFile(path: string, options: { trackAttempt?: boolean | undefined } = {}): Promise<void> {
+  const observer = options.trackAttempt === false ? undefined : privateFileObserverStorage.getStore();
   await serializePrivateFile(path, async () => {
     const prior = observer ? await readPrivateFileSnapshotUnlocked(path) : undefined;
     await rm(path, { force: true });
@@ -454,11 +510,6 @@ export async function readPrivateFileHash(path: string): Promise<string | undefi
   return serializePrivateFile(path, async () => hashFileBuffer(await readPrivateFileSnapshotUnlocked(path)), { createDir: false });
 }
 
-/**
- * Compares the current file content hash against `expectedWrittenHash` under
- * the same cross-process per-path lock and restores `prior` (or deletes the
- * file when absent) only while the expected write is still current.
- */
 /**
  * Compare-and-swap publish: replaces `path` with `content` only while its
  * current contents still hash to `expectedHash` (undefined means absent).

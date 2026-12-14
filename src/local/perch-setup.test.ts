@@ -6,6 +6,7 @@ import * as Perch from './perch.js';
 import type { PerchProcesses } from './perch-process.js';
 import { installPerch, setupPerch } from './perch-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { runSignupAttempt } from './signup-attempt.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 
 // Tiny deterministic package fixtures exercise the installer's real digest and
@@ -36,7 +37,7 @@ async function fixture() {
   const command = vi.fn<PerchProcesses['command']>(async (_program, _args, options) => {
     options.onLine?.('Signing in using https://app.perchai.app.', 'stdout');
     options.onLine?.('Open https://app.perchai.app/api/perch-terminal/cli-auth/start?state=private-pairing-nonce', 'stdout');
-    await writeFile(paths.authFile, 'synthetic CLI-owned private session', { mode: 0o600 });
+    await writeFile(join(options.env.PERCH_CLI_AUTH_DIR!, 'cli-auth-session.json'), 'synthetic CLI-owned private session', { mode: 0o600 });
     return { code: 0, stdout: 'native login completed' };
   });
   const processes = { command, acp: vi.fn<PerchProcesses['acp']>() };
@@ -76,7 +77,40 @@ it('verifies active Starter before official native pairing and checks the exact 
   expect(f.configureMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.squire.signup.mock.invocationCallOrder[2]!);
   expect(f.verifyMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.configureMemory.mock.invocationCallOrder[0]!);
   expect(JSON.stringify(notify.mock.calls)).not.toMatch(/nonce|session|token|https:/i);
-  expect((await readdir(f.paths.home)).some(name => name.startsWith('.login-'))).toBe(false);
+  expect((await readdir(f.paths.work)).some(name => name.startsWith('login-'))).toBe(false);
+});
+
+it('stages native login inside a signup attempt and rolls back the published session when verification fails', async () => {
+  const f = await fixture();
+  await recordDataSharingConsent(directory, ['perch']);
+  let published = '';
+  const result = await runSignupAttempt({
+    id: 'perch', directory,
+    acquire: async () => { await setupPerch(f.options); published = await readFile(f.paths.authFile, 'utf8'); },
+    verify: async () => ({ ok: false, reason: 'key test failed' })
+  });
+  expect(result.status).toBe('failed');
+  const authDirectory = f.command.mock.calls[0]![2].env.PERCH_CLI_AUTH_DIR!;
+  expect(authDirectory).not.toBe(f.paths.auth);
+  expect(authDirectory.startsWith(join(directory, '.signup-staging-'))).toBe(true);
+  expect(published).toBe('synthetic CLI-owned private session');
+  await expect(stat(f.paths.authFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('does not publish a staged native login over a session another process wrote during sign-in', async () => {
+  const f = await fixture();
+  await recordDataSharingConsent(directory, ['perch']);
+  const original = f.command.getMockImplementation()!;
+  f.command.mockImplementation(async (program, args, options) => {
+    const result = await original(program, args, options);
+    await writeFile(f.paths.authFile, 'newer session from another process', { mode: 0o600 });
+    return result;
+  });
+  const result = await runSignupAttempt({ id: 'perch', directory, acquire: async () => { await setupPerch(f.options); } });
+  expect(result.status).toBe('failed');
+  expect(await readFile(f.paths.authFile, 'utf8')).toBe('newer session from another process');
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('reuses a current receipt only after a native refresh-and-identity check without more OAuth', async () => {

@@ -7,12 +7,13 @@ import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { shellQuote } from './process-utils.js';
+import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source-contract.js';
 import {
@@ -108,9 +109,9 @@ export function appSandboxPaths(id: string, directory = configRoot()): AppSandbo
 }
 
 async function ensurePrivateDir(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
+  try { await ensurePrivateDirectory(path, { create: true, mode: 0, mask: 0o077 }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code) throw error;
     throw new SourceError('not_installed', `Unsafe private app directory: ${path}. Run: ${privateDirFixCommand(path)}`);
   }
 }
@@ -183,16 +184,11 @@ export async function createAppHomeTempDir(homeDir: string, prefix: string): Pro
 export async function readAppState(id: string, directory = configRoot()): Promise<DeclarativeAppState | undefined> {
   const paths = appSandboxPaths(id, directory);
   try {
-    const file = await openPrivateFile(paths.stateFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const st = await file.stat();
-      if (!st.isFile() || !hasOwnerMode(st, 0o600) || st.size > 16384) return undefined;
-      const parsed = JSON.parse(await file.readFile('utf8')) as Partial<DeclarativeAppState>;
-      if (parsed.version !== 1 || typeof parsed.installerFingerprint !== 'string' || typeof parsed.binaryRelPath !== 'string' || typeof parsed.installedAt !== 'string') {
-        return undefined;
-      }
-      return parsed as DeclarativeAppState;
-    } finally { await file.close(); }
+    const parsed = await readPrivateJson(paths.stateFile, { maxBytes: 16384 }) as Partial<DeclarativeAppState> | undefined;
+    if (parsed?.version !== 1 || typeof parsed.installerFingerprint !== 'string' || typeof parsed.binaryRelPath !== 'string' || typeof parsed.installedAt !== 'string') {
+      return undefined;
+    }
+    return parsed as DeclarativeAppState;
   } catch { return undefined; }
 }
 
@@ -292,7 +288,7 @@ export async function cleanAppSandbox(
         }
       }
     }
-    await rm(paths.stateFile, { force: true });
+    await removePrivateFile(paths.stateFile);
     await removeTree(paths.root);
     return existed;
   });
@@ -818,9 +814,7 @@ export async function createOpenerPipe(
     `PIPE="\${GRUNT_OPENER_PIPE:-${SANDBOX_OPENER_PIPE}}"`,
     '[ -p "$PIPE" ] && printf \'%.4096s\\n\' "$1" > "$PIPE" 2>/dev/null || true'
   ].join('\n') + '\n';
-  for (const name of ['open', 'xdg-open', 'x-www-browser', 'www-browser']) {
-    await writeFile(join(openerDir, name), shimScript, { mode: 0o755, flag: 'wx' });
-  }
+  await writeBrowserOpenerShims(openerDir, shimScript, 0o755);
 
   let totalBytes = 0;
   const makeLineConsumer = () => {
@@ -908,10 +902,9 @@ export async function runSandboxedCommand(
   return await new Promise((resolveResult, reject) => {
     let stdout = '', stderr = '', bytes = 0, failure: unknown;
     const partial = { stdout: '', stderr: '' };
-    const kill = () => {
-      if (!child.pid) return;
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* exited */ }
-    };
+    // A multi-byte character can straddle two chunks.
+    const decoder = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+    const kill = () => killProcessGroup(child.pid);
     const fail = (err: unknown) => { failure ??= err; kill(); };
     const abort = () => fail(options.signal.reason);
     const timer = options.timeoutMs === undefined ? undefined
@@ -921,7 +914,7 @@ export async function runSandboxedCommand(
     const consume = (chunk: Buffer, stream: 'stdout' | 'stderr') => {
       bytes += chunk.length;
       if (bytes > limit) { fail(new SourceError('upstream', 'Sandboxed app output exceeded limit')); return; }
-      const text = chunk.toString('utf8');
+      const text = decoder[stream].write(chunk);
       if (stream === 'stdout') stdout += text;
       else stderr = (stderr + text).slice(-65536);
       if (!options.onLine) return;
@@ -941,6 +934,12 @@ export async function runSandboxedCommand(
       clearTimeout(timer);
       options.signal.removeEventListener('abort', abort);
       kill();
+      for (const stream of ['stdout', 'stderr'] as const) {
+        const rest = decoder[stream].end();
+        if (stream === 'stdout') stdout += rest;
+        else stderr = (stderr + rest).slice(-65536);
+        partial[stream] += rest;
+      }
       if (!failure && !options.signal.aborted && options.onLine) {
         for (const stream of ['stdout', 'stderr'] as const) {
           if (partial[stream].trim()) {

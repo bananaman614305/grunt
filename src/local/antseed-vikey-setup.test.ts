@@ -155,3 +155,11 @@ it('rejects a symlinked ancestor before installing files outside the private sou
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
   await expect(readFile(join(outside, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
+it('removes a promoted installation and its native home when setup fails after promotion', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory);
+  // An existing entry where the plugin link belongs makes setup fail after the runtime is promoted.
+  await put(join(p.nativeHome, '.antseed/plugins/node_modules'), 'unexpected');
+  await chmod(p.home, 0o700); await chmod(p.nativeHome, 0o700); await chmod(join(p.nativeHome, '.antseed'), 0o700); await chmod(join(p.nativeHome, '.antseed/plugins'), 0o700);
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  for (const path of [p.runtime, p.nativeHome, p.config, p.receipt]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});

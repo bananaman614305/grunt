@@ -1,10 +1,11 @@
 import { recordVerifiedCredential } from './attempt-context.js';
 import { providerLiveness } from './provider-liveness.js';
-import { hashPrivateFiles, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hashPrivateFiles, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
@@ -50,13 +51,17 @@ export function perchPaths(directory = directoryDefault()) {
     nativeHome: join(home, 'native-home'), consent: join(home, 'consent'), splash: join(home, 'splash'), background: join(home, 'background'),
     work: join(home, 'work'), receipt: join(home, 'free-plan.json'), installReceipt: join(home, 'installation.json') };
 }
-/** HOME stays unchanged. Only documented native configuration paths are isolated. */
-export function perchEnvironment(directory = directoryDefault(), requestDirectory?: string): NodeJS.ProcessEnv {
+/**
+ * HOME stays unchanged. Only documented native configuration paths are isolated.
+ * `authDirectory` replaces the live auth directory, so a native login can write
+ * to an attempt-owned staging directory instead.
+ */
+export function perchEnvironment(directory = directoryDefault(), requestDirectory?: string, authDirectory?: string): NodeJS.ProcessEnv {
   const p = perchPaths(directory), local = (name: 'settings' | 'state' | 'grants' | 'telemetry' | 'nativeHome' | 'consent' | 'splash' | 'background') => requestDirectory ? join(requestDirectory, name) : p[name];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:perch_|aws_|azure_|google_|gcp_|openai_|openrouter_|anthropic_|grok_|deepseek_|mistral_|qianfan_|cloudflare_|cf_|fireworks_|coreweave_|together_|crusoe_|gemini_|vertex_|wandb_|kimi_|moonshot_|zai_|zhipu_|minimax_|modal_|bedrock_|ai_gateway_|hf_|huggingface_)/i.test(key) && !/^node_(?:options|path|compile_cache)$/i.test(key)
     && !/^(?:SHELL|BASH_ENV|ENV|ZDOTDIR|LD_PRELOAD|DYLD_INSERT_LIBRARIES)$/i.test(key)
     && !/(?:^|_)(?:api_key|auth_token|access_token|refresh_token|secret|secret_key|token)$/i.test(key)));
-  return { ...env, PERCH_HOME: local('nativeHome'), PERCH_CLI_AUTH_DIR: p.auth, PERCH_CLI_SETTINGS_DIR: local('settings'),
+  return { ...env, PERCH_HOME: local('nativeHome'), PERCH_CLI_AUTH_DIR: authDirectory ?? p.auth, PERCH_CLI_SETTINGS_DIR: local('settings'),
     PERCH_CLI_STATE_DIR: local('state'), PERCH_CLI_GRANTS_DIR: local('grants'), PERCH_CLI_TELEMETRY_DIR: local('telemetry'),
     PERCH_CLI_CONSENT_DIR: local('consent'), PERCH_CLI_SPLASH_DIR: local('splash'), PERCH_BACKGROUND_TASK_DIR: local('background'),
     PERCH_CLI_HEAP_DIAG: 'off', PERCH_GIT_ATTRIBUTION: 'off' };
@@ -86,17 +91,12 @@ function installation(value: unknown): PerchInstallReceipt {
   return { version: 1, packageVersion: PERCH_VERSION, tarballSha256: PERCH_TARBALL_SHA256, npmIntegrity: PERCH_NPM_INTEGRITY };
 }
 export async function perchPrivateDirectory(path: string, create = false) {
-  if (create) await mkdir(path, { recursive: true, mode: 0o700 });
-  const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) throw eligibilityError();
+  try { await ensurePrivateDirectory(path, { create, mode: 0, mask: 0o077 }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code) throw error; throw eligibilityError(); }
 }
 async function privateJSON(path: string, limit = 4096): Promise<unknown> {
-  const file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = await file.stat();
-    if (!st.isFile() || !hasOwnerMode(st, 0o600) || st.size > limit) throw eligibilityError();
-    return JSON.parse(await file.readFile('utf8'));
-  } finally { await file.close(); }
+  try { return await readPrivateJson(path, { maxBytes: limit, rawOpenErrors: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code) throw error; throw eligibilityError(); }
 }
 async function writeReceipt(directory: string, path: string, value: unknown) {
   const p = perchPaths(directory); await perchPrivateDirectory(p.home, true);
@@ -288,11 +288,7 @@ async function readSnapshot(request: string, sessionId: string, signal: AbortSig
         if (snapshot.turnApiUsage) return snapshot;
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
-    await new Promise<void>((resolveWait, reject) => {
-      const abort = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); reject(signal.reason); };
-      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolveWait(); }, 100);
-      signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-    });
+    await delay(100, undefined, { signal });
   }
   throw new SourceError('upstream', 'Perch returned no authoritative native usage');
 }
@@ -418,7 +414,7 @@ export class Perch implements Source {
       if (!text.trim()) throw new SourceError('upstream', 'Perch returned no assistant text');
       return withEnding({ text, ...usage }, completionEnding(result.stopReason, undefined, false));
     } catch (error) {
-      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused' && !(error instanceof PromptPolicyRefusal)))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
+      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused' && !(error instanceof PromptPolicyRefusal)))) await removePrivateFile(perchPaths(this.directory).receipt, { trackAttempt: false }).catch(() => {});
       if (caller.aborted) throw new SourceError('cancelled', 'Perch request cancelled');
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Perch stopped during shutdown');
       if (signal.aborted) throw replayTimeout('Perch request timed out', true);

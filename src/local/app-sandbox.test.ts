@@ -401,6 +401,30 @@ describe('app-sandbox', () => {
     });
   });
 
+  it('keeps multi-byte characters intact when output arrives split across chunks', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-utf8-');
+    const paths = await prepareAppDirectories('utf8-app', configDir);
+    await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+    const reqWork = await makeTemp('grunt-utf8-work-');
+    const { mounts } = await collectHostRuntimeMounts({});
+    // Write the first byte of a two-byte character, pause, then write the rest.
+    const script = 'const b = Buffer.from("é\\n"); process.stdout.write(b.subarray(0, 1)); setTimeout(() => process.stdout.write(b.subarray(1)), 100);';
+    const lines: string[] = [];
+    const res = await runSandboxedCommand('node', ['-e', script], {
+      mode: 'run',
+      pkgDir: paths.pkg,
+      homeDir: paths.home,
+      workDir: reqWork,
+      extraRuntimeMounts: mounts
+    }, { signal: AbortSignal.timeout(15000), timeoutMs: 15000, backend, onLine: line => lines.push(line) });
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe('é\n');
+    expect(lines).toEqual(['é']);
+  });
+
   it('cleanAppSandbox removes read-only 0o500 cache directories created by sandboxed CLIs', async () => {
     const configDir = await makeTemp('grunt-clean-ro-');
     const paths = await prepareAppDirectories('ro-app', configDir);
