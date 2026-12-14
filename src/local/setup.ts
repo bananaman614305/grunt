@@ -3,7 +3,7 @@ import { BEATAPI_STORE } from './beatapi-setup.js';
 import { IFM_STORE } from './ifm-setup.js';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
@@ -481,11 +481,11 @@ function registryEntry(registry: Registry, provider: string, url: string | undef
   return registry.adapters.find(a => a.id === provider) ?? registry.adapters.find(a => host(a.signup) !== undefined && host(a.signup) === host(url));
 }
 const utcMinuteKeyName = (now = new Date()) => `grunt-${now.toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-')}`;
-export function squireStore(service: string, registry: Registry = bundledRegistry) {
+export function squireStore(service: string, registry: Registry = bundledRuntimeRegistry) {
   if (service === 'gemini') return GEMINI_STORE;
   const builtin = [POLLINATIONS_STORE, BEATAPI_STORE, IFM_STORE].find(store => store.service === service);
   if (builtin) return builtin;
-  const entry = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === service
+  const entry = registry.adapters.find(adapter => adapter.id === service
     || isDeclarativeAdapter(adapter) && adapter.declarative.vaultService === service);
   return isDeclarativeAdapter(entry) ? declarativeSquireStore(entry) : undefined;
 }
@@ -524,7 +524,7 @@ export class BrowserSquire implements SetupSquire {
     onBrokerStart?: () => void;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   } = {}) {
-    this.models = new SignupModels(this.directory, () => this.options.registry?.() ?? bundledRegistry);
+    this.models = new SignupModels(this.directory, () => this.options.registry?.() ?? bundledRuntimeRegistry);
   }
   private get directory() { return this.options.directory ?? configRoot(); }
   get connectState(): 'existing' | 'installed' { return this.connectionState; }
@@ -949,7 +949,7 @@ export class BrowserSquire implements SetupSquire {
       ...(attemptSignal ? [attemptSignal] : [])
     ]);
     const pending = (async () => {
-      const currentRegistry = this.options.registry?.() ?? bundledRegistry;
+      const currentRegistry = this.options.registry?.() ?? bundledRuntimeRegistry;
       const resolvedUrl = url ?? registryEntry(currentRegistry, provider, undefined)?.signup ?? PROVIDERS[provider];
       const id = registryEntry(currentRegistry, provider, resolvedUrl)?.id ?? provider;
       if (isRegistryRetired(currentRegistry, id)) throw new Error(`${id}: free offer is retired`);
@@ -968,8 +968,8 @@ export class BrowserSquire implements SetupSquire {
     });
   }
   private async driveOnce(provider: string, url: string | undefined, goal: string | undefined, service: AbortSignal): Promise<Run> {
-    const currentRegistry = this.options.registry?.() ?? bundledRegistry;
-    const resolvedEntry = registryEntry(resolveRegistryMigrations(currentRegistry), provider, url);
+    const currentRegistry = this.options.registry?.() ?? bundledRuntimeRegistry;
+    const resolvedEntry = registryEntry(currentRegistry, provider, url);
     const canonicalId = resolvedEntry?.id ?? provider;
     const dropped = (reason: string, options: { ownerAction?: true; detail?: string } = {}): Run => {
       this.failures.set(provider, reason);
@@ -1116,13 +1116,13 @@ export class BrowserSquire implements SetupSquire {
     timeout: async (provider: string, url = PROVIDERS[provider]) => {
       const active = this.services.get(provider);
       if (!this.signal.aborted && !active?.signal.aborted) {
-        const id = registryEntry(this.options.registry?.() ?? bundledRegistry, provider, url)?.id ?? provider;
+        const id = registryEntry(this.options.registry?.() ?? bundledRuntimeRegistry, provider, url)?.id ?? provider;
         this.options.signedUp?.(id, false);
       }
       await this.cancelSignup(provider);
     },
     start: async (input: ProvisionInput) => {
-      const entry = resolveRegistryMigrations(this.options.registry?.() ?? bundledRegistry).adapters.find(adapter => adapter.id === input.service);
+      const entry = (this.options.registry?.() ?? bundledRuntimeRegistry).adapters.find(adapter => adapter.id === input.service);
       if (isDeclarativeAdapter(entry) && entry.declarative.compatibleApi?.setup?.keyName === 'utc-minute') {
         this.signupFacts.set(input.service, { key_name: utcMinuteKeyName() });
       }
@@ -1183,7 +1183,7 @@ export async function bootstrapKilo(
 
 export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean; tracker?: SignupAttemptRollbackTracker } = {}) {
   const location = options.directory ?? configRoot();
-  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
+  const currentRegistry = options.registry?.() ?? bundledRuntimeRegistry;
   if (!options.skipPreflight) {
     const retired = providers.find(provider => disabledAdapters.has(provider));
     if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { BENCHMARK_BOARDS, dispatchGate, effectiveModelScore, evaluateModel, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type BenchmarkBoard, type ModelEvaluation, type ModelRecord } from './model-gate.js';
+import { dispatchGate, effectiveModelScore, evaluateModel, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -407,7 +407,7 @@ export function selectableModels(adapter: Adapter | undefined): string[] {
 // Catalog-backed routes evaluate only their verified live offers so status never
 // attributes unrelated models from models.json to a route, and never blocks
 // catalog discovery before live context is read.
-export function modelEvaluations(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; evaluation: ModelEvaluation }[] {
+export function modelEvaluations(source: string | Adapter, registry: Registry = bundledRuntimeRegistry): { model: string; evaluation: ModelEvaluation }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return [];
   const records = registry.modelScores ?? bundledModels;
@@ -424,7 +424,7 @@ export function modelEvaluations(source: string | Adapter, registry: Registry = 
 // True when a positively scored model on this adapter has a stale below-floor
 // provider context reading, so automatic routing should refresh metadata/catalog
 // before deciding admission (inference stays gated until context is confirmed).
-export function hasStaleContextRecheck(source: string | Adapter, registry: Registry = bundledRegistry): boolean {
+export function hasStaleContextRecheck(source: string | Adapter, registry: Registry = bundledRuntimeRegistry): boolean {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return false;
   const records = registry.modelScores ?? bundledModels;
@@ -438,7 +438,7 @@ export function hasStaleContextRecheck(source: string | Adapter, registry: Regis
 // Rejected models (< 0) never route. Inside an automatic dispatch (`dispatchGate`),
 // only positively scored models (> 0) are eligible; outside it, unscored (0) models
 // are also allowed after positively scored ones.
-export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
+export function admittedModels(source: string | Adapter, registry: Registry = bundledRuntimeRegistry): string[] {
   const evaluated = modelEvaluations(source, registry);
   const automatic = dispatchGate.getStore() !== undefined;
   return evaluated
@@ -457,9 +457,6 @@ export const DECLARATIVE_FIELDS = [
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
-const LEGACY_TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
-const LEGACY_STABLE_ADAPTERS = new Set(['opencode', 'zro', 'tokenharbor', 'runcrate']);
-const legacyTierOf = (id: string): 'stable' | 'experimental' => LEGACY_STABLE_ADAPTERS.has(id) ? 'stable' : 'experimental';
 export const installers: Readonly<Record<string, string>> = { opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
 export const knownAdapters = new Set(Object.keys(installers));
 // The v1 wire format keeps these descriptors for installed clients. Current
@@ -487,11 +484,6 @@ const shippedApps: Readonly<Record<string, DeclarativeAppConfig>> = {
 export const hasShippedAppMigration = (id: string) => Object.hasOwn(shippedApps, id);
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
 export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini']);
-// Only the compatibility publishers use the capabilities of released validators.
-const legacyImageAdapters = new Set<string>(['kilo']);
-const v4ImageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate', 'cloudflare']);
-const postV4Adapters = new Set<string>(['gemini']);
-const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
 // Shipped adapters whose code serves exactly one model.
 export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Trusted signup URLs and expiry ceilings baked into the client for retired migrated adapters
@@ -515,7 +507,7 @@ export const disabledAdapters = new Set(['apinex', 'clixad']);
 // Removed adapter IDs stay out of knownAdapters, disabledAdapters, and /v1/status,
 // while remaining filtered from saved GRUNT_SOURCES lists and rejected if named as a model.
 export const removedAdapters = new Set(['freebuff']);
-const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+export const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const nonBlank = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
@@ -582,7 +574,7 @@ export function isSupportedAdapter(adapter: Adapter): boolean {
   return !disabledAdapters.has(adapter.id) && (knownAdapters.has(adapter.id) || isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter));
 }
 
-export function isSupportedRuntimeAdapter(id: string, registry: Registry = bundledRegistry): boolean {
+export function isSupportedRuntimeAdapter(id: string, registry: Registry = bundledRuntimeRegistry): boolean {
   return !disabledAdapters.has(id)
     && (knownAdapters.has(id) || localOptInAdapterIds.has(id) || registry.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
 }
@@ -1459,7 +1451,7 @@ export function validateRegistry(value: unknown): Registry {
 }
 // An adapter whose offer has ended (its `expires` day is over, UTC) is left out
 // of the published registry and the packaged copy, so clients never see it.
-function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
+export function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
   const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
   return { ...structuredClone(registry), adapters: kept };
 }
@@ -1482,24 +1474,8 @@ export function publishedRegistry(registry: Registry, now = Date.now()): Registr
     ...removed.filter(adapter => adapter.status !== 'inactive').map(expiry));
   return { ...published, published: new Date(deadline + removed.length).toISOString(), retired: [...(registry.retired ?? []), ...removed.map(adapter => adapter.id)] };
 }
-function legacyModalities(registry: Registry, supportedImages = legacyImageAdapters): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
-    ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
-}
-// v8 clients read terminal answers, persisted-output wildcards, completePath, errorPath and
-// config-file MCP delivery. Older clients send the JSON tool prompt to every inference app
-// without native tools, so such an app is v8 only.
-export const requiresV8App = (adapter: Adapter) => {
-  if (!isDeclarativeAppAdapter(adapter)) return false;
-  const app = adapter.declarativeApp;
-  const transport = app.transport;
-  if (typeof app.mcpToolProxy === 'object' || app.mcpToolProxy === 'acp-http' || transport.type === 'acp' && (transport.modelProvider || transport.errors)) return true;
-  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy) return true;
-  if (transport.type !== 'pty-tui') return false;
-  return transport.answers !== undefined || transport.output.type === 'persisted-json'
-    && (transport.output.completePath !== undefined || transport.output.errorPath !== undefined || transport.output.path.split('/').includes('*'));
-};
-const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
+
+export const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
 const CATALOG_BACKED_BUILTINS = new Set(['opencode', 'freepi', 'beatapi', 'numes']);
@@ -1564,132 +1540,6 @@ export function validateLegacyRegistry(value: unknown): Registry {
   return registry;
 }
 
-export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
-  const overlay = record(value);
-  if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
-    throw new Error('Invalid v5 app registry');
-  }
-  const entries: unknown[] = overlay.adapters;
-  if (!entries.length && overlay.published === undefined) return publishedRegistry(base, now);
-  if (typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
-    || !Number.isFinite(Date.parse(overlay.published))
-    || entries.some(entry => {
-      const item = record(entry);
-      return !item || Object.hasOwn(item, 'tier') || Object.hasOwn(item, 'weight') || Object.hasOwn(item, 'modelFamilies')
-        || adapterErrors(entry).length || !requiresV5Transport(entry as Adapter);
-    })) {
-    throw new Error('Invalid v5 app registry');
-  }
-  const adapters = [...base.adapters, ...entries as Adapter[]].map(adapter => ({ ...adapter }));
-  // An older client may have cached the same base publication. Give the
-  // extended feed a newer timestamp so it can replace that strict subset.
-  const result = { ...base, adapters, published: new Date(Math.max(Date.parse(base.published), Date.parse(overlay.published)) + 1).toISOString() };
-  return publishedRegistry(validateRegistry(result), now);
-}
-
-// Synthesize uniform legacy compatibility weights strictly at export boundaries
-// so already-released clients expecting 0.8 stable / 0.2 experimental tier weights stay valid.
-function legacyUniformWeights(adapters: readonly Adapter[]): Map<string, number> {
-  const activeCounts = { stable: 0, experimental: 0 };
-  for (const adapter of adapters) {
-    if (adapter.status !== 'inactive') activeCounts[legacyTierOf(adapter.id)]++;
-  }
-  const hasBothTiers = activeCounts.stable > 0 && activeCounts.experimental > 0;
-  const weights = new Map<string, number>();
-  for (const adapter of adapters) {
-    const tier = legacyTierOf(adapter.id);
-    if (adapter.status === 'inactive') {
-      weights.set(adapter.id, 1 / Math.max(1, adapters.length));
-    } else {
-      const tierTotal = hasBothTiers ? LEGACY_TIER_TOTALS[tier] : 1;
-      weights.set(adapter.id, tierTotal / activeCounts[tier]);
-    }
-  }
-  return weights;
-}
-
-// Released readers retain their original routing preference for surviving providers.
-const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
-function legacyLabels(registry: Registry, kiloPool = false): Registry {
-  const { modelScores: _scores, ...feed } = registry;
-  const uniformWeights = legacyUniformWeights(feed.adapters);
-  const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
-  return { ...feed, ...(candidates ? { candidates } : {}), adapters: feed.adapters.map(adapter => {
-    const tier = legacyTierOf(adapter.id);
-    const { models, ...scalar } = adapter;
-    const { model: _primary, ...pool } = adapter;
-    const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
-    const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
-    const weight = uniformWeights.get(adapter.id)!;
-    return { ...entry, tier, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' } as Adapter;
-  }) };
-}
-
-// v4 clients require their original installer and modality declarations.
-export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter) && !requiresV8App(adapter)), v4ImageAdapters));
-}
-function legacyFeed(registry: Registry): Registry {
-  const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
-  // The released static-feed clients reject these fields. Keep the adapter's
-  // catalog and credential checks intact in the feeds that support them.
-  const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
-    || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  return previousCanonicalRegistry(legacyLabels(compatible));
-}
-
-export function previousCanonicalRegistry(registry: Registry): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => {
-    if (isDeclarativeAdapter(adapter) && findBundledOpenAiRoute(adapter.id)) {
-      const { declarative: _declarative, ...legacy } = adapter;
-      return { ...legacy, install: installers[adapter.id]! };
-    }
-    if (adapter.id === 'kilo' && adapter.models) {
-      const { models: _models, ...legacy } = adapter;
-      return legacy;
-    }
-    if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
-    const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
-    return { ...adapter, declarativeApp };
-  }) };
-}
-const requiresV4DeclarativeApp = (adapter: Adapter) =>
-  isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined || requiresV5Transport(adapter));
-function stripV4DeclarativeAppFields(registry: Registry): Registry {
-  return {
-    ...registry,
-    adapters: registry.adapters.map(adapter => {
-      if (!isDeclarativeAppAdapter(adapter)) return adapter;
-      const auth = adapter.declarativeApp.auth;
-      const hasLogoutArgs = auth.type !== 'none' && auth.logoutArgs !== undefined;
-      const hasCodeQueryParam = auth.type === 'device-code' && auth.codeQueryParam !== undefined;
-      if (!hasLogoutArgs && !hasCodeQueryParam) return adapter;
-      const legacyAuth = { ...auth };
-      delete legacyAuth.logoutArgs;
-      if (legacyAuth.type === 'device-code') delete legacyAuth.codeQueryParam;
-      return {
-        ...adapter,
-        declarativeApp: { ...adapter.declarativeApp, auth: legacyAuth }
-      };
-    })
-  };
-}
-// Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
-export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)), v4ImageAdapters)));
-}
-// Legacy v2 projection for daemons 0.10.22 to 0.10.25.
-export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)))));
-}
-// Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
-export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
-}
 declare const GRUNT_MCP_TOOL_PROXIES: unknown;
 const packagedMcpToolProxies = new URL('./registry/mcp-tool-proxies.json', import.meta.url);
 const mcpToolProxies = (typeof GRUNT_MCP_TOOL_PROXIES !== 'undefined' ? GRUNT_MCP_TOOL_PROXIES
@@ -1701,7 +1551,7 @@ export function nativeMcpToolProxy(id: 'mistral-vibe') {
 }
 
 // The previous release fetches registry/adapters.json directly and rejects new adapter fields.
-function withMcpToolProxies(registry: Registry): Registry {
+export function withMcpToolProxies(registry: Registry): Registry {
   const source = structuredClone(registry);
   for (const [id, mode] of Object.entries(mcpToolProxies)) {
     if (id === 'mistral-vibe') {
@@ -1797,143 +1647,17 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   return changed ? { ...registry, adapters } : registry;
 }
 
-// The legacy raw file and feeds keep the old descriptors for released clients.
-// Publish first-class OpenAI descriptors for routes that have completed the move.
-export function publishedCatalogRegistry(registry: Registry): Registry {
-  const legacy = publishedRegistry(registry);
-  const { adapters } = resolveRegistryMigrations(legacy);
-  return validateRegistry({
-    ...legacy,
-    published: new Date(Date.parse(legacy.published) + 1).toISOString(),
-    adapters: legacy.adapters.map((adapter, index) => findBundledOpenAiRoute(adapter.id) ? adapters[index] : adapter)
-  });
-}
+export const bundledRuntimeRegistry = resolveRegistryMigrations(bundledRegistry);
 
-// Legacy v10 adapter family hints needed by already-released v10 clients whose
-// validator expects `tier` (0.8 stable / 0.2 experimental) and `modelFamilies`.
-const LEGACY_ADAPTER_MODEL_FAMILIES: Readonly<Record<string, string[]>> = {
-  opencode: ['DeepSeek V4.1 Flash', 'Big Pickle'],
-  runcrate: ['DeepSeek V4.1 Flash'],
-  'mistral-vibe': ['GLM 5.3 Flash'],
-  perch: ['DeepSeek V4.1 Flash'],
-  freepi: ['DeepSeek V4.1 Flash']
-};
-const LEGACY_QUIZ_ONLY_ROUTES = new Set(['exaone']);
-
-export interface PublishedV10Registry extends Omit<Registry, 'adapters'> {
-  adapters: (Adapter & { tier: 'stable' | 'experimental'; weight: number; modelFamilies?: string[] | 'scored' })[];
-  modelFamilies: {
-    family: string;
-    benchmark?: { board: BenchmarkBoard; score: number; reference: number; url: string; checkedAt: string };
-    context?: { tokens: number; url: string; checkedAt: string };
-  }[];
-  modelScores: ModelRecord[];
-}
-
-// Compatibility projection for `--publish-v10`:
-// - Released v10 clients read legacy `adapters` (`tier`, synthesized uniform 0.8/0.2 tier
-//   weights, legacy `modelFamilies`) and legacy `modelFamilies` records (only
-//   `family`, `benchmark`, `context`).
-// - Current clients decode `modelScores` directly, stripping the synthesized legacy
-//   `tier`, `weight`, and `modelFamilies` fields (and any historical `adapterWeights`) cleanly.
-export function projectV10Compat(feed: Registry): PublishedV10Registry {
-  const modelScores = feed.modelScores ?? bundledModels;
-  const legacyModelFamilies = modelScores.map(record => {
-    const source = record.source;
-    const hasBenchmark = Boolean(
-      source?.board
-      && BENCHMARK_BOARDS.includes(source.board as BenchmarkBoard)
-      && source.raw !== undefined
-      && source.reference !== undefined
-      && source.url
-    );
-    return {
-      family: record.family,
-      ...(hasBenchmark ? {
-        benchmark: {
-          board: source!.board as BenchmarkBoard,
-          score: source!.raw!,
-          reference: source!.reference!,
-          url: source!.url!,
-          checkedAt: source!.checkedAt
-        }
-      } : {}),
-      ...(record.context ? { context: record.context } : {})
-    };
-  });
-
-  const quizFamiliesByRoute = new Map<string, string[]>();
-  for (const record of modelScores) {
-    const route = record.source?.route;
-    const isQuizOnly = record.score > 0 && !(record.source?.raw !== undefined && record.source?.url);
-    if (isQuizOnly && route && LEGACY_QUIZ_ONLY_ROUTES.has(route)) {
-      const list = quizFamiliesByRoute.get(route) ?? [];
-      if (!list.includes(record.family)) list.push(record.family);
-      quizFamiliesByRoute.set(route, list);
-    }
-  }
-
-  const uniformWeights = legacyUniformWeights(feed.adapters);
-
-  const adapters = feed.adapters.map(adapter => {
-    const tier = legacyTierOf(adapter.id);
-    const weight = uniformWeights.get(adapter.id)!;
-    let modelFamilies: string[] | 'scored' | undefined;
-    if (LEGACY_QUIZ_ONLY_ROUTES.has(adapter.id)) {
-      const routeFamilies = quizFamiliesByRoute.get(adapter.id);
-      modelFamilies = routeFamilies?.length ? routeFamilies : 'scored';
-    } else if (Object.hasOwn(LEGACY_ADAPTER_MODEL_FAMILIES, adapter.id)) {
-      modelFamilies = [...LEGACY_ADAPTER_MODEL_FAMILIES[adapter.id]!];
-    } else if (adapter.model === undefined && adapter.models === undefined) {
-      modelFamilies = 'scored';
-    }
-    return {
-      ...adapter,
-      tier,
-      weight,
-      ...(modelFamilies !== undefined ? { modelFamilies } : {})
-    };
-  });
-
-  return {
-    ...feed,
-    adapters,
-    modelFamilies: legacyModelFamilies,
-    modelScores
-  };
-}
-
-function writePublication(output: string, feed: Registry) {
-  const publication = projectV10Compat(feed);
-  if (existsSync(output)) {
-    const previous = JSON.parse(readFileSync(output, 'utf8'));
-    const floor = Date.parse(previous.published);
-    if (!Number.isFinite(floor)) throw new Error('Invalid previous publication');
-    if (floor >= Date.parse(publication.published)) {
-      const sameTime = JSON.parse(JSON.stringify({ ...publication, published: previous.published }));
-      const unchanged = isDeepStrictEqual(sameTime, previous);
-      publication.published = unchanged ? previous.published : new Date(floor + 1).toISOString();
-    }
-  }
-  writeFileSync(output, `${JSON.stringify(publication, null, 2)}\n`);
+export function readRegistryFile(input: string) {
+  const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
+  const canonical = resolve(input) === fileURLToPath(new URL('../registry/adapters.json', import.meta.url));
+  return canonical ? validateLegacyRegistry(data) : validateRegistry(data);
 }
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const input = process.argv[2] ?? 'registry/adapters.json';
-  const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
-  const canonical = resolve(input) === fileURLToPath(new URL('../registry/adapters.json', import.meta.url));
-  const registry = canonical ? validateLegacyRegistry(data) : validateRegistry(data);
-  const publication = process.argv[3];
-  if (publication !== undefined && publication !== '--publish-v10') {
-    throw new Error('Use --publish-v10 to stage the current feed. Feeds v1 through v9 are frozen.');
-  }
-  if (publication === '--publish-v10') {
-    const output = process.argv[4];
-    if (!output) throw new Error('Missing output for --publish-v10');
-    const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
-    const base = withMcpToolProxies({ modelScores: bundledModels, ...registry });
-    writePublication(output, publishedCatalogRegistry(publishedV5Registry(base, apps)));
-  }
+  if (process.argv[3]) throw new Error('Use src/registry-publish.ts to stage a feed');
+  readRegistryFile(process.argv[2] ?? 'registry/adapters.json');
   for (const warning of modelRecordWarnings(bundledModels)) console.warn(`Recheck registry/models.json: ${warning}`);
   console.log('Adapter registry is valid');
 }

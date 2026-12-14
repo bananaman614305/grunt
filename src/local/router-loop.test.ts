@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
+import { runtimeBeamRegistry } from './fixtures/declarative-transport.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
 import { MAX_OPEN_ROUTES, SourceRecovery } from './recovery.js';
@@ -307,7 +307,7 @@ it.each(['unmanaged', 'no receipt', 'authorized'] as const)('uses automatic-pool
 it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enrollment after hot-add for a %s pool', async mode => {
   const { writeAutomaticPool } = await import('./automatic-pool.js');
   const dir = await directory();
-  let current: Registry = { ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) };
+  let current: Registry = { ...runtimeBeamRegistry, adapters: runtimeBeamRegistry.adapters.filter(adapter => ['opencode', 'kilo'].includes(adapter.id)) };
   const configured = mode === 'managed custom' ? ['opencode', 'kilo', 'codex'] : ['opencode', 'kilo'];
   if (mode === 'managed custom') await writeAutomaticPool(dir, configured, ['opencode', 'kilo']);
   const env = { GRUNT_CONFIG_DIR: dir,

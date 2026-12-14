@@ -1,5 +1,5 @@
 import { evidence, posterior, type Speed } from './bandit.js';
-import { admittedModels, bundledRegistry, selectableModels, type Registry } from '../registry.js';
+import { admittedModels, bundledRuntimeRegistry, selectableModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
@@ -122,7 +122,7 @@ const detail: Record<SourceState, string> = {
   unavailable: 'Not currently available; run usegrunt setup'
 };
 
-export function inputLimitModel(id: string, registry: Registry = bundledRegistry, modelOverride?: string) {
+export function inputLimitModel(id: string, registry: Registry = bundledRuntimeRegistry, modelOverride?: string) {
   const adapter = registry.adapters.find(entry => entry.id === id);
   const configured = [...new Set(selectableModels(adapter))].sort();
   // Use the pool's admission policy even for named calls.

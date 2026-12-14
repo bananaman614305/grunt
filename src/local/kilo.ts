@@ -1,4 +1,4 @@
-import { bundledRegistry, type Registry } from '../registry.js';
+import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
@@ -144,7 +144,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
-    const registry = options.registry?.() ?? bundledRegistry;
+    const registry = options.registry?.() ?? bundledRuntimeRegistry;
     const route = registry.adapters.find(adapter => adapter.id === name);
     const eligible = (id: unknown): id is string => typeof id === 'string' && (!options.models || options.models.includes(id))
       && (pinned?.model ? id === pinned.model : id.endsWith(':free'));
@@ -285,7 +285,7 @@ export class Kilo implements Source {
     // this read; each dispatch then applies its model gate.
     const { models, ...options } = this.options;
     const configured = typeof models === 'function' ? models() : models;
-    const registry = this.options.registry?.() ?? bundledRegistry;
+    const registry = this.options.registry?.() ?? bundledRuntimeRegistry;
     const route = registry.adapters.find(adapter => adapter.id === this.id);
     const modelsKey = JSON.stringify([configured, route?.models, route?.model, registry.modelScores]);
     const now = this.now;

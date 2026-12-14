@@ -13,7 +13,9 @@ const daemon = vi.hoisted(() => ({
 vi.mock('@hono/node-server', () => ({ serve: daemon.serve }));
 vi.mock('./registry.js', async importOriginal => {
   const actual = await importOriginal<typeof LocalRegistry>();
+  const { bundledRuntimeRegistry } = await import('../registry.js');
   return { ...actual, RegistrySync: class {
+    current = bundledRuntimeRegistry;
     constructor(options: { changed?: (registry: Registry) => void; synced?: () => void }) { daemon.options = options; }
     async load() {}
     async start() { daemon.started(); daemon.options?.synced?.(); }

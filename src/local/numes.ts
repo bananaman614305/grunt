@@ -1,4 +1,4 @@
-import { bundledRegistry, type Registry } from '../registry.js';
+import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
@@ -187,7 +187,7 @@ export class Numes implements Source {
       return [row.id];
     });
     noteLiveOffers(this.id, live);
-    const resolvedRegistry = registry ?? bundledRegistry;
+    const resolvedRegistry = registry ?? bundledRuntimeRegistry;
     const ordered = catalogModelOrder(this.id, live, resolvedRegistry);
     for (const candidate of ordered) {
       if (modelKey(candidate) === modelKey(NUMES_DEEPSEEK_FLASH_MODEL)) {

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
 import { effectiveModelScore, findModelRecord, MIN_SERVED_CONTEXT } from '../../model-gate.js';
-import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
+import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, bundledRuntimeRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
 import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
 import { legacyKiloRegistry } from './kilo-registry.js';
@@ -56,11 +56,12 @@ export function withLegacyAdapters(ids: ('goedel' | 'fikra' | 'pollinations' | '
   };
 }
 
-export const legacyGoedelRegistry: Registry = withLegacyAdapters(['goedel']);
+export const legacyGoedelRegistry: Registry = resolveRegistryMigrations(withLegacyAdapters(['goedel']));
 export const legacyFikraRegistry: Registry = withLegacyAdapters(['fikra']);
-export const legacyPollinationsRegistry: Registry = withLegacyAdapters(['pollinations']);
+export const legacyPollinationsRegistry: Registry = resolveRegistryMigrations(withLegacyAdapters(['pollinations']));
 export const legacyReflectionBeamRegistry: Registry = withLegacyAdapters(['reflection-beam']);
-export const legacyPoolRegistry: Registry = withLegacyAdapters(['pollinations', 'reflection-beam']);
+export const runtimeBeamRegistry = resolveRegistryMigrations(legacyReflectionBeamRegistry);
+export const legacyPoolRegistry: Registry = resolveRegistryMigrations(withLegacyAdapters(['pollinations', 'reflection-beam']));
 
 // Wire IDs used in the recorded transport fixtures.
 const fixtureModels: Readonly<Record<string, string>> = {
@@ -76,7 +77,7 @@ export function migratedAdapter(id: string) {
     const adapter = resolveRegistryMigrations(withLegacyAdapters([id])).adapters.find(entry => entry.id === id);
     if (isDeclarativeAdapter(adapter)) return adapter;
   }
-  const active = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  const active = bundledRuntimeRegistry.adapters.find(entry => entry.id === id);
   if (isDeclarativeAdapter(active)) {
     const model = fixtureModels[id];
     if (!model) return active;

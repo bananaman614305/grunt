@@ -4,7 +4,7 @@ import { writePrivateFileAtomic } from './private-file.js';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
-import { bundledRegistry, findBundledOpenAiRoute, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
+import { bundledRuntimeRegistry, findBundledOpenAiRoute, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { orderProviderCandidates } from './provider-selection.js';
 import { openCodeApp, verifyOpenCode } from './opencode-app.js';
@@ -137,7 +137,7 @@ export async function setupFallbacks(options: {
   const owned = squire instanceof BrowserSquire && !options.squire;
   const reuseOnly = options.background === true && options.acquire !== true;
   const requested = [...new Set(options.adapters ?? ['opencode'])];
-  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
+  const currentRegistry = options.registry?.() ?? bundledRuntimeRegistry;
   // A registry may list account-based providers first. Keep their shared
   // browser login from occupying every worker before anonymous routes start.
   const execution = orderProviderCandidates(requested, currentRegistry, { allowAnonymousKilo: !options.kiloAccount });

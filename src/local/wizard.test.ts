@@ -18,7 +18,7 @@ import type { AddressInfo } from 'node:net';
 import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
-import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -432,7 +432,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
   try {
     const first = stubActions([], { approveDataSharing });
     await wizard(undefined, first);
-    const extraPolicies = registryDataSharingPolicies(bundledRegistry);
+    const extraPolicies = registryDataSharingPolicies(bundledRuntimeRegistry);
     const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
     expect(first.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: others }));
@@ -510,7 +510,7 @@ it.each([['quota', 'quota exhausted'], ['timeout', 'provider timed out']] as con
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
       await wizard('cheapllm', actions);
-      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']));
+      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']), { registry: legacyKiloRegistry });
       expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(`configured (${reason})`);
       expect(complete).toHaveBeenCalledOnce();
     } finally { await live.close(); }
@@ -546,7 +546,7 @@ it('requests a BeatAPI model upgrade on explicit add', async () => {
   await wizard('beatapi', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['beatapi'],
     expect.objectContaining({ upgradeBeatAPI: true }));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'beatapi']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'beatapi'], { registry: legacyKiloRegistry });
 });
 it.each([
   ['freebuff', 'opencode', 'kilo'],
@@ -557,25 +557,25 @@ it.each([
   const actions = stubActions([], { installedSources: () => installedSources(dir) });
   await wizard('nvidia', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['nvidia'], expect.any(Object));
-  expect(actions.installService).toHaveBeenCalledWith([...previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id)), 'nvidia']);
+  expect(actions.installService).toHaveBeenCalledWith([...previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id)), 'nvidia'], { registry: legacyKiloRegistry });
 });
 it('does not add unselected adapters when explicitly adding Kilo', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('kilo', actions);
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo'], { registry: legacyKiloRegistry });
 });
 it('pulls the registry from the RegistrySync URL and silently falls back to the bundled list', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-registry-test-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', dir);
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry({ ...bundledRuntimeRegistry, published: fresh.published }), origin: 'remote' });
   expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v10/registry.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
-  expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
+  expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRuntimeRegistry, origin: 'bundled' });
   const { log } = await import('@clack/prompts');
-  await wizard(undefined, stubActions([], { loadRegistry: async () => ({ registry: bundledRegistry, origin: 'bundled' }) }));
+  await wizard(undefined, stubActions([], { loadRegistry: async () => ({ registry: bundledRuntimeRegistry, origin: 'bundled' }) }));
   expect(log.warn).not.toHaveBeenCalled();
 });
 
@@ -585,7 +585,7 @@ it('keeps newly bundled onboarding sources when both cached and remote registrie
   const stale = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) - 1000).toISOString(), adapters: [bundledRegistry.adapters[1]] };
   await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: stale, etag: '"old-onboarding"' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(stale));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRuntimeRegistry, origin: 'bundled' });
   expect(fetcher).toHaveBeenCalledOnce();
   expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
 });
@@ -645,7 +645,7 @@ it('adds Zro while preserving saved OpenCode routing', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('zro', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro'], { registry: legacyKiloRegistry });
   for (const stage of ['Setting up zro', 'Updating local service', 'Verifying zro']) {
     expect(wait).toHaveBeenCalledWith(stage, expect.any(Function), { tty: true, log: true });
   }
@@ -670,7 +670,7 @@ it('keeps an already approved sharing source when adding a supported provider', 
     approveDataSharing
   });
   await wizard('zro', actions);
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'tokenharbor', 'zro']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'tokenharbor', 'zro'], { registry: legacyKiloRegistry });
 });
 
 it.each(['refused', 'quota'] as const)('does not retry a settled %s provider while its verification header still says preparing', async code => {
@@ -691,6 +691,31 @@ it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown', 'freebuff'])(
   await expect(wizard(input, actions)).rejects.toThrow('Choose a supported provider');
   expect(actions.preflight).not.toHaveBeenCalled();
   expect(actions.setup).not.toHaveBeenCalled();
+});
+
+it('keeps the public context selected for add when setup replaces the cache', async () => {
+  const initial = structuredClone(bundledRegistry);
+  initial.published = new Date(Date.parse(initial.published) + 1000).toISOString();
+  initial.declarativeMigrations!.darus!.publicContextOnly = true;
+  const cache = join(consentDir, 'registry.json');
+  await writeFile(cache, JSON.stringify({ registry: initial, feed: 10 }), { mode: 0o600 });
+  const observed: boolean[] = [];
+  const live = await service(new Sources([fake('darus', async request => {
+    observed.push(request.publicContext === true);
+    return { text: 'ready' };
+  })]));
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    await wizard('darus', stubActions([], {
+      loadRegistry: () => loadRegistry({ fetcher: async () => { throw new Error('offline'); } }),
+      setup: async () => {
+        const replacement = { ...bundledRegistry, published: new Date(Date.parse(initial.published) + 1000).toISOString() };
+        await writeFile(cache, JSON.stringify({ registry: replacement, feed: 10 }));
+      },
+      checkFallbackServices
+    }));
+    expect(observed).toEqual([true]);
+  } finally { await live.close(); }
 });
 
 it('marks only the fixed Free-Pi setup probes as public context', async () => {

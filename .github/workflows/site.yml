@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/mcp-tool-proxies.json", "registry/openai-routes.json", "registry/v5-apps.json", "src/registry.ts", "src/quota-policy-schema.ts", "scripts/registry-pages.mjs", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/mcp-tool-proxies.json", "registry/openai-routes.json", "registry/v5-apps.json", "src/registry.ts", "src/registry-publish.ts", "src/quota-policy-schema.ts", "scripts/registry-pages.mjs", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
           node scripts/registry-pages.mjs freeze dist/site
           cp dist/site/registry.json dist/site/v1/registry
           printf '/v1/registry\n  Content-Type: application/json; charset=utf-8\n' > dist/site/_headers
-          pnpm exec tsx src/registry.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json
+          pnpm exec tsx src/registry-publish.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json
           pnpm exec tsx src/registry.ts dist/site/v10/registry.json
           echo '/v4/signals.json https://signals.grunt.run/v4/signals.json 302' > dist/site/_redirects
       - name: Check staged site

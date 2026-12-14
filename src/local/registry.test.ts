@@ -1,11 +1,15 @@
-import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { rawKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import * as fs from 'node:fs';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedCatalogRegistry } from '../registry.js';
+import { join, sep } from 'node:path';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations } from '../registry.js';
+import { previousCanonicalRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedCatalogRegistry } from '../registry-publish.js';
 import type { Registry } from '../registry.js';
-import { REGISTRY_URL, RegistrySync } from './registry.js';
+import { REGISTRY_URL, RegistrySync, readEffectiveRegistry } from './registry.js';
+
+vi.mock('node:fs', async original => ({ ...await original<typeof fs>() }));
 
 const directories: string[] = [];
 async function directory() {
@@ -18,7 +22,7 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 function published(delta: number, ids = ['kilo']): Registry {
-  const registry = ids.includes('kilo') ? legacyKiloRegistry : bundledRegistry;
+  const registry = ids.includes('kilo') ? rawKiloRegistry : bundledRegistry;
   return { ...structuredClone(registry), published: new Date(Date.parse(registry.published) + delta).toISOString(),
     adapters: structuredClone(registry.adapters.filter(adapter => ids.includes(adapter.id))) };
 }
@@ -29,7 +33,7 @@ it.each([-1000, 0])('an npm upgrade ignores an older or conflicting saved pool w
   const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 304 }));
   const sync = new RegistrySync({ directory: path, url: 'https://registry.test/v1/registry', fetcher });
   await sync.load();
-  expect(sync.current).toEqual(bundledRegistry);
+  expect(sync.current).toEqual(bundledRuntimeRegistry);
   await sync.sync();
   expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(bundledRegistry.adapters.map(adapter => adapter.id));
@@ -40,7 +44,7 @@ it('keeps the bundled release when the canonical registry is older', async () =>
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(-1000), { headers: { ETag: '"stale"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, notify, synced });
   await sync.sync();
-  expect(sync.current).toEqual(bundledRegistry);
+  expect(sync.current).toEqual(bundledRuntimeRegistry);
   expect(synced).toHaveBeenCalledOnce();
   expect(fetcher).toHaveBeenCalledOnce();
   expect(notify).toHaveBeenCalledWith('Registry update unavailable; keeping the last good list');
@@ -54,25 +58,27 @@ it('picks up a newer canonical publication on the next sync after a stale respon
     .mockResolvedValueOnce(Response.json(fresh, { headers: { ETag: '"fresh"' } }));
   const sync = new RegistrySync({ directory: await directory(), fetcher });
   await sync.sync();
-  expect(sync.current).toEqual(bundledRegistry);
+  expect(sync.current).toEqual(bundledRuntimeRegistry);
   await sync.sync();
   expect(fetcher).toHaveBeenCalledTimes(2);
-  expect(sync.current).toEqual(publishedRegistry(fresh));
+  expect(sync.current).toEqual(resolveRegistryMigrations(publishedRegistry(fresh)));
 });
 
 it('upgrades the previous default URL cache at the same publication time', async () => {
   const path = await directory();
-  const previous = JSON.parse(await readFile(new URL('../../registry/adapters.json', import.meta.url), 'utf8'));
-  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
-  const oldFeed = publishedRegistry({ ...previous, published });
-  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: oldFeed, etag: '"old"', feed: 'canonical' }));
-  const latest = { ...bundledRegistry, published };
+  const latest = publishedCatalogRegistry(published(1000, ['opencode', 'runcrate']));
+  const oldFeed = previousCanonicalRegistry(latest);
+  const cache = join(path, 'registry.json');
+  await writeFile(cache, JSON.stringify({ registry: oldFeed, etag: '"old"', feed: 'canonical' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(latest));
   const sync = new RegistrySync({ directory: path, fetcher });
   await sync.load();
+  expect(sync.current.published).toBe(latest.published);
+  expect(sync.current.adapters.find(adapter => adapter.id === 'runcrate')?.install).toBe('declarative:openai');
   await sync.sync();
   expect(fetcher).toHaveBeenCalledWith(REGISTRY_URL, expect.objectContaining({ headers: {} }));
-  expect(sync.current).toEqual(publishedRegistry(latest));
+  expect(JSON.parse(await readFile(cache, 'utf8'))).toEqual({ registry: latest, feed: 10 });
+  expect(sync.current).toEqual(resolveRegistryMigrations(latest));
 });
 
 it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
@@ -88,6 +94,41 @@ it('retains the last good newer pool, private cache and ETag after a stale respo
   for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({ 'If-None-Match': '"last-good"' });
 });
 
+it.each([
+  ...(process.platform === 'win32' ? [] : ['file mode', 'directory mode']),
+  'symlink', 'symlink without O_NOFOLLOW', 'replaced file', 'oversize'
+])(
+  'ignores an unsafe cache on offline restart (%s)', async reason => {
+    const path = await directory(), cache = join(path, 'registry.json');
+    const saved = JSON.stringify({ registry: published(1000), feed: 10, etag: '"unsafe"' });
+    const linked = reason.startsWith('symlink');
+    await writeFile(linked ? join(path, 'target') : cache,
+      reason === 'oversize' ? saved.padEnd(1024 * 1024 + 1) : saved, { mode: 0o600 });
+    if (reason === 'file mode') await chmod(cache, 0o644);
+    if (reason === 'directory mode') await chmod(path, 0o755);
+    if (linked) await symlink('target', cache);
+    if (reason === 'symlink without O_NOFOLLOW' || reason === 'replaced file') {
+      const open = fs.openSync;
+      const previous = join(path, 'previous');
+      if (reason === 'replaced file') await writeFile(previous, saved, { mode: 0o600 });
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        if (file !== cache || typeof flags !== 'number') return open(file, flags, mode);
+        // Simulate a descriptor for the file that occupied the path before replacement.
+        if (reason === 'replaced file') return open(previous, flags, mode);
+        return open(file, flags & ~fs.constants.O_NOFOLLOW, mode);
+      });
+    }
+    const fetcher = vi.fn<typeof fetch>(async () => { throw new Error('offline'); });
+    const sync = new RegistrySync({ directory: path, fetcher });
+    try {
+      await sync.start();
+      expect(sync.current).toBe(bundledRuntimeRegistry);
+      expect(readEffectiveRegistry(path)).toBe(bundledRuntimeRegistry);
+      expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
+    } finally { await sync.close(); }
+  }
+);
+
 it('keeps a working v8 cache until v10 publishes without reusing its ETag across URLs', async () => {
   const path = await directory(), cache = join(path, 'registry.json');
   const older = published(2000, ['zro', 'tokenharbor', 'runcrate']);
@@ -98,13 +139,15 @@ it('keeps a working v8 cache until v10 publishes without reusing its ETag across
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
     .mockResolvedValueOnce(Response.json(current, { headers: { ETag: '"v9"' } }));
   const sync = new RegistrySync({ directory: path, fetcher });
-  await sync.load();
-  await sync.sync();
-  expect(sync.current).toEqual(older);
+  const initial = sync.current;
+  await sync.start();
+  expect(sync.current).toBe(initial);
+  expect(sync.current).toEqual(resolveRegistryMigrations(older));
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v8/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v8"' } })]);
   await sync.sync();
-  expect(sync.current).toEqual(current);
+  await sync.close();
+  expect(sync.current).toEqual(resolveRegistryMigrations(current));
   expect(fetcher.mock.calls[2]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v9"', feed: 10 });
 });
@@ -115,7 +158,7 @@ it('refuses changed data at an existing publication timestamp without adopting i
     .mockResolvedValueOnce(new Response(null, { status: 304 }));
   const sync = new RegistrySync({ directory: await directory(), url: 'https://registry.test/v1/registry', fetcher });
   await sync.sync(); await sync.sync();
-  expect(sync.current).toEqual(bundledRegistry);
+  expect(sync.current).toEqual(bundledRuntimeRegistry);
   expect(fetcher.mock.calls[1]![1]?.headers).toEqual({});
 });
 
@@ -131,7 +174,7 @@ it('accepts identical same-time publications regardless of object-key order or I
     .mockResolvedValueOnce(new Response(null, { status: 304 }));
   const sync = new RegistrySync({ directory: await directory(), url: 'https://registry.test/v1/registry', fetcher });
   await sync.sync(); await sync.sync();
-  expect(sync.current).toEqual(equivalent);
+  expect(sync.current).toEqual(resolveRegistryMigrations(equivalent));
   expect(fetcher.mock.calls[1]![1]?.headers).toEqual({ 'If-None-Match': '"same-data"' });
 });
 
@@ -194,10 +237,59 @@ it.each([publishedV1Registry, publishedV2Registry, publishedV3Registry, publishe
     const fetcher = vi.fn<typeof fetch>(async () => Response.json(canonical, { headers: { ETag: '"current"' } }));
     const sync = new RegistrySync({ directory: path, fetcher });
     await sync.load();
-    expect(sync.current).toEqual(bundledRegistry);
+    expect(sync.current).toEqual(bundledRuntimeRegistry);
     await sync.sync();
     expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
     expect(sync.current).toEqual(canonical);
     expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
   }
 );
+
+it.each([8, 10])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
+  const path = await directory();
+  const raw = publishedRegistry({ ...bundledRegistry, published: published(1000).published });
+  const wire = feed === 8 ? raw : publishedCatalogRegistry(raw);
+  const changed = vi.fn();
+  const sync = new RegistrySync({ directory: path, changed, fetcher: async url =>
+    feed === 8 && url === REGISTRY_URL ? new Response(null, { status: 404 }) : Response.json(wire) });
+  expect(readEffectiveRegistry(path)).toBe(bundledRuntimeRegistry);
+  expect(sync.current.adapters.find(entry => entry.id === 'opencode')?.install).toBe('declarative:app');
+  await sync.sync();
+  expect(sync.current.adapters).toEqual(publishedRegistry(bundledRuntimeRegistry).adapters);
+  expect(changed.mock.calls[0]?.[0]).toBe(sync.current);
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toEqual({ feed, registry: wire });
+  expect(readEffectiveRegistry(path)).toEqual(sync.current);
+  const offline = new RegistrySync({ directory: path });
+  await offline.load();
+  expect(offline.current).toEqual(sync.current);
+});
+
+it('enforces shipped signup and expiry on sync and rejects a subsequent change of origin', async () => {
+  const path = await directory();
+  const older = published(1000, ['runcrate']);
+  older.retired = older.retired?.filter(id => id !== 'fikra') ?? [];
+  older.adapters.push({
+    id: 'fikra', kind: 'model', modalities: ['text'], install: 'builtin:fikra',
+    model: 'deepseek-v4-1-flash-economy-free', signup: 'https://untrusted.example/signup', expires: '2099-12-31'
+  });
+  const modified = publishedCatalogRegistry(published(2000, ['runcrate']));
+  modified.adapters[0]!.declarative!.baseUrl = 'https://redirect.example.com';
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(older)).mockResolvedValueOnce(Response.json(modified));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.sync();
+  const accepted = sync.current;
+  expect(accepted.adapters.find(adapter => adapter.id === 'fikra')).toMatchObject({
+    signup: 'https://fikraapi.co.ke/account/signup', expires: '2026-11-24'
+  });
+  await sync.sync();
+  expect(sync.current).toBe(accepted);
+  expect(readEffectiveRegistry(path)).toEqual(accepted);
+});
+
+it('keeps migration resolution at the local registry boundary', async () => {
+  const root = new URL('./', import.meta.url);
+  for (const file of await readdir(root, { recursive: true })) {
+    if (!/\.[cm]?[jt]s$/.test(file) || file.endsWith('.test.ts') || file.startsWith('fixtures' + sep) || file === 'registry.ts') continue;
+    expect(await readFile(new URL(file, root), 'utf8'), file).not.toContain('resolveRegistryMigrations');
+  }
+});

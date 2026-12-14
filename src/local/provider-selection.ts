@@ -6,7 +6,6 @@ import {
   isSupportedAdapter,
   knownAdapters,
   localOptInAdapterIds,
-  resolveRegistryMigrations,
   scoutRetired
 } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
@@ -82,8 +81,7 @@ export function isAnonymousProvider(
   if (id === 'kilo') return allowAnonymousKilo;
   if (id === 'opencode') return true;
   if (!registry) return false;
-  const resolved = resolveRegistryMigrations(registry);
-  const adapter = resolved.adapters.find(entry => entry.id === id);
+  const adapter = registry.adapters.find(entry => entry.id === id);
   return isAnonymousAdapter(id, adapter, allowAnonymousKilo);
 }
 
@@ -98,8 +96,7 @@ export function orderProviderCandidates(
 ): string[] {
   const unique = [...new Set(ids)];
   const allowAnonymousKilo = options.allowAnonymousKilo !== false;
-  const resolved = registry ? resolveRegistryMigrations(registry) : undefined;
-  const byId = resolved ? new Map(resolved.adapters.map(adapter => [adapter.id, adapter])) : undefined;
+  const byId = registry ? new Map(registry.adapters.map(adapter => [adapter.id, adapter])) : undefined;
   const anonymous: string[] = [];
   const account: string[] = [];
   for (const id of unique) {

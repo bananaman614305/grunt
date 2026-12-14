@@ -1,4 +1,4 @@
-import { bundledRegistry } from '../../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry } from '../../registry.js';
 import type { Adapter, Registry } from '../../registry.js';
 
 export const KILO_FIXTURE_MODEL = 'particle-ai/particle-1:free';
@@ -17,4 +17,5 @@ export function withHistoricalKilo(registry: Registry): Registry {
   };
 }
 
-export const legacyKiloRegistry = withHistoricalKilo(bundledRegistry);
+export const rawKiloRegistry = withHistoricalKilo(bundledRegistry);
+export const legacyKiloRegistry = withHistoricalKilo(bundledRuntimeRegistry);

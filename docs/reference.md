@@ -1483,7 +1483,7 @@ The canonical route selectors live in `registry/adapters.json`, and the
 benchmark families live in `registry/models.json`. The package bundles the
 registry at `dist/registry/adapters.json` after removing ended offers. Stage a
 current feed with
-`tsx src/registry.ts registry/adapters.json --publish-v10 site/v10/registry.json`.
+`tsx src/registry-publish.ts registry/adapters.json --publish-v10 site/v10/registry.json`.
 Site publication copies the pinned v1 through v9 feeds from the current
 deployment. The v1 endpoint at `/v1/registry` mirrors `/registry.json`.
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
-import type { Adapter } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import type { Adapter, Registry } from '../registry.js';
 import { isEligibleRegistryProvider } from './provider-selection.js';
 import { recommendedAdapters } from './routing.js';
 import { realpathSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { accountParkedLocally } from './provider-refusal.js';
-import { readEffectiveRegistry, RegistrySync } from './registry.js';
+import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
@@ -75,7 +75,22 @@ function positive(value: string | undefined, fallback: number): number {
 export function start(env = process.env) {
   const startedAt = Date.now();
   const directory = configDir(env);
-  let registry = structuredClone(readEffectiveRegistry(directory));
+  const sync = new RegistrySync({ directory, ...(env.GRUNT_REGISTRY_URL ? { url: env.GRUNT_REGISTRY_URL } : {}),
+    changed: current => {
+      // A newer publication that changes a retired route's entry gives it a fresh try.
+      const previousAdapters = registry.adapters;
+      const same = (adapter: Adapter) => {
+        const previous = previousAdapters.find(item => item.id === adapter.id);
+        return !!previous && isDeepStrictEqual(previous, adapter);
+      };
+      if (Date.parse(current.published) > Date.parse(registry.published)) sources.unretire(current.adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
+      registry = current;
+      sources.adopt(current);
+    },
+    exchange: () => telemetry.exchange(),
+    synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
+  });
+  let registry: Registry = sync.current;
   let anonymousKilo = false;
   const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
     postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
@@ -259,23 +274,6 @@ export function start(env = process.env) {
       void recovery.demandCheck();
     }
   });
-  let published: string | undefined;
-  const sync = new RegistrySync({ directory, ...(env.GRUNT_REGISTRY_URL ? { url: env.GRUNT_REGISTRY_URL } : {}),
-    changed: current => {
-      // A newer publication that changes a retired route's entry gives it a fresh try.
-      const previousAdapters = resolveRegistryMigrations(registry).adapters;
-      const same = (adapter: Adapter) => {
-        const previous = previousAdapters.find(item => item.id === adapter.id);
-        return !!previous && isDeepStrictEqual(previous, adapter);
-      };
-      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(resolveRegistryMigrations(current).adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
-      published = current.published;
-      registry = current;
-      sources.adopt(current);
-    },
-    exchange: () => telemetry.exchange(),
-    synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
-  });
   const pingTimer = setInterval(() => { void signals.flush(); }, 15_000);
   pingTimer.unref();
   const telemetryTimer = setInterval(() => { void telemetry.exchange(false); }, 15 * 60_000);
@@ -289,8 +287,7 @@ export function start(env = process.env) {
   // pass above provisions accounts, in the background, after each registry sync
   // and when no source can answer. It never hands a browser to a person.
   // Routes decide data sharing from the current policy, so serving never waits on the wizard's receipt.
-  const loaded = sync.load().catch(() => console.error('Saved registry could not be loaded; using the bundled list'));
-  const ready = Promise.all([diagnosticReady, routingHistory.ready, loaded]).then(() => refreshSession());
+  const ready = Promise.all([diagnosticReady, routingHistory.ready]).then(() => refreshSession());
   let readiness: NonNullable<ObservationRuntime['readiness']> = 'starting';
   void ready.then(() => { readiness = 'ready'; }, () => { readiness = 'failed'; });
   void ready.then(() => sync.start()).catch(() => console.error('Registry sync could not start; using the bundled list'));
@@ -321,7 +318,7 @@ export function start(env = process.env) {
       if (request.method !== 'GET' || path !== '/v1/diagnostics/metrics') {
         const statusRequest = request.method === 'GET' && path === '/v1/status';
         const setupComplete = statusRequest && request.headers.get('X-Grunt-Setup-Complete') === '1';
-        if (setupComplete) await sync.load();
+        if (setupComplete) sync.load();
         await refreshSession(statusRequest && !setupComplete);
       }
     }

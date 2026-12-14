@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { historicalRegistry, legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 import { signupPlanner } from './fixtures/signup-planner.js';
@@ -29,7 +29,7 @@ it('includes the provider hint before the consent and free-access rules', async 
 });
 
 it('uses the synced hint without letting registry capture fields override the bound vault metadata', async () => {
-  const registry = synced('darus', { hints: 'Synced hint: press Create key.', capture: { service: 'different', api_hosts: ['wrong.test'] } });
+  const registry = resolveRegistryMigrations(synced('darus', { hints: 'Synced hint: press Create key.', capture: { service: 'different', api_hosts: ['wrong.test'] } }));
   const text = await observedPrompt('darus', 'https://gtw.ai.id/masuk', { registry });
   expect(text).toContain('Synced hint: press Create key.');
   expect(squireStore('darus', registry)).toEqual({ service: 'darus', label: 'Grunt Free', api_hosts: ['gtw.ai.id'], auth_shape: 'bearer' });
@@ -37,15 +37,15 @@ it('uses the synced hint without letting registry capture fields override the bo
 });
 
 it('uses the signup host to find hints for a legacy provider service name', async () => {
-  const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'millionseek')!;
+  const entry = bundledRuntimeRegistry.adapters.find(adapter => adapter.id === 'millionseek')!;
   const text = await observedPrompt('100milionseek', entry.signup!);
   expect(text).toContain(entry.hints);
   expect(squireStore('100milionseek')).toEqual({ service: '100milionseek', label: 'Grunt Free', api_hosts: ['100milionseek.top'], auth_shape: 'bearer' });
 });
 
 it('preserves the shipped hints when selecting signup actions', async () => {
-  for (const entry of publishedRegistry(bundledRegistry).adapters.filter(adapter => adapter.hints && adapter.signup)) {
-    const text = await observedPrompt(entry.id, entry.signup!, { registry: bundledRegistry });
+  for (const entry of publishedRegistry(bundledRuntimeRegistry).adapters.filter(adapter => adapter.hints && adapter.signup)) {
+    const text = await observedPrompt(entry.id, entry.signup!, { registry: bundledRuntimeRegistry });
     expect(text).toContain(PROVIDER_HINTS);
   }
 });

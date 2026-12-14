@@ -1,5 +1,5 @@
 import { dispatchGate, effectiveModelScore, servedContextReading } from '../model-gate.js';
-import { admittedModels, bundledModels, bundledRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
+import { admittedModels, bundledModels, bundledRuntimeRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
 import { SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
@@ -14,7 +14,7 @@ export function modelNotFound(error: unknown) {
 export function catalogModelOrder(
   source: string | Adapter,
   live: readonly string[],
-  registry: Registry = bundledRegistry,
+  registry: Registry = bundledRuntimeRegistry,
   contexts?: Readonly<Record<string, number>>
 ) {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
@@ -38,7 +38,7 @@ export function preferredLiveModel(
   source: string | Adapter,
   preferred: readonly string[] | undefined,
   live: readonly string[],
-  registry: Registry = bundledRegistry,
+  registry: Registry = bundledRuntimeRegistry,
   contexts?: Readonly<Record<string, number>>
 ) {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;

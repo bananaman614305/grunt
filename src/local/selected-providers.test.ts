@@ -1,5 +1,5 @@
-import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
-import { historicalRegistry, legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { rawKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
+import { historicalRegistry, legacyFikraRegistry, legacyReflectionBeamRegistry, runtimeBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { Kilo, KILO_BEAM, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setup } from './setup.js';
 import { configure } from './main.js';
-import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
 import type { ModelRequest } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -42,9 +42,9 @@ it('reconciles a matching setup-managed source list with curated additions while
 });
 
 it('offers curated Beam when active in a feed while keeping unqualified Vikey explicitly selected', async () => {
-  const explicit = configure({ GRUNT_SOURCES: 'antseed-vikey,reflection-beam' }, () => legacyReflectionBeamRegistry);
-  const normal = configure({}, () => legacyReflectionBeamRegistry);
-  const optedIn = configure({ GRUNT_SOURCES: 'kilo', GRUNT_OPT_IN_SOURCES: 'antseed-vikey,reflection-beam,unknown,antseed-vikey' }, () => legacyReflectionBeamRegistry);
+  const explicit = configure({ GRUNT_SOURCES: 'antseed-vikey,reflection-beam' }, () => runtimeBeamRegistry);
+  const normal = configure({}, () => runtimeBeamRegistry);
+  const optedIn = configure({ GRUNT_SOURCES: 'kilo', GRUNT_OPT_IN_SOURCES: 'antseed-vikey,reflection-beam,unknown,antseed-vikey' }, () => runtimeBeamRegistry);
   const canonical = configure({});
   try {
     expect(explicit.sources.map(source => source.id)).toEqual(['antseed-vikey', 'reflection-beam']);
@@ -56,7 +56,7 @@ it('offers curated Beam when active in a feed while keeping unqualified Vikey ex
 });
 
 it('keeps normal sticky routing when opt-in sources are configured', async () => {
-  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => admitListed(withHistoricalKilo(legacyReflectionBeamRegistry)));
+  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => admitListed(withHistoricalKilo(runtimeBeamRegistry)));
   const choose = vi.spyOn(Math, 'random').mockReturnValue(0);
   try {
     for (const source of pool.sources) {
@@ -79,16 +79,16 @@ it('rejects registry entries that replace the vetted Beam implementation or mode
 it('resolves older wire-format Reflection Beam and Fikra feeds through configure while enforcing baked-in expiry and retirement', async () => {
   expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
   expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
-  const tamperedFikraFeed = {
+  const tamperedFikraFeed = resolveRegistryMigrations({
     ...legacyFikraRegistry,
     adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
       ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
       : a)
-  };
-  const beamPool = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => legacyReflectionBeamRegistry);
+  });
+  const beamPool = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => runtimeBeamRegistry);
   const fikraPool = configure({ GRUNT_SOURCES: 'fikra' }, () => tamperedFikraFeed);
-  const retiredBeam = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => bundledRegistry);
-  const retiredFikra = configure({ GRUNT_SOURCES: 'fikra' }, () => bundledRegistry);
+  const retiredBeam = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => bundledRuntimeRegistry);
+  const retiredFikra = configure({ GRUNT_SOURCES: 'fikra' }, () => bundledRuntimeRegistry);
   try {
     expect(beamPool.sources.map(s => s.id)).toEqual(['reflection-beam']);
     expect(fikraPool.sources.map(s => s.id)).toEqual(['fikra']);
@@ -144,12 +144,12 @@ it.each([[seller, 'address', 720], [seller, 'stake_required', undefined], ['othe
 
 it('uses a validated Kilo model pool in setup and inference when Particle is absent', async () => {
   const promoted = 'example/promoted:free';
-  const feed = structuredClone(legacyKiloRegistry);
+  const feed = structuredClone(rawKiloRegistry);
   const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = [promoted];
   feed.modelScores!.push({ family: 'Test model', score: 100, aliases: [promoted], context: { tokens: 1048576, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } });
-  const registry = validateRegistry(feed);
+  const registry = resolveRegistryMigrations(validateRegistry(feed));
   const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
   const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
   const rows = ['unknown/unvetted:free', promoted].map(id => ({ ...billed().data[0], id }));
@@ -210,7 +210,7 @@ it('includes the qualified new sources in ordinary setup and pins their registry
 });
 
 it('keeps an explicitly selected retired migration disabled after its feed row is removed', async () => {
-  const registry = publishedRegistry(bundledRegistry);
+  const registry = publishedRegistry(bundledRuntimeRegistry);
   const pool = configure({ GRUNT_SOURCES: 'fikra' }, () => registry);
   try {
     expect(pool.status().sources.find(source => source.id === 'fikra')).toMatchObject({ state: 'disabled' });

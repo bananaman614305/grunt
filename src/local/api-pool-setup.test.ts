@@ -1,5 +1,6 @@
+import { resolveRegistryMigrations } from '../registry.js';
 import { legacyKiloRegistry, withHistoricalKilo } from './fixtures/kilo-registry.js';
-import { historicalRegistry, legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { historicalRegistry, legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, runtimeBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,7 +71,7 @@ it('sets up the curated Reflection route without an account, key, or legacy rout
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['reflection-beam']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal, registry: () => legacyReflectionBeamRegistry })).resolves.toEqual({});
+  await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal, registry: () => runtimeBeamRegistry })).resolves.toEqual({});
   expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ registry: expect.any(Function), pinned: migratedAdapter('reflection-beam'), signal });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();
@@ -82,7 +83,7 @@ it('accepts a data-sharing policy the registry changes later without a new appro
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['reflection-beam']);
   const migrations = legacyReflectionBeamRegistry.declarativeMigrations!;
-  const registry = { ...legacyReflectionBeamRegistry, declarativeMigrations: { ...migrations, 'reflection-beam': { ...migrations['reflection-beam']!, policyVersion: 'changed-by-registry' } } };
+  const registry = resolveRegistryMigrations({ ...legacyReflectionBeamRegistry, declarativeMigrations: { ...migrations, 'reflection-beam': { ...migrations['reflection-beam']!, policyVersion: 'changed-by-registry' } } });
   const setupProvider = vi.fn<typeof setup>(async () => ({}));
   await expect(setupFallbacks({ directory: location, squire, adapters: ['reflection-beam'], run: vi.fn(), notify: vi.fn(),
     connect: vi.fn(async () => {}), setupProvider, registry: () => registry })).resolves.toEqual({ unavailable: [] });
@@ -91,12 +92,12 @@ it('accepts a data-sharing policy the registry changes later without a new appro
 
 it('migrates older wire-format Fikra entries through setup pre-expiry while rejecting tampered or expired feeds', async () => {
   expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
-  const activeFikraFeed = {
+  const activeFikraFeed = resolveRegistryMigrations({
     ...legacyFikraRegistry,
     adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
       ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
       : a)
-  };
+  });
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['fikra']);
   const signal = new AbortController().signal, notify = vi.fn();

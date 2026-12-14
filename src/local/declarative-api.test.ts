@@ -6,7 +6,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, declarativeErrors } from '../registry.js';
+import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, bundledRuntimeRegistry, declarativeErrors } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { approveDataSharing, declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import {
@@ -1855,7 +1855,7 @@ it('preserves Cloudflare plain text and image requests with function tools avail
     return sseReply(isVision ? 'cloudflare-vision-ok' : 'cloudflare-plain-ok');
   });
   const admittedRegistry = {
-    ...bundledRegistry,
+    ...bundledRuntimeRegistry,
     modelScores: [
       ...(bundledRegistry.modelScores ?? []),
       {
