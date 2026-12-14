@@ -72,7 +72,7 @@ async function readPrivateJsonc(path: string, requireOwner0600: boolean): Promis
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
-    if (requireOwner0600 ? !hasOwnerMode(stat, 0o600) : (process.platform !== 'win32' && stat.uid !== process.getuid?.())) {
+    if (requireOwner0600 ? !hasOwnerMode(stat, 0o600) : !hasOwnerMode(stat, 0, 0o077)) {
       return undefined;
     }
     const parsed: unknown = parse(await file.readFile('utf8'));

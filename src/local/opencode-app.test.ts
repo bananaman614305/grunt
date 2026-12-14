@@ -1350,6 +1350,9 @@ it('readOpenCodeLogin rejects symlinks and non-0600 grants while reading safe na
     await chmod(grantPath, 0o200);
     expect(await readOpenCodeLogin(dir)).toEqual({ opencode: { type: 'api', key: 'native-key-1' } });
     expect(await readOpenCodeEffectiveVersion(dir)).toBe(openCodeApiKeyVersion('native-key-1'));
+    await chmod(nativePath, 0o640);
+    expect(await readOpenCodeLogin(dir)).toEqual({});
+    expect(await readOpenCodeEffectiveVersion(dir)).toBeUndefined();
   }
 });
 
