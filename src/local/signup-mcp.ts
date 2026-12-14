@@ -28,15 +28,20 @@ export interface PersistedCaptureSummary {
 /**
  * Maps a signup service name (which may differ from the adapter id, e.g.
  * `100milionseek`) to its canonical local Grunt vault provider id. Aliases come
- * from the registry's `vaultService` and legacy credential service names.
+ * from `vaultService` and legacy credential service names: first in the active
+ * registry, then in the bundled migration configs, which keep retired providers
+ * such as Gödel.
  */
 export function vaultProviderForService(service: string, registry: Registry = bundledRuntimeRegistry): VaultProvider | undefined {
   const normalized = service.trim().toLowerCase();
   if (isVaultProvider(normalized)) return normalized;
-  const adapter = registry.adapters.find(entry => isDeclarativeAdapter(entry) && isVaultProvider(entry.id)
-    && [entry.declarative.vaultService, entry.declarative.legacyCredential?.service]
-      .some(alias => alias?.trim().toLowerCase() === normalized));
-  return adapter && isVaultProvider(adapter.id) ? adapter.id : undefined;
+  const aliased = (config: { vaultService?: string | undefined; legacyCredential?: { service: string } | undefined } | undefined) =>
+    [config?.vaultService, config?.legacyCredential?.service].some(alias => alias?.trim().toLowerCase() === normalized);
+  const active = registry.adapters.find(entry => isDeclarativeAdapter(entry) && isVaultProvider(entry.id) && aliased(entry.declarative));
+  if (active && isVaultProvider(active.id)) return active.id;
+  const migrations = { ...bundledRuntimeRegistry.openAiMigrations, ...bundledRuntimeRegistry.declarativeMigrations };
+  const migrated = Object.keys(migrations).find(id => isVaultProvider(id) && aliased(migrations[id]));
+  return migrated && isVaultProvider(migrated) ? migrated : undefined;
 }
 
 /**

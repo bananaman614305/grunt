@@ -1255,7 +1255,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       }
     }
     if (!providers.length) return {};
-    await owned?.connect();
+    await ensureConnected();
     options.signal?.throwIfAborted();
     for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
       await consume(provider, async () => {

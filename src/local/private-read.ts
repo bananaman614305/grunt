@@ -46,6 +46,8 @@ export interface ReadPrivateFileOptions {
   mode?: number | undefined;
   mask?: number | undefined;
   message?: string | undefined;
+  /** Thrown instead of `message` when the file passed its checks but changed or grew past `maxBytes` while being read. */
+  changedMessage?: string | undefined;
   rawOpenErrors?: boolean | undefined;
   requireSingleLink?: boolean | undefined;
   verifyUnchanged?: boolean | undefined;
@@ -54,6 +56,7 @@ export interface ReadPrivateFileOptions {
 
 export async function readPrivateFile(path: string, options: ReadPrivateFileOptions = {}): Promise<Buffer | undefined> {
   const message = options.message ?? 'Unsafe private file';
+  const changedMessage = options.changedMessage ?? message;
   const maxBytes = options.maxBytes ?? 1024 * 1024;
   let file;
   try {
@@ -87,7 +90,7 @@ export async function readPrivateFile(path: string, options: ReadPrivateFileOpti
         const { bytesRead } = await file.read(buf, 0, buf.length, total);
         if (bytesRead === 0) break;
         total += bytesRead;
-        if (total > maxBytes) throw new Error(message);
+        if (total > maxBytes) throw new Error(changedMessage);
         chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
       }
       content = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
@@ -100,7 +103,7 @@ export async function readPrivateFile(path: string, options: ReadPrivateFileOpti
       try {
         [after, current] = await Promise.all([file.stat(), lstat(path)]);
       } catch (error) {
-        throw new Error(message, { cause: error });
+        throw new Error(changedMessage, { cause: error });
       }
       if (
         content.byteLength !== stat.size
@@ -112,7 +115,7 @@ export async function readPrivateFile(path: string, options: ReadPrivateFileOpti
         || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs
         || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs
       ) {
-        throw new Error(message);
+        throw new Error(changedMessage);
       }
     }
     return content;

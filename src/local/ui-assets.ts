@@ -1797,7 +1797,8 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   }).join('\n');
 
   const totalTok = snapshot.totals.input + snapshot.totals.output;
-  const totalCacheHtml = renderStaticCardCacheHtml(snapshot.cacheSummary);
+  // As in the live card, cache text needs diagnostics metrics.
+  const totalCacheHtml = snapshot.metricsAvailable ? renderStaticCardCacheHtml(snapshot.cacheSummary) : '';
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

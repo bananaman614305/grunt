@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { assertVerificationArtifactContents, authenticVerificationReceipt, captureVerificationState, readVerificationReceipt, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationReceipt } from './verification.js';
+import { appendFileSync } from 'node:fs';
+import { assertVerificationArtifactContents, authenticVerificationReceipt, captureVerificationState, readVerificationJson, readVerificationReceipt, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationReceipt } from './verification.js';
 import type { VerificationPlan, VerificationReceipt } from './verification.js';
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
@@ -134,4 +135,26 @@ it('writes immutable private receipt files', async () => {
   const f = await fixture(), state = await captureVerificationState(f.project, ['dist']), key = randomBytes(32), plan: VerificationPlan = { version: 1, id: 'release', mode: 'release', checks: [{ id: 'unit', command: 'must-run', artifactPaths: ['dist'] }] };
   const r = signVerificationReceipt({ version: 1, id: 'synthetic', mode: 'release', checkId: 'unit', planDigest: verificationPlanDigest(plan), commandDigest: verificationCommandDigest('must-run'), state: 'completed', exitCode: 0, completedAt: Date.now(), unchanged: true, before: state, after: state, environmentDigest: 'a'.repeat(64) }, key);
   await writeVerificationReceipt(f.root, r); expect(await readVerificationReceipt(f.root)).toEqual(r); await expect(writeVerificationReceipt(f.root, { ...r, exitCode: 1 })).rejects.toThrow();
+});
+
+const messageErrors = { unsafe: () => new Error('Unsafe verification message.'), changed: () => new Error('Verification message changed while reading.') };
+it('reports a message that grows past its limit mid-read as changed, not unsafe', async () => {
+  const extra = 'x'.repeat(64);
+  const f = await fixture();
+  const path = join(f.root, 'message.json');
+  await writeFile(path, '{"id":"a"}', { mode: 0o600 });
+  const actual = await vi.importActual<typeof fs>('node:fs/promises');
+  // Append once the reader has checked the open file, before it reads the bytes.
+  vi.spyOn(fs, 'open').mockImplementationOnce(async (...args: Parameters<typeof fs.open>) => {
+    const handle = await actual.open(...args);
+    const stat = handle.stat.bind(handle);
+    handle.stat = (async (...options: Parameters<typeof handle.stat>) => {
+      const info = await stat(...options);
+      handle.stat = stat;
+      appendFileSync(path, extra);
+      return info;
+    }) as typeof handle.stat;
+    return handle;
+  });
+  await expect(readVerificationJson(path, 16, messageErrors)).rejects.toThrow('Verification message changed while reading.');
 });

@@ -1396,4 +1396,21 @@ describe('UI snapshot resilience and mobile inspector', () => {
     const dom = await renderClientDom(empty, now);
     expect(dom.el('sumTokCacheMeta').textContent).toBe('No attempts in window');
   });
+
+  it('leaves the cache card out of the static snapshot when diagnostics metrics are unavailable', async () => {
+    const now = Date.now();
+    const daemon = mockDaemonFetcher(now);
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/v1/diagnostics/')) throw new Error('ECONNREFUSED');
+      return daemon(input, init);
+    };
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher, now: () => now });
+    expect(snap.metricsAvailable).toBe(false);
+    const html = renderStaticSnapshotHtml(snap);
+    expect(html).not.toContain('No attempts in window');
+    expect(html).not.toContain('attempts reported cache');
+    const dom = await renderClientDom(snap, now);
+    expect(dom.el('sumTokCacheMeta').textContent).toBe('');
+  });
 });

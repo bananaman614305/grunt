@@ -228,7 +228,7 @@ export class SetupTable {
   }
   private printRow(kind: string, name: string, status: string) {
     if (this.rail) {
-      this.write(`${this.ui().line(`${name.padEnd(16)} ${status}`)}\n`);
+      this.write(`${this.ui().line(`${padVisible(name, 16)} ${status}`)}\n`);
       return;
     }
     if (!this.started) { this.write('type    name                  status\n'); this.started = true; }
@@ -254,7 +254,7 @@ export class SetupTable {
     if (held) this.write(held.endsWith('\n') ? held : `${held}\n`);
   }
   private line(kind: string, name: string, status: string) {
-    return `${kind.padEnd(7)} ${name.padEnd(21)} ${status}`;
+    return `${kind.padEnd(7)} ${padVisible(name, 21)} ${status}`;
   }
   private width() {
     const columns = this.output.columns;

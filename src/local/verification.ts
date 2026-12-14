@@ -167,21 +167,12 @@ export async function ensureVerificationDirectory(path: string, errors: { unsafe
 
 /** Reads owner-only JSON within `limit` bytes and fails if it changes while being read. */
 export async function readVerificationJson(path: string, limit: number, errors: { unsafe: () => Error; changed?: () => Error }): Promise<unknown> {
-  const unsafe = errors.unsafe();
-  let bytes: Buffer | undefined;
-  try {
-    bytes = await readPrivateFile(path, { mode: 0, mask: 0o077, maxBytes: limit, message: unsafe.message, rawOpenErrors: true, verifyUnchanged: true });
-  } catch (error) {
-    // A file that still looks private after a failed read changed while it was read.
-    if (errors.changed && error instanceof Error && error.message === unsafe.message && await stillPrivate(path, limit)) throw errors.changed();
-    throw error;
-  }
+  const unsafe = errors.unsafe(), changed = (errors.changed ?? errors.unsafe)();
+  const bytes = await readPrivateFile(path, {
+    mode: 0, mask: 0o077, maxBytes: limit, message: unsafe.message, changedMessage: changed.message, rawOpenErrors: true, verifyUnchanged: true
+  });
   if (!bytes) throw unsafe;
   return JSON.parse(bytes.toString('utf8')) as unknown;
-}
-async function stillPrivate(path: string, limit: number) {
-  const st = await lstat(path).catch(() => undefined);
-  return st !== undefined && st.isFile() && ownerOnly(st) && st.size <= limit;
 }
 
 /** Replaces a JSON message in an existing private directory. */

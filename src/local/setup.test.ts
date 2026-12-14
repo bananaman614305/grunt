@@ -40,10 +40,10 @@ it('drops a cached staged grant once its capture is discarded', async () => {
   await expect(squire.credentials.grant(reference)).rejects.toThrow('No stored local Grunt vault key for zro');
 });
 
-it('connects a caller-supplied browser Squire before an API-key provider looks up its key', async () => {
+it.each(['ifm', 'zro'])('connects a caller-supplied browser Squire before %s looks up its key', async provider => {
   const connect = vi.fn(async () => { throw new Error('Squire connect stub'); });
   const directory = await privateDirectory();
   const squire = new BrowserSquire({ directory, signupRuntime: { connect } });
-  await expect(setup(() => {}, ['ifm'], { squire, directory, skipPreflight: true })).rejects.toThrow('Could not connect Grunt to Trusty Squire');
+  await expect(setup(() => {}, [provider], { squire, directory, skipPreflight: true })).rejects.toThrow('Could not connect Grunt to Trusty Squire');
   expect(connect).toHaveBeenCalledOnce();
 });
