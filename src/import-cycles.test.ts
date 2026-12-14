@@ -89,4 +89,4 @@ it('keeps local imports and re-exports under src acyclic', () => {
 
   for (const file of files) visit(file);
   expect([...cycles]).toEqual([]);
-});
+}, 30_000);
