@@ -383,6 +383,16 @@ globalThis.fetch = async (url, init) => {
       status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-comply' }
     });
   }
+  if (mode === 'field-rejected-policy-doc') {
+    if (body.stream_options?.include_usage === true) {
+      return new Response(JSON.stringify({ error: { message: 'Unsupported stream_options: see our content policy to see which fields are rejected.' } }), {
+        status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-field-rejected-400' }
+      });
+    }
+    return new Response('data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":7}}\\n\\ndata: [DONE]\\n\\n', {
+      status: 200, headers: { 'content-type': 'text/event-stream', 'x-opencode-log-id': 'log-field-rejected-200' }
+    });
+  }
   if (mode === 'oversized-so') {
     if (body.stream_options?.include_usage === true) {
       return new Response(new ReadableStream({
@@ -463,6 +473,13 @@ const cpComplyBody = await cpComplyRes.json();
 if (cpComplyBody.error?.message !== 'Request blocked because it does not comply with our content policy; stream_options not supported') throw new Error('wrong comply-content-policy refusal body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
+// 1d. stream_options rejection pointing to content policy for rejected fields MUST retry.
+mode = 'field-rejected-policy-doc';
+const fieldRejectedRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (fieldRejectedRes.status !== 200) throw new Error('expected 200 after retry for field-rejected-policy-doc, got ' + fieldRejectedRes.status);
+await fieldRejectedRes.text();
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
 // 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
 mode = 'oversized-so';
 const retryRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
@@ -491,12 +508,15 @@ process.stdout.write(JSON.stringify(calls));
       { mode: 'prompt-policy-so', hasStreamOptions: true },
       { mode: 'content-policy-violating', hasStreamOptions: true },
       { mode: 'content-policy-comply', hasStreamOptions: true },
+      { mode: 'field-rejected-policy-doc', hasStreamOptions: true },
+      { mode: 'field-rejected-policy-doc', hasStreamOptions: false },
       { mode: 'oversized-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: false },
       { mode: 'large-json', hasStreamOptions: false }
     ]);
     const usages = run.stderr.split('\n').map(parseAcpUsage).filter(Boolean);
     expect(usages).toEqual([
+      { inputTokens: 50, outputTokens: 7 },
       { inputTokens: 140, outputTokens: 18 },
       { inputTokens: 1800, outputTokens: 420, cachedInputTokens: 600 }
     ]);
@@ -507,6 +527,7 @@ process.stdout.write(JSON.stringify(calls));
       { status: 400, logId: 'log-prompt-policy-so' },
       { status: 400, logId: 'log-content-policy-violating' },
       { status: 400, logId: 'log-content-policy-comply' },
+      { status: 200, logId: 'log-field-rejected-200' },
       { status: 200, logId: 'log-so-200' },
       { status: 200, logId: 'log-large-json' }
     ]);
