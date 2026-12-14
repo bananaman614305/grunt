@@ -1,8 +1,8 @@
 import type { UiSnapshot } from './ui-data.js';
-import { analyzeCacheStats, cooldownCard, cooldownCounts, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, poolCardMeta, poolCardSub, poolMeta } from './ui-format.js';
-import type { UiTextPart } from './ui-format.js';
+import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, poolCardSub, poolMeta } from './ui-format.js';
+import type { UiCacheStats, UiTextPart } from './ui-format.js';
 
-export const CACHE_LOW_SAMPLE_TOKENS = 1000;
+export { CACHE_LOW_SAMPLE_TOKENS } from './ui-format.js';
 
 export const GRUNT_LOGO_SVG = `<svg class="brand-svg" viewBox="0 0 30 8" shape-rendering="crispEdges" aria-label="grunt"><g fill="#7a4f06"><rect x="2" y="1" width="4" height="1"/><rect x="1" y="2" width="1" height="5"/><rect x="4" y="4" width="2" height="1"/><rect x="5" y="5" width="1" height="2"/><rect x="2" y="7" width="3" height="1"/><rect x="7" y="1" width="4" height="1"/><rect x="7" y="2" width="1" height="6"/><rect x="11" y="2" width="1" height="2"/><rect x="8" y="4" width="3" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="6"/><rect x="17" y="1" width="1" height="6"/><rect x="14" y="7" width="3" height="1"/><rect x="19" y="1" width="1" height="7"/><rect x="23" y="1" width="1" height="7"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="25" y="1" width="5" height="1"/><rect x="27" y="2" width="1" height="6"/></g><g fill="#f2b531"><rect x="1" y="0" width="4" height="1"/><rect x="0" y="1" width="1" height="5"/><rect x="3" y="3" width="2" height="1"/><rect x="4" y="4" width="1" height="2"/><rect x="1" y="6" width="3" height="1"/><rect x="6" y="0" width="4" height="1"/><rect x="6" y="1" width="1" height="6"/><rect x="10" y="1" width="1" height="2"/><rect x="7" y="3" width="3" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="6"/><rect x="16" y="0" width="1" height="6"/><rect x="13" y="6" width="3" height="1"/><rect x="18" y="0" width="1" height="7"/><rect x="22" y="0" width="1" height="7"/><rect x="19" y="1" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="24" y="0" width="5" height="1"/><rect x="26" y="1" width="1" height="6"/></g></svg>`;
 
@@ -807,8 +807,6 @@ export const UI_CLIENT_JS = `(function () {
   const fmtUtc = ${fmtUtc.toString()};
   const poolMeta = ${poolMeta.toString()};
   const analyzeCacheStatsWith = ${analyzeCacheStats.toString()};
-  const cooldownCounts = ${cooldownCounts.toString()};
-  const poolCardMetaWith = ${poolCardMeta.toString()};
   const poolCardSubWith = ${poolCardSub.toString()};
   const cooldownCardWith = ${cooldownCard.toString()};
 
@@ -816,19 +814,33 @@ export const UI_CLIENT_JS = `(function () {
     return analyzeCacheStatsWith(t, CACHE_LOW_SAMPLE_TOKENS);
   }
 
-  // Text that depends on the clock. The 1s timer rewrites only these nodes and
-  // re-renders fully once any countdown reaches its target.
+  // Output that depends on the clock. The 1s timer rewrites live text in place,
+  // and when a target time passes it rebuilds only the section built from it.
   let liveNodes = [];
-  let nextDueAt = Infinity;
-  function live(node, text, dueAt) {
-    const now = Date.now();
-    node.textContent = text(now);
+  let dueSections = [];
+  function live(node, text) {
+    node.textContent = text(Date.now());
     liveNodes.push({ node, text });
-    if (typeof dueAt === 'number' && dueAt > now && dueAt < nextDueAt) nextDueAt = dueAt;
     return node;
   }
   function countdownNode(node, at) {
-    return live(node, now => fmtCountdown(at, now), at);
+    return live(node, now => fmtCountdown(at, now));
+  }
+  function liveSection(targets, build) {
+    const run = now => {
+      build(now);
+      const upcoming = targets.filter(at => typeof at === 'number' && at > now);
+      if (upcoming.length) dueSections.push({ dueAt: Math.min(...upcoming), run });
+    };
+    run(Date.now());
+  }
+  function tickClock(now) {
+    const due = dueSections.filter(section => section.dueAt <= now);
+    if (due.length) {
+      dueSections = dueSections.filter(section => section.dueAt > now);
+      for (const section of due) section.run(now);
+    }
+    for (const item of liveNodes) item.node.textContent = item.text(now);
   }
 
   function fmtAgeSec(ms) {
@@ -961,7 +973,7 @@ export const UI_CLIENT_JS = `(function () {
     if (snap.poolState === 'globally_exhausted') {
       band.className = 'alert-band failure';
       title.textContent = 'Pool globally exhausted';
-      live(sub, now => snap.poolReason + (snap.earliestResetAt ? ' · earliest comeback in ' + fmtCountdown(snap.earliestResetAt, now) : ''), snap.earliestResetAt);
+      live(sub, now => snap.poolReason + (snap.earliestResetAt ? ' · earliest comeback in ' + fmtCountdown(snap.earliestResetAt, now) : ''));
       cmd.textContent = 'usegrunt setup';
       return;
     }
@@ -969,7 +981,7 @@ export const UI_CLIENT_JS = `(function () {
       band.className = 'alert-band warning';
       title.textContent = poolMeta(snap.poolState).label;
       sub.textContent = snap.poolReason;
-      live(cmd, now => snap.earliestResetAt ? 'Next comeback: ' + fmtCountdown(snap.earliestResetAt, now) : 'usegrunt status', snap.earliestResetAt);
+      live(cmd, now => snap.earliestResetAt ? 'Next comeback: ' + fmtCountdown(snap.earliestResetAt, now) : 'usegrunt status');
       return;
     }
     if (snap.poolState === 'switching') {
@@ -1028,7 +1040,7 @@ export const UI_CLIENT_JS = `(function () {
 
   function poolCardMeta(snap) {
     if (isStale()) return { tone: 'failure', label: 'Daemon offline' };
-    return poolCardMetaWith(snap, poolMeta);
+    return snap.poolSummary;
   }
 
   function formatPoolCardSub(snap, cc, now) {
@@ -1047,11 +1059,11 @@ export const UI_CLIENT_JS = `(function () {
   }
 
   function renderSummary(snap) {
-    const cc = cooldownCounts(snap);
+    const cc = snap.cooldownSummary;
     const pm = poolCardMeta(snap);
     document.getElementById('sumDot').className = 'dot ' + pm.tone;
     document.getElementById('sumState').textContent = pm.label;
-    live(document.getElementById('sumStateSub'), now => formatPoolCardSub(snap, cc, now), snap.earliestResetAt);
+    live(document.getElementById('sumStateSub'), now => formatPoolCardSub(snap, cc, now));
     document.getElementById('sumActive').textContent = snap.activeRequests + ' active';
 
     const t = snap.totals;
@@ -1081,7 +1093,7 @@ export const UI_CLIENT_JS = `(function () {
       cacheBox.className = 'cache-line hidden';
       cacheMeta.className = 'summary-sub muted mono hidden';
     } else {
-      const cs = analyzeCacheStats(t);
+      const cs = snap.cacheSummary;
       if (cs.kind === 'none') {
         cacheBox.className = 'cache-line hidden';
         cacheMeta.className = 'summary-sub muted mono';
@@ -1351,7 +1363,7 @@ export const UI_CLIENT_JS = `(function () {
       const tot = r.tokens.input + r.tokens.output;
       td4.appendChild(el('div', null, fmtNum(tot)));
       td4.appendChild(el('div', { class: 'sub-line mono' }, tot > 0 ? fmtNum(r.tokens.input) + 'i · ' + fmtNum(r.tokens.output) + 'o' + (r.tokens.reasoning ? ' (' + fmtNum(r.tokens.reasoning) + 'r)' : '') : 'No spend in window'));
-      const rCs = analyzeCacheStats(r.tokens);
+      const rCs = r.cacheSummary;
       if (rCs.kind === 'measured') {
         const line = el('div', { class: 'sub-line mono cache-inline' });
         line.appendChild(el('span', { class: 'hit-pill' }, rCs.pctRounded + '% hit'));
@@ -1368,18 +1380,21 @@ export const UI_CLIENT_JS = `(function () {
       tr.appendChild(td4);
 
       const td5 = el('td');
-      if (r.retryAt && r.retryAt > now) {
-        td5.appendChild(countdownNode(el('div', { class: 'mono text-warn fw-700' }), r.retryAt));
-        td5.appendChild(el('div', { class: 'sub-line mono' }, fmtUtc(r.retryAt)));
-      } else if (r.actionCommand) {
-        td5.appendChild(el('div', { class: 'text-fail fw-600' }, 'Manual action'));
-        td5.appendChild(el('div', { class: 'sub-line mono' }, r.actionCommand));
-      } else if (r.routable) {
-        td5.appendChild(el('div', { class: 'text-ok fw-600' }, 'Ready now'));
-        if (r.comesBackAt && r.comesBackAt > now) td5.appendChild(live(el('div', { class: 'sub-line mono' }), at => 'Refills ' + fmtCountdown(r.comesBackAt, at), r.comesBackAt));
-      } else {
-        td5.appendChild(el('div', { class: 'sub-line' }, r.resetCadence));
-      }
+      liveSection([r.retryAt, r.comesBackAt], now => {
+        td5.textContent = '';
+        if (r.retryAt && r.retryAt > now) {
+          td5.appendChild(countdownNode(el('div', { class: 'mono text-warn fw-700' }), r.retryAt));
+          td5.appendChild(el('div', { class: 'sub-line mono' }, fmtUtc(r.retryAt)));
+        } else if (r.actionCommand) {
+          td5.appendChild(el('div', { class: 'text-fail fw-600' }, 'Manual action'));
+          td5.appendChild(el('div', { class: 'sub-line mono' }, r.actionCommand));
+        } else if (r.routable) {
+          td5.appendChild(el('div', { class: 'text-ok fw-600' }, 'Ready now'));
+          if (r.comesBackAt && r.comesBackAt > now) td5.appendChild(live(el('div', { class: 'sub-line mono' }), at => 'Refills ' + fmtCountdown(r.comesBackAt, at)));
+        } else {
+          td5.appendChild(el('div', { class: 'sub-line' }, r.resetCadence));
+        }
+      });
       tr.appendChild(td5);
 
       const td6 = el('td', { class: 'mono' });
@@ -1453,39 +1468,47 @@ export const UI_CLIENT_JS = `(function () {
   }
 
   function renderSchedule(snap) {
-    const now = Date.now();
     const autoTb = document.getElementById('autoScheduleTbody');
     const manTb = document.getElementById('manualScheduleTbody');
     autoTb.textContent = '';
     manTb.textContent = '';
 
-    const autoItems = snap.routes
-      .filter(r => (r.retryAt && r.retryAt > now) || (r.comesBackAt && r.comesBackAt > now && r.state !== 'disabled' && !r.actionCommand))
-      .sort((a, b) => (a.retryAt || a.comesBackAt) - (b.retryAt || b.comesBackAt));
-
-    if (!autoItems.length) {
+    // When a reset passes, rows whose content is unchanged are reused as-is.
+    const autoRows = new Map();
+    const autoRow = (r, cooling) => {
       const tr = el('tr');
-      tr.appendChild(el('td', { colspan: '5', class: 'empty-cell' }, 'No upcoming automatic quota resets known.'));
-      autoTb.appendChild(tr);
-    } else {
-      for (const r of autoItems) {
+      bindRowActivation(tr, () => { state.selection = { kind: 'route', id: r.id }; state.panelOpen = true; state.mobileDialogOpen = true; render(); });
+      tr.appendChild(el('td', { class: 'fw-600' }, r.name));
+      const tdS = el('td');
+      const pill = el('span', { class: 'state-pill ' + (cooling ? 'warning' : 'success') });
+      pill.appendChild(el('span', { class: 'dot ' + (cooling ? 'warning' : 'success') }));
+      pill.appendChild(el('span', null, cooling ? 'Cooling down' : 'Scheduled refill'));
+      tdS.appendChild(pill);
+      tr.appendChild(tdS);
+      tr.appendChild(el('td', null, r.resetCadence));
+      const target = cooling ? r.retryAt : r.comesBackAt;
+      tr.appendChild(countdownNode(el('td', { class: 'mono fw-700 ' + (cooling ? 'text-warn' : 'text-fg') }), target));
+      tr.appendChild(el('td', { class: 'mono' }, fmtUtc(target)));
+      return tr;
+    };
+    liveSection(snap.routes.flatMap(r => [r.retryAt, r.comesBackAt]), now => {
+      autoTb.textContent = '';
+      const autoItems = snap.routes
+        .filter(r => (r.retryAt && r.retryAt > now) || (r.comesBackAt && r.comesBackAt > now && r.state !== 'disabled' && !r.actionCommand))
+        .sort((a, b) => (a.retryAt || a.comesBackAt) - (b.retryAt || b.comesBackAt));
+      if (!autoItems.length) {
         const tr = el('tr');
-        bindRowActivation(tr, () => { state.selection = { kind: 'route', id: r.id }; state.panelOpen = true; state.mobileDialogOpen = true; render(); });
-        tr.appendChild(el('td', { class: 'fw-600' }, r.name));
-        const cooling = Boolean(r.retryAt && r.retryAt > now);
-        const tdS = el('td');
-        const pill = el('span', { class: 'state-pill ' + (cooling ? 'warning' : 'success') });
-        pill.appendChild(el('span', { class: 'dot ' + (cooling ? 'warning' : 'success') }));
-        pill.appendChild(el('span', null, cooling ? 'Cooling down' : 'Scheduled refill'));
-        tdS.appendChild(pill);
-        tr.appendChild(tdS);
-        tr.appendChild(el('td', null, r.resetCadence));
-        const target = cooling ? r.retryAt : r.comesBackAt;
-        tr.appendChild(countdownNode(el('td', { class: 'mono fw-700 ' + (cooling ? 'text-warn' : 'text-fg') }), target));
-        tr.appendChild(el('td', { class: 'mono' }, fmtUtc(target)));
+        tr.appendChild(el('td', { colspan: '5', class: 'empty-cell' }, 'No upcoming automatic quota resets known.'));
         autoTb.appendChild(tr);
+        return;
       }
-    }
+      for (const r of autoItems) {
+        const cooling = Boolean(r.retryAt && r.retryAt > now);
+        const key = r.id + (cooling ? ' cooling' : ' refill');
+        if (!autoRows.has(key)) autoRows.set(key, autoRow(r, cooling));
+        autoTb.appendChild(autoRows.get(key));
+      }
+    });
 
     const manItems = snap.routes.filter(r => r.actionCommand || r.state === 'disabled' || r.retired);
     if (!manItems.length) {
@@ -1595,7 +1618,7 @@ export const UI_CLIENT_JS = `(function () {
       const target = r.retryAt || r.comesBackAt;
       const resetRow = el('div', { class: 'kv' });
       resetRow.appendChild(el('span', null, 'Next reset'));
-      resetRow.appendChild(live(el('span', { class: 'mono' }), at => fmtCountdown(target, at) + ' (' + fmtUtc(target) + ')', target));
+      resetRow.appendChild(live(el('span', { class: 'mono' }), at => fmtCountdown(target, at) + ' (' + fmtUtc(target) + ')'));
       s2.appendChild(resetRow);
     }
     s2.appendChild(el('div', { class: 'note-box' }, r.remaining.note));
@@ -1603,7 +1626,7 @@ export const UI_CLIENT_JS = `(function () {
 
     const s3 = el('div', { class: 'detail-sec' });
     s3.appendChild(el('div', { class: 'detail-k' }, 'Measured spend (' + snap.window.toUpperCase() + ')'));
-    const rCs = analyzeCacheStats(r.tokens);
+    const rCs = r.cacheSummary;
     const rCachedVal = rCs.measured > 0
       ? (rCs.kind === 'measured'
         ? fmtNum(rCs.cached) + ' (' + rCs.pctExact + '% of ' + fmtNum(rCs.paired) + ' measured)'
@@ -1660,7 +1683,7 @@ export const UI_CLIENT_JS = `(function () {
 
   function render() {
     liveNodes = [];
-    nextDueAt = Infinity;
+    dueSections = [];
     const snap = activeSnapshot();
     renderNav(snap);
     renderUtilityBar();
@@ -1740,20 +1763,13 @@ export const UI_CLIENT_JS = `(function () {
 
   fitPhoneScreen();
   if (typeof window !== 'undefined') window.addEventListener('resize', fitPhoneScreen);
-  setInterval(() => {
-    const now = Date.now();
-    if (now >= nextDueAt) { render(); return; }
-    for (const item of liveNodes) item.node.textContent = item.text(now);
-  }, 1000);
+  setInterval(() => tickClock(Date.now()), 1000);
   void fetchOnce();
   reconnectStream();
 })();
 `;
 
-const staticCacheStats = (t: Parameters<typeof analyzeCacheStats>[0]) => analyzeCacheStats(t, CACHE_LOW_SAMPLE_TOKENS);
-
-function renderStaticCardCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>): string {
-  const cs = staticCacheStats(t);
+function renderStaticCardCacheHtml(cs: UiCacheStats): string {
   if (cs.kind === 'none') return '';
   if (cs.kind === 'unreported') {
     return `<div class="summary-sub muted mono">${escapeHtml(`Cache split unreported (0/${fmtNum(cs.attempts)} attempts)`)}</div>`;
@@ -1765,8 +1781,7 @@ function renderStaticCardCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | 'i
   return `<div class="cache-line"><span class="hit-pill mono">${escapeHtml(`${cs.pctExact}% cache hit`)}</span><span class="mono text-fg">${escapeHtml(`${fmtExactInt(cs.cached)} / ${fmtExactInt(cs.paired)} measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
 }
 
-function renderStaticRouteCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>): string {
-  const cs = staticCacheStats(t);
+function renderStaticRouteCacheHtml(cs: UiCacheStats): string {
   if (cs.kind === 'none') return '';
   if (cs.kind === 'unreported') {
     return `<div class="sub-line mono">${escapeHtml(`Cache unreported (0/${cs.attempts} att)`)}</div>`;
@@ -1785,8 +1800,8 @@ function staticPartsHtml(parts: readonly UiTextPart[]): string {
 export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   const ts = new Date(snapshot.observedAt).toISOString();
   const refNow = snapshot.observedAt;
-  const cc = cooldownCounts(snapshot);
-  const pm = snapshot.daemonReachable ? poolCardMeta(snapshot, poolMeta) : { tone: 'failure', label: 'Daemon offline' };
+  const cc = snapshot.cooldownSummary;
+  const pm = snapshot.daemonReachable ? snapshot.poolSummary : { tone: 'failure', label: 'Daemon offline' };
   const poolSub = snapshot.daemonReachable ? poolCardSub(snapshot, cc, refNow, fmtCountdown) : snapshot.poolReason;
   const card = cooldownCard(snapshot, cc, refNow, fmtCountdown, fmtUtc);
   const cooldownCardHtml = `<div class="summary-cell"><div class="summary-k"><span>${escapeHtml(card.title)}</span><span class="${card.pillCls}"><span class="dot ${card.pillTone}"></span><span>${escapeHtml(card.pillText)}</span></span></div><div class="${card.mainCls}">${escapeHtml(card.main.text)}</div><div class="summary-sub">${staticPartsHtml(card.sub)}</div>${card.meta ? `<div class="summary-sub muted mono">${escapeHtml(card.meta)}</div>` : ''}</div>`;
@@ -1799,7 +1814,7 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
         ? `~${fmtNum(r.remaining.remaining ?? 0)} / ${fmtNum(r.remaining.limit ?? 0)} ${r.remaining.unit ?? ''} (Estimated)`
         : 'Not reported';
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
-    const routeCacheHtml = renderStaticRouteCacheHtml(r.tokens);
+    const routeCacheHtml = renderStaticRouteCacheHtml(r.cacheSummary);
     return `<tr>
       <td data-label="Route"><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
       <td data-label="State &amp; cause"><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
@@ -1810,7 +1825,7 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   }).join('\n');
 
   const totalTok = snapshot.totals.input + snapshot.totals.output;
-  const totalCacheHtml = renderStaticCardCacheHtml(snapshot.totals);
+  const totalCacheHtml = renderStaticCardCacheHtml(snapshot.cacheSummary);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

@@ -37,6 +37,9 @@ export function fmtUtc(epochMs: number | null | undefined): string {
   return new Date(epochMs).toISOString().slice(11, 16) + ' UTC';
 }
 
+/** Below this many measured input tokens a cache hit rate is shown as a low sample. */
+export const CACHE_LOW_SAMPLE_TOKENS = 1000;
+
 export interface UiTone { tone: string; label: string }
 
 export function poolMeta(poolState: string | null | undefined): UiTone {

@@ -12,7 +12,7 @@ import { DelegatingSource } from './delegating-source.js';
 import { FreePi, FREEPI_CLIENT_MIN, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { collectUiSnapshot } from './ui-data.js';
+import { collectUiSnapshot, withSummaries } from './ui-data.js';
 import type { UiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, renderUiHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
@@ -1007,6 +1007,24 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
     dom.tick(-1000);
 
+    // When a reset passes, only that route's reset cell and the schedule rows that depend on it change.
+    const livekitRow = rowsBefore.find(row => row.textContent.includes('LiveKit'))!;
+    const resetCell = livekitRow.children.find(td => td.textContent.includes('38m 28s'))!;
+    expect(resetCell).toBeDefined();
+    const scheduleBefore = [...dom.el('autoScheduleTbody').children];
+    expect(scheduleBefore.some(row => row.textContent.includes('LiveKit'))).toBe(true);
+    const otherSchedule = scheduleBefore.filter(row => !row.textContent.includes('LiveKit'));
+    expect(otherSchedule.length).toBeGreaterThan(0);
+    dom.tick(resetAt - now + 1000);
+    dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
+    expect(livekitRow.children).toContain(resetCell);
+    expect(resetCell.textContent).not.toMatch(/\d+m \d+s/);
+    const scheduleAfter = dom.el('autoScheduleTbody').children;
+    expect(scheduleAfter.some(row => row.textContent.includes('LiveKit'))).toBe(false);
+    expect(scheduleAfter).toHaveLength(otherSchedule.length);
+    scheduleAfter.forEach((row, i) => expect(row).toBe(otherSchedule[i]));
+    dom.tick(-(resetAt - now + 1000));
+
     // Static snapshot HTML matches Card 1 and Card 3.
     const readyStatic = renderStaticSnapshotHtml(snap);
     expect(readyStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
@@ -1080,17 +1098,17 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(exhaustedStatic).toContain('Earliest route:');
 
     // Preserves distinct semantics & tones for working, switching, transient_error, provider_exhausted, and stale/offline states.
-    await dom.setSnapshot({ ...snap, poolState: 'working', activeRequests: 2 });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'working', activeRequests: 2 }));
     expect(dom.el('sumState').textContent).toBe('Working');
     expect(dom.el('sumDot').className).toBe('dot activity');
     expect(dom.el('sumStateSub').textContent).toBe('2 active · 2 ready · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, poolState: 'switching', poolReason: 'Failover in progress across healthy providers' });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'switching', poolReason: 'Failover in progress across healthy providers' }));
     expect(dom.el('sumState').textContent).toBe('Switching');
     expect(dom.el('sumDot').className).toBe('dot warning');
     expect(dom.el('sumStateSub').textContent).toBe('Failover in progress across healthy providers');
 
-    const transientSnap = { ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' };
+    const transientSnap = withSummaries({ ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' });
     await dom.setSnapshot(transientSnap);
     expect(dom.el('sumState').textContent).toBe('Transient error');
     expect(dom.el('sumDot').className).toBe('dot warning');
@@ -1099,12 +1117,12 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(transientStatic).toContain('Transient error');
     expect(transientStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, poolState: 'provider_exhausted' });
+    await dom.setSnapshot(withSummaries({ ...snap, poolState: 'provider_exhausted' }));
     expect(dom.el('sumState').textContent).toBe('Provider exhausted');
     expect(dom.el('sumDot').className).toBe('dot warning');
     expect(dom.el('sumStateSub').textContent).toBe('2 ready · 3 cooling down (2 limited, 1 errored).');
 
-    await dom.setSnapshot({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' });
+    await dom.setSnapshot(withSummaries({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' }));
     expect(dom.el('sumState').textContent).toBe('Daemon offline');
     expect(dom.el('sumDot').className).toBe('dot failure');
   });
