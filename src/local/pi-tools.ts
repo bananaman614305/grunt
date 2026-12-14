@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { generateOutline } from './pi-outline.js';
-import { PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, piPathFallbacks, resolvePiPath, sniffPiImageMime } from './pi-file-utils.js';
+import { PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
 export const DEFAULT_READ_MAX_LINES = 2000;
@@ -125,25 +125,11 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 function resolvePathToCwd(filePath: string, cwd: string): string {
-  return resolvePiPath(filePath, cwd);
-}
-
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await access(path, constants.F_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  return resolveExistingPiPath(filePath, cwd);
 }
 
 async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
-  const resolved = resolvePathToCwd(filePath, cwd);
-  if (await fileExists(resolved)) return resolved;
-  for (const variant of piPathFallbacks(resolved)) {
-    if (variant !== resolved && (await fileExists(variant))) return variant;
-  }
-  return resolved;
+  return resolvePathToCwd(filePath, cwd);
 }
 
 async function sniffImageMimeFromFile(filePath: string): Promise<string | null> {
@@ -295,23 +281,26 @@ function standardTruncateRead(allLines: string[], offset: number | undefined, li
     return textResult(`[Line ${startLineDisplay} is ${firstBytes}B, exceeds ${DEFAULT_READ_MAX_BYTES / 1024}KB limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_READ_MAX_BYTES}]`);
   }
 
-  const out: string[] = [];
-  let outBytes = 0;
-  let truncatedBy: 'lines' | 'bytes' = 'lines';
-  for (let i = 0; i < selectedLines.length && i < DEFAULT_READ_MAX_LINES; i++) {
-    const line = selectedLines[i]!;
-    const bytes = Buffer.byteLength(line, 'utf8') + (i > 0 ? 1 : 0);
-    if (outBytes + bytes > DEFAULT_READ_MAX_BYTES) {
-      truncatedBy = 'bytes';
-      break;
-    }
-    out.push(line);
-    outBytes += bytes;
-  }
+  const window = selectReadLines(selectedLines, DEFAULT_READ_MAX_LINES, DEFAULT_READ_MAX_BYTES);
+  const out = window.lines;
+  const truncatedBy = window.reason;
   const endLineDisplay = startLineDisplay + out.length - 1;
   const notice = PI_READ_WINDOW_BANNER(startLineDisplay, endLineDisplay, totalFileLines,
     truncatedBy === 'lines' ? '' : ` (${DEFAULT_READ_MAX_BYTES / 1024}KB limit)`);
   return textResult(`${out.join('\n')}\n\n${notice}`);
+}
+
+function selectReadLines(lines: string[], maxLines: number, maxBytes: number) {
+  const selected: string[] = [];
+  let bytes = 0;
+  for (const line of lines) {
+    if (selected.length >= maxLines) return { lines: selected, reason: 'lines' as const };
+    const lineBytes = Buffer.byteLength(line, 'utf8') + (selected.length ? 1 : 0);
+    if (selected.length && bytes + lineBytes > maxBytes) return { lines: selected, reason: 'bytes' as const };
+    selected.push(line);
+    bytes += lineBytes;
+  }
+  return { lines: selected, reason: selected.length < lines.length ? 'lines' as const : 'none' as const };
 }
 
 function formatSizeShort(bytes: number): string {
@@ -800,22 +789,14 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const sourceEnd = limit === undefined ? totalLines : Math.min(totalLines, startIdx + Math.trunc(limit));
       const requestedEnd = !full && limit === undefined ? Math.min(sourceEnd, startIdx + DEFAULT_READ_MAX_LINES) : sourceEnd;
 
-      const formatted: string[] = [];
-      let totalBytes = 0;
-      let hitByteLimit = false;
-      let clippedLine = false;
+      const candidates: string[] = [];
       for (let i = startIdx; i < requestedEnd; i++) {
-        const rendered = formatHashLine(i + 1, doc.records[i]!.text);
-        const lineBytes = Buffer.byteLength(rendered, 'utf8') + (formatted.length > 0 ? 1 : 0);
-        // Keep the first requested line visible; full: true bypasses the ordinary byte and line caps.
-        if (!full && formatted.length > 0 && totalBytes + lineBytes > DEFAULT_READ_MAX_BYTES) {
-          hitByteLimit = true;
-          break;
-        }
-        formatted.push(rendered);
-        totalBytes += lineBytes;
-        if (doc.records[i]!.text.length > MAX_DISPLAY_LINE_CHARS) clippedLine = true;
+        candidates.push(formatHashLine(i + 1, doc.records[i]!.text));
       }
+      const window = selectReadLines(candidates, limit === undefined && !full ? DEFAULT_READ_MAX_LINES : Infinity, full ? Infinity : DEFAULT_READ_MAX_BYTES);
+      const formatted = window.lines;
+      const hitByteLimit = window.reason === 'bytes';
+      const clippedLine = formatted.some((_line, index) => doc.records[startIdx + index]!.text.length > MAX_DISPLAY_LINE_CHARS);
 
       const lastDisplayed = startIdx + formatted.length;
       let body = formatted.join('\n');

@@ -7,7 +7,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { PI_READ_CONTINUATION_RE, resolvePiPath } from './pi-file-utils.js';
+import { PI_READ_CONTINUATION_RE, resolveExistingPiPath } from './pi-file-utils.js';
 
 // The reread-loop session had a median of 197 KB of tool results. Leave room
 // above that before masking and retain twice the 96 KiB recent preview allowance.
@@ -99,7 +99,7 @@ function replaceText<T extends Part>(parts: T[], text: string): (T | Text)[] {
 
 function pathFromInput(input: Record<string, unknown>, cwd: string) {
   if (typeof input.path !== 'string' || !input.path) return;
-  try { return resolvePiPath(input.path, cwd); }
+  try { return resolveExistingPiPath(input.path, cwd); }
   catch { return; }
 }
 

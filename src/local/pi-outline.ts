@@ -1,8 +1,6 @@
-import { accessSync, constants } from 'node:fs';
-import { extname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { extname } from 'node:path';
 import { Language, Parser, type Node as SyntaxNode } from 'web-tree-sitter';
-import { PI_GRAMMAR_SPECS, resolvePiGrammarSource } from './pi-bundles.js';
+import { PI_GRAMMAR_SPECS, resolvePiGrammarAsset } from './pi-bundles.js';
 
 export type OutlineGrammarName = 'html' | 'javascript' | 'typescript' | 'tsx' | 'css' | 'python';
 
@@ -46,15 +44,6 @@ const HTML_LANDMARK_TAGS = new Set([
 let parserInitPromise: Promise<boolean> | undefined;
 const languageCache = new Map<string, Promise<Language | null>>();
 
-function fileReadable(path: string): boolean {
-  try {
-    accessSync(path, constants.R_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function detectOutlineLanguage(filePath: string): OutlineGrammarName | 'markdown' | 'generic' {
   const ext = extname(filePath).toLowerCase();
   switch (ext) {
@@ -88,39 +77,11 @@ export function detectOutlineLanguage(filePath: string): OutlineGrammarName | 'm
 
 function resolveGrammarWasm(name: OutlineGrammarName, explicitDir?: string): string | undefined {
   const spec = PI_GRAMMAR_SPECS.find(item => item.specifier.endsWith(`/tree-sitter-${name}.wasm`));
-  if (!spec) return;
-  if (explicitDir) {
-    const candidate = join(explicitDir, spec.fileName);
-    return fileReadable(candidate) ? candidate : undefined;
-  }
-  const sibling = fileURLToPath(new URL(`./grunt-pi-grammars/${spec.fileName}`, import.meta.url));
-  if (fileReadable(sibling)) return sibling;
-  const distSibling = fileURLToPath(new URL(`../../dist/local/grunt-pi-grammars/${spec.fileName}`, import.meta.url));
-  if (fileReadable(distSibling)) return distSibling;
-  try {
-    const resolved = resolvePiGrammarSource(spec.fileName);
-    if (fileReadable(resolved)) return resolved;
-  } catch { /* Use the structural parser when the grammar package is unavailable. */ }
-  return undefined;
+  return spec && resolvePiGrammarAsset(spec.fileName, import.meta.url, explicitDir);
 }
 
 function resolveDefaultCoreWasm(explicitDir?: string): string | undefined {
-  const spec = PI_GRAMMAR_SPECS[0];
-  if (explicitDir) {
-    const candidate = join(explicitDir, spec.fileName);
-    return fileReadable(candidate) ? candidate : undefined;
-  }
-  const sibling = fileURLToPath(new URL('./grunt-pi-grammars/web-tree-sitter.wasm', import.meta.url));
-  if (fileReadable(sibling)) return sibling;
-  const distSibling = fileURLToPath(new URL('../../dist/local/grunt-pi-grammars/web-tree-sitter.wasm', import.meta.url));
-  if (fileReadable(distSibling)) return distSibling;
-  try {
-    const resolved = resolvePiGrammarSource(spec.fileName);
-    if (fileReadable(resolved)) return resolved;
-  } catch {
-    // Fall back to zero-dependency structural parser.
-  }
-  return undefined;
+  return resolvePiGrammarAsset(PI_GRAMMAR_SPECS[0].fileName, import.meta.url, explicitDir);
 }
 
 async function ensureParserReady(explicitDir?: string): Promise<boolean> {

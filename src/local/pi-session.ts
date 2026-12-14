@@ -1,5 +1,6 @@
 // Managed by Grunt: Pi session runtime.
 import { constants, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -58,7 +59,7 @@ function truncatePageText(text: string, maxChars: number) {
 
 const RESTRICTED_IPV4 = ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
   '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24',
-  '203.0.113.0/24', '224.0.0.0/4'];
+  '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4'];
 const RESTRICTED_IPV6 = ['::/96', '::ffff:0:0/96', '64:ff9b::/96', '100::/64', '2001:db8::/32', '2002::/16',
   'fc00::/7', 'fe80::/10', 'fec0::/10', 'ff00::/8'];
 function isRestrictedIp(host: string) {
@@ -520,7 +521,7 @@ function readAddonSettings() {
   return undefined;
 }
 
-export default function gruntSessionExtension(pi: PiRuntime) {
+export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeEntry) {
   const settings = readAddonSettings();
   const enabled = (name: string, setting: unknown) => process.env[name] === undefined ? setting !== false : process.env[name] !== '0';
   const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);
@@ -533,7 +534,7 @@ export default function gruntSessionExtension(pi: PiRuntime) {
   let managedRead = false;
   let piContext: Promise<RuntimeEntry | undefined> | undefined;
   function loadPiContext() {
-    if (contextPruner) return piContext ??= import(runtimeBase + 'grunt-pi-context.mjs')
+    if (contextPruner) return piContext ??= import(`${runtimeBase}__PI_CONTEXT_MODULE_FILE__?retry=${randomUUID()}`)
       .then(({ createPiContext }) => createPiContext() as RuntimeEntry)
       .catch(() => { piContext = undefined; return undefined; });
   }
@@ -541,7 +542,7 @@ export default function gruntSessionExtension(pi: PiRuntime) {
   let compactedState: RuntimeEntry | undefined;
   function receiptHooks(ctx: RuntimeEntry) {
     if (!recordReceipts || ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
-    return receipts ??= import(runtimeBase + 'grunt-pi-receipts.mjs').then(module => ({
+    return receipts ??= import(`${runtimeBase}__PI_RECEIPTS_MODULE_FILE__?retry=${randomUUID()}`).then(module => ({
       state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
       gate: module.evaluatePiCompletionGate
     })).catch(() => { receipts = undefined; return undefined; });
@@ -711,11 +712,12 @@ export default function gruntSessionExtension(pi: PiRuntime) {
           }
         }
         if (veritaserum) {
+          let auditResult: RuntimeEntry | undefined;
           try {
-            const { auditPiTurn } = await import(runtimeBase + 'grunt-pi-audit.mjs');
-            const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
-            if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+            const { auditPiTurn } = await import(runtimeBase + '__PI_AUDIT_MODULE_FILE__');
+            auditResult = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
           } catch { /* An unavailable audit must let the turn end. */ }
+          if (auditResult?.blocked && auditResult.revisionMessage) pi.sendUserMessage(auditResult.revisionMessage, { deliverAs: 'steer' });
         }
       return;
     }
@@ -800,7 +802,7 @@ export default function gruntSessionExtension(pi: PiRuntime) {
         await file?.close().catch(() => {});
       }
 
-      const mime = detectPiImageMime(bytes);
+      const mime = detectPiImageMime(bytes, { broadFormats: true });
       if (!mime) return textResult('Cannot inspect ' + imagePath + ': unsupported image format (expected PNG, JPEG, WEBP, or GIF).');
 
       let response;
@@ -962,11 +964,8 @@ export default function gruntSessionExtension(pi: PiRuntime) {
   });
 
   if (!outlineHashline) return;
-  return Promise.all([
-    import(runtimeBase + 'grunt-pi-tools.mjs'),
-    import('@earendil-works/pi-coding-agent').catch(() => undefined)
-  ])
-    .then(([mod, nativePi]) => {
+  return import(runtimeBase + '__PI_TOOLS_MODULE_FILE__')
+    .then(mod => {
       if (typeof mod?.registerGruntPiTools !== 'function') return;
       mod.registerGruntPiTools(pi, {
         nativePi,

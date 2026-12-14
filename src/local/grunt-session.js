@@ -1,5 +1,6 @@
 // Managed by Grunt: loads the typed Pi session runtime for this generation.
 import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 
 const runtimeBase = './';
 function registerRuntime() {
@@ -13,20 +14,20 @@ function registerRuntime() {
   }
 }
 const registeredRuntime = registerRuntime();
-let reloadCounter = 0;
 
 export default function gruntSessionExtension(pi) {
+  const nativePiPromise = import('@earendil-works/pi-coding-agent').catch(() => undefined);
   if (!registeredRuntime) {
     const active = new URL('./grunt-session.js', import.meta.url);
     try {
       const script = readFileSync(active, 'utf8');
       if (script.startsWith('// Managed by Grunt:') && !script.includes(`const runtimeBase = '${runtimeBase}';`)) {
-        active.searchParams.set('reload', `${Date.now()}-${++reloadCounter}`);
-        return import(active.href).then(module => module.default(pi));
+        active.searchParams.set('reload', randomUUID());
+        return nativePiPromise.then(nativePi => import(active.href).then(module => module.default(pi, nativePi)));
       }
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
   }
-  return import(runtimeBase + '__PI_SESSION_MODULE_FILE__').then(module => module.default(pi));
+  return nativePiPromise.then(nativePi => import(runtimeBase + '__PI_SESSION_MODULE_FILE__').then(module => module.default(pi, nativePi)));
 }

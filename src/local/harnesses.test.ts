@@ -1,7 +1,8 @@
 import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { cp, mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rename, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative } from 'node:path';
@@ -12,8 +13,8 @@ import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, getPiSessionExtensionSource, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
-import { bundlePiModule, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_RECEIPTS_MODULE_FILE, PI_SESSION_MODULE_FILE, PI_TOOLS_MODULE_FILE } from './pi-bundles.js';
+import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, getPiSessionExtensionSource, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness, writeConfig } from './harnesses.js';
+import { bundlePiModule, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_GRAMMAR_SPECS, PI_RECEIPTS_MODULE_FILE, PI_SESSION_MODULE_FILE, PI_TOOLS_MODULE_FILE, stampPiModuleReferences } from './pi-bundles.js';
 import { formatHashLine, hashLine } from './pi-tools.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
@@ -78,7 +79,11 @@ async function runtime(directory: string) {
   const base = /const runtimeBase = '(\.\/grunt-pi-runtime\/[a-f0-9]{64}\/)'/.exec(script)?.[1];
   expect(base).toBeTruthy();
   expect(script.replace(base!, './').replace(/\n\/\/ Pi activation boot: [a-f0-9]{64}/, '')
-    .replace(PI_SESSION_MODULE_FILE, '__PI_SESSION_MODULE_FILE__')).toBe(PI_SESSION_EXTENSION_SOURCE);
+    .replace(PI_SESSION_MODULE_FILE, '__PI_SESSION_MODULE_FILE__')
+    .replace(PI_AUDIT_MODULE_FILE, '__PI_AUDIT_MODULE_FILE__')
+    .replace(PI_CONTEXT_MODULE_FILE, '__PI_CONTEXT_MODULE_FILE__')
+    .replace(PI_RECEIPTS_MODULE_FILE, '__PI_RECEIPTS_MODULE_FILE__')
+    .replace(PI_TOOLS_MODULE_FILE, '__PI_TOOLS_MODULE_FILE__')).toBe(PI_SESSION_EXTENSION_SOURCE);
   return join(directory, 'extensions', base!);
 }
 async function mockPiAudit(directory: string, implementation: string) {
@@ -99,8 +104,9 @@ const PI_SESSION_BUNDLE = await bundlePiModule('session');
 const PI_SUPPORT_BUNDLES = Promise.all((['audit', 'context', 'receipts', 'tools'] as const).map(async name =>
   [name, await bundlePiModule(name)] as const));
 async function installPiExtension(path: string, supportBundles: readonly ('audit' | 'context' | 'receipts' | 'tools')[] = ['audit', 'context', 'receipts', 'tools']) {
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE.replace('__PI_SESSION_MODULE_FILE__', PI_SESSION_MODULE_FILE), { mode: 0o600 });
-  await writeFile(join(dirname(path), PI_SESSION_MODULE_FILE), PI_SESSION_BUNDLE, { mode: 0o600 });
+  const source = stampPiModuleReferences(PI_SESSION_EXTENSION_SOURCE);
+  await writeFile(path, source, { mode: 0o600 });
+  await writeFile(join(dirname(path), PI_SESSION_MODULE_FILE), stampPiModuleReferences(PI_SESSION_BUNDLE), { mode: 0o600 });
   const bundles = new Map(await PI_SUPPORT_BUNDLES);
   await Promise.all(supportBundles.map(name =>
     writeFile(join(dirname(path), `grunt-pi-${name}.mjs`), bundles.get(name)!, { mode: 0o600 })));
@@ -1840,6 +1846,8 @@ it('lists only harnesses that are installed and whose Grunt-owned file exists', 
   const bin = join(dir, 'bin');
   await mkdir(bin);
   for (const name of ['claude', 'codex', 'pi']) { await writeFile(join(bin, name), '#!/bin/sh\n'); await chmod(join(bin, name), 0o755); }
+  await mkdir(join(dir, 'pi'), { recursive: true });
+  await writeFile(join(dir, 'pi', 'models.json'), JSON.stringify({ providers: { unrelated: { models: [{ id: 'other' }] } } }), { mode: 0o600 });
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
   vi.stubEnv('CODEX_HOME', join(dir, 'codex'));
   vi.stubEnv('XDG_CONFIG_HOME', join(dir, 'xdg'));
@@ -1847,9 +1855,50 @@ it('lists only harnesses that are installed and whose Grunt-owned file exists', 
   await configureClaude(19878);
   await configureCodex(19878);
   await configureOpenCode(19878); // Written, but opencode is not on PATH.
-  // Pi has no Grunt-owned file, so it is never claimed as configured.
+  // A readable profile counts only when it contains the Grunt model.
   expect((await configuredHarnesses(HARNESSES, bin)).map(h => h.id)).toEqual(['codex', 'claude']);
+  await configurePi(19878);
+  expect((await configuredHarnesses(HARNESSES, bin)).map(h => h.id)).toEqual(['pi', 'codex', 'claude']);
   expect((await configuredHarnesses(HARNESSES, join(dir, 'empty'))).map(h => h.id)).toEqual([]);
+});
+
+it('backs up original config bytes to distinct names during concurrent writes', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-config-backup-race-'));
+  const path = join(dir, 'profile.json');
+  const original = Buffer.from([0xff, 0xfe, 0x00, 0x61]);
+  await writeFile(path, original);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(123456789);
+  try {
+    const results = await Promise.all([writeConfig(path, 'first'), writeConfig(path, 'second')]);
+    expect(results.every(result => result.changed)).toBe(true);
+    const names = await backups(dir);
+    expect(names).toHaveLength(2);
+    for (const name of names) expect(await readFile(join(dir, name))).toEqual(original);
+  } finally { clock.mockRestore(); }
+});
+
+it('prunes an inactive pre-session runtime generation after installing the target layout', async () => {
+  const { env } = await piFixture();
+  await configurePi(19878, { env });
+  const active = await runtime(dir);
+  const files = [PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_TOOLS_MODULE_FILE,
+    ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
+  const digest = createHash('sha256');
+  const previous = join(dirname(active), 'previous-build');
+  await mkdir(join(previous, '.readers'), { recursive: true });
+  for (const name of files) {
+    const bytes = await readFile(join(active, name));
+    digest.update(`${name}:${bytes.length}:`).update(bytes);
+    const target = join(previous, name);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, bytes, { mode: 0o600 });
+  }
+  const id = digest.digest('hex');
+  const runtimeRoot = dirname(active);
+  const legacy = join(runtimeRoot, id);
+  await rename(previous, legacy);
+  await configurePi(19878, { env });
+  await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 it('Claude Code: the profile blanks an exported ANTHROPIC_API_KEY and the check run never forwards one', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-claude-key-test-'));
@@ -3074,9 +3123,9 @@ it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs 
   expect(PI_SESSION_EXTENSION_SOURCE.startsWith('// Managed by Grunt:')).toBe(true);
   expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('\r');
   expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('Failed-attempt recovery budget');
-  expect(PI_SESSION_EXTENSION_SOURCE).toContain("import(runtimeBase + '__PI_SESSION_MODULE_FILE__')");
-  for (const moduleFile of [PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_TOOLS_MODULE_FILE]) {
-    expect(PI_SESSION_BUNDLE).toContain(moduleFile);
+  expect(PI_SESSION_EXTENSION_SOURCE).toContain("runtimeBase + '__PI_SESSION_MODULE_FILE__'");
+  for (const marker of ['__PI_CONTEXT_MODULE_FILE__', '__PI_RECEIPTS_MODULE_FILE__', '__PI_AUDIT_MODULE_FILE__', '__PI_TOOLS_MODULE_FILE__']) {
+    expect(PI_SESSION_BUNDLE).toContain(marker);
   }
   expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
 
@@ -3228,7 +3277,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
   }
 }, 25_000);
 
-it('Pi restores native read and edit tools for non-Grunt providers', async () => {
+it('Pi restores native read and edit tools, guidelines, and diff details for non-Grunt providers', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-native-non-grunt-'));
   const sessionDir = join(dir, 'sessions');
@@ -3301,6 +3350,14 @@ it('Pi restores native read and edit tools for non-Grunt providers', async () =>
     const secondMsgs = capturedBodies[1]!.messages as Array<{ role: string; tool_call_id?: string; content?: string }>;
     const readToolMsg = secondMsgs.find(m => m.role === 'tool' && m.tool_call_id === 'c_read')?.content;
     expect(readToolMsg).toBe(rawHtml);
+
+    const sessionFile = (await readdir(sessionDir)).find(f => f.endsWith('.jsonl'));
+    const sessionEntries = (await readFile(join(sessionDir, sessionFile!), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { message?: { role?: string; toolCallId?: string; details?: { diff?: string; patch?: string } } });
+    const editResult = sessionEntries.find(e => e.message?.role === 'toolResult' && e.message.toolCallId === 'c_edit')?.message;
+    expect(editResult?.details?.diff).toContain('<p>Row 5</p>');
+    expect(editResult?.details?.diff).toContain('<p>Row FIVE</p>');
+    expect(editResult?.details?.patch).toContain('@@');
 
     expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('<p>Row FIVE</p>');
   } finally {

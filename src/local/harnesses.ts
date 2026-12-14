@@ -15,15 +15,15 @@ export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION
 
 // Update only changed config files and preserve their previous text in a backup.
 export async function writeConfig(path: string, text: string, mode = 0o600) {
-  let old: string | undefined;
-  try { old = await readFile(path, 'utf8'); }
+  let old: Buffer | undefined;
+  try { old = await readFile(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  if (old === text) return { changed: false } as const;
+  if (old?.toString('utf8') === text) return { changed: false } as const;
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   let backup: string | undefined;
   if (old !== undefined) {
-    backup = `${path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-    await writeFile(backup, old, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    backup = `${path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`;
+    await writeFile(backup, old, { mode: 0o600, flag: 'wx' });
   }
   const temporary = `${path}.${process.pid}-${randomUUID()}.tmp`;
   try { await writeFile(temporary, text, { mode, flag: 'wx' }); await rename(temporary, path); }
@@ -203,7 +203,12 @@ export const launchLines = (harnesses: readonly Harness[], port: number) => harn
 export async function configuredHarnesses(harnesses = HARNESSES, path?: string) {
   const ready = await Promise.all(harnesses.map(async harness => {
     if (!harness.profile || !await onPath(harness.binary, path)) return false;
-    try { await access(harness.profile(), constants.R_OK); return true; } catch { return false; }
+    try {
+      await access(harness.profile(), constants.R_OK);
+      if (harness.id !== 'pi') return true;
+      const config = JSON.parse(await readFile(harness.profile(), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
+      return config.providers?.grunt?.models?.some(model => model.id === 'grunt' || model.name === 'grunt') ?? false;
+    } catch { return false; }
   }));
   return harnesses.filter((_, index) => ready[index]);
 }

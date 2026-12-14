@@ -1,4 +1,5 @@
 import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { accessSync, constants } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +26,10 @@ export const PI_BUNDLES = {
 } as const;
 
 export type PiBundleName = keyof typeof PI_BUNDLES;
+export function stampPiModuleReferences(source: string): string {
+  return (Object.entries(PI_BUNDLES) as Array<[PiBundleName, (typeof PI_BUNDLES)[PiBundleName]]>)
+    .reduce((output, [name, bundle]) => output.replaceAll(`__PI_${name.toUpperCase()}_MODULE_FILE__`, bundle.file), source);
+}
 export const PI_AUDIT_MODULE_FILE = PI_BUNDLES.audit.file;
 export const PI_CONTEXT_MODULE_FILE = PI_BUNDLES.context.file;
 export const PI_RECEIPTS_MODULE_FILE = PI_BUNDLES.receipts.file;
@@ -43,6 +48,22 @@ export function resolvePiGrammarSource(fileName: string): string {
   const spec = PI_GRAMMAR_SPECS.find(item => item.fileName === fileName);
   if (!spec) throw new Error(`Unknown Pi grammar file: ${fileName}`);
   return req.resolve(spec.specifier);
+}
+
+export function resolvePiGrammarAsset(fileName: string, moduleUrl: string, explicitDir?: string): string | undefined {
+  const candidates = explicitDir ? [join(explicitDir, fileName)] : [
+    fileURLToPath(new URL(`./${PI_GRAMMARS_DIR}/${fileName}`, moduleUrl)),
+    fileURLToPath(new URL(`../../dist/local/${PI_GRAMMARS_DIR}/${fileName}`, moduleUrl)),
+  ];
+  for (const candidate of candidates) {
+    try { accessSync(candidate, constants.R_OK); return candidate; } catch { /* Try the next installed location. */ }
+  }
+  if (explicitDir) return undefined;
+  try {
+    const resolved = resolvePiGrammarSource(fileName);
+    accessSync(resolved, constants.R_OK);
+    return resolved;
+  } catch { return undefined; }
 }
 
 export async function buildPiGrammarsLicenseNotice(): Promise<string> {

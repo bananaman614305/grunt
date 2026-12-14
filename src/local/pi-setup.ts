@@ -59,7 +59,7 @@ async function readPrivatePiFile(path: string, label: string, maxBytes = Infinit
   let file;
   try {
     if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${label} is a symbolic link`);
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = await file.stat();
     if (!info.isFile()) throw piFailure(`Pi ${label} is not a file`);
     if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${label} is owned by another user`);
@@ -74,7 +74,7 @@ async function readPrivatePiFile(path: string, label: string, maxBytes = Infinit
 }
 async function readPiProfile(directory: string, name: PiProfileFile) {
   const path = join(directory, name);
-  const missing = { directory, name, path, saved: {} as Record<string, unknown>, text: undefined };
+  const missing = { directory, name, path, saved: {} as Record<string, unknown>, text: undefined, data: undefined };
   if (!await piDirectory(directory, false)) return missing;
   const fail = (reason: string) => piProfileFailure(name, `Pi ${name} ${reason}`);
   let data: Buffer | undefined;
@@ -82,7 +82,7 @@ async function readPiProfile(directory: string, name: PiProfileFile) {
     data = await readPrivatePiFile(path, name, 2 * 1024 * 1024, `Pi ${name} is larger than 2 MiB`);
     if (!data) return missing;
     const text = data.toString('utf8');
-    return { directory, name, path, saved: objectOrEmpty(JSON.parse(text), `Pi ${name}`), text };
+    return { directory, name, path, saved: objectOrEmpty(JSON.parse(text), `Pi ${name}`), text, data };
   } catch (error) {
     if (error instanceof SetupRefusal) throw piProfileFailure(name, error.reason);
     throw fail(error instanceof SyntaxError ? 'is not valid JSON' : 'is unreadable or not a JSON object');
@@ -105,13 +105,13 @@ async function writePiConfig(current: Awaited<ReturnType<typeof readPiProfile>>,
     }
   };
   await checkCurrent();
-  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
+  const suffix = `${process.pid}-${randomUUID()}`;
   const temporary = `${current.path}.${suffix}.tmp`;
   let backup: string | undefined;
   try {
     if (current.text !== undefined) {
       backup = `${current.path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${suffix}`;
-      await writeFile(backup, current.text, { mode: 0o600, flag: 'wx' });
+      await writeFile(backup, current.data!, { mode: 0o600, flag: 'wx' });
     }
     await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
     await checkCurrent();
@@ -163,6 +163,7 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
 }
 const piManagedHeader = '// Managed by Grunt:';
 const piBundles = new Map<string, () => Promise<string>>(Object.entries(PI_BUNDLES).map(([name, bundle]) => [bundle.file, () => bundlePiModule(name as PiBundleName)]));
+const piBundleFiles = new Set<string>(Object.values(PI_BUNDLES).map(bundle => bundle.file));
 const developmentBundles = new Map<string, Promise<string>>();
 const piGrammarFiles = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
 async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
@@ -183,7 +184,7 @@ async function piRuntimeFiles() {
       }
       return Buffer.from(await pending);
     });
-    files.set(name, source);
+    files.set(name, name === PI_BUNDLES.session.file ? Buffer.from(stampPiModuleReferences(source.toString('utf8'))) : source);
   }
   for (const name of piGrammarFiles) {
     const path = `${PI_GRAMMARS_DIR}/${name}`;
@@ -212,14 +213,19 @@ async function syncDirectory(path: string) {
 
 async function validGeneration(path: string, id: string, names: Iterable<string>) {
   if (!await piDirectory(join(path, PI_GRAMMARS_DIR), false)) return false;
-  const files = new Map<string, Buffer>();
-  for (const name of names) {
-    const data = await readPiBinaryFile(join(path, name), name);
-    if (!data) return false;
-    if (piBundles.has(name) && !data.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader)) return false;
-    files.set(name, data);
+  const previousNames: string[] = Object.entries(PI_BUNDLES).filter(([key]) => key !== 'session').map(([, bundle]) => bundle.file);
+  previousNames.push(...piGrammarFiles.map(name => `${PI_GRAMMARS_DIR}/${name}`));
+  for (const layout of [[...names], previousNames]) {
+    const files = new Map<string, Buffer>();
+    let valid = true;
+    for (const name of layout) {
+      const data = await readPiBinaryFile(join(path, name), name);
+      if (!data || (piBundleFiles.has(name) && !data.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader))) { valid = false; break; }
+      files.set(name, data);
+    }
+    if (valid && generationId(files) === id) return true;
   }
-  return generationId(files) === id;
+  return false;
 }
 
 async function stageGeneration(root: string, id: string, files: Map<string, Buffer>) {
@@ -362,9 +368,8 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
   const activationBoot = boot ?? previousBoot;
   const stamp = activationBoot ? `\n// Pi activation boot: ${activationBoot}` : '';
   const extensionSource = await getPiSessionExtensionSource();
-  const script = extensionSource
-    .replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';${stamp}`)
-    .replace('__PI_SESSION_MODULE_FILE__', PI_BUNDLES.session.file);
+  const script = stampPiModuleReferences(extensionSource
+    .replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';${stamp}`));
   if (script === extensionSource || Buffer.byteLength(script) > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure('Invalid Pi session extension');
   const staged = await stageGeneration(root, id, files);
   const activated = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, script);
@@ -375,7 +380,7 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
     if (!await piDirectory(path, false) || !await validGeneration(path, name, files.keys())) continue;
     if ((await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE)).text !== script) break;
     if (await generationInUse(path) || !await closePiReaders(path, legacySafe)) continue;
-    for (const file of files.keys()) await rm(join(path, file));
+    for (const file of [...files.keys(), ...piGrammarFiles.map(name => `${PI_GRAMMARS_DIR}/${name}`)]) await rm(join(path, file), { force: true });
     await removeEmptyDirectory(join(path, PI_GRAMMARS_DIR));
     await removeEmptyDirectory(path);
     cleaned = true;
@@ -486,6 +491,7 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   return updatePiProfile(current, selected, models, port, env, options, true);
 }
 import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { openPrivateFile } from './private-file.js';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -493,7 +499,7 @@ import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessS
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { SetupRefusal } from './setup-failure.js';
-import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource } from './pi-bundles.js';
+import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource, stampPiModuleReferences } from './pi-bundles.js';
 
 type Change = { changed: boolean; backup?: string | undefined };
 const objectOrEmpty = (value: unknown, what: string) => {
