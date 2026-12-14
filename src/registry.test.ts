@@ -545,7 +545,7 @@ const validDeclarativeApp: Adapter = {
   }
 };
 
-it('revalidates ambiguous cached app pins once and retains authored pins and publication immutability', async () => {
+it.each(['running', 'restarted'])('keeps a confirmed app pin immutable in a %s registry sync', async mode => {
   const path = await directory();
   const models = ['first', 'second'];
   const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
@@ -556,15 +556,20 @@ it('revalidates ambiguous cached app pins once and retains authored pins and pub
     .mockResolvedValueOnce(Response.json({ ...feed, adapters: [{ ...app, hints: 'Changed login instructions.' }] }))
     .mockResolvedValueOnce(Response.json(feed, { headers: { ETag: '"confirmed"' } }))
     .mockResolvedValueOnce(Response.json({ ...feed, adapters: [app] }));
-  const sync = new RegistrySync({ directory: path, fetcher });
+  let sync = new RegistrySync({ directory: path, fetcher });
   await sync.sync();
   expect(sync.current.adapters).toEqual(feed.adapters);
   await sync.sync();
   expect(fetcher.mock.calls[1]?.[1]?.headers).toEqual({});
   expect(sync.current.adapters).toEqual(feed.adapters);
+  if (mode === 'restarted') {
+    await sync.close();
+    sync = new RegistrySync({ directory: path, fetcher });
+  }
   await sync.sync();
-  expect(fetcher.mock.calls[2]?.[1]?.headers).toEqual({ 'If-None-Match': '"confirmed"' });
   expect(sync.current.adapters).toEqual(feed.adapters);
+  expect(fetcher.mock.calls[2]?.[1]?.headers).toEqual({ 'If-None-Match': '"confirmed"' });
+  expect(new RegistrySync({ directory: path }).current.adapters).toEqual(feed.adapters);
   await sync.close();
 });
 

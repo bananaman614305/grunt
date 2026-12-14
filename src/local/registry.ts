@@ -59,9 +59,9 @@ function readRegistryCache(directory: string) {
     // O_NOFOLLOW is unavailable on some platforms. Check the path before reading the descriptor.
     const current = lstatSync(path);
     if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return undefined;
-    const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown; feed?: unknown; etag?: unknown };
+    const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown; feed?: unknown; etag?: unknown; appPinsConfirmed?: unknown };
     const registry = validateRegistry(saved.registry);
-    return registry.modelScores ? { registry, feed: saved.feed, etag: saved.etag } : undefined;
+    return registry.modelScores ? { registry, feed: saved.feed, etag: saved.etag, appPinsConfirmed: saved.appPinsConfirmed === true } : undefined;
   } catch { return undefined; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -114,7 +114,8 @@ export class RegistrySync {
     if (!saved || !this.accepts(saved.registry)) return;
     const { registry } = saved;
     if (!isDeepStrictEqual(registry, this.feed)) this.current = resolveRegistryMigrations(registry);
-    if (Date.parse(registry.published) > Date.parse(this.feed.published)) {
+    if (saved.appPinsConfirmed) this.legacyFeed = undefined;
+    else if (Date.parse(registry.published) > Date.parse(this.feed.published)) {
       const ambiguous = registry.adapters.some(adapter => adapter.declarativeApp && adapter.model && adapter.model === adapter.models?.[0]);
       this.legacyFeed = !this.options.url && saved.feed === 'canonical' ? 'canonical' : ambiguous ? 'app-pins' : undefined;
     }
@@ -153,7 +154,9 @@ export class RegistrySync {
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const current = resolveRegistryMigrations(registry);
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : feed }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({
+          registry, etag, feed: this.options.url ? 'canonical' : feed, appPinsConfirmed: true
+        }));
         this.feed = registry;
         this.current = current;
         this.etag = etag; this.etagFeed = feed; this.legacyFeed = undefined;
