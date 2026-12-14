@@ -8,7 +8,7 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
-import { providerGrantDirectory } from './provider-grant.js';
+import { providerGrantDirectory, registerAdapterGrantReader } from './provider-grant.js';
 import {
   credentialFingerprint,
   isCredentialFingerprint,
@@ -82,10 +82,11 @@ async function privateDirectory(directory: string, create = false) {
   const stat = await lstat(directory);
   if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) throw rejected();
 }
-export async function readBeatAPIGrant(
+// The grant plus where its key came from, from one read of the receipt and vault.
+export async function resolveBeatAPIGrant(
   directory = providerGrantDirectory(),
   env: NodeJS.ProcessEnv = process.env
-): Promise<BeatAPIGrant> {
+): Promise<{ grant: BeatAPIGrant; source: 'env' | 'vault' | 'file' }> {
   let file;
   try {
     await privateDirectory(directory);
@@ -99,7 +100,7 @@ export async function readBeatAPIGrant(
         || !vaulted || credentialFingerprint(vaulted) !== raw.credential_sha256) {
         throw rejected();
       }
-      return validate({ ...raw, base_url: vaulted.base_url, token: vaulted.token });
+      return { grant: validate({ ...raw, base_url: vaulted.base_url, token: vaulted.token }), source: vaulted.source === 'env' ? 'env' : 'vault' };
     }
     // Direct provider keys live exclusively in the local vault or env, never copied into beatapi.json.
     if (typeof raw.base_url !== 'string' || validateProviderEndpoint('beatapi', raw.base_url, { strictEgressLength: true }).transport !== 'egress') {
@@ -107,9 +108,15 @@ export async function readBeatAPIGrant(
     }
     const saved = validate(raw);
     if (vaulted) throw rejected();
-    return saved;
+    return { grant: saved, source: 'file' };
   } catch { throw rejected(); }
   finally { await file?.close(); }
+}
+export async function readBeatAPIGrant(
+  directory = providerGrantDirectory(),
+  env: NodeJS.ProcessEnv = process.env
+): Promise<BeatAPIGrant> {
+  return (await resolveBeatAPIGrant(directory, env)).grant;
 }
 async function persistBeatAPIFile(payload: Record<string, unknown>, directory: string) {
   await privateDirectory(directory, true);
@@ -117,6 +124,8 @@ async function persistBeatAPIFile(payload: Record<string, unknown>, directory: s
   try { await writeFile(temporary, JSON.stringify(payload), { flag: 'wx', mode: 0o600 }); await rename(temporary, beatapiGrantPath(directory)); }
   finally { await rm(temporary, { force: true }); }
 }
+// Refusal tracking reads the active BeatAPI key through this receipt-aware reader.
+registerAdapterGrantReader('beatapi', resolveBeatAPIGrant);
 /**
  * Persists verification metadata and a SHA-256 credential fingerprint for a
  * direct BeatAPI key stored in the local Grunt vault or environment, without
