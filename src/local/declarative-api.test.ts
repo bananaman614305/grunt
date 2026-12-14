@@ -2,7 +2,7 @@ import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js'
 import { createLocalApp } from './api.js';
 import { createServer, request as httpRequest } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -3195,7 +3195,7 @@ it('enforces publicContextOnly, directKeyPrefix, and account header checks inclu
   await approve(adapter);
   const registry: Registry = {
     ...bundledRegistry,
-    adapters: [{ ...adapter, weight: 0.5 }],
+    adapters: [{ ...adapter, weight: 0.5 }, { ...promoAdapter({ id: 'fallback' }), weight: 0.5 }],
     modelScores: [{ family: 'Promo Free', score: 100, aliases: [PROMO_MODEL], context: { tokens: 262144, url: 'https://openrouter.ai/api/v1/models', checkedAt: '2026-12-04' } }]
   };
   let accountHeaders: Record<string, string> = { 'X-Data-Policy': 'retained' };
@@ -3211,15 +3211,22 @@ it('enforces publicContextOnly, directKeyPrefix, and account header checks inclu
   const makeSource = (grant = { base_url: PROMO_ORIGIN, token: 'sk-pub-free-valid123' }) =>
     new DeclarativeApi(adapter.id, { directory, adapter: () => adapter, registry: () => registry, fetcher, now: () => NOW, loadGrant: async () => grant });
 
-  // 1) HTTP X-Grunt-Context: public gating and skipping on unclassified automatic traffic.
-  const source = makeSource();
-  const fallback = { id: 'fallback', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback-other' })) };
-  const mixedPool = new Sources([new RegistrySource(source, () => registry), fallback]);
-  try {
-    await expect(mixedPool.complete(sampleRequest('grunt'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'fallback-other' });
-    expect(fetcher).not.toHaveBeenCalled();
-  } finally {
-    await mixedPool.close();
+  // 1) Skipping on unclassified automatic traffic both with and without RegistrySource wrapper, never calling complete().
+  for (const mixed of [false, true]) {
+    const source = makeSource();
+    const completeSpy = vi.spyOn(source, 'complete');
+    const fallback = { id: 'fallback', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback-other' })) };
+    const pool = new Sources(
+      [mixed ? new RegistrySource(source, () => registry) : source, fallback],
+      mixed ? undefined : { registry: () => registry, random: () => 0 }
+    );
+    try {
+      await expect(pool.complete(sampleRequest('grunt'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'fallback-other' });
+      expect(completeSpy).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await pool.close();
+    }
   }
 
   const httpSource = makeSource();
@@ -3354,7 +3361,7 @@ it('enforces availabilityOnly account checks, account maxBytes, catalog metadata
     await bad.close();
   }
 
-  // 4) Catalog includes / includesIfPresent / pricing.free guards (including under maintenance diagnostic context).
+  // 4) Catalog includes / includesIfPresent / pricing.free guards, plus maintenance case where catalog still advertises is_free: true alongside a nonzero price.
   for (const badOffer of [
     { ...validOffer, pricing: { free: false } },
     { ...validOffer, supported_parameters: ['max_tokens'] },
@@ -3366,14 +3373,112 @@ it('enforces availabilityOnly account checks, account maxBytes, catalog metadata
       directory, adapter: () => adapter, fetcher, now: () => NOW,
       loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' })
     });
-    await withDiagnosticContext({ requestId: 'synthetic-maintenance', kind: 'maintenance' }, async () => {
-      await expect(rejected.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-    });
+    await expect(rejected.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
     expect(fetcher).toHaveBeenCalledOnce();
     await rejected.close();
   }
 
-  // 5) availabilityOnly skips /v1/usage during complete(), relaxedStreamFinish accepts vendor finish strings,
+  const maintenanceAdapter = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      stream: true,
+      catalog: {
+        equals: { is_free: true, quota_multiplier: 0, 'capabilities.tool_calling': true },
+        zero: ['pricing.prompt', 'pricing.completion', 'pricing.cache_read']
+      }
+    }
+  });
+  await approve(maintenanceAdapter);
+  const maintenanceFetch = vi.fn<typeof fetch>(async url => String(url).endsWith('/v1/models')
+    ? Response.json({
+      data: [{
+        id: PROMO_MODEL,
+        is_free: true,
+        quota_multiplier: 0,
+        context_length: 262144,
+        capabilities: { tool_calling: true },
+        pricing: { prompt: '1', completion: '0', cache_read: '0' }
+      }]
+    })
+    : Response.json({ model: PROMO_MODEL, choices: [{ message: { content: 'must not run' } }] }));
+  const maintenanceSource = new DeclarativeApi(maintenanceAdapter.id, {
+    directory, adapter: () => maintenanceAdapter, fetcher: maintenanceFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' })
+  });
+  await withDiagnosticContext({ requestId: 'synthetic-maintenance', kind: 'maintenance' }, async () => {
+    await expect(maintenanceSource.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  });
+  expect(maintenanceFetch.mock.calls.some(([url]) => String(url).endsWith('/chat/completions'))).toBe(false);
+  await maintenanceSource.close();
+
+  // 5) Buffered calls on stream+streamFallback send stream: true, stream_options.include_usage: true, and omit max_tokens when unset;
+  //    strictJsonFinish distinguishes non-replayable content_filter refusal from a truncated length tool turn.
+  const strictJsonAdapter = promoAdapter({
+    declarative: {
+      ...withoutCatalog({ stream: true, streamFallback: true, strictJsonFinish: true }),
+      account: { path: '/auth/me', equals: { valid: true, plan: 'free' } }
+    }
+  });
+  await approve(strictJsonAdapter);
+  const baseJsonReply = () => ({
+    model: PROMO_MODEL,
+    choices: [{ finish_reason: 'stop', message: { content: 'Hello' } }],
+    usage: { prompt_tokens: 200123, completion_tokens: 66 }
+  });
+  const bufferedFetch = vi.fn<typeof fetch>(async url => String(url).endsWith('/auth/me')
+    ? Response.json({ valid: true, plan: 'free' })
+    : Response.json(baseJsonReply()));
+  const bufferedSource = new DeclarativeApi(strictJsonAdapter.id, {
+    directory, adapter: () => strictJsonAdapter, fetcher: bufferedFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' })
+  });
+  await expect(bufferedSource.complete({ ...sampleRequest(), maxTokens: 1024 }, AbortSignal.timeout(1000)))
+    .resolves.toMatchObject({ text: 'Hello', inputTokens: 200123, outputTokens: 66 });
+  expect(JSON.parse(String(bufferedFetch.mock.calls.at(-1)![1]?.body))).toEqual({
+    model: PROMO_MODEL,
+    messages: sampleRequest().messages,
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: 1024
+  });
+  const withoutLimit = sampleRequest('grunt');
+  delete withoutLimit.maxTokens;
+  await expect(bufferedSource.complete(withoutLimit, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello' });
+  const unBoundedBody = JSON.parse(String(bufferedFetch.mock.calls.at(-1)![1]?.body));
+  expect(unBoundedBody).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+  expect(unBoundedBody).not.toHaveProperty('max_tokens');
+  await bufferedSource.close();
+
+  for (const change of [
+    { model: 'silently-substituted-model' },
+    { choices: [] },
+    { choices: [{ finish_reason: 'content_filter', message: { content: 'Filtered' } }] },
+    { choices: [{ finish_reason: 'stop', message: { content: '' } }] },
+    { choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'bad', type: 'function', function: { name: 'probe', arguments: 'invalid-json' } }] } }] },
+    { choices: [{ finish_reason: 'length', message: { content: null, tool_calls: [{ id: 'bad', type: 'function', function: { name: 'probe', arguments: '{}' } }] } }] }
+  ]) {
+    const strictSource = new DeclarativeApi(strictJsonAdapter.id, {
+      directory, adapter: () => strictJsonAdapter, now: () => NOW,
+      loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' }),
+      fetcher: async url => String(url).endsWith('/auth/me')
+        ? Response.json({ valid: true, plan: 'free' })
+        : Response.json({ ...baseJsonReply(), ...change })
+    });
+    const pending = strictSource.complete(sampleRequest(), AbortSignal.timeout(1000));
+    const finish = change.choices?.[0]?.finish_reason;
+    if (finish === 'length') {
+      await expect(pending).resolves.toMatchObject({ text: '', finishReason: 'length' });
+    } else if (finish === 'content_filter') {
+      const err = await pending.catch(error => error);
+      expect(err).toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(canReplay(err as SourceError)).toBe(false);
+    } else {
+      await expect(pending).rejects.toMatchObject({ code: 'upstream' });
+    }
+    await strictSource.close();
+  }
+
+  // 6) availabilityOnly skips /v1/usage during complete(), relaxedStreamFinish accepts vendor finish strings,
   //    wrong SSE model emits zero text deltas, and caller abort cancels a pending response body.
   const vendorSse = [
     `data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { content: 'Relaxed ok' }, finish_reason: 'vendor_done' }] })}\n\n`,
@@ -3456,6 +3561,86 @@ it('validates freeOfferGate budgets, freshness, mid-flight deadline expiry, and 
     tokens_cap: 30_000_000
   });
   const validCatalog = { id: PROMO_MODEL, is_free: true, context_length: 262144 };
+
+  // 0) Successful freeOfferGate request (direct and HTTP tool routing) and setup that verifies and saves the private grant.
+  const happyFetch = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url) === gateUrl) return Response.json(validGate());
+    if (String(url).endsWith('/v1/models')) return Response.json({ data: [validCatalog] });
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { tools?: unknown[] };
+    if (parsed.tools?.length) {
+      return Response.json({
+        model: PROMO_MODEL,
+        choices: [{ message: { content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }]
+      });
+    }
+    return Response.json({
+      model: PROMO_MODEL,
+      choices: [{ message: { content: 'Gated hello' } }],
+      usage: { prompt_tokens: 200123, completion_tokens: 2 }
+    });
+  });
+  const happySource = new DeclarativeApi(gated.id, {
+    directory, adapter: () => gated, fetcher: happyFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' })
+  });
+  await expect(happySource.complete(sampleRequest(), AbortSignal.timeout(1000)))
+    .resolves.toMatchObject({ text: 'Gated hello', inputTokens: 200123, outputTokens: 2 });
+  const sentGatedBody = JSON.parse(String(happyFetch.mock.calls.at(-1)![1]?.body));
+  expect(sentGatedBody.model).toBe(PROMO_MODEL);
+  expect(sentGatedBody.stream).toBe(false);
+  expect(sentGatedBody).not.toHaveProperty('max_tokens');
+  expect(happyFetch.mock.calls.some(([url]) => String(url).includes('/quote'))).toBe(false);
+
+  const gatedPool = new Sources([happySource]);
+  try {
+    const toolRes = await createLocalApp(gatedPool, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...sampleRequest(), tools: [sampleTool] })
+    });
+    expect(toolRes.status).toBe(200);
+    expect((await toolRes.json()).choices[0].finish_reason).toBe('tool_calls');
+  } finally {
+    await gatedPool.close();
+  }
+
+  const savedDir = await mkdtemp(join(tmpdir(), 'grunt-gated-setup-'));
+  try {
+    await recordDataSharingConsent(savedDir, [gated.id], [declarativeDataSharingPolicy(gated)]);
+    const signupHost = new URL(gated.signup).hostname;
+    const savedNotify = vi.fn();
+    const savedBrowser = {
+      call: vi.fn(async () => ({
+        credentials: [{
+          service: gated.id,
+          label: DECLARATIVE_STORE_LABEL,
+          reference: 'vault://gated-valid',
+          allowed_hosts: [PROMO_HOST, signupHost, `*.${signupHost}`],
+          field_names: ['value']
+        }]
+      })),
+      signup: vi.fn(async () => {}),
+      credentials: {
+        list: vi.fn(async () => []),
+        grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_synthetic', token: 'synthetic-gated-verified' }))
+      }
+    };
+    await setupDeclarativeApi(gated, {
+      directory: savedDir,
+      squire: savedBrowser,
+      notify: savedNotify,
+      background: false,
+      now: () => NOW,
+      fetcher: happyFetch
+    });
+    expect(savedBrowser.call).toHaveBeenCalledWith('list_credentials', { service: gated.id, fields: 'summary' });
+    expect(savedBrowser.signup).not.toHaveBeenCalled();
+    expect((await stat(join(savedDir, `${gated.id}.json`))).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(await readFile(join(savedDir, `${gated.id}.json`), 'utf8')).token).toBe('synthetic-gated-verified');
+    expect(savedNotify.mock.calls.flat().join(' ')).not.toContain('synthetic-gated-verified');
+  } finally {
+    await rm(savedDir, { recursive: true, force: true });
+  }
 
   // 1) Locally expired freeOfferGate refuses setup before Squire connect and surfaces vetted promotion expiry on complete().
   const expiredClock = Date.parse('2026-12-01T00:00:00Z');
@@ -3595,6 +3780,18 @@ it('validates requirePrimaryHost credentials across shared and legacy Squire loo
     } finally {
       await rm(mixedDir, { recursive: true, force: true });
     }
+  }
+
+  // Multiple eligible credentials in shared primary-host lookup stop after the first verified grant.
+  const multiDir = await mkdtemp(join(tmpdir(), 'grunt-primary-multi-'));
+  try {
+    await recordDataSharingConsent(multiDir, [primaryOnly.id], [declarativeDataSharingPolicy(primaryOnly)]);
+    const multiSquire = makeSquire({ credentials: [validCred, { ...validCred, reference: 'vault://primary-2' }] });
+    await setupDeclarativeApi(primaryOnly, { directory: multiDir, squire: multiSquire, fetcher: catalogFetch, notify: () => {}, background: true, now: () => NOW });
+    expect(multiSquire.signup).not.toHaveBeenCalled();
+    expect(multiSquire.credentials.grant).toHaveBeenCalledExactlyOnceWith(validCred.reference);
+  } finally {
+    await rm(multiDir, { recursive: true, force: true });
   }
 
   // 2) Legacy credential lookup with requirePrimaryHost + wildcard vaultHosts enforces primary host and domain scoping.
@@ -3755,7 +3952,7 @@ it('classifies post-header stream failures safely, records stream_cleanup diagno
     'data: [DONE]\n\n'
   ].join('');
 
-  // 1) Post-header failure stages never leak PRIVATE_ content.
+  // 1) Post-header failure stages never leak PRIVATE_ content and never replay inference inside the adapter.
   for (const [reason, makeResponse] of [
     ['stream_read', () => new Response(new ReadableStream({ start(c) { c.error(new Error('PRIVATE_STREAM_EXCEPTION')); } }), { headers: { 'Content-Type': 'text/event-stream' } })],
     ['stream_read', () => new Response(new ReadableStream({ start(c) { c.error('PRIVATE_NON_ERROR_EXCEPTION'); } }), { headers: { 'Content-Type': 'text/event-stream' } })],
@@ -3764,41 +3961,47 @@ it('classifies post-header stream failures safely, records stream_cleanup diagno
     ['stream_incomplete', () => new Response(`data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: 'stop' }] })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })],
     ['response_tools', () => new Response(`data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call', type: 'function', function: { name: 'ready', arguments: 'PRIVATE_ARGS' } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } })]
   ] as const) {
+    const fetcher = vi.fn<typeof fetch>(async () => makeResponse());
     const s = new DeclarativeApi(adapter.id, {
       directory, adapter: () => adapter, now: () => NOW,
       loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' }),
-      fetcher: async () => makeResponse()
+      fetcher
     });
     const error = await s.complete(sampleRequest(), AbortSignal.timeout(1000)).catch(err => err);
     expect(error).toMatchObject({ code: 'upstream', diagnostics: { failureReason: reason } });
     expect(JSON.stringify(error)).not.toContain('PRIVATE_');
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
     await s.close();
   }
 
-  // 2) Preserves thrown SourceError identity/code/retryAfter and observes swallowed cancel() cleanup failures.
+  // 2) Preserves thrown SourceError identity/code/retryAfter and observes swallowed cancel() cleanup failures without extra inference calls.
   const original = new SourceError('quota', 'PRIVATE_QUOTA', 23);
+  const passthroughFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({ start(c) { c.error(original); } }), { headers: { 'Content-Type': 'text/event-stream' } }));
   const passthrough = new DeclarativeApi(adapter.id, {
     directory, adapter: () => adapter, now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' }),
-    fetcher: async () => new Response(new ReadableStream({ start(c) { c.error(original); } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    fetcher: passthroughFetch
   });
   await expect(passthrough.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toBe(original);
+  expect(passthroughFetch.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
   await passthrough.close();
 
   const events: DiagnosticEvent[] = [];
   const sink = { record(event: DiagnosticEvent) { events.push(event); } } as unknown as DiagnosticsStore;
+  const cleanupFetch = vi.fn<typeof fetch>(async () => new Response(new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(okFrames)); },
+    cancel() { throw new Error('PRIVATE_CLEANUP_EXCEPTION'); }
+  }), { headers: { 'Content-Type': 'text/event-stream' } }));
   const cleanupSource = new DeclarativeApi(adapter.id, {
     directory, adapter: () => adapter, now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' }),
-    fetcher: async () => new Response(new ReadableStream({
-      start(c) { c.enqueue(new TextEncoder().encode(okFrames)); },
-      cancel() { throw new Error('PRIVATE_CLEANUP_EXCEPTION'); }
-    }), { headers: { 'Content-Type': 'text/event-stream' } })
+    fetcher: cleanupFetch
   });
   await expect(withDiagnosticContext({ requestId: '11111111-1111-4111-8111-111111111111', kind: 'diagnostic', sink },
     () => cleanupSource.complete(sampleRequest(), AbortSignal.timeout(1000)))).resolves.toMatchObject({ text: 'Hello' });
   expect(events).toContainEqual(expect.objectContaining({ source: adapter.id, type: 'transport.finish', failureReason: 'stream_cleanup', outcome: 'failed', httpStatus: 200 }));
   expect(JSON.stringify(events)).not.toMatch(/PRIVATE_|synthetic-key/);
+  expect(cleanupFetch.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
   await cleanupSource.close();
 
   // 3) Fifteen-minute router cooldown on malformed streamed tool calls.
@@ -3876,19 +4079,24 @@ it('classifies HTTP 200/402 billing notices, parks unfunded accounts on RefusalS
     await s.close();
   }
 
-  // NOW = 2026-11-25T12:00:00Z -> UTC midnight is 43,200 seconds away.
+  // NOW = 2026-11-25T12:00:00Z -> UTC midnight is 43,200 seconds away. Each quota failure sends only one inference request.
   for (const [body, retryHeader, expected] of [
     [{ error: { code: 'free_quota_daily' } }, undefined, 43_200],
     [{ error: { code: 'daily_usage_exceeded', resets_at: '2026-11-26T00:00:00Z' } }, undefined, 43_200],
     [{ error: { code: 'free_quota_rpm' } }, '90', 90],
-    [{ error: { code: 'free_quota_rpm' } }, undefined, undefined]
+    [{ error: { code: 'free_quota_rpm' } }, undefined, undefined],
+    [null, '25', 25]
   ] as const) {
+    const quotaFetch = vi.fn<typeof fetch>(async () => body === null
+      ? new Response(null, { status: 429, ...(retryHeader ? { headers: { 'Retry-After': retryHeader } } : {}) })
+      : Response.json(body, { status: 429, ...(retryHeader ? { headers: { 'Retry-After': retryHeader } } : {}) }));
     const s = new DeclarativeApi(quotaAdapter.id, {
       directory, adapter: () => quotaAdapter, now: () => NOW,
       loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' }),
-      fetcher: async () => Response.json(body, { status: 429, ...(retryHeader ? { headers: { 'Retry-After': retryHeader } } : {}) })
+      fetcher: quotaFetch
     });
     await expect(s.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: expected });
+    expect(quotaFetch.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
     await s.close();
   }
 
@@ -3907,46 +4115,128 @@ it('classifies HTTP 200/402 billing notices, parks unfunded accounts on RefusalS
   await expect(availPool.complete(sampleRequest(availAdapter.id), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
   await availPool.close();
 
-  // 2) Automatic failover + RefusalSource account parking on HTTP 402 account billing notices vs non-parking 402 prompt quota / 422 / 200 SSE billing notice.
+  // 2) Automatic failover + RefusalSource account parking across JSON and plain-text HTTP 200/402/422/429 responses,
+  //    forcing primary before fallback, scrubbing billing prose, and verifying recreated pools never contact parked upstreams.
+  const backupOrigin = 'https://api.backup-promo.example';
+  const backupModel = 'deepseek-v4.1-flash-free';
+  const billingSseStream = () => new Response([
+    ...[billingNotice.slice(0, 9), billingNotice.slice(9, 80), billingNotice.slice(80)].map(content =>
+      `data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`),
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+
   for (const scenario of [
     { label: '422', stream: false, parked: false, reply: () => Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 }) },
-    { label: '200-sse-billing', stream: true, parked: false, reply: () => new Response(`data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { content: billingNotice }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } }) },
-    { label: '402-prompt-quota', stream: false, parked: false, reply: () => Response.json({ error: { code: 'insufficient_credits', message: 'This request requires more credits' } }, { status: 402 }) },
+    { label: '200-sse-billing', stream: true, parked: false, reply: billingSseStream },
+    { label: '402-plain-billing', stream: true, parked: true, reply: () => new Response(billingNotice, { status: 402 }) },
+    { label: '402-min-balance', stream: false, parked: true, reply: () => Response.json({ error: { message: 'Free models require credit balance over $1' } }, { status: 402 }) },
     { label: '402-plan-required', stream: false, parked: true, reply: () => Response.json({ error: { code: 'plan_required' } }, { status: 402 }) },
-    { label: '402-min-balance', stream: false, parked: true, reply: () => Response.json({ error: { message: 'Free models require credit balance over $1' } }, { status: 402 }) }
+    { label: '402-prompt-quota', stream: false, parked: false, reply: () => Response.json({ error: { code: 'insufficient_credits', message: 'This request requires more credits' } }, { status: 402 }) },
+    { label: '429-plain-billing', stream: false, parked: false, reply: () => new Response(billingNotice, { status: 429 }) }
   ]) {
     const subDir = await mkdtemp(join(tmpdir(), `grunt-park-${scenario.label}-`));
     try {
-      const primaryAdapter = promoAdapter({ id: 'primary-promo', declarative: withoutCatalog({ stream: scenario.stream }) });
-      await recordDataSharingConsent(subDir, [primaryAdapter.id], [declarativeDataSharingPolicy(primaryAdapter)]);
-      const primary = new RefusalSource(new DeclarativeApi(primaryAdapter.id, {
-        directory: subDir, adapter: () => primaryAdapter, now: () => NOW,
-        loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic' }),
-        fetcher: async () => scenario.reply()
-      }), subDir);
-      const backup = { id: 'backup-promo', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'Hello fallback' })) };
-      const pool = new Sources([primary, backup]);
-      const app = createLocalApp(pool, { cwd: subDir });
-      const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], stream: scenario.stream })
+      const primaryAdapter = promoAdapter({
+        id: 'primary-promo',
+        weight: 0.5,
+        declarative: { ...promoAdapter().declarative, stream: scenario.stream }
       });
-      expect(res.status).toBe(200);
-      expect(await res.text()).toContain('Hello fallback');
-      if (scenario.parked) {
-        await expect(readProviderRefusal(subDir, primaryAdapter.id)).resolves.toMatchObject({ reason: 'no credit on this account', http_status: 402 });
-        const named = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model: primaryAdapter.id, messages: [{ role: 'user', content: 'hi' }] })
+      const backupAdapter = promoAdapter({
+        id: 'backup-promo',
+        model: backupModel,
+        weight: 0.5,
+        signup: 'https://backup-promo.example/signup',
+        declarative: { ...promoAdapter().declarative, baseUrl: backupOrigin, stream: false }
+      });
+      const billingRegistry: Registry = { ...bundledRegistry, adapters: [primaryAdapter, backupAdapter] };
+      await recordDataSharingConsent(subDir, [primaryAdapter.id, backupAdapter.id], [
+        declarativeDataSharingPolicy(primaryAdapter),
+        declarativeDataSharingPolicy(backupAdapter)
+      ]);
+      const sent: string[] = [];
+      const configuredFetch = vi.fn<typeof fetch>(async (url, init) => {
+        const isPrimary = String(url).startsWith(PROMO_ORIGIN);
+        if (String(url).endsWith('/v1/models')) {
+          return Response.json({ data: [{ id: isPrimary ? PROMO_MODEL : backupModel, is_free: true, context_length: 262144 }] });
+        }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+        sent.push(parsed.model);
+        return isPrimary
+          ? scenario.reply()
+          : Response.json({ model: backupModel, choices: [{ message: { content: 'Hello fallback' } }] });
+      });
+      const makePool = () => {
+        const primary = new RefusalSource(new DeclarativeApi(primaryAdapter.id, {
+          directory: subDir, adapter: () => primaryAdapter, registry: () => billingRegistry, now: () => NOW,
+          loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-primary' }),
+          fetcher: configuredFetch
+        }), subDir);
+        const backup = new RefusalSource(new DeclarativeApi(backupAdapter.id, {
+          directory: subDir, adapter: () => backupAdapter, registry: () => billingRegistry, now: () => NOW,
+          loadGrant: async () => ({ base_url: backupOrigin, token: 'synthetic-backup' }),
+          fetcher: configuredFetch
+        }), subDir);
+        return new Sources([primary, backup], { registry: () => billingRegistry, now: () => NOW, random: () => 0 });
+      };
+
+      const pool = makePool();
+      const feedback = vi.fn();
+      pool.setFeedback(feedback);
+      const endpoint = 'http://127.0.0.1:8788/v1/chat/completions';
+      const postOptions = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+      try {
+        for (const entry of pool.sources) expect(await pool.observation.available(entry)).toBe(true);
+        const res = await createLocalApp(pool, { cwd: subDir }).request(endpoint, {
+          ...postOptions,
+          body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], stream: scenario.stream })
         });
-        expect(named.status).toBe(403);
-        await expect(pool.check(primaryAdapter.id, AbortSignal.timeout(1000))).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
-      } else {
-        await expect(readProviderRefusal(subDir, primaryAdapter.id)).resolves.toBeUndefined();
+        expect(res.status).toBe(200);
+        expect(res.headers.get('x-grunt-source')).toBe(backupAdapter.id);
+        expect(sent).toEqual([PROMO_MODEL, backupModel]);
+        const body = await res.text();
+        expect(body).toContain('Hello fallback');
+        expect(body).not.toContain('credits to continue');
+        if (scenario.parked) {
+          await expect(readProviderRefusal(subDir, primaryAdapter.id)).resolves.toMatchObject({ reason: 'no credit on this account', http_status: 402 });
+          expect(feedback.mock.calls.map(([id]) => id)).toEqual([backupAdapter.id]);
+        } else {
+          await expect(readProviderRefusal(subDir, primaryAdapter.id)).resolves.toBeUndefined();
+          if (scenario.stream) expect(pool.status().sources.find(row => row.id === primaryAdapter.id)).toMatchObject({ errorCode: 'quota' });
+        }
+      } finally {
+        await pool.close();
       }
-      await pool.close();
+
+      if (scenario.parked) {
+        const restored = makePool();
+        const restoredApp = createLocalApp(restored, { cwd: subDir });
+        const priorCalls = configuredFetch.mock.calls.length;
+        try {
+          expect(restored.retired(primaryAdapter.id)).toBe(false);
+          expect(restored.status().sources.find(row => row.id === primaryAdapter.id)).toMatchObject({
+            state: 'unavailable',
+            routable: false,
+            detail: `no credit on this account. Run usegrunt add ${primaryAdapter.id} to retry`
+          });
+          const named = await restoredApp.request(endpoint, {
+            ...postOptions,
+            body: JSON.stringify({ model: primaryAdapter.id, messages: [{ role: 'user', content: 'hi' }] })
+          });
+          expect(named.status).toBe(403);
+          expect(named.headers.get('Retry-After')).toBeNull();
+          await expect(named.json()).resolves.toMatchObject({ error: { message: 'no credit on this account' } });
+          await expect(restored.check(primaryAdapter.id, AbortSignal.timeout(1000))).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
+          const automatic = await restoredApp.request(endpoint, {
+            ...postOptions,
+            body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+          });
+          expect(automatic.headers.get('x-grunt-source')).toBe(backupAdapter.id);
+          expect(configuredFetch.mock.calls.slice(priorCalls).some(([url]) => String(url).startsWith(PROMO_ORIGIN))).toBe(false);
+        } finally {
+          await restored.close();
+        }
+      }
     } finally {
       await rm(subDir, { recursive: true, force: true });
     }
