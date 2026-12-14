@@ -30,6 +30,23 @@ export function previousCanonicalRegistry(registry: Registry): Registry {
     return { ...adapter, declarativeApp };
   }) };
 }
+
+// v9 published legacy OpenAI route declarations and model pins that predate
+// the current trusted route definitions. Keep feed-owned status/expiry and
+// scoring data, but take executable route details from the bundled registry.
+function projectPreviousFeed(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || !Array.isArray((value as { adapters?: unknown }).adapters)) return value;
+  const source = value as { adapters: unknown[] };
+  const adapters = source.adapters.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const legacy = item as Record<string, unknown>;
+    const trusted = bundledRegistry.adapters.find(adapter => adapter.id === legacy.id);
+    if (!trusted || legacy.install !== 'declarative:openai' || !findBundledOpenAiRoute(trusted.id)) return item;
+    return { ...trusted, ...Object.fromEntries(['tier', 'weight', 'status', 'expires', 'score', 'toolQualified']
+      .filter(key => Object.hasOwn(legacy, key)).map(key => [key, legacy[key]])) };
+  });
+  return { ...value, adapters };
+}
 function readRegistryCache(directory: string) {
   let fd: number | undefined;
   try {
@@ -125,7 +142,8 @@ export class RegistrySync {
         response = await request(PREVIOUS_REGISTRY_URL, feed);
       }
       if (response.status === 200) {
-        const source = validateRegistry(await readBoundedJson(response, signal, 1024 * 1024));
+        const payload = await readBoundedJson(response, signal, 1024 * 1024);
+        const source = validateRegistry(feed === 9 ? projectPreviousFeed(payload) : payload);
         if (!source.modelScores) throw new Error('Missing global model allowlist');
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');

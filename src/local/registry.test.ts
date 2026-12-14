@@ -51,6 +51,28 @@ it('keeps the bundled release when the canonical registry is older', async () =>
   await expect(stat(join(path, 'registry.json'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+it('accepts the published v9 legacy feed using bundled trusted route definitions', async () => {
+  const path = await directory(), notify = vi.fn();
+  const fixture = JSON.parse(await readFile(new URL('./fixtures/registry-v9-published.json', import.meta.url), 'utf8')) as Record<string, unknown>;
+  const payload = { ...fixture, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(Response.json(payload, { headers: { ETag: '"v9-fixture"' } }));
+  const sync = new RegistrySync({ directory: path, fetcher, notify });
+  await sync.sync();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(sync.current.published).toBe(payload.published);
+  for (const id of ['zro', 'runcrate']) {
+    const trusted = bundledRuntimeRegistry.adapters.find(adapter => adapter.id === id)!;
+    expect(sync.current.adapters.find(adapter => adapter.id === id)).toMatchObject({
+      install: trusted.install, ...(trusted.model === undefined ? {} : { model: trusted.model }), signup: trusted.signup,
+      ...(trusted.declarative ? { declarative: trusted.declarative } : {})
+    });
+  }
+  expect(notify).not.toHaveBeenCalled();
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8')).registry.published).toBe(payload.published);
+});
+
 it('picks up a newer canonical publication on the next sync after a stale response', async () => {
   const fresh = { ...bundledRegistry, published: published(1000).published };
   const fetcher = vi.fn<typeof fetch>()

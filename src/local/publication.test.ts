@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -38,6 +38,8 @@ it('runs separate authenticated checks/review/PR/exact-tree merge/Pages stages a
   expect(view).not.toHaveProperty('request'); expect(view).not.toHaveProperty('review');
   const stored = JSON.parse(await readFile(join(f.options.directory, release.id + '.json'), 'utf8'));
   expect(stored.review).toMatchObject({ source: 'builder', verdict: 'approve', head, gitTree: tree, summary: 'Self-review: read the full diff, no findings.' });
+  await chmod(join(f.options.directory, release.id + '.json'), 0o400);
+  await expect((await PublicationQueue.open(f.options)).status(release.id)).resolves.toMatchObject({ id: release.id, phase: 'deployed' });
 });
 it('reconciles a stable host request UUID after a lost response and rejects a changed replay', async () => {
   const f = await fixture(), requestId = randomUUID(), first = await f.queue.prepare(f.request, requestId);

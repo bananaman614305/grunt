@@ -149,7 +149,7 @@ export interface Harness {
   // The command that opts one session into grunt, using the real configured paths.
   launch(port: number): string;
   // Grunt-owned file `configure` writes, when the harness has one.
-  profile?(): string;
+  profile?(env?: NodeJS.ProcessEnv): string;
   watchOutput?(text: string): 'quota' | 'upstream' | undefined;
 }
 const FREE_LIMIT = /FreeUsageLimitError|Free usage limit reached|free_tier_limit/;
@@ -200,9 +200,9 @@ export async function configuredHarnesses(harnesses = HARNESSES, path?: string) 
   const ready = await Promise.all(harnesses.map(async harness => {
     if (!harness.profile || !await onPath(harness.binary, path)) return false;
     try {
-      await access(harness.profile(), constants.R_OK);
+      await access(harness.profile(process.env), constants.R_OK);
       if (harness.id !== 'pi') return true;
-      const config = JSON.parse(await readFile(harness.profile(), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
+      const config = JSON.parse(await readFile(harness.profile(process.env), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
       return config.providers?.grunt?.models?.some(model => model.id === 'grunt' || model.name === 'grunt') ?? false;
     } catch { return false; }
   }));

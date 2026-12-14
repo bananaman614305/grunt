@@ -99,8 +99,8 @@ async function readPiProfile(directory: string, name: PiProfileFile) {
     throw fail(error instanceof SyntaxError ? 'is not valid JSON' : 'is unreadable or not a JSON object');
   }
 }
-const readPiConfig = (env: NodeJS.ProcessEnv) =>
-  readPiProfile(resolve(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')), 'models.json');
+export const piProfilePath = (env: NodeJS.ProcessEnv = process.env) => join(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'), 'models.json');
+const readPiConfig = (env: NodeJS.ProcessEnv) => readPiProfile(resolve(piProfilePath(env), '..'), 'models.json');
 const readPiSettings = (directory: string) => readPiProfile(directory, 'settings.json');
 
 async function writePiConfig(current: Awaited<ReturnType<typeof readPiProfile>>, saved: Record<string, unknown>): Promise<Change> {
@@ -500,7 +500,6 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   return updatePiProfile(current, selected, models, port, env, options, true);
 }
 type Change = { changed: boolean; backup?: string | undefined };
-export const piProfilePath = () => join(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'), 'models.json');
 export const objectOrEmpty = (value: unknown, what: string) => {
   if (value === undefined) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${what}`);

@@ -104,6 +104,12 @@ it('rejects writable policy, symlink manifests, authority mounts, arbitrary comm
   const manifest = join(f.root, 'channel.json'); await symlink(path, manifest); await expect(loadExecutionHostChannels(manifest)).rejects.toThrow();
 });
 
+it('loads trusted host manifests that are owner-readable only', async () => {
+  const f = await fixture(), path = join(f.root, 'host-policy.json');
+  await writeFile(path, JSON.stringify(f.policy), { mode: 0o400 });
+  expect(await loadExecutionHostPolicy(path)).toEqual(executionHostPolicy(f.policy));
+});
+
 it('does not accept forged verification authority from the worker channel or start checks for malformed intents', async () => {
   const f = await fixture(), host = await openExecutionHost(f.policy, { exec: f.exec, runner: f.runner });
   const id = randomUUID(); await writeFile(join(f.policy.channelDirectory, 'verification-inbox', id + '.json'), JSON.stringify({ version: 1, id, command: 'arbitrary host shell' }), { mode: 0o600 });

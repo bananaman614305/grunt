@@ -15,7 +15,6 @@ import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { selectedReply } from './selected-chat.js';
-import { SourceError } from './source-contract.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { SourceStatus } from './source-status.js';
@@ -330,7 +329,14 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     const request = baseRequest('vikey', { tools: [sampleTool] });
     expect(() => selectedReply('vikey', { model: 'deepseek-v4.1-flash', choices: [{ finish_reason: 'tool_calls', message: {
       content: '', tool_calls: [{ ...sampleCall, function: { ...sampleCall.function, arguments: '{' } }]
-    } }] }, request, () => true)).toThrowError(SourceError);
+    } }] }, request, () => true)).toThrowError(expect.objectContaining({ code: 'upstream' }));
+  });
+
+  it('accepts text replies without compiling unsupported tool schema dialects', () => {
+    const request = baseRequest('vikey', { tools: [{ ...sampleTool, function: { ...sampleTool.function,
+      parameters: { ...sampleTool.function.parameters, $schema: 'https://json-schema.org/draft/2099-01/schema' }
+    } }] });
+    expect(selectedReply('vikey', { model: 'deepseek-v4.1-flash', choices: [{ finish_reason: 'stop', message: { content: 'plain answer' } }] }, request, () => true)).toMatchObject({ text: 'plain answer' });
   });
 });
 

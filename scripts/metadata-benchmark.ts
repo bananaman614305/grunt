@@ -100,8 +100,9 @@ export async function runMetadataBenchmark(args: string[]) {
   }
   if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 20 || !Number.isSafeInteger(callers) || callers < 2 || callers > 32) throw new Error('Invalid metadata benchmark bounds.');
   const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
-  const sourceIdentity = Object.fromEntries(await Promise.all(['beatapi.ts', 'declarative-api.ts', 'metadata-flight.ts'].map(async file =>
+  const currentIdentity = Object.fromEntries(await Promise.all(['beatapi.ts', 'declarative-api.ts', 'metadata-flight.ts'].map(async file =>
     [file, createHash('sha256').update(await readFile(join(root, 'src/local', file))).digest('hex')])));
+  const sourceIdentity = { current: currentIdentity };
   const measurements: Array<MetadataMeasurement & { implementation: string; iteration: number }> = [];
   const implementations = [{ name: 'current', runtime: current }];
   for (let iteration = 0; iteration < iterations; iteration++) for (const impl of iteration % 2 ? [...implementations].reverse() : implementations) {

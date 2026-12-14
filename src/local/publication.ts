@@ -139,7 +139,7 @@ async function privateDirectory(path: string) {
   await ensurePrivateDirectory(path, { create: true, message: 'Publication state requires a private owned directory.' });
 }
 async function read(path: string): Promise<PublicationRecord> {
-  return await readPrivateJson(path, { maxBytes: 128 * 1024, message: 'Unsafe publication record.', rawOpenErrors: true }) as PublicationRecord;
+  return await readPrivateJson(path, { maxBytes: 128 * 1024, mode: 0, mask: 0o077, message: 'Unsafe publication record.', rawOpenErrors: true }) as PublicationRecord;
 }
 const invalidLease = () => new Error('Invalid publication owner lease; inspect it before recovery.');
 const lease = (value: unknown): ProcessLease => parseProcessLease(value, invalidLease);

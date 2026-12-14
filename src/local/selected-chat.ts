@@ -34,7 +34,8 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   const reasoning = extractReasoningText(message);
   if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
   const invalidCalls = () => { throw new SourceError('upstream', `${id} returned an invalid native tool call`); };
-  const validators = compileToolSchemas(request.tools, `${id} returned an invalid native tool schema`);
+  const validators = Array.isArray(message.tool_calls) && message.tool_calls.length
+    ? compileToolSchemas(request.tools, `${id} returned an invalid native tool schema`) : new Map();
   const calls: ToolCall[] = validateReturnedToolCalls(message.tool_calls, validators, {
     historyMessages: [request.messages], onInvalidCalls: invalidCalls,
     onInvalidArguments: () => { throw new SourceError('upstream', `${id} returned malformed tool-call JSON`); }

@@ -17,7 +17,7 @@ import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessS
 import type { ProcessLease } from './lease-lock.js';
 import { runtimeWorkTiming } from './work-timing-store.js';
 import type { WorkTimingObserver } from './work-timing.js';
-import { ensurePrivateDirectory, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 const HOME_SECRET_DIRS = ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'] as const;
 const protectedHostPaths = (policy: Pick<ExecutionHostPolicy, 'stateDirectory' | 'channelDirectory'>) => [
@@ -36,7 +36,27 @@ async function directory(path: string) {
   if (await realpath(path) !== path) throw failure();
 }
 async function read(path: string, limit = 128 * 1024): Promise<unknown> {
-  return await readPrivateJson(path, { maxBytes: limit, message: 'Invalid trusted execution host policy or unsafe private channel.', rawOpenErrors: true });
+  let file;
+  try {
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink()) throw failure();
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const initial = await file.stat();
+    if (!initial.isFile() || initial.nlink !== 1 || !hasOwnerMode(initial, 0, 0o077) || initial.size > limit) throw failure();
+    const bytes = Buffer.alloc(limit + 1);
+    let bytesRead = 0;
+    while (bytesRead < bytes.length) {
+      const result = await file.read(bytes, bytesRead, bytes.length - bytesRead, bytesRead);
+      if (!result.bytesRead) break;
+      bytesRead += result.bytesRead;
+    }
+    const after = await file.stat(), current = await lstat(path);
+    if (bytesRead !== initial.size || bytesRead > limit || !current.isFile() || current.isSymbolicLink()
+      || current.dev !== initial.dev || current.ino !== initial.ino || after.dev !== initial.dev || after.ino !== initial.ino
+      || after.size !== initial.size || after.mtimeMs !== initial.mtimeMs || after.ctimeMs !== initial.ctimeMs
+      || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) throw failure();
+    return JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')) as unknown;
+  } finally { await file?.close(); }
 }
 async function atomic(path: string, value: unknown) {
   await writeAtomicPrivateFileUnlocked(path, JSON.stringify(value) + '\n', { mode: 0o600 });
