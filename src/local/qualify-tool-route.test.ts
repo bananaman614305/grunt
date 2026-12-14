@@ -39,10 +39,14 @@ type L1Scenario =
   | 'recover-schema-nested-replacement'
   | 'recover-unknown-tool'
   | 'recover-mixed-multi-call'
+  | 'recover-non-object-array'
+  | 'recover-non-object-null'
+  | 'recover-multiple-bad-calls'
   | 'exhaust-invalid-json'
   | 'exhaust-schema-hallucinated-lines'
   | 'exhaust-schema-nested-replacement'
   | 'exhaust-unknown-tool'
+  | 'exhaust-mixed-valid-read-invalid-edit'
   | 'bad-args'
   | 'long-bad-args'
   | 'invalid-json'
@@ -213,8 +217,63 @@ function fixture(options: FixtureOptions = {}) {
         if (opts.l1 === 'exhaust-unknown-tool') {
           return call('delete_repo', readArgs);
         }
+        if (opts.l1 === 'exhaust-mixed-valid-read-invalid-edit') {
+          return reply({
+            tool_calls: [
+              { index: 0, id: `call-read-${requests.length}`, type: 'function', function: { name: 'read_file', arguments: JSON.stringify(readArgs) } },
+              {
+                index: 1,
+                id: `call-edit-${requests.length}`,
+                type: 'function',
+                function: {
+                  name: 'apply_edit',
+                  arguments: JSON.stringify({ path: 'src/ranges.js', old_line: 'ranges.sort()', new_line: 'ranges.slice().sort()' })
+                }
+              }
+            ]
+          }, 'tool_calls');
+        }
 
         // Self-correction recovery cases
+        if (opts.l1 === 'recover-non-object-array' || opts.l1 === 'recover-non-object-null') {
+          if (toolResults.length === 0) {
+            return reply({
+              tool_calls: [{
+                index: 0,
+                id: 'call-non-obj',
+                type: 'function',
+                function: { name: 'apply_edit', arguments: opts.l1 === 'recover-non-object-array' ? '[]' : 'null' }
+              }]
+            }, 'tool_calls');
+          }
+          if (toolResults.length === 1) return call('read_file', readArgs);
+          if (toolResults.length === 2) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 3) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Recovered from non-object JSON arguments and fixed src/ranges.js.' });
+        }
+        if (opts.l1 === 'recover-multiple-bad-calls') {
+          if (toolResults.length === 0) {
+            const longBadJson = `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`;
+            return reply({
+              tool_calls: [
+                { index: 0, id: 'call-bad-json', type: 'function', function: { name: 'read_file', arguments: longBadJson } },
+                {
+                  index: 1,
+                  id: 'call-bad-schema',
+                  type: 'function',
+                  function: {
+                    name: 'apply_edit',
+                    arguments: JSON.stringify({ path: 'src/ranges.js', old_line: 'ranges.sort()', new_line: 'ranges.slice().sort()' })
+                  }
+                }
+              ]
+            }, 'tool_calls');
+          }
+          if (toolResults.length === 2) return call('read_file', readArgs);
+          if (toolResults.length === 3) return call('apply_edit', { path: 'src/ranges.js', old_text: rangesOldText, new_text: rangesGoodImpl() });
+          if (toolResults.length === 4) return call('run_tests', { paths: ['tests/ranges.test.js'], bail: false });
+          return reply({ content: 'Recovered from multiple bad calls and fixed src/ranges.js.' });
+        }
         if (opts.l1 === 'recover-invalid-json') {
           if (toolResults.length === 0) {
             return reply({
@@ -576,10 +635,73 @@ describe('qualify-tool-route coding competency suite', () => {
   });
 
   it.each([
+    { label: 'array []', l1: 'recover-non-object-array' as const, raw: '[]' },
+    { label: 'null', l1: 'recover-non-object-null' as const, raw: 'null' }
+  ])('replays non-object JSON $label as {} in history while retaining original report diagnostics', async ({ l1, raw }) => {
+    const { fetcher, requests } = fixture({ l1 });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+
+    expect(result.verdict).toBe('pass');
+    expect(result.qualified).toBe(true);
+    expect(result.turns[0]).toMatchObject({
+      scenario: 'l1-single-file',
+      passed: true,
+      tool: 'apply_edit',
+      bodyExcerpt: raw,
+      argumentError: '/ type: must be object'
+    });
+    expect(result.turns[0].argumentErrors).toEqual({
+      'call-non-obj': {
+        tool: 'apply_edit',
+        bodyExcerpt: raw,
+        argumentError: '/ type: must be object'
+      }
+    });
+
+    const assistantMsg = requests[1].messages.find(msg => msg.role === 'assistant');
+    expect(assistantMsg?.tool_calls?.[0]?.function.arguments).toBe('{}');
+    const toolMsg = requests[1].messages.find(msg => msg.role === 'tool');
+    expect(toolMsg?.content).toContain('ERROR: Invalid arguments for apply_edit: / type: must be object.');
+  });
+
+  it('preserves bounded diagnostic evidence per call ID when multiple bad calls occur in one turn', async () => {
+    const { fetcher, requests } = fixture({ l1: 'recover-multiple-bad-calls' });
+    const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+
+    expect(result.verdict).toBe('pass');
+    expect(result.qualified).toBe(true);
+    expect(result.turns[0]).toMatchObject({
+      scenario: 'l1-single-file',
+      passed: true,
+      tool: 'read_file,apply_edit',
+      argumentError: 'invalid JSON at position 616'
+    });
+    expect(result.turns[0].argumentErrors).toEqual({
+      'call-bad-json': {
+        tool: 'read_file',
+        bodyExcerpt: `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`.slice(0, 500),
+        argumentError: 'invalid JSON at position 616'
+      },
+      'call-bad-schema': {
+        tool: 'apply_edit',
+        bodyExcerpt: JSON.stringify({ path: 'src/ranges.js', old_line: 'ranges.sort()', new_line: 'ranges.slice().sort()' }),
+        argumentError: "/ required: must have required property 'old_text'"
+      }
+    });
+    expect(JSON.stringify(result)).not.toContain('BEYOND_CUTOFF');
+
+    const toolMsgs = requests[1].messages.filter(msg => msg.role === 'tool');
+    expect(toolMsgs.map(msg => msg.tool_call_id)).toEqual(['call-bad-json', 'call-bad-schema']);
+    expect(toolMsgs[0].content).toContain('ERROR: Invalid JSON arguments for read_file (invalid JSON at position 616).');
+    expect(toolMsgs[1].content).toContain('ERROR: Invalid arguments for apply_edit:');
+  });
+
+  it.each([
     { label: 'invalid JSON', l1: 'exhaust-invalid-json' as const, expectedError: 'ERROR: Invalid JSON arguments for read_file' },
     { label: 'hallucinated {old_line, new_line} schema', l1: 'exhaust-schema-hallucinated-lines' as const, expectedError: 'ERROR: Invalid arguments for apply_edit' },
     { label: 'nested {replacement} schema', l1: 'exhaust-schema-nested-replacement' as const, expectedError: 'ERROR: Invalid arguments for apply_edit' },
-    { label: 'unknown tool name', l1: 'exhaust-unknown-tool' as const, expectedError: 'ERROR: Unknown tool "delete_repo"' }
+    { label: 'unknown tool name', l1: 'exhaust-unknown-tool' as const, expectedError: 'ERROR: Unknown tool "delete_repo"' },
+    { label: 'mixed valid read and invalid edit', l1: 'exhaust-mixed-valid-read-invalid-edit' as const, expectedError: 'ERROR: Invalid arguments for apply_edit' }
   ])('fails with turn-budget exhaustion when the model never recovers from $label', async ({ l1, expectedError }) => {
     const { fetcher, requests } = fixture({ l1 });
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
@@ -605,8 +727,15 @@ describe('qualify-tool-route coding competency suite', () => {
       errorKind: 'model',
       failure: 'Exceeded turn budget without completing task'
     });
-    const lastToolMsg = requests.at(-1)?.messages.filter(msg => msg.role === 'tool').at(-1);
-    expect(lastToolMsg?.content).toContain(expectedError);
+    const lastReqToolMsgs = requests.at(-1)?.messages.filter(msg => msg.role === 'tool') ?? [];
+    expect(lastReqToolMsgs.at(-1)?.content).toContain(expectedError);
+    if (l1 === 'exhaust-mixed-valid-read-invalid-edit') {
+      expect(lastReqToolMsgs).toHaveLength(14);
+      const lastPair = lastReqToolMsgs.slice(-2);
+      expect(lastPair.map(msg => msg.tool_call_id)).toEqual(['call-read-7', 'call-edit-7']);
+      expect(lastPair[0].content).toContain('1: /**');
+      expect(lastPair[1].content).toContain(expectedError);
+    }
   });
 
   it.each([
@@ -821,14 +950,44 @@ describe('qualify-tool-route coding competency suite', () => {
     expect(parseRetryAfterMs('invalid', 1000)).toBeUndefined();
   });
 
-  it('fails fast without retry on a terminal length frame with no output delta', async () => {
+  it.each([
+    {
+      label: 'terminal length frame with no output delta',
+      stream: `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}\n\ndata: [DONE]\n\n`,
+      finishReason: 'length',
+      failure: 'Response truncated at max_tokens without content or tool call'
+    },
+    {
+      label: 'terminal length frame after an ID-only tool fragment',
+      stream: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call-frag', type: 'function' }] } }] })}\n\n`
+        + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}\n\ndata: [DONE]\n\n`,
+      finishReason: 'length',
+      failure: 'Response truncated at max_tokens during tool call'
+    },
+    {
+      label: 'empty stop frame with no output delta',
+      stream: `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+      finishReason: 'stop',
+      failure: 'Expected a text reply or a function tool call'
+    },
+    {
+      label: 'tool_calls finish without a call',
+      stream: `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`,
+      finishReason: 'tool_calls',
+      failure: 'Expected a text reply or a function tool call'
+    },
+    {
+      label: 'tool_calls finish after an ID-only tool fragment',
+      stream: `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call-frag', type: 'function' }] } }] })}\n\n`
+        + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`,
+      finishReason: 'tool_calls',
+      failure: 'Tool call has no function name or arguments'
+    }
+  ])('fails fast without retry on $label', async ({ stream, finishReason, failure }) => {
     let attempts = 0;
     const fetcher = async () => {
       attempts += 1;
-      return new Response(
-        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })}\n\ndata: [DONE]\n\n`,
-        { headers: { 'Content-Type': 'text/event-stream' } }
-      );
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
     };
     const report = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
     expect(attempts).toBe(1);
@@ -837,9 +996,31 @@ describe('qualify-tool-route coding competency suite', () => {
     expect(verdictExitCode(report.verdict)).toBe(1);
     expect(report.turns[0]).toMatchObject({
       attempts: 1,
-      finishReason: 'length',
+      finishReason,
       errorKind: 'model',
-      failure: 'Response truncated at max_tokens without content or tool call'
+      failure
+    });
+  });
+
+  it('keeps retrying streams that end without a terminal finish_reason', async () => {
+    let attempts = 0;
+    const fetcher = async () => {
+      attempts += 1;
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call-frag', type: 'function' }] } }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { 'Content-Type': 'text/event-stream' } }
+      );
+    };
+    const report = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher, sleep: noSleep });
+    expect(attempts).toBe(3);
+    expect(report.verdict).toBe('inconclusive');
+    expect(report.qualified).toBe(false);
+    expect(verdictExitCode(report.verdict)).toBe(2);
+    expect(report.turns[0]).toMatchObject({
+      attempts: 3,
+      finishReason: null,
+      errorKind: 'transient',
+      failure: 'No content, reasoning, or tool delta'
     });
   });
 

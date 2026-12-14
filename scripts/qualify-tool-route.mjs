@@ -896,8 +896,26 @@ async function readTurn(response, startedAt, source, sample) {
     }
   }
   sample.finishReason = finish ?? null;
-  if (sample.finishReason === 'length' && !calls.size && !message.content.trim()) {
-    throw new ProbeError('Response truncated at max_tokens without content or tool call', 'model');
+  if (sample.finishReason === 'length') {
+    throw new ProbeError(
+      calls.size
+        ? 'Response truncated at max_tokens during tool call'
+        : message.content.trim()
+          ? 'Response truncated at max_tokens before finishing'
+          : 'Response truncated at max_tokens without content or tool call',
+      'model'
+    );
+  }
+  if (sample.finishReason !== null) {
+    if (calls.size && sample.finishReason !== 'tool_calls') {
+      throw new ProbeError('Expected a tool_calls finish reason', 'model');
+    }
+    if (!calls.size && !message.content.trim()) {
+      throw new ProbeError('Expected a text reply or a function tool call', 'model');
+    }
+    if (calls.size && sample.ttftMs === null) {
+      throw new ProbeError('Tool call has no function name or arguments', 'model');
+    }
   }
   check(sample.ttftMs !== null, 'No content, reasoning, or tool delta', 'transient', { retryable: true });
   if (calls.size) message.tool_calls = [...calls.values()];
@@ -909,9 +927,17 @@ async function readTurn(response, startedAt, source, sample) {
 const ARGUMENT_EXCERPT_CHARS = 500;
 
 function recordArgumentEvidence(sample, call, argumentError) {
-  sample.tool = call.function.name;
-  sample.bodyExcerpt = call.function.arguments.slice(0, ARGUMENT_EXCERPT_CHARS);
-  sample.argumentError = argumentError;
+  const excerpt = call.function.arguments.slice(0, ARGUMENT_EXCERPT_CHARS);
+  sample.tool ??= call.function.name;
+  sample.bodyExcerpt ??= excerpt;
+  sample.argumentError ??= argumentError;
+  sample.argumentErrors ??= {};
+  Object.defineProperty(sample.argumentErrors, call.id, {
+    value: { tool: call.function.name, bodyExcerpt: excerpt, argumentError },
+    enumerable: true,
+    configurable: true,
+    writable: true
+  });
 }
 
 function formatJsonParseDetail(error) {
@@ -921,22 +947,22 @@ function formatJsonParseDetail(error) {
   return position === undefined ? 'invalid JSON' : `invalid JSON at position ${position}`;
 }
 
-function isValidJson(text) {
+function isJsonObjectString(text) {
   try {
-    JSON.parse(text);
-    return true;
+    const parsed = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
   } catch {
     return false;
   }
 }
 
 function sanitizeAssistantHistoryMessage(message) {
-  if (!message.tool_calls?.some(call => !isValidJson(call.function.arguments))) {
+  if (!message.tool_calls?.some(call => !isJsonObjectString(call.function.arguments))) {
     return message;
   }
   return {
     ...message,
-    tool_calls: message.tool_calls.map(call => (isValidJson(call.function.arguments)
+    tool_calls: message.tool_calls.map(call => (isJsonObjectString(call.function.arguments)
       ? call
       : { ...call, function: { ...call.function, arguments: '{}' } }))
   };
@@ -1019,6 +1045,7 @@ function resetAttemptFields(sample) {
   sample.poolState = undefined;
   sample.bodyExcerpt = undefined;
   sample.argumentError = undefined;
+  sample.argumentErrors = undefined;
   sample.failure = undefined;
   sample.errorKind = undefined;
 }
