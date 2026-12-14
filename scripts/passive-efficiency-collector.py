@@ -38,7 +38,7 @@ PROVIDERS = {
     'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch', 'nous', 'kenari',
     'numes', 'goedel', 'darus', 'aperture-ai', 'crowllm', 'millionseek', 'freepi', 'fikra',
     'openference', 'reflection-beam', 'antseed-vikey', 'cloudflare', 'gemini', 'ifm',
-    'exaone', 'orcarouter', 'cheapllm', 'nararouter', 'hermes', 'freebuff-cli',
+    'exaone', 'orcarouter', 'bazaarlink', 'cheapllm', 'nararouter', 'hermes', 'freebuff-cli',
 }
 BINS_MS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000)
 SEMVER = re.compile(r'\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,32})?(?:\+[0-9A-Za-z.-]{1,32})?\Z')

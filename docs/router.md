@@ -118,11 +118,12 @@ The `/v1/status` route rows also show `contextWindows` by model and `inputCeilin
 Catalog context windows use provider tokens. The effective input ceiling uses
 Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
-Current clients read `https://grunt.run/v10/registry.json` for unified model
-scores (`modelScores`), while `--publish-v10` synthesizes uniform legacy `tier`,
-`weight`, and `modelFamilies` fields at the export boundary so released v10
-clients keep working (current clients strip them on decode). Site publication preserves the final pinned v1 through v9
-feeds for older clients.
+Current clients read `https://grunt.run/v11/registry.json` for unified model
+scores (`modelScores`) and declarative catalog aliases and request headers.
+Site publication preserves the final pinned v1 through v10 feeds for released
+clients. The v10 compatibility exporter omits adapters requiring the new fields
+and retains its legacy `tier`, `weight`, and `modelFamilies` representation.
+Updated clients can fall back to v10 or v9 until v11 is available.
 
 The one-time coding competency qualification probe (`scripts/qualify-tool-route.mjs`)
 runs before a new route or unbenchmarked model family is admitted. Already-admitted

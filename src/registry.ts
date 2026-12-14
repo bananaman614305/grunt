@@ -128,6 +128,8 @@ export interface DeclarativeOpenAiConfig {
   baseUrl: string;
   apiPath: string;
   modelsEndpoint?: string;
+  catalogModel?: string;
+  requestHeaders?: Record<string, string>;
   zeroPriceCheck: DeclarativeZeroPriceCheck;
   stream?: boolean;
   disclosure: string;
@@ -442,7 +444,7 @@ export function admittedModels(source: string | Adapter, registry: Registry = bu
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
-  'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
+  'baseUrl', 'apiPath', 'modelsEndpoint', 'catalogModel', 'requestHeaders', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
   'setupInstructions', 'setupKeyName', 'reuseAccountKey', 'requirePrimaryHost', 'vaultHosts', 'legacyCredential', 'vaultService',
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
@@ -688,6 +690,8 @@ export const DECLARATIVE_RULES = {
   baseUrl: 'must be a public https origin without path, port, credentials, query, fragment, IP literal, or private/local host',
   apiPath: `must be a normalized URL path starting with / of at most ${API_PATH_MAX} safe characters`,
   modelsEndpoint: `must be a normalized URL path starting with / of at most ${API_PATH_MAX} safe characters; required when zeroPriceCheck is models_catalog`,
+  catalogModel: 'must name an exact zero-price catalog row for a pinned model using models_catalog',
+  requestHeaders: 'must contain at most 16 x- prefixed HTTP headers with bounded string values and no control characters',
   zeroPriceCheck: `must be one of ${DECLARATIVE_ZERO_PRICE_CHECKS.join(', ')}`,
   stream: 'must be a boolean when provided',
   disclosure: `must be non-blank text of at most ${DISCLOSURE_MAX} characters without control characters`,
@@ -882,6 +886,13 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   const zeroPriceValid = DECLARATIVE_ZERO_PRICE_CHECKS.includes(d.zeroPriceCheck as never);
   check(zeroPriceValid, 'zeroPriceCheck');
   check(d.zeroPriceCheck === 'models_catalog' ? safeApiPath(d.modelsEndpoint) : d.modelsEndpoint === undefined || safeApiPath(d.modelsEndpoint), 'modelsEndpoint');
+  check(d.catalogModel === undefined || d.zeroPriceCheck === 'models_catalog'
+    && d.freeOfferGate === undefined && d.compatibleApi === undefined && d.anonymousGateway === undefined
+    && nonBlank(d.catalogModel) && d.catalogModel.length <= MODEL_MAX && !CONTROL_CHARS.test(d.catalogModel), 'catalogModel');
+  const requestHeaders = asRecord(d.requestHeaders);
+  check(d.requestHeaders === undefined || requestHeaders && Object.keys(requestHeaders).length <= 16
+    && Object.entries(requestHeaders).every(([name, value]) => /^x-[a-z0-9-]+$/.test(name)
+      && typeof value === 'string' && value.length <= 512 && !CONTROL_CHARS.test(value)), 'requestHeaders');
   check(d.stream === undefined || typeof d.stream === 'boolean', 'stream');
   check(nonBlank(d.disclosure) && d.disclosure.length <= DISCLOSURE_MAX && !TEXT_CONTROL_CHARS.test(d.disclosure), 'disclosure');
   check(typeof d.policyVersion === 'string' && POLICY_VERSION_PATTERN.test(d.policyVersion), 'policyVersion');
@@ -1224,11 +1235,28 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   }
   return errors;
 }
+export function bazaarLinkGuardValid(value: unknown): boolean {
+  const adapter = asRecord(value);
+  const config = asRecord(adapter?.declarative);
+  if (adapter?.id !== 'bazaarlink' && safePublicHttpsOrigin(config?.baseUrl) !== 'https://api.bazaarlink.ai') return true;
+  const headers = asRecord(config?.requestHeaders);
+  const fallback = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === 'x-free-fallback');
+  return adapter?.install === DECLARATIVE_OPENAI_INSTALL
+    && adapter.model === 'deepseek/deepseek-flash-free' && adapter.models === undefined
+    && config?.baseUrl === 'https://api.bazaarlink.ai' && config.apiPath === '/v1/chat/completions'
+    && config.modelsEndpoint === '/v1/models' && config.zeroPriceCheck === 'models_catalog'
+    && config.catalogModel === 'deepseek/deepseek-flash-free:free'
+    && config.compatibleApi === undefined && config.freeOfferGate === undefined && config.anonymousGateway === undefined
+    && fallback.length === 1 && fallback[0]![1] === 'false'
+    && Array.isArray(config.rejectResponseHeaders) && config.rejectResponseHeaders.includes('x-bl-free-fallback');
+}
+
 // One adapter entry's schema violations, with fixed rule text. Empty means valid.
 export function adapterErrors(value: unknown, families = bundledModels): RegistryError[] {
   const a = asRecord(value);
   if (!a) return [{ field: 'entry', rule: 'must be a JSON object' }];
   const errors: RegistryError[] = [];
+  if (!bazaarLinkGuardValid(a)) errors.push({ field: 'declarative', rule: 'BazaarLink requires its exact free model, matching zero-price catalog row and disabled paid fallback' });
   const check = (ok: unknown, field: keyof typeof ADAPTER_RULES) => { if (!ok && !errors.some(error => error.field === field)) errors.push({ field, rule: ADAPTER_RULES[field] }); };
   const id = typeof a.id === 'string' && ID_PATTERN.test(a.id) ? a.id : undefined;
   const known = id !== undefined && knownAdapters.has(id);
@@ -1283,6 +1311,9 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(a.declarativeApp === undefined, 'declarativeApp');
     errors.push(...declarativeErrors(a.declarative));
     const api = asRecord(a.declarative);
+    if (api?.catalogModel !== undefined && (primary === undefined || a.models !== undefined)) {
+      errors.push({ field: 'declarative.catalogModel', rule: DECLARATIVE_RULES.catalogModel });
+    }
     for (const field of ['implicitConsent', 'vaultService', 'legacyCredential', 'compatibleApi', 'freeOfferGate', 'anonymousGateway']) {
       if (api?.[field] !== undefined) errors.push({ field: `declarative.${field}`, rule: 'reserved for migrated receipts' });
     }
@@ -1525,14 +1556,16 @@ export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registr
   return CATALOG_BACKED_BUILTINS.has(adapter.id);
 }
 
-// PR lint guard: active catalog-backed adapters must not hardcode model lists,
-// while active fixed-model adapters must declare their literal upstream model ID.
+// Catalog routes select dynamically unless an exact free catalog row verifies a
+// pinned request alias. Fixed-model routes declare their literal upstream ID.
 export function catalogPolicyErrors(registry: Registry): (RegistryError & { adapterId: string })[] {
   const errors: (RegistryError & { adapterId: string })[] = [];
   for (const adapter of registry.adapters) {
     if (adapter.status === 'inactive' || adapter.status === 'expiring') continue;
     if (isCatalogBackedAdapter(adapter, registry)) {
-      if (adapter.model !== undefined || adapter.models !== undefined) {
+      const verifiedAlias = isDeclarativeAdapter(adapter) && adapter.declarative.catalogModel !== undefined
+        && adapter.model !== undefined && adapter.models === undefined;
+      if (!verifiedAlias && (adapter.model !== undefined || adapter.models !== undefined)) {
         errors.push({
           adapterId: adapter.id,
           field: 'model',

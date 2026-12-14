@@ -97,6 +97,8 @@ export interface PublishedV10Registry extends Omit<Registry, 'adapters'> {
 // - Current clients decode `modelScores` directly, stripping the synthesized legacy
 //   `tier`, `weight`, and `modelFamilies` fields (and any historical `adapterWeights`) cleanly.
 export function projectV10Compat(feed: Registry): PublishedV10Registry {
+  const supported = feed.adapters.filter(adapter => adapter.declarative?.catalogModel === undefined
+    && adapter.declarative?.requestHeaders === undefined);
   const modelScores = feed.modelScores ?? bundledModels;
   const legacyModelFamilies = modelScores.map(record => {
     const source = record.source;
@@ -133,9 +135,9 @@ export function projectV10Compat(feed: Registry): PublishedV10Registry {
     }
   }
 
-  const uniformWeights = legacyUniformWeights(feed.adapters);
+  const uniformWeights = legacyUniformWeights(supported);
 
-  const adapters = feed.adapters.map(adapter => {
+  const adapters = supported.map(adapter => {
     const tier = legacyTierOf(adapter.id);
     const weight = uniformWeights.get(adapter.id)!;
     let modelFamilies: string[] | 'scored' | undefined;
@@ -163,8 +165,9 @@ export function projectV10Compat(feed: Registry): PublishedV10Registry {
   };
 }
 
-function writePublication(output: string, feed: Registry) {
-  const publication = projectV10Compat(feed);
+function writePublication(output: string, feed: Registry, version: 10 | 11) {
+  const publication = version === 10 ? projectV10Compat(feed)
+    : { ...feed, published: new Date(Date.parse(feed.published) + 1).toISOString() };
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
     const floor = Date.parse(previous.published);
@@ -180,14 +183,14 @@ function writePublication(output: string, feed: Registry) {
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const registry = readRegistryFile(process.argv[2] ?? 'registry/adapters.json');
-  if (process.argv[3] !== '--publish-v10') {
-    throw new Error('Use --publish-v10 to stage the current feed. Feeds v1 through v9 are frozen.');
+  if (process.argv[3] !== '--publish-v10' && process.argv[3] !== '--publish-v11') {
+    throw new Error('Use --publish-v10 or --publish-v11 to stage a feed. Feeds v1 through v9 are frozen.');
   }
   const output = process.argv[4];
-  if (!output) throw new Error('Missing output for --publish-v10');
+  if (!output) throw new Error('Missing publication output');
   const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
   const base = withMcpToolProxies({ modelScores: bundledModels, ...registry });
-  writePublication(output, publishedCatalogRegistry(publishedV5Registry(base, apps)));
+  writePublication(output, publishedCatalogRegistry(publishedV5Registry(base, apps)), process.argv[3] === '--publish-v10' ? 10 : 11);
   for (const warning of modelRecordWarnings(bundledModels)) console.warn(`Recheck registry/models.json: ${warning}`);
   console.log('Adapter registry is valid');
 }

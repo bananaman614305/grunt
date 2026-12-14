@@ -118,6 +118,109 @@ const sampleRequest = (model = 'promo-free', tools: Tool[] = []): ModelRequest =
   stream: false
 });
 
+it.each(['tools', 'quota', 'fallback', 'cost', 'paid catalog', 'missing catalog', 'duplicate catalog', 'short context',
+  'missing guard', 'altered guard', 'duplicate guard', 'different pin', 'missing request row', 'duplicate request row',
+  'ambiguous request alias', 'short request context', 'request output limit', 'request context limit', 'wrong response model'])
+  ('serves BazaarLink tools or fails closed on %s through the local API', async scenario => {
+    forgetServedContexts();
+    const entry = structuredClone(bundledDeclarativeEntry('bazaarlink')!);
+    expect(entry).toBeDefined();
+    const invalidGuard = ['missing guard', 'altered guard', 'duplicate guard', 'different pin'].includes(scenario);
+    if (scenario === 'missing guard') delete entry.declarative.requestHeaders;
+    if (scenario === 'altered guard') entry.declarative.requestHeaders = { 'x-free-fallback': 'true' };
+    if (scenario === 'duplicate guard') entry.declarative.requestHeaders = { 'x-free-fallback': 'false', 'X-Free-Fallback': 'true' };
+    if (scenario === 'different pin') entry.model = 'z-ai/glm-5.4';
+    const registry = { ...bundledRegistry, adapters: [entry] };
+    await approve(entry);
+    let posts = 0;
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toMatch(/^https:\/\/api\.bazaarlink\.ai\/v1\//);
+      if (String(url).endsWith('/models')) {
+        const row = { id: 'deepseek/deepseek-flash-free:free', context_length: scenario === 'short context' ? 65536 : 1048576,
+          max_output_tokens: scenario === 'request context limit' ? 200000 : 8192,
+          pricing: { prompt: scenario === 'paid catalog' ? '0.1' : '0', completion: '0' } };
+        const requestRow = { id: 'deepseek-flash-free', aliases: [entry.model],
+          context_length: scenario === 'short request context' ? 65536 : scenario === 'request context limit' ? 131072 : 1048576,
+          max_output_tokens: scenario === 'request output limit' ? 1024 : 200000,
+          pricing: { prompt: '0.1', completion: '0.2' } };
+        return Response.json({ data: [
+          ...(scenario === 'missing request row' ? [] : [requestRow]),
+          ...(scenario === 'duplicate request row' ? [requestRow] : []),
+          ...(scenario === 'ambiguous request alias' ? [{ ...requestRow, id: 'other-model' }] : []),
+          { id: 'z-ai/glm-5.4', pricing: { prompt: '0', completion: '0' } },
+          ...(scenario === 'missing catalog' ? [] : [row]),
+          ...(scenario === 'duplicate catalog' ? [row] : [])
+        ] });
+      }
+      posts++;
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-free-fallback')).toBe('false');
+      expect(headers.get('authorization')).toBe('Bearer synthetic-bazaarlink-key');
+      const body = JSON.parse(String(init?.body));
+      expect(body.model).toBe('deepseek/deepseek-flash-free');
+      expect(body.tools).toEqual([sampleTool]);
+      if (scenario === 'request output limit') expect(body.max_tokens).toBe(1024);
+      if (scenario === 'request context limit') {
+        expect(body.max_tokens).toBeLessThan(131072);
+        expect(body.max_tokens).toBeGreaterThan(128000);
+      }
+      if (scenario === 'quota') return Response.json({ error: { code: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after': '7' } });
+      return new Response(`data: ${JSON.stringify({ model: scenario === 'wrong response model' ? 'deepseek-flash' : entry.model,
+        choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_free', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, cost: scenario === 'cost' ? 0.01 : 0 }
+      })}\n\ndata: [DONE]\n\n`, { headers: {
+        'content-type': 'text/event-stream', ...(scenario === 'fallback' ? { 'x-bl-free-fallback': 'daily' } : {}),
+        ...(scenario === 'wrong response model' ? { 'x-orca-route': 'model=deepseek/deepseek-flash-free;fallback=0' } : {})
+      } });
+    });
+    const source = new DeclarativeApi(entry.id, { directory, adapter: () => entry, registry: () => registry,
+      fetcher, now: () => Date.parse('2026-12-14T20:00:00Z'),
+      loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-bazaarlink-key' }) });
+    const pool = new Sources([source], { registry: () => registry });
+    const app = createLocalApp(pool);
+    try {
+      const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'Read README.md' }], tools: [sampleTool],
+          ...(['request context limit', 'request output limit'].includes(scenario) ? { max_tokens: 200000 } : {}) })
+      });
+      const body = await response.json();
+      if (['tools', 'request output limit', 'request context limit'].includes(scenario)) {
+        expect(response.status).toBe(200);
+        expect(body.choices[0].message.tool_calls[0].function).toEqual({ name: 'read_file', arguments: '{"path":"README.md"}' });
+        expect(response.headers.get('x-grunt-model')).toBe(entry.model);
+      } else {
+        expect(response.status).toBeGreaterThanOrEqual(400);
+        expect(body.choices).toBeUndefined();
+      }
+      if (scenario === 'quota') expect(response.status).toBe(429);
+      const noRequest = ['missing request row', 'duplicate request row', 'ambiguous request alias', 'short request context'].includes(scenario);
+      expect(posts).toBe(invalidGuard || noRequest || scenario.includes('catalog') || scenario === 'short context' ? 0 : 1);
+    } finally { await pool.close(); forgetServedContexts(); }
+  });
+
+it('renders one BazaarLink signup key name in both the goal and form facts', async () => {
+  const { signupPlanner } = await import('./fixtures/signup-planner.js');
+  const entry = bundledDeclarativeEntry('bazaarlink')!;
+  await approve(entry);
+  const registry = { ...bundledRegistry, adapters: [entry] };
+  const fixture = await signupPlanner({ directory, registry: () => registry });
+  const signup = vi.spyOn(fixture.squire, 'signup');
+  try {
+    await expect(setupDeclarativeApi(entry, { directory, registry: () => registry, background: false, notify() {},
+      squire: { credentials: { list: async () => [] }, signup: fixture.squire.signup.bind(fixture.squire) } as never
+    })).rejects.toThrow();
+    expect(signup).toHaveBeenCalledWith(entry.id, entry.signup, expect.any(String), {
+      model: entry.model, key_name: 'Grunt Free'
+    });
+    const prompt = String(fixture.requests[0]?.messages[0]?.content);
+    expect(prompt).toContain('Reuse or create one key named Grunt Free.');
+    expect(prompt).not.toContain('named with the supplied key_name');
+    expect(prompt).toContain('API Keys dashboard');
+    expect(prompt).toContain('Copy');
+  } finally { await fixture.close(); }
+});
+
 async function approve(adapter: DeclarativeAdapter) {
   await recordDataSharingConsent(directory, [adapter.id], [declarativeDataSharingPolicy(adapter)]);
 }

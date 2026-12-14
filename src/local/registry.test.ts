@@ -59,10 +59,11 @@ it('accepts the published v9 legacy feed using bundled trusted route definitions
   const payload = { ...fixture, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(Response.json(payload, { headers: { ETag: '"v9-fixture"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, notify });
   await sync.sync();
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledTimes(3);
   expect(sync.current.published).toBe(payload.published);
   for (const id of ['zro', 'runcrate']) {
     const trusted = bundledRuntimeRegistry.adapters.find(adapter => adapter.id === id)!;
@@ -101,13 +102,13 @@ it('upgrades the previous default URL cache at the same publication time', async
   expect(sync.current.adapters.find(adapter => adapter.id === 'runcrate')?.install).toBe('declarative:openai');
   await sync.sync();
   expect(fetcher).toHaveBeenCalledWith(REGISTRY_URL, expect.objectContaining({ headers: {} }));
-  expect(JSON.parse(await readFile(cache, 'utf8'))).toEqual({ registry: latest, feed: 10, appPinsConfirmed: true });
+  expect(JSON.parse(await readFile(cache, 'utf8'))).toEqual({ registry: latest, feed: 11, appPinsConfirmed: true });
   expect(sync.current).toEqual(resolveRegistryMigrations(latest));
 });
 
 it('retains the last good newer pool, private cache and ETag after a stale response and fires changed on load only when current changes', async () => {
   const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), newer = published(3000), changed = vi.fn();
-  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 10 });
+  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 11 });
   await writeFile(cache, saved, { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(1000), { headers: { ETag: '"older"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, changed });
@@ -158,12 +159,13 @@ it.each([
   }
 );
 
-it('keeps a working v8 cache until v10 publishes without reusing its ETag across URLs', async () => {
+it('keeps a working v9 cache until v11 publishes without reusing its ETag across URLs', async () => {
   const path = await directory(), cache = join(path, 'registry.json');
   const older = published(2000, ['zro', 'tokenharbor', 'runcrate']);
   const current = publishedCatalogRegistry(older);
   await writeFile(cache, JSON.stringify({ registry: older, etag: '"v9"', feed: 9 }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
     .mockResolvedValueOnce(Response.json(current, { headers: { ETag: '"v9"' } }));
@@ -173,12 +175,13 @@ it('keeps a working v8 cache until v10 publishes without reusing its ETag across
   expect(sync.current).toBe(initial);
   expect(sync.current).toEqual(resolveRegistryMigrations(older));
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
-  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v9/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v9"' } })]);
+  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v10/registry.json', expect.objectContaining({ headers: {} })]);
+  expect(fetcher.mock.calls[2]).toEqual(['https://grunt.run/v9/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v9"' } })]);
   await sync.sync();
   await sync.close();
   expect(sync.current).toEqual(resolveRegistryMigrations(current));
-  expect(fetcher.mock.calls[2]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
-  expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v9"', feed: 10 });
+  expect(fetcher.mock.calls[3]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
+  expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v9"', feed: 11 });
 });
 
 it('refuses changed data at an existing publication timestamp without adopting its ETag', async () => {
@@ -224,7 +227,7 @@ it('accepts a later revocation and persists it through an offline restart', asyn
 });
 
 it('syncs the canonical registry with ETags', async () => {
-  expect(REGISTRY_URL).toBe('https://grunt.run/v10/registry.json');
+  expect(REGISTRY_URL).toBe('https://grunt.run/v11/registry.json');
   const path = await directory(), fresh = published(1000);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(fresh, { headers: { ETag: '"github-raw"' } }))
@@ -253,7 +256,7 @@ it('upgrades the previous pool cache to the admission feed without sending its E
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(sync.current).toEqual(extended);
   expect(sync.enabled.find(adapter => adapter.id === 'kilo')?.models).toEqual(models);
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"v6"' });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 11, etag: '"v6"' });
 });
 
 it('ignores legacy caches without admission data and persists the current feed', async () => {
@@ -268,16 +271,16 @@ it('ignores legacy caches without admission data and persists the current feed',
   await sync.sync();
   expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
   expect(sync.current).toEqual(canonical);
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 11, etag: '"current"' });
 });
 
-it.each([9, 10])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
+it.each([9, 10, 11])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
   const path = await directory();
   const raw = publishedRegistry({ ...bundledRegistry, published: published(1000).published });
   const wire = feed === 9 ? raw : publishedCatalogRegistry(raw);
   const changed = vi.fn();
   const sync = new RegistrySync({ directory: path, changed, fetcher: async url =>
-    feed === 9 && url === REGISTRY_URL ? new Response(null, { status: 404 }) : Response.json(wire) });
+    (feed !== 11 && url === REGISTRY_URL || feed === 9 && url === 'https://grunt.run/v10/registry.json') ? new Response(null, { status: 404 }) : Response.json(wire) });
   expect(readEffectiveRegistry(path)).toBe(bundledRuntimeRegistry);
   expect(sync.current.adapters.find(entry => entry.id === 'opencode')?.install).toBe('declarative:app');
   await sync.sync();
@@ -327,7 +330,8 @@ it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool tur
     adapters: { id: string; declarativeApp?: { installer?: { version?: string } } }[];
   };
   const staleOverlay = structuredClone(overlay);
-  staleOverlay.published = '2026-12-06T15:00:00Z';
+  staleOverlay.published = bundledRegistry.published;
+  overlay.published = new Date(Date.parse(staleOverlay.published) + 1000).toISOString();
   const staleFreebuff = staleOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli');
   staleFreebuff!.declarativeApp!.installer!.version = '0.2.38';
 
@@ -359,7 +363,7 @@ it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool tur
 
   // A future feed bumping freebuff-cli to 0.2.40 must not be downgraded to 0.2.39.
   const futureOverlay = structuredClone(overlay);
-  futureOverlay.published = '2026-12-20T00:00:00Z';
+  futureOverlay.published = new Date(Date.parse(overlay.published) + 1000).toISOString();
   futureOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli')!.declarativeApp!.installer!.version = '0.2.40';
   const futureResolved = resolveRegistryMigrations(publishedCatalogRegistry(publishedV5Registry(bundledRegistry, futureOverlay)));
   expect(futureResolved.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: '0.2.40' });

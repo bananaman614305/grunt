@@ -33,7 +33,17 @@ it('computes exact UTC refills only for schedules with a published UTC cutoff', 
   const now = Date.parse('2026-11-30T23:59:59.950Z');
   expect(calendarQuotaDelay('perch', now)).toBe(1);
   expect(calendarQuotaDelay('perch', now + 50)).toBe(31 * 86400);
+  expect(calendarQuotaDelay('bazaarlink', now)).toBe(1);
+  expect(calendarQuotaDelay('bazaarlink', now + 50)).toBe(86400);
   for (const id of ['runcrate', 'zro', 'livekit', 'tokenharbor', 'numes']) expect(calendarQuotaDelay(id, now)).toBeUndefined();
+});
+
+it('describes BazaarLink weighted daily units separately from request counts', () => {
+  const policy = providerQuotaPolicy('bazaarlink')!;
+  expect(policy).toMatchObject({ refill: 'utc-daily', limits: [{ amount: 10, unit: 'requests', period: 'minute', scope: 'account' }] });
+  expect(policy.detail).toContain('60 weighted units/day');
+  expect(policy.detail).toContain('00:00 UTC');
+  expect(policy.detail).toContain('IP');
 });
 
 it('documents NaraRouter usage-tier limits without inventing a UTC refill', () => {

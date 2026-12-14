@@ -343,5 +343,25 @@
       "url": "https://openrouter.ai/api/v1/models",
       "checkedAt": "2026-12-13"
     }
+  },
+  {
+    "family": "DeepSeek Flash (BazaarLink)",
+    "aliases": [
+      "deepseek/deepseek-flash-free"
+    ],
+    "score": 0,
+    "routeScores": {
+      "bazaarlink": 1
+    },
+    "source": {
+      "board": "coding-v1",
+      "checkedAt": "2026-12-14",
+      "route": "bazaarlink"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://bazaarlink.ai/free",
+      "checkedAt": "2026-12-14"
+    }
   }
 ]

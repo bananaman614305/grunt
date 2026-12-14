@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-14T20:12:19Z",
+  "published": "2026-12-14T20:57:58Z",
   "adapters": [
     {
       "id": "opencode",
@@ -188,6 +188,37 @@
         "policyVersion": "2026-11-28",
         "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
         "name": "OrcaRouter"
+      }
+    },
+    {
+      "id": "bazaarlink",
+      "kind": "model",
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://bazaarlink.ai/free",
+      "model": "deepseek/deepseek-flash-free",
+      "expires": "2027-02-12",
+      "hints": "Open the API Keys dashboard, create a standard inference key, and press Copy so Squire captures it.",
+      "declarative": {
+        "baseUrl": "https://api.bazaarlink.ai",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "catalogModel": "deepseek/deepseek-flash-free:free",
+        "requestHeaders": {
+          "x-free-fallback": "false"
+        },
+        "zeroPriceCheck": "models_catalog",
+        "stream": true,
+        "rejectResponseHeaders": [
+          "x-bl-free-fallback"
+        ],
+        "disclosure": "Prompts and tool context go to BazaarLink and its upstream providers. Its privacy policy permits truncated error records and content-safety review or retention, with no fixed deletion period for safety records. Upstream retention and training policies vary and are not guaranteed by BazaarLink.",
+        "policyVersion": "2026-11-01",
+        "policyUrl": "https://bazaarlink.ai/en/privacy",
+        "name": "BazaarLink",
+        "setupKeyName": "Grunt Free"
       }
     },
     {

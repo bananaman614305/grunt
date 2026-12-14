@@ -31,6 +31,16 @@ const orca: Adapter = { id: 'orca-fixture', kind: 'model', modalities: ['text'],
 const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
 
 describe('model gate', () => {
+  it('admits only the qualified BazaarLink Flash route without changing OrcaRouter verdicts', () => {
+    const model = 'deepseek/deepseek-flash-free';
+    expect(evaluateModel('bazaarlink', model, bundledModels)).toMatchObject({
+      score: 1, record: { source: { board: 'coding-v1', route: 'bazaarlink' } }
+    });
+    expect(effectiveModelScore('orcarouter', model, bundledModels)).toBe(0);
+    expect(effectiveModelScore('orcarouter', 'deepseek/deepseek-v4-flash-free', bundledModels)).toBe(-1);
+    const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'bazaarlink')!;
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(entry))).toEqual([model]);
+  });
   it('admits a benchmark-qualified model under a new provider spelling without a list edit', () => {
     expect(bundledModels.some(record => record.aliases?.includes(orca.model!))).toBe(false);
     expect(evaluateModel(orca.id, orca.model!, bundledModels)).toMatchObject({ score: 100, record: { family: 'DeepSeek V4.1 Flash' } });

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, bundledRuntimeRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, publishedRegistry, resolveRegistryMigrations, scoutRetired, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, bundledRuntimeRegistry, candidateErrors, catalogPolicyErrors, declarativeErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, publishedRegistry, resolveRegistryMigrations, scoutRetired, validateLegacyRegistry, validateRegistry } from './registry.js';
 import { projectV10Compat, publishedV5Registry, publishedCatalogRegistry } from './registry-publish.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters } from './local/routing.js';
@@ -501,6 +501,89 @@ it('accepts valid declarative OpenAI-compatible adapters and exposes them via Re
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode', 'promo-free']);
 });
 
+it('ships BazaarLink with a pinned free route and paid fallback disabled', () => {
+  const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'bazaarlink')!;
+  expect(entry).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'deepseek/deepseek-flash-free',
+    declarative: {
+      zeroPriceCheck: 'models_catalog',
+      catalogModel: 'deepseek/deepseek-flash-free:free',
+      requestHeaders: { 'x-free-fallback': 'false' },
+      rejectResponseHeaders: ['x-bl-free-fallback']
+    }
+  });
+  expect(adapterErrors(entry)).toEqual([]);
+  expect(adapterErrors({ ...entry, model: undefined })).not.toEqual([]);
+});
+
+it('keeps new declarative requirements out of the released v10 feed while publishing them on v11', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const path = await directory();
+  const source = join(path, 'in.json');
+  await writeFile(source, JSON.stringify(bundledRegistry));
+  for (const version of [10, 11]) {
+    const output = join(path, `v${version}.json`);
+    execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', source, `--publish-v${version}`, output]);
+    const feed = validateRegistry(JSON.parse(await readFile(output, 'utf8')));
+    const bazaarlink = feed.adapters.find(adapter => adapter.id === 'bazaarlink');
+    if (version === 10) {
+      expect(bazaarlink).toBeUndefined();
+      expect(feed.adapters.some(adapter => adapter.declarative?.catalogModel || adapter.declarative?.requestHeaders)).toBe(false);
+      expect(feed.adapters.some(adapter => adapter.id === 'orcarouter')).toBe(true);
+    } else {
+      expect(bazaarlink).toMatchObject({ model: 'deepseek/deepseek-flash-free', declarative: {
+        catalogModel: 'deepseek/deepseek-flash-free:free', requestHeaders: { 'x-free-fallback': 'false' }
+      } });
+    }
+  }
+  const legacy = JSON.parse(await readFile(join(path, 'v10.json'), 'utf8'));
+  const current = JSON.parse(await readFile(join(path, 'v11.json'), 'utf8'));
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: legacy, feed: 10, etag: '"v10"', appPinsConfirmed: true }), { mode: 0o600 });
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(current, { headers: { ETag: '"v11"' } }));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  expect(sync.current.adapters.some(adapter => adapter.id === 'bazaarlink')).toBe(false);
+  await sync.sync();
+  expect(fetcher.mock.calls[0]).toEqual(['https://grunt.run/v11/registry.json', expect.objectContaining({ headers: {} })]);
+  expect(sync.current.adapters.find(adapter => adapter.id === 'bazaarlink')?.declarative?.requestHeaders).toEqual({ 'x-free-fallback': 'false' });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8')).feed).toBe(11);
+});
+
+it.each([
+  { requestHeaders: {} },
+  { requestHeaders: { 'x-free-fallback': 'true' } },
+  { catalogModel: 'z-ai/glm-5.4' },
+  { zeroPriceCheck: 'none' }
+])('rejects a BazaarLink entry that loses its zero-spend guard: %j', config => {
+  const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'bazaarlink')!;
+  expect(adapterErrors({ ...entry, declarative: { ...entry.declarative, ...config } })).not.toEqual([]);
+});
+
+it('does not combine an exact catalog mapping with a public offer gate', () => {
+  const config = { ...validDeclarative.declarative!, freeOfferGate: {
+    url: 'https://promo.example/status', active: 'active', model: 'model', checkedAt: 'checked_at',
+    expiresAt: 'expires_at', maxAgeMs: 1000, budgets: [{ used: 'used', cap: 'cap' }]
+  } };
+  expect(declarativeErrors(config)).toEqual([]);
+  expect(declarativeErrors({ ...config, catalogModel: validDeclarative.model }))
+    .toContainEqual(expect.objectContaining({ field: 'declarative.catalogModel' }));
+});
+
+it.each([
+  { Authorization: 'Bearer public-config-must-not-replace-auth' },
+  { host: 'another.example' },
+  { 'x-free-fallback': 'false\r\nx-injected: true' },
+  { 'x-free-fallback': false },
+  Array(17).fill('header'),
+  null
+])('rejects unsafe declarative request headers %j', requestHeaders => {
+  expect(adapterErrors({ ...validDeclarative, declarative: {
+    ...validDeclarative.declarative, requestHeaders: { 'x-free-fallback': 'false' }
+  } })).toEqual([]);
+  expect(adapterErrors({ ...validDeclarative, declarative: { ...validDeclarative.declarative, requestHeaders } }))
+    .toContainEqual(expect.objectContaining({ field: 'declarative.requestHeaders' }));
+});
+
 it.each([
   ['http baseUrl', { declarative: { ...validDeclarative.declarative!, baseUrl: 'http://api.promo.example' } }],
   ['loopback IPv4', { declarative: { ...validDeclarative.declarative!, baseUrl: 'https://127.0.0.1' } }],
@@ -843,18 +926,18 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(writtenIds).toContain('tokenharbor');
 });
 
-it('copies the last pinned feeds byte for byte while opening v10', async () => {
+it('copies the last pinned feeds byte for byte while opening v11', async () => {
   const site = await directory();
-  for (let version = 2; version <= 10; version++) await mkdir(join(site, `v${version}`));
-  const oldPaths = ['registry.json', ...Array.from({ length: 8 }, (_, index) => `v${index + 2}/registry.json`)];
+  for (let version = 2; version <= 11; version++) await mkdir(join(site, `v${version}`));
+  const oldPaths = ['registry.json', ...Array.from({ length: 9 }, (_, index) => `v${index + 2}/registry.json`)];
   const original = JSON.stringify(legacyPublication, null, 2) + '\n';
   await freezePages(site, async (path: string) => {
-    if (path === 'v10/registry.json') return new Response(null, { status: 404 });
+    if (path === 'v11/registry.json') return new Response(null, { status: 404 });
     expect(oldPaths).toContain(path);
     return new Response(original);
   });
   for (const path of oldPaths) expect(await readFile(join(site, path), 'utf8')).toBe(original);
-  expect(await readFile(join(site, 'v10/registry.json'), 'utf8')).toBe(original);
+  expect(await readFile(join(site, 'v11/registry.json'), 'utf8')).toBe(original);
 });
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {

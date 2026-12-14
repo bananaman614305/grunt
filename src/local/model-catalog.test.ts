@@ -126,3 +126,10 @@ it('ranks live offers descending by unified numeric score and respects single-mo
   };
   expect(automatic(() => best(pinned, [highest, allowed]))).toBe(allowed);
 });
+
+it('keeps BazaarLink automatic selection pinned even when higher-scoring paid models are offered', () => {
+  const free = 'deepseek/deepseek-flash-free';
+  const paid = 'z-ai/glm-5.4';
+  expect(automatic(() => best('bazaarlink', [paid, free]))).toBe(free);
+  expect(automatic(() => best('bazaarlink', [paid]))).toBeUndefined();
+});

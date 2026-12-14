@@ -10,8 +10,9 @@ import { readBoundedJson } from './http-transport.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// V10 carries unified modelScores alongside legacy v10 compatibility fields for older clients.
-export const REGISTRY_URL = 'https://grunt.run/v10/registry.json';
+// V11 supports guarded catalog aliases and inference headers; older feeds remain readable.
+export const REGISTRY_URL = 'https://grunt.run/v11/registry.json';
+const V10_REGISTRY_URL = 'https://grunt.run/v10/registry.json';
 const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v9/registry.json';
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
@@ -69,7 +70,7 @@ export class RegistrySync {
   private feed = bundledRegistry;
   current = bundledRuntimeRegistry;
   private etag: string | undefined;
-  private etagFeed: 9 | 10 = 10;
+  private etagFeed: 9 | 10 | 11 = 11;
   private upgradeCanonical = false;
   private recoverAppPins = false;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -116,8 +117,8 @@ export class RegistrySync {
       this.recoverAppPins = false;
     }
     this.feed = registry;
-    this.etag = !this.upgradeCanonical && !this.recoverAppPins && (this.options.url || saved.feed === 10 || saved.feed === 9) && typeof saved.etag === 'string' ? saved.etag : undefined;
-    this.etagFeed = !this.options.url && saved.feed === 9 ? 9 : 10;
+    this.etag = !this.upgradeCanonical && !this.recoverAppPins && (this.options.url || saved.feed === 11 || saved.feed === 10 || saved.feed === 9) && typeof saved.etag === 'string' ? saved.etag : undefined;
+    this.etagFeed = !this.options.url && (saved.feed === 9 || saved.feed === 10) ? saved.feed : 11;
   }
   // Setup can install a newer feed while the daemon is running.
   load() {
@@ -132,11 +133,16 @@ export class RegistrySync {
   private async refresh() {
     try {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)]);
-      const request = (url: string, feed: 9 | 10) => (this.options.fetcher ?? fetch)(url, {
+      const request = (url: string, feed: 9 | 10 | 11) => (this.options.fetcher ?? fetch)(url, {
         headers: this.etag && this.etagFeed === feed ? { 'If-None-Match': this.etag } : {}, redirect: 'error', signal
       });
-      let feed: 9 | 10 = 10;
+      let feed: 9 | 10 | 11 = 11;
       let response = await request(this.options.url ?? REGISTRY_URL, feed);
+      if (!this.options.url && response.status === 404) {
+        await response.body?.cancel();
+        feed = 10;
+        response = await request(V10_REGISTRY_URL, feed);
+      }
       if (!this.options.url && response.status === 404) {
         await response.body?.cancel();
         feed = 9;

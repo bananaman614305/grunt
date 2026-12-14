@@ -9,6 +9,7 @@ import {
   ID_PATTERN,
   SQUIRE_EGRESS_HOST,
   admittedModels,
+  bazaarLinkGuardValid,
   bundledModels,
   bundledRuntimeRegistry,
   disabledAdapters,
@@ -489,6 +490,7 @@ export class DeclarativeApi implements Source {
     const { adapter, registry } = this.options;
     const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
+    if (!bazaarLinkGuardValid(candidate)) return undefined;
     const scores = registry?.().modelScores ?? bundledModels;
     // Context is checked against the provider's own catalog when a model is selected.
     if (candidate.model && effectiveModelScore(this.id, candidate.model, scores, MIN_SERVED_CONTEXT) < 0) return undefined;
@@ -915,9 +917,22 @@ export class DeclarativeApi implements Source {
       const rows = catalog.data.map(object);
       const counts = new Map<unknown, number>();
       for (const { id } of rows) counts.set(id, (counts.get(id) ?? 0) + 1);
+      const requestedRows = config.catalogModel ? rows.filter(row => typeof row.id === 'string' && row.id.trim()
+        && (row.id === adapter.model || Array.isArray(row.aliases) && row.aliases.includes(adapter.model))) : [];
+      const requestedRow = requestedRows.length === 1 && counts.get(requestedRows[0]!.id) === 1 ? requestedRows[0] : undefined;
+      const requestedLimits = extractCatalogTokenLimits(requestedRow);
+      const lower = (a: number | undefined, b: number | undefined) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+      const limitsFor = (row: Record<string, unknown>): ModelTokenLimits | undefined => {
+        const limits = extractCatalogTokenLimits(row);
+        return config.catalogModel ? {
+          contextWindow: lower(limits?.contextWindow, requestedLimits?.contextWindow),
+          maxOutputTokens: lower(limits?.maxOutputTokens, requestedLimits?.maxOutputTokens)
+        } : limits;
+      };
       const offers = rows.filter(row => {
         const id = row.id;
         if (typeof id !== 'string' || !id.trim() || counts.get(id) !== 1) return false;
+        if (config.catalogModel && (!adapter.model || !requestedRow || id !== config.catalogModel)) return false;
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
@@ -933,11 +948,14 @@ export class DeclarativeApi implements Source {
             || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
         }
         if (!freeOk) return false;
-        return servesEnoughContext(row, this.id);
+        const contextRow = config.catalogModel ? { id: adapter.model, context_length: limitsFor(row)?.contextWindow } : row;
+        if (config.catalogModel && config.minContextLength !== undefined && typeof contextRow.context_length === 'number'
+          && contextRow.context_length < config.minContextLength) return false;
+        return servesEnoughContext(contextRow, this.id);
       });
       candidates = offers.map(offer => {
-        const limits = extractCatalogTokenLimits(offer);
-        return { model: String(offer.id), ...(limits ? { limits } : {}) };
+        const limits = limitsFor(offer);
+        return { model: config.catalogModel ? adapter.model! : String(offer.id), ...(limits ? { limits } : {}) };
       });
       noteLiveOffers(this.id, candidates.map(entry => entry.model));
       if (!candidates.length) throw noModelRefusal(`${this.id} has no admitted live model`);
@@ -1243,6 +1261,7 @@ export class DeclarativeApi implements Source {
       fetcher: this.transport(beforeConnect),
       grant,
       headers: {
+        ...config.requestHeaders,
         Authorization: `Bearer ${grant.token}`,
         'Content-Type': 'application/json',
         'User-Agent': 'grunt',
@@ -1268,7 +1287,8 @@ export class DeclarativeApi implements Source {
       },
       readsStream: eventStream => config.streamFallback ? eventStream : Boolean(config.stream),
       decode: {
-        verifyModel: (value, response) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined),
+        verifyModel: (value, response) => this.id === 'bazaarlink' ? value === selected
+          : matchesDeclarativeModel(value, selected, model ? response.headers : undefined),
         ...(model ? { servedModel: model } : {}),
         event: assertZero,
         body: assertZero,

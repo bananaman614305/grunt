@@ -1482,8 +1482,8 @@ The canonical route selectors live in `registry/adapters.json`, and the
 benchmark families live in `registry/models.json`. The package bundles the
 registry at `dist/registry/adapters.json` after removing ended offers. Stage a
 current feed with
-`tsx src/registry-publish.ts registry/adapters.json --publish-v10 site/v10/registry.json`.
-Site publication copies the pinned v1 through v9 feeds from the current
+`tsx src/registry-publish.ts registry/adapters.json --publish-v11 site/v11/registry.json`.
+Site publication copies the pinned v1 through v10 feeds from the current
 deployment. The v1 endpoint at `/v1/registry` mirrors `/registry.json`.
 
 A shipped adapter id, an entry whose `install` is `declarative:openai`
@@ -1521,7 +1521,7 @@ in its own sandbox. They carry versioned data-sharing disclosures and use an
 isolated app home. The runtime supports `oneshot-exec`, `acp`, `local-http`,
 and `pty-tui`. Add the last two to `registry/v5-apps.json` and advance its
 `published` timestamp when changing those entries. The site merges that file
-with the base registry to produce `/v10/registry.json`.
+with the base registry to produce `/v11/registry.json`.
 
 - **`local-http`** runs a CLI that exposes OpenAI-compatible chat completions.
   Configure `args` to bind the server to `127.0.0.1` or `::1`. Grunt can
@@ -1577,7 +1577,7 @@ pasted values stay out of setup errors.
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
 If-None-Match. Current daemons fetch the adapter list and benchmark records
-together from `https://grunt.run/v10/registry.json`. Routes with catalogs select
+together from `https://grunt.run/v11/registry.json`. Routes with catalogs select
 a free model that matches their declared families and passes the
 [model gate](router.md#model-gate). A catalog rename within a family requires no
 registry edit. The runtime tracks route health and applies cooldowns.
