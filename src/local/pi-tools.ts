@@ -1,9 +1,9 @@
 import { constants } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { access, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { access, open, readFile, realpath, stat } from 'node:fs/promises';
 import { generateOutline } from './pi-outline.js';
-import { PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
+import { PI_OUTLINE_BANNER_LINE_RE, PI_OUTLINE_OMITTED_BANNER_LINE_RE, PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
+import type { PiToolHookEvents } from './pi-session-types.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
 export const DEFAULT_READ_MAX_LINES = 2000;
@@ -15,8 +15,8 @@ const HASH_REF_RE = /^(\d+):([0-9a-f]{2,4})(?:\|.*)?$/i;
 const INLINE_CLIP_MARKER_RE = /\[\.\.\. line \d+ clipped at \d+\/\d+ chars\]/;
 const BANNER_LINE_RES = [
   PI_READ_BANNER_LINE_RE,
-  /^\[Outline of .+ \(\d+ lines\) — .*\]$/,
-  /^\[\.\.\. \d+ more outline entries omitted; .*\]$/,
+  PI_OUTLINE_BANNER_LINE_RE,
+  PI_OUTLINE_OMITTED_BANNER_LINE_RE,
 ];
 
 export interface PiToolTextContent {
@@ -76,7 +76,7 @@ export interface NativePiToolsModule {
 }
 
 export interface PiExtensionLike {
-  on?: (event: string, handler: (...args: never[]) => unknown) => void;
+  on?: <K extends keyof PiToolHookEvents>(event: K, handler: (...args: PiToolHookEvents[K]) => unknown) => void;
   registerTool?: (tool: PiToolDefinition<never>) => void;
   getSettings?: () => { images?: { autoResize?: boolean } } | undefined;
 }
@@ -122,14 +122,6 @@ function textResult(text: string, isError = false, details?: Record<string, unkn
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error('Operation aborted');
-}
-
-function resolvePathToCwd(filePath: string, cwd: string): string {
-  return resolveExistingPiPath(filePath, cwd);
-}
-
-async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
-  return resolvePathToCwd(filePath, cwd);
 }
 
 async function sniffImageMimeFromFile(filePath: string): Promise<string | null> {
@@ -431,7 +423,6 @@ function applyHashEdits(
     };
   }
 
-  // Reject overlapping ranges / conflicting insertions before mutating.
   const orderedAsc = [...resolved].sort((a, b) => {
     const aPos = a.op === 'insert_after' ? a.endLine + 0.5 : a.startLine;
     const bPos = b.op === 'insert_after' ? b.endLine + 0.5 : b.startLine;
@@ -457,7 +448,6 @@ function applyHashEdits(
     }
   }
 
-  // Apply bottom-to-top, preserving exact line endings on every untouched line.
   const originalLength = records.length;
   const originalEndedWithoutNewline = originalLength > 0 && records[originalLength - 1]!.eol === '';
   const nextRecords = records.map(rec => ({ ...rec }));
@@ -660,17 +650,6 @@ function applyLegacyEdits(
   return { ok: true, newBody: next };
 }
 
-async function writeAtomicTarget(targetPath: string, content: string): Promise<void> {
-  const info = await stat(targetPath);
-  const tmpPath = join(dirname(targetPath), `.grunt-edit-${process.pid}-${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmpPath, content, { encoding: 'utf8', mode: info.mode & 0o777, flag: 'wx' });
-    await rename(tmpPath, targetPath);
-  } finally {
-    await rm(tmpPath, { force: true }).catch(() => {});
-  }
-}
-
 function getNativeReadTool(options: PiToolsOptions, cwd: string, autoResizeImages?: boolean): PiToolDefinition<never> | undefined {
   if (typeof options.nativePi?.createReadToolDefinition !== 'function') return undefined;
   return options.nativePi.createReadToolDefinition(cwd, {
@@ -721,7 +700,7 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const rawPath = typeof params?.path === 'string' ? params.path : '';
       if (!rawPath.trim()) return textResult('Provide a file path to read.', true);
 
-      const absolutePath = await resolveReadPath(rawPath, cwd);
+      const absolutePath = resolveExistingPiPath(rawPath, cwd);
       throwIfAborted(signal);
 
       try {
@@ -942,7 +921,7 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         return textResult('Each edit must specify either startRef ("LINE:HASH") or both oldText and newText.', true);
       }
 
-      const absolutePath = resolvePathToCwd(rawPath, cwd);
+      const absolutePath = resolveExistingPiPath(rawPath, cwd);
       let targetPath: string;
       try {
         await access(absolutePath, constants.R_OK | constants.W_OK);
@@ -974,10 +953,6 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
           const applied = applyHashEdits(doc, edits, rawPath);
           if (!applied.ok) return textResult(applied.message, true);
           finalContent = joinDocumentRecords(doc.bom, applied.nextRecords);
-          if (finalContent === rawContent) {
-            return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
-          }
-          await writeAtomicTarget(targetPath, finalContent);
           const refreshed = applied.nextRecords.length > 0
             ? `\n\nUpdated context:\n${formatSnippetAround(applied.nextRecords, applied.focusLines, 2)}`
             : '';
@@ -987,13 +962,13 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
           const applied = applyLegacyEdits(doc.body, doc.dominantEol, legacyItems, rawPath, isGrunt);
           if (!applied.ok) return textResult(applied.message, true);
           finalContent = doc.bom + applied.newBody;
-          if (finalContent === rawContent) {
-            return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
-          }
-          await writeAtomicTarget(targetPath, finalContent);
           responseText = `Successfully replaced ${edits.length} block(s) in ${rawPath}.`;
         }
-
+        if (finalContent === rawContent) {
+          return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
+        }
+        const { mode } = await stat(targetPath);
+        await writeAtomicPrivateFileUnlocked(targetPath, finalContent, { mode: mode & 0o777, createDirectory: false });
         return textResult(responseText);
       });
     },
@@ -1036,17 +1011,16 @@ export function registerGruntPiTools(pi: PiExtensionLike, options: PiToolsOption
     }
   };
 
-  // Register Grunt overrides at load time; session_start / model_select swap to native Pi tools for non-Grunt models.
   activeMode = 'grunt';
   pi.registerTool(gruntRead as unknown as PiToolDefinition<never>);
   pi.registerTool(gruntEdit as unknown as PiToolDefinition<never>);
 
   if (typeof pi.on === 'function') {
-    pi.on('session_start', ((_event: unknown, ctx?: PiToolContext) => {
+    pi.on('session_start', (_event, ctx) => {
       syncForModel(ctx?.model, ctx?.cwd);
-    }) as never);
-    pi.on('model_select', ((event: { model?: { provider?: string } }, ctx?: PiToolContext) => {
+    });
+    pi.on('model_select', (event, ctx) => {
       syncForModel(event?.model, ctx?.cwd);
-    }) as never);
+    });
   }
 }

@@ -156,16 +156,15 @@ async function readPiExtensionFile(directory: string, name: string) {
 async function writePiExtensionFile(directory: string, name: string, current: Awaited<ReturnType<typeof readPiExtensionFile>>, text: string): Promise<Change> {
   if (current.text === text) return { changed: false };
   await piDirectory(current.extensionsDir, true);
-  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
-  const temporary = `${current.path}.${suffix}.tmp`;
-  try {
-    await writeFile(temporary, text, { mode: 0o600, flag: 'wx', flush: true });
-    const latest = await readPiExtensionFile(directory, name);
-    if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
-    await rename(temporary, current.path);
-    await syncDirectory(current.extensionsDir);
-    return { changed: true, backup: undefined };
-  } finally { await rm(temporary, { force: true }); }
+  await writeAtomicPrivateFileUnlocked(current.path, text, {
+    mode: 0o600, createDirectory: false, flush: true, syncDirectory: true,
+    beforeRename: async () => {
+      const latest = await readPiExtensionFile(directory, name);
+      if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
+      return true;
+    }
+  });
+  return { changed: true, backup: undefined };
 }
 const piManagedHeader = '// Managed by Grunt:';
 const piBundles = new Map<string, () => Promise<string>>(Object.entries(PI_BUNDLES).map(([name, bundle]) => [bundle.file, () => bundlePiModule(name as PiBundleName)]));
@@ -489,7 +488,6 @@ async function updatePiProfile(current: Awaited<ReturnType<typeof readPiConfig>>
   const combined = combine(configChange, settingsChange, extensionChange);
   return migrating && combined.changed ? { ...combined, contextChanged: window !== primary?.contextWindow } : combined;
 }
-/** Update the output budget, input modalities, reasoning capability, compaction/retry defaults, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
   const current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };

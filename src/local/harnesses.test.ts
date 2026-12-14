@@ -829,7 +829,7 @@ it('Pi retries the user instruction after auto-compaction without appending a re
   }
 }, 15_000);
 
-it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
+it.each(['blocked', 'audit throws', 'module unavailable', 'recovered module'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
   const path = join(dir, 'grunt-session.mjs');
   await installPiExtension(path);
@@ -850,15 +850,23 @@ it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop aud
     ] },
     { role: 'assistant', provider: 'grunt', stopReason: 'stop', content: [{ type: 'text', text: claim }] }
   ];
-  const audit = outcome === 'module unavailable' ? undefined : await mockPiAudit(dir, outcome === 'blocked'
+  const audit = outcome === 'module unavailable' || outcome === 'recovered module' ? undefined : await mockPiAudit(dir, outcome === 'blocked'
     ? `return { blocked: true, revisionMessage: ${JSON.stringify(revisionMessage)} };`
     : "throw new Error('audit unavailable');");
 
   const ctx = { cwd: dir, sessionManager: { getSessionId: () => 'pi-review-session' } };
+  if (outcome === 'recovered module') await writeFile(join(dir, PI_AUDIT_MODULE_FILE), 'export const = ;');
   await expect(handlers.get('agent_end')!({ messages }, ctx)).resolves.toBeUndefined();
   if (audit) expect(audit.calls).toEqual([{ cwd: dir, sessionId: 'pi-review-session', messages, blocking: true }]);
   if (outcome === 'blocked') expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(revisionMessage, { deliverAs: 'steer' });
   else expect(sendUserMessage).not.toHaveBeenCalled();
+  if (outcome === 'recovered module') {
+    await writeFile(join(dir, PI_AUDIT_MODULE_FILE), `
+      export async function auditPiTurn() { return { blocked: true, revisionMessage: ${JSON.stringify(revisionMessage)} }; }
+    `);
+    await expect(handlers.get('agent_end')!({ messages }, ctx)).resolves.toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(revisionMessage, { deliverAs: 'steer' });
+  }
 });
 
 it.each([
@@ -2019,6 +2027,18 @@ it('stops a harness at once when OpenCode logs its free usage limit', async () =
   const started = Date.now();
   await expect(runHarness('opencode', [], {}, 30000)).rejects.toThrow(/quota exhausted/);
   expect(Date.now() - started).toBeLessThan(5000);
+});
+
+it('uses the connected harness output watcher for a custom binary', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-custom-harness-'));
+  const binary = join(dir, 'custom-harness');
+  await writeFile(binary, `#!${process.execPath}\nconsole.error('custom quota message');\nconsole.log('answer');\n`, { mode: 0o700 });
+  await expect(connectHarness({
+    id: 'opencode', name: 'Custom harness', binary,
+    configure: async () => undefined,
+    check: () => ({ args: [] }), launch: () => binary,
+    watchOutput: text => text.includes('custom quota message') ? 'quota' : undefined
+  }, 19878)).rejects.toThrow('quota exhausted');
 });
 
 it('reaps a CLI that ignores termination before returning cancellation', async () => {

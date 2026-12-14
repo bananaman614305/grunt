@@ -134,7 +134,6 @@ export async function measureWorkloadBatch(runtime: WorkloadRuntime, manifest: W
     try {
       deadline = setTimeout(() => controller.abort(new Error('Synthetic task deadline exceeded.')), manifest.timing.taskDeadlineMs);
       await mkdir(directory);
-      // Reset and prepare each task's own synthetic file tree inside the measured batch.
       const repair = repositoryFixture(fixture);
       await writeFile(join(directory, 'input.json'), JSON.stringify({ value: fixture.value, operation: fixture.repair ?? 'square' }));
       if (repair) {
@@ -192,7 +191,6 @@ export async function measureWorkloadBatch(runtime: WorkloadRuntime, manifest: W
       while (cursor < manifest.tasks.length) { const index = cursor++; results[index] = await task(manifest.tasks[index]!); }
     }));
   } finally { clearInterval(sampler); await rm(root, { recursive: true, force: true }); }
-  // Include cancellation settlement and fixture cleanup in batch makespan.
   const makespanMs = performance.now() - started, cpu = process.cpuUsage(cpuStart);
   sampledPeakRssBytes = Math.max(sampledPeakRssBytes, process.memoryUsage().rss);
   const outcomes: Record<WorkloadOutcome, number> = { verified: 0, incorrect: 0, failed: 0, timed_out: 0 };
@@ -260,8 +258,6 @@ async function runtimeCodeDigest(root: string, format: 'source' | 'built') {
       paths.push(relative);
     }
   };
-  // Hash only shipped/development implementation trees, never user configuration,
-  // credentials, node_modules, arbitrary repository paths or Git's private data.
   await visit(format === 'source' ? 'src' : 'dist');
   for (const relative of ['package.json', ...(format === 'source' ? ['registry/adapters.json', 'pnpm-lock.yaml'] : [])]) {
     try {

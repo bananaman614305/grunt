@@ -14,7 +14,6 @@ export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION
   PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES,
   getPiSessionExtensionSource, configurePi, migrateManagedPiWorkingContext } from './pi-setup.js';
 
-// Update only changed config files and preserve their previous text in a backup.
 export async function writeConfig(path: string, text: string, mode = 0o600) {
   let old: Buffer | undefined;
   try { old = await readFile(path); }
@@ -150,15 +149,21 @@ export interface Harness {
   launch(port: number): string;
   // Grunt-owned file `configure` writes, when the harness has one.
   profile?(env?: NodeJS.ProcessEnv): string;
+  isConfigured?(env: NodeJS.ProcessEnv): Promise<boolean> | boolean;
   watchOutput?(text: string): 'quota' | 'upstream' | undefined;
 }
 const FREE_LIMIT = /FreeUsageLimitError|Free usage limit reached|free_tier_limit/;
 const STREAM_ERROR = /level=ERROR\b(?![^\n]*\bsmall=true)[^\n]*message="stream error"/;
+// OpenCode retries its free limit until the next UTC day and backs off failed model requests.
 const watchOpenCodeOutput: Harness['watchOutput'] = text => FREE_LIMIT.test(text) ? 'quota' : STREAM_ERROR.test(text) ? 'upstream' : undefined;
 export const HARNESSES: Harness[] = [
   { id: 'pi', name: 'Pi', binary: 'pi', configure: configurePi,
     check: () => ({ args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', prompt('Pi')] }),
-    launch: () => 'pi --provider grunt --model grunt', profile: piProfilePath },
+    launch: () => 'pi --provider grunt --model grunt', profile: piProfilePath,
+    async isConfigured(env) {
+      const config = JSON.parse(await readFile(piProfilePath(env), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
+      return config.providers?.grunt?.models?.some(model => model.id === 'grunt' || model.name === 'grunt') ?? false;
+    } },
   { id: 'codex', name: 'Codex', binary: 'codex', configure: configureCodex,
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
       '-c', 'model_provider="grunt"', '-c', 'model_providers.grunt.name="grunt"', '-c', 'model_providers.grunt.wire_api="responses"',
@@ -195,20 +200,20 @@ export async function detectHarnesses(harnesses = HARNESSES, path?: string) {
   return harnesses.filter((_, index) => found[index]);
 }
 export const launchLines = (harnesses: readonly Harness[], port: number) => harnesses.map(harness => `→ ${harness.name} on grunt: ${harness.launch(port)}`);
-// Harnesses on PATH whose Grunt-owned configuration exists.
 export async function configuredHarnesses(harnesses = HARNESSES, path?: string) {
   const ready = await Promise.all(harnesses.map(async harness => {
-    if (!harness.profile || !await onPath(harness.binary, path)) return false;
+    if (!await onPath(harness.binary, path)) return false;
     try {
+      if (harness.isConfigured) return await harness.isConfigured(process.env);
+      if (!harness.profile) return false;
       await access(harness.profile(process.env), constants.R_OK);
-      if (harness.id !== 'pi') return true;
-      const config = JSON.parse(await readFile(harness.profile(process.env), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
-      return config.providers?.grunt?.models?.some(model => model.id === 'grunt' || model.name === 'grunt') ?? false;
+      return true;
     } catch { return false; }
   }));
   return harnesses.filter((_, index) => ready[index]);
 }
-export async function runHarness(binary: string, args: string[], env: Record<string, string | undefined> = {}, timeoutMs = 240000, options: { cwd?: string; signal?: AbortSignal } = {}) {
+export async function runHarness(binary: string, args: string[], env: Record<string, string | undefined> = {}, timeoutMs = 240000,
+  options: { cwd?: string; signal?: AbortSignal; watchOutput?: Harness['watchOutput'] } = {}) {
   const cwd = options.cwd ?? await mkdtemp(join(tmpdir(), 'grunt-harness-check-'));
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
@@ -222,9 +227,7 @@ export async function runHarness(binary: string, args: string[], env: Record<str
       child = running;
       closed = new Promise<void>(done => running.once('close', () => done()));
       let stdout = '', stderr = '', limited = false;
-      // OpenCode retries its free limit until the next UTC day, and other failed
-      // model requests with backoff; fail fast instead.
-      const outputWatcher = HARNESSES.find(harness => harness.binary === binary)?.watchOutput;
+      const outputWatcher = 'watchOutput' in options ? options.watchOutput : binary === 'opencode' ? watchOpenCodeOutput : undefined;
       const watch = (text: string) => {
         const issue = outputWatcher?.(text);
         if (limited || !issue) return;
@@ -239,8 +242,6 @@ export async function runHarness(binary: string, args: string[], env: Record<str
         : missingBinaryMessage(binary, `Could not run ${binary}`))));
       running.once('close', code => {
         const reason = setupFailureReason(new Error(stdout + '\n' + stderr));
-        // A failed exit that prints the model's own error names it: a rate limit
-        // or payment wall is quota, and a provider 5xx is a failed request.
         const reported = reason !== 'setup failed' ? reason
           : /\b(?:ModelNotFoundError|ProviderModelNotFoundError|model_not_found)\b/.test(stderr + stdout) ? 'model pool unavailable'
           : /\b(?:402|payment required|rate.?limit(?:ed)?|too many requests)\b/i.test(stderr + stdout) ? 'quota exhausted'
@@ -269,6 +270,6 @@ export async function runHarness(binary: string, args: string[], env: Record<str
 export async function connectHarness(harness: Harness, port: number, run = runHarness) {
   const change = await harness.configure(port);
   const check = harness.check(port);
-  const answer = await run(harness.binary, check.args, check.env);
+  const answer = await run(harness.binary, check.args, check.env, undefined, { watchOutput: harness.watchOutput });
   return { change, answer };
 }
