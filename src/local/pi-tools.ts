@@ -789,13 +789,19 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const sourceEnd = limit === undefined ? totalLines : Math.min(totalLines, startIdx + Math.trunc(limit));
       const requestedEnd = !full && limit === undefined ? Math.min(sourceEnd, startIdx + DEFAULT_READ_MAX_LINES) : sourceEnd;
 
-      const candidates: string[] = [];
+      const formatted: string[] = [];
+      let formattedBytes = 0;
+      let hitByteLimit = false;
+      const maxLines = limit === undefined && !full ? DEFAULT_READ_MAX_LINES : Infinity;
+      const maxBytes = full ? Infinity : DEFAULT_READ_MAX_BYTES;
       for (let i = startIdx; i < requestedEnd; i++) {
-        candidates.push(formatHashLine(i + 1, doc.records[i]!.text));
+        if (formatted.length >= maxLines) break;
+        const line = formatHashLine(i + 1, doc.records[i]!.text);
+        const lineBytes = Buffer.byteLength(line, 'utf8') + (formatted.length ? 1 : 0);
+        if (formatted.length && formattedBytes + lineBytes > maxBytes) { hitByteLimit = true; break; }
+        formatted.push(line);
+        formattedBytes += lineBytes;
       }
-      const window = selectReadLines(candidates, limit === undefined && !full ? DEFAULT_READ_MAX_LINES : Infinity, full ? Infinity : DEFAULT_READ_MAX_BYTES);
-      const formatted = window.lines;
-      const hitByteLimit = window.reason === 'bytes';
       const clippedLine = formatted.some((_line, index) => doc.records[startIdx + index]!.text.length > MAX_DISPLAY_LINE_CHARS);
 
       const lastDisplayed = startIdx + formatted.length;

@@ -238,6 +238,50 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   expect(context.loaded).toBe(false);
 });
 
+it('Pi reuses successful companion imports across session resets and retries failed evaluations', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-companion-retry-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await installPiExtension(extPath);
+  const contextPath = join(dir, PI_CONTEXT_MODULE_FILE);
+  const receiptsPath = join(dir, PI_RECEIPTS_MODULE_FILE);
+  await writeFile(contextPath, 'export const = ;');
+  await writeFile(receiptsPath, 'export const = ;');
+  const mod = await import(pathToFileURL(extPath).href);
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  await mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' } };
+  const event = { toolName: 'read', content: [], isError: false };
+  await handlers.get('tool_result')!(event, ctx);
+
+  await writeFile(contextPath, `
+    const state = globalThis;
+    state.__gruntPiContextModuleLoads = (state.__gruntPiContextModuleLoads || 0) + 1;
+    export function createPiContext() {
+      return { toolCall: async () => {}, toolResult: async () => ({ marker: 'context-ready' }), context: async input => ({ messages: input.messages }), withoutThinking: value => value };
+    }
+  `);
+  await writeFile(receiptsPath, `
+    const state = globalThis;
+    state.__gruntPiReceiptModuleLoads = (state.__gruntPiReceiptModuleLoads || 0) + 1;
+    export class PiReceipts {
+      async toolCall() {}
+      async toolResult() {}
+      async beginPrompt() {}
+      async state() { return ''; }
+    }
+    export async function evaluatePiCompletionGate() {}
+  `);
+  await handlers.get('session_start')!({}, ctx);
+  await expect(handlers.get('tool_result')!(event, ctx)).resolves.toEqual({ marker: 'context-ready' });
+  await handlers.get('session_start')!({}, ctx);
+  await handlers.get('tool_result')!(event, ctx);
+  const globalState = globalThis as typeof globalThis & { __gruntPiContextModuleLoads?: number; __gruntPiReceiptModuleLoads?: number };
+  expect(globalState.__gruntPiContextModuleLoads).toBe(1);
+  expect(globalState.__gruntPiReceiptModuleLoads).toBe(1);
+  delete globalState.__gruntPiContextModuleLoads;
+  delete globalState.__gruntPiReceiptModuleLoads;
+});
+
 it('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
@@ -1881,7 +1925,7 @@ it('prunes an inactive pre-session runtime generation after installing the targe
   const { env } = await piFixture();
   await configurePi(19878, { env });
   const active = await runtime(dir);
-  const files = [PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_TOOLS_MODULE_FILE,
+  const files = [PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_TOOLS_MODULE_FILE,
     ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
   const digest = createHash('sha256');
   const previous = join(dirname(active), 'previous-build');
@@ -1893,12 +1937,13 @@ it('prunes an inactive pre-session runtime generation after installing the targe
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, bytes, { mode: 0o600 });
   }
+  await writeFile(join(previous, 'unverified-companion.mjs'), 'keep me', { mode: 0o600 });
   const id = digest.digest('hex');
   const runtimeRoot = dirname(active);
   const legacy = join(runtimeRoot, id);
   await rename(previous, legacy);
   await configurePi(19878, { env });
-  await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(join(legacy, 'unverified-companion.mjs'), 'utf8')).toBe('keep me');
 });
 it('Claude Code: the profile blanks an exported ANTHROPIC_API_KEY and the check run never forwards one', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-claude-key-test-'));
@@ -2144,6 +2189,12 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
 
   const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
   await writeFile(join(dir, 'shot.png'), pngBytes);
+  const narrowSpacePng = Buffer.from(pngBytes);
+  narrowSpacePng[narrowSpacePng.length - 1] ^= 1;
+  const regularSpacePath = join(dir, 'report 9 AM.png');
+  const narrowSpacePath = join(dir, 'report 9\u202fAM.png');
+  await writeFile(regularSpacePath, pngBytes);
+  await writeFile(narrowSpacePath, narrowSpacePng);
   await writeFile(join(dir, 'notes.txt'), 'not an image');
   await mkdir(join(dir, 'subdir'));
 
@@ -2188,6 +2239,17 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
         ]
       }]
     });
+
+    await look.execute('call_exact', { image_path: 'report 9 AM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[1]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${pngBytes.toString('base64')}`);
+    await look.execute('call_narrow_exact', { image_path: 'report 9\u202fAM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[2]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${narrowSpacePng.toString('base64')}`);
+    await rm(regularSpacePath);
+    await look.execute('call_fallback', { image_path: 'report 9 AM.png', question: 'inspect' }, undefined, undefined, gruntCtx);
+    expect((received[3]!.body as { messages: Array<{ content: Array<{ image_url?: { url: string } }> }> }).messages[0]!.content[1]!.image_url!.url)
+      .toBe(`data:image/png;base64,${narrowSpacePng.toString('base64')}`);
 
     // HTTP 400 / 402 / 429 / 503 and empty text all degrade cleanly to the plain message.
     for (const status of [400, 402, 429, 503]) {
@@ -3344,8 +3406,17 @@ it('Pi restores native read and edit tools, guidelines, and diff details for non
     const firstMessages = JSON.stringify(capturedBodies[0]!.messages);
     const firstTools = JSON.stringify(capturedBodies[0]!.tools);
     expect(firstMessages).not.toContain('grunt_state');
+    expect(firstMessages).not.toMatch(/hashline|LINE:HASH|startRef/);
     expect(firstTools).not.toContain('web_search');
     expect(firstTools).not.toContain('web_fetch');
+    expect(firstTools).not.toContain('startRef');
+    const toolDefinitions = capturedBodies[0]!.tools as Array<{ function?: { name?: string; parameters?: { properties?: Record<string, unknown> } } }>;
+    const nativeReadSchema = toolDefinitions.find(tool => tool.function?.name === 'read')?.function?.parameters?.properties;
+    const nativeEditSchema = toolDefinitions.find(tool => tool.function?.name === 'edit')?.function?.parameters?.properties as
+      { edits?: { items?: { properties?: Record<string, unknown> } } } | undefined;
+    expect(nativeReadSchema).toHaveProperty('path');
+    expect(nativeEditSchema?.edits?.items?.properties)
+      .toEqual(expect.objectContaining({ oldText: expect.any(Object), newText: expect.any(Object) }));
 
     const secondMsgs = capturedBodies[1]!.messages as Array<{ role: string; tool_call_id?: string; content?: string }>;
     const readToolMsg = secondMsgs.find(m => m.role === 'tool' && m.tool_call_id === 'c_read')?.content;

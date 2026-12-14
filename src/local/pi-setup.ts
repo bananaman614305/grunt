@@ -212,10 +212,14 @@ async function syncDirectory(path: string) {
 }
 
 async function validGeneration(path: string, id: string, names: Iterable<string>) {
-  if (!await piDirectory(join(path, PI_GRAMMARS_DIR), false)) return false;
-  const previousNames: string[] = Object.entries(PI_BUNDLES).filter(([key]) => key !== 'session').map(([, bundle]) => bundle.file);
-  previousNames.push(...piGrammarFiles.map(name => `${PI_GRAMMARS_DIR}/${name}`));
-  for (const layout of [[...names], previousNames]) {
+  if (!await piDirectory(join(path, PI_GRAMMARS_DIR), false)) return undefined;
+  const priorInstallNames = [
+    PI_BUNDLES.receipts.file, PI_BUNDLES.audit.file, PI_BUNDLES.context.file, PI_BUNDLES.tools.file,
+    ...piGrammarFiles.map(name => `${PI_GRAMMARS_DIR}/${name}`),
+  ];
+  const currentLayout = [...names];
+  const layouts = [currentLayout, priorInstallNames];
+  for (const layout of layouts) {
     const files = new Map<string, Buffer>();
     let valid = true;
     for (const name of layout) {
@@ -223,9 +227,9 @@ async function validGeneration(path: string, id: string, names: Iterable<string>
       if (!data || (piBundleFiles.has(name) && !data.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader))) { valid = false; break; }
       files.set(name, data);
     }
-    if (valid && generationId(files) === id) return true;
+    if (valid && generationId(files) === id) return layout;
   }
-  return false;
+  return undefined;
 }
 
 async function stageGeneration(root: string, id: string, files: Map<string, Buffer>) {
@@ -377,10 +381,12 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
   let cleaned = false;
   for (const name of obsolete) {
     const path = join(root, name);
-    if (!await piDirectory(path, false) || !await validGeneration(path, name, files.keys())) continue;
+    if (!await piDirectory(path, false)) continue;
+    const matchedLayout = await validGeneration(path, name, files.keys());
+    if (!matchedLayout) continue;
     if ((await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE)).text !== script) break;
     if (await generationInUse(path) || !await closePiReaders(path, legacySafe)) continue;
-    for (const file of [...files.keys(), ...piGrammarFiles.map(name => `${PI_GRAMMARS_DIR}/${name}`)]) await rm(join(path, file), { force: true });
+    for (const file of matchedLayout) await rm(join(path, file), { force: true });
     await removeEmptyDirectory(join(path, PI_GRAMMARS_DIR));
     await removeEmptyDirectory(path);
     cleaned = true;

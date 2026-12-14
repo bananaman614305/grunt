@@ -3,11 +3,11 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
-import { missingBinaryMessage } from './dependency-hints.js';
+import { defaultHasCommand, missingBinaryMessage } from './dependency-hints.js';
 import { configurePi } from './pi-setup.js';
 export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS,
   PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES,
@@ -182,17 +182,8 @@ export const HARNESSES: Harness[] = [
 ];
 
 export async function onPath(binary: string, path?: string) {
-  const windows = process.platform === 'win32';
-  const rawPath = path ?? (windows ? Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '' : process.env.PATH ?? '');
-  const dirs = rawPath
-    .split(windows ? ';' : delimiter).map(entry => windows ? entry.trim().replace(/^"(.*)"$/, '$1') : entry).filter(Boolean);
-  for (const directory of dirs) {
-    for (const suffix of windows ? ['', '.exe', '.cmd', '.bat', '.com'] : ['']) {
-      try { await access(join(directory, binary + suffix), windows ? constants.F_OK : constants.X_OK); return true; }
-      catch { /* Try the next PATH entry. */ }
-    }
-  }
-  return false;
+  const env = path === undefined ? process.env : { ...process.env, PATH: path };
+  return defaultHasCommand(binary, env);
 }
 export async function detectHarnesses(harnesses = HARNESSES, path?: string) {
   const found = await Promise.all(harnesses.map(harness => onPath(harness.binary, path)));

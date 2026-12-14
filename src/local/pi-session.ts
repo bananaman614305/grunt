@@ -5,11 +5,122 @@ import { lstat, open, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import ipaddr from 'ipaddr.js';
-import { detectPiImageMime } from './pi-file-utils.js';
+import { detectPiImageMime, resolveExistingPiPath } from './pi-file-utils.js';
 
-type RuntimeEntry = Record<string, JsonValue>;
-type PiRuntime = RuntimeEntry & { on: (event: string, listener: (...args: JsonValue[]) => unknown) => void };
-type JsonValue = ReturnType<typeof JSON.parse>;
+type RuntimeEntry = Record<string, unknown>;
+interface PiSessionContext {
+  cwd: string;
+  model?: { provider?: string; baseUrl?: string; input?: string[] };
+  sessionManager?: {
+    getBranch?: () => unknown;
+    getEntries?: () => RuntimeEntry[];
+    getSessionDir?: () => string | undefined;
+    getSessionFile?: () => string | undefined;
+    getSessionId?: () => string | undefined;
+  };
+  modelRegistry?: { find?: (provider: string, model: string) => { baseUrl?: string } | undefined };
+  signal?: AbortSignal;
+  hasPendingMessages?: () => boolean;
+  getContextUsage?: () => { tokens?: number } | undefined;
+}
+interface PiContextHooks {
+  toolCall: (...args: unknown[]) => Promise<unknown>;
+  toolResult: (...args: unknown[]) => Promise<unknown>;
+  messageEnd?: (...args: unknown[]) => unknown;
+  context: (...args: unknown[]) => Promise<{ messages?: RuntimeEntry[] } | undefined>;
+  toolOutputBudget?: (...args: unknown[]) => number | undefined;
+  withoutThinking: (message: RuntimeEntry) => RuntimeEntry;
+  captureReadSource?: (...args: unknown[]) => Promise<void>;
+}
+interface PiReceiptState {
+  baseline?: unknown;
+  toolCall: (...args: unknown[]) => Promise<void>;
+  toolResult: (...args: unknown[]) => Promise<unknown>;
+  beginPrompt: (cwd: string) => Promise<void>;
+  state: (cwd: string) => Promise<string>;
+}
+interface PiToolCallEvent { toolName: string; input: { timeout?: number; [key: string]: unknown } }
+interface PiToolResultEvent { toolName: string; content: unknown[]; isError?: boolean }
+interface PiMessageEndEvent { message: { role?: string } }
+interface PiContextEvent { messages: RuntimeEntry[] }
+interface PiInputEvent { source?: string }
+interface PiBeforeAgentStartEvent { systemPrompt: string }
+interface PiCompactPreparation {
+  messagesToSummarize: RuntimeEntry[];
+  turnPrefixMessages?: RuntimeEntry[];
+  entriesToSummarize: Array<{ type: 'message'; message: RuntimeEntry } | { type?: string; message?: RuntimeEntry }>;
+  userWantsSummary?: boolean;
+}
+interface PiSessionBeforeCompactEvent { preparation: PiCompactPreparation }
+interface PiSessionBeforeTreeEvent { preparation: PiCompactPreparation }
+interface PiProviderHeadersEvent { headers: Record<string, string> }
+interface PiAgentMessage {
+  role?: string;
+  provider?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  content?: string | Array<{ type?: string; text?: string }>;
+}
+interface PiAgentEndEvent { messages: PiAgentMessage[] }
+interface PiSessionStartEvent { reason?: string }
+type PiSessionEvent = Record<string, unknown>;
+interface RetryStatusQuery {
+  sessionId?: string;
+  refusedRoutes: string[];
+  minPromptTokens: number;
+  minPromptBytes: number;
+  requestBytes: number;
+  toolsRequired: boolean;
+}
+interface RetryStatusSource {
+  id: string;
+  admission?: { score?: number; grade?: string };
+  maxInputTokens: number;
+  maxRequestBytes: number;
+  retryAt?: number;
+  toolRetryAt?: number;
+  toolRoutable?: boolean;
+  routable?: boolean;
+  supportsFunctionTools?: boolean;
+  acceptsPrivateContext?: boolean;
+}
+interface PiHookEvents {
+  session_start: [event: PiSessionStartEvent, ctx: PiSessionContext];
+  tool_call: [event: PiToolCallEvent, ctx: PiSessionContext];
+  tool_result: [event: PiToolResultEvent, ctx: PiSessionContext];
+  message_end: [event: PiMessageEndEvent, ctx: PiSessionContext];
+  context: [event: PiContextEvent, ctx: PiSessionContext];
+  input: [event: PiInputEvent, ctx: PiSessionContext];
+  before_agent_start: [event: PiBeforeAgentStartEvent, ctx: PiSessionContext];
+  session_before_compact: [event: PiSessionBeforeCompactEvent, ctx: PiSessionContext];
+  session_before_tree: [event: PiSessionBeforeTreeEvent, ctx: PiSessionContext];
+  session_compact: [event: PiSessionEvent, ctx: PiSessionContext];
+  before_provider_headers: [event: PiProviderHeadersEvent, ctx: PiSessionContext];
+  agent_end: [event: PiAgentEndEvent, ctx: PiSessionContext];
+  model_select: [event: { model: RuntimeEntry }];
+}
+interface PiRuntime {
+  on: <K extends keyof PiHookEvents>(event: K, listener: (...args: PiHookEvents[K]) => unknown) => void;
+  appendEntry?: (kind: string, data: RuntimeEntry) => unknown;
+  getActiveTools?: () => string[];
+  getAllTools?: () => RuntimeEntry[];
+  registerTool?: (tool: RuntimeEntry) => void;
+  sendMessage?: (message: RuntimeEntry) => void;
+  sendUserMessage?: (message: string, options: { deliverAs: 'steer' }) => void;
+  setActiveTools?: (names: string[]) => void;
+}
+interface PiContextCompanion { createPiContext(): PiContextHooks }
+interface PiReceiptsCompanion {
+  PiReceipts: new (branch?: () => unknown, sessionFile?: () => unknown) => PiReceiptState;
+  evaluatePiCompletionGate: (...args: unknown[]) => Promise<string | undefined>;
+}
+interface PiAuditCompanion { auditPiTurn(options: RuntimeEntry): Promise<{ blocked?: boolean; revisionMessage?: string }> }
+interface PiToolsCompanion {
+  registerGruntPiTools(pi: PiRuntime, options: {
+    nativePi: RuntimeEntry | undefined;
+    captureReadSource: (...args: unknown[]) => Promise<unknown>;
+  }): void;
+}
 
 const runtimeBase = './';
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
@@ -26,6 +137,10 @@ const MAX_SNIPPET_CHARS = 400;
 const DEFAULT_SEARCH_RESULTS = 5;
 const DEFAULT_FETCH_CHARS = 6000;
 const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
+let piContextModulePromise: Promise<PiContextCompanion> | undefined;
+let receiptModulePromise: Promise<PiReceiptsCompanion> | undefined;
+let piContextModuleRetry = '';
+let receiptModuleRetry = '';
 const RESUME_BACKOFF_BASE_MS = 5000;
 const RESUME_BACKOFF_MAX_MS = 45000;
 const ROUTE_RECHECK_MS = 30000;
@@ -118,12 +233,15 @@ async function readBoundedResponseText(response: Response, maxBytes: number, sig
   return Buffer.byteLength(text, 'utf8') > maxBytes ? null : text;
 }
 
-function parseMcpPayload(raw: string): JsonValue | null {
+interface McpPayload { error?: unknown; result?: { isError?: boolean; content?: unknown } }
+
+function parseMcpPayload(raw: string): McpPayload | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('{')) {
     try {
-      return JSON.parse(trimmed);
+      const parsed: unknown = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as McpPayload : null;
     } catch {
       return null;
     }
@@ -141,9 +259,9 @@ function parseMcpPayload(raw: string): JsonValue | null {
     const joined = dataLines.join('\n');
     if (joined.trim() === '[DONE]') continue;
     try {
-      const parsed = JSON.parse(joined);
-      if (parsed && typeof parsed === 'object' && ('result' in parsed || 'error' in parsed)) {
-        selected = parsed;
+      const parsed: unknown = JSON.parse(joined);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && ('result' in parsed || 'error' in parsed)) {
+        selected = parsed as McpPayload;
       }
     } catch {
       return null;
@@ -227,34 +345,39 @@ function parseExaSearchResults(text: string, limit: number) {
 }
 
 function parseFirecrawlSearchResults(text: string, limit: number) {
-  let parsed;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object' || parsed.success === false) return null;
-  const items = Array.isArray(parsed.data?.web)
-    ? parsed.data.web
-    : Array.isArray(parsed.web)
-      ? parsed.web
-      : Array.isArray(parsed.data)
-        ? parsed.data
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const payload = parsed as Record<string, unknown>;
+  const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+    ? payload.data as Record<string, unknown> : undefined;
+  if (payload.success === false) return null;
+  const items = Array.isArray(data?.web)
+    ? data.web
+    : Array.isArray(payload.web)
+      ? payload.web
+      : Array.isArray(payload.data)
+        ? payload.data
         : null;
   if (!items) return null;
   const results = [];
   for (const item of items) {
     if (results.length >= limit) break;
     if (!item || typeof item !== 'object') continue;
-    const url = typeof item.url === 'string' ? item.url.trim() : '';
+    const record = item as Record<string, unknown>;
+    const url = typeof record.url === 'string' ? record.url.trim() : '';
     if (!/^https?:\/\//i.test(url)) continue;
-    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : url;
-    const rawSnippet = typeof item.description === 'string' && item.description.trim()
-      ? item.description
-      : typeof item.snippet === 'string' && item.snippet.trim()
-        ? item.snippet
-        : typeof item.markdown === 'string'
-          ? item.markdown
+    const title = typeof record.title === 'string' && record.title.trim() ? record.title.trim() : url;
+    const rawSnippet = typeof record.description === 'string' && record.description.trim()
+      ? record.description
+      : typeof record.snippet === 'string' && record.snippet.trim()
+        ? record.snippet
+        : typeof record.markdown === 'string'
+          ? record.markdown
           : '';
     results.push({ title, url, snippet: normalizeSnippet(rawSnippet) });
   }
@@ -279,8 +402,12 @@ function extractFirecrawlScrapeText(text: string) {
     } catch {
       return '';
     }
-    if (!parsed || typeof parsed !== 'object' || parsed.success === false) return '';
-    const content = parsed.markdown ?? parsed.data?.markdown ?? parsed.content ?? parsed.data?.content ?? '';
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+    const payload = parsed as Record<string, unknown>;
+    const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data)
+      ? payload.data as Record<string, unknown> : undefined;
+    if (payload.success === false) return '';
+    const content = payload.markdown ?? data?.markdown ?? payload.content ?? data?.content ?? '';
     return typeof content === 'string' ? content.trim() : '';
   }
   return trimmed;
@@ -301,7 +428,7 @@ async function readBoundedFile(file: Awaited<ReturnType<typeof open>>, maxBytes:
   return Buffer.concat(chunks, total);
 }
 
-function resolveGruntBaseUrl(ctx: RuntimeEntry) {
+function resolveGruntBaseUrl(ctx: PiSessionContext) {
   if (ctx?.model?.provider !== 'grunt') return null;
   const candidate = typeof ctx.model.baseUrl === 'string' && ctx.model.baseUrl.trim()
     ? ctx.model.baseUrl.trim()
@@ -319,14 +446,26 @@ function resolveGruntBaseUrl(ctx: RuntimeEntry) {
   }
 }
 
-function gruntRouteError(message: unknown): JsonValue | null {
+interface GruntRouteError extends Record<string, unknown> {
+  retry?: { retryable?: boolean; [key: string]: unknown };
+  type?: string;
+  code?: string;
+  request_bytes?: number;
+  request_refused_routes?: string[];
+  flattened?: string;
+}
+
+function gruntRouteError(message: unknown): GruntRouteError | null {
   if (typeof message !== 'string') return null;
   // SDK retry wrappers can prepend a delay before the HTTP status.
   const prefix = /^(?:.*?\)\. )?(402|429|504)(?:: *| +)/.exec(message);
   const status = prefix?.[1];
   try {
-    const body = JSON.parse(message.slice(prefix?.[0].length ?? 0));
-    const error = body?.error ?? body;
+    const body: unknown = JSON.parse(message.slice(prefix?.[0].length ?? 0));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    const errorValue = (body as Record<string, unknown>).error ?? body;
+    if (!errorValue || typeof errorValue !== 'object' || Array.isArray(errorValue)) return null;
+    const error = errorValue as GruntRouteError;
     if (error?.retry) return error.retry.retryable === true ? { ...error, ...error.retry } : null;
     // Older daemons only identify pool exhaustion and quota structurally.
     if (error?.type || error?.code) {
@@ -395,24 +534,26 @@ function estimatePromptBounds(messages: unknown, tools: unknown[] = []) {
 }
 
 // Only used during upgrades when the daemon lacks retry-status.
-async function legacyRetryStatus(baseUrl: string, options: RequestInit, query: RuntimeEntry) {
+async function legacyRetryStatus(baseUrl: string, options: RequestInit, query: RetryStatusQuery) {
   const response = await fetch(baseUrl + '/status', options);
   if (!response.ok) { await response.body?.cancel(); return; }
-  const { sources } = await response.json();
+  const payload: unknown = await response.json();
+  if (!payload || typeof payload !== 'object' || !('sources' in payload) || !Array.isArray(payload.sources)) return;
+  const sources = payload.sources as RetryStatusSource[];
   let retryAt = Infinity;
-  const ready = sources.some((source: RuntimeEntry) => {
+  const ready = sources.some((source: RetryStatusSource) => {
     if (query.refusedRoutes.includes(source.id)
       || (source.admission?.score !== undefined ? source.admission.score <= 0 : source.admission?.grade === 'experimental')
       || source.maxInputTokens < query.minPromptTokens || source.maxRequestBytes < Math.max(query.minPromptBytes, query.requestBytes)) return false;
     for (const time of [source.retryAt, source.toolRetryAt]) {
-      if (time > Date.now()) retryAt = Math.min(retryAt, time);
+      if (typeof time === 'number' && time > Date.now()) retryAt = Math.min(retryAt, time);
     }
     return source.toolRoutable ?? (source.routable && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false);
   });
   return { ready, retryAt };
 }
 
-async function waitForGruntRoute(baseUrl: string, signal: AbortSignal, query: RuntimeEntry, flattened: string | undefined, minResumeAt: number) {
+async function waitForGruntRoute(baseUrl: string, signal: AbortSignal, query: RetryStatusQuery, flattened: string | undefined, minResumeAt: number) {
   while (!signal.aborted) {
     let status;
     try {
@@ -458,14 +599,17 @@ async function readSessionReport(path: string, cwd: string) {
     let header = true;
     let report = '';
     for await (const line of file.readLines()) {
-      let entry;
-      try { entry = JSON.parse(line); } catch { /* Pi can leave a partial line after an interrupted write. */ }
+      let entry: unknown;
+      try { entry = JSON.parse(line) as unknown; } catch { /* Pi can leave a partial line after an interrupted write. */ }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
       if (header) {
-        if (entry?.type !== 'session' || typeof entry.cwd !== 'string' || !entry.cwd || resolve(entry.cwd) !== cwd) return;
+        if (record.type !== 'session' || typeof record.cwd !== 'string' || !record.cwd || resolve(record.cwd) !== cwd) return;
         header = false;
         continue;
       }
-      const message = entry?.type === 'message' ? entry.message : undefined;
+      const message = record.type === 'message' && record.message && typeof record.message === 'object' && !Array.isArray(record.message)
+        ? record.message as Record<string, unknown> : undefined;
       if (message?.role !== 'assistant' || message.stopReason !== 'stop' || !Array.isArray(message.content)) continue;
       const text = (message.content as Array<{ type?: unknown; text?: unknown }>).filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
         .map(part => part.text).join('\n').trim();
@@ -477,12 +621,12 @@ async function readSessionReport(path: string, cwd: string) {
   }
 }
 
-async function carryOverPiReport(pi: PiRuntime, event: RuntimeEntry, ctx: RuntimeEntry) {
+async function carryOverPiReport(pi: PiRuntime, event: PiSessionStartEvent, ctx: PiSessionContext) {
   if (event.reason && event.reason !== 'startup' && event.reason !== 'new') return;
   const session = ctx?.sessionManager;
   const directory = session?.getSessionDir?.();
-  if (typeof pi.sendMessage !== 'function' || !directory || !ctx.cwd) return;
-  if (session.getEntries?.().some((entry: RuntimeEntry) => entry.type === 'message' || entry.customType === PI_CARRYOVER_TYPE)) return;
+  if (!session || typeof pi.sendMessage !== 'function' || !directory || !ctx.cwd) return;
+  if (session.getEntries?.()?.some((entry: RuntimeEntry) => entry.type === 'message' || entry.customType === PI_CARRYOVER_TYPE)) return;
 
   const currentFile = session.getSessionFile?.();
   const names = await readdir(directory).catch(() => []);
@@ -511,9 +655,26 @@ async function carryOverPiReport(pi: PiRuntime, event: RuntimeEntry, ctx: Runtim
   }
 }
 
-function readAddonSettings() {
+interface PiAddonSettings {
+  contextPruner?: boolean;
+  receipts?: boolean;
+  outlineHashline?: boolean;
+  carryOver?: boolean;
+  resumeSteer?: boolean;
+  veritaserum?: boolean;
+}
+
+function readAddonSettings(): PiAddonSettings | undefined {
   for (const path of ['../../grunt-addons.json', './grunt-addons.json']) {
-    try { return JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8')); }
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Pi addon settings must be an object');
+      const settings = parsed as Record<string, unknown>;
+      for (const key of ['contextPruner', 'receipts', 'outlineHashline', 'carryOver', 'resumeSteer', 'veritaserum']) {
+        if (settings[key] !== undefined && typeof settings[key] !== 'boolean') throw new Error(`Pi addon setting ${key} must be a boolean`);
+      }
+      return settings as PiAddonSettings;
+    }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
@@ -532,23 +693,35 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
   const veritaserum = enabled('GRUNT_PI_VERITASERUM', settings?.veritaserum);
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
   let managedRead = false;
-  let piContext: Promise<RuntimeEntry | undefined> | undefined;
+  let piContext: Promise<PiContextHooks | undefined> | undefined;
+  const contextModule = () => piContextModulePromise ??= import(`${runtimeBase}__PI_CONTEXT_MODULE_FILE__${piContextModuleRetry}`)
+    .then(module => module as PiContextCompanion).catch(error => {
+    piContextModulePromise = undefined;
+    piContextModuleRetry = `?retry=${randomUUID()}`;
+    throw error;
+  });
+  const receiptModule = () => receiptModulePromise ??= import(`${runtimeBase}__PI_RECEIPTS_MODULE_FILE__${receiptModuleRetry}`)
+    .then(module => module as PiReceiptsCompanion).catch(error => {
+    receiptModulePromise = undefined;
+    receiptModuleRetry = `?retry=${randomUUID()}`;
+    throw error;
+  });
   function loadPiContext() {
-    if (contextPruner) return piContext ??= import(`${runtimeBase}__PI_CONTEXT_MODULE_FILE__?retry=${randomUUID()}`)
-      .then(({ createPiContext }) => createPiContext() as RuntimeEntry)
+    if (contextPruner) return piContext ??= contextModule()
+      .then(({ createPiContext }) => createPiContext())
       .catch(() => { piContext = undefined; return undefined; });
   }
-  let receipts: Promise<{ state: RuntimeEntry; gate: (...args: JsonValue[]) => Promise<string | undefined> } | undefined> | undefined;
+  let receipts: Promise<{ state: PiReceiptState; gate: (...args: unknown[]) => Promise<string | undefined> } | undefined> | undefined;
   let compactedState: RuntimeEntry | undefined;
-  function receiptHooks(ctx: RuntimeEntry) {
+  function receiptHooks(ctx: PiSessionContext) {
     if (!recordReceipts || ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
-    return receipts ??= import(`${runtimeBase}__PI_RECEIPTS_MODULE_FILE__?retry=${randomUUID()}`).then(module => ({
+    return receipts ??= receiptModule().then(module => ({
       state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
       gate: module.evaluatePiCompletionGate
     })).catch(() => { receipts = undefined; return undefined; });
   }
   const hiddenTools = new Set();
-  const syncGruntTools = (model: RuntimeEntry) => {
+  const syncGruntTools = (model: PiSessionContext['model']) => {
     if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
     const active = pi.getActiveTools();
     const isGrunt = model?.provider === 'grunt';
@@ -623,9 +796,9 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
 
     // Pi sends custom messages as user messages. Move Grunt's context ahead of
     // the active tool chain or instruction after all note sources have run.
-    const isNote = (message: RuntimeEntry) => message.role === 'custom' && /^grunt(?:[-_]|$)/.test(message.customType);
+    const isNote = (message: RuntimeEntry) => message.role === 'custom' && typeof message.customType === 'string' && /^grunt(?:[-_]|$)/.test(message.customType);
     if (!context && !state.length && !messages.some(isNote)) return;
-    const instruction = projected.findLastIndex((message: RuntimeEntry) => ['user', 'compactionSummary', 'branchSummary'].includes(message.role));
+    const instruction = projected.findLastIndex((message: RuntimeEntry) => typeof message.role === 'string' && ['user', 'compactionSummary', 'branchSummary'].includes(message.role));
     const turnStart = Math.max(instruction, projected.findLastIndex((message: RuntimeEntry) => message.role === 'assistant' && message.stopReason === 'stop'));
     const toolChain = projected.findIndex((message: RuntimeEntry, index: number) => index > turnStart && message.role === 'assistant'
       && Array.isArray(message.content) && message.content.some((part: RuntimeEntry) => part.type === 'toolCall'));
@@ -641,7 +814,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
     if (hooks) await hooks.state.beginPrompt(ctx.cwd);
   });
 
-  async function stateMessage(hooks: { state: RuntimeEntry }, cwd: string) {
+  async function stateMessage(hooks: { state: PiReceiptState }, cwd: string) {
     return { role: 'custom', customType: 'grunt_state', display: false, timestamp: Date.now(), content: await hooks.state.state(cwd) };
   }
 
@@ -659,8 +832,8 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
     if (context) {
       // Pi serializes these outbound copies into a summarization prompt.
       const { preparation } = event;
-      preparation.messagesToSummarize = preparation.messagesToSummarize.map(context.withoutThinking);
-      if (preparation.turnPrefixMessages) preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(context.withoutThinking);
+      preparation.messagesToSummarize = preparation.messagesToSummarize.map(message => context.withoutThinking(message));
+      if (preparation.turnPrefixMessages) preparation.turnPrefixMessages = preparation.turnPrefixMessages.map(message => context.withoutThinking(message));
     }
     const hooks = await receiptHooks(ctx);
     if (hooks) event.preparation.messagesToSummarize.push(await stateMessage(hooks, ctx.cwd));
@@ -672,7 +845,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
     if (!context) return;
     const entries = event.preparation.entriesToSummarize;
     for (const [index, entry] of entries.entries()) {
-      if (entry.type !== 'message') continue;
+      if (entry.type !== 'message' || !entry.message) continue;
       const message = context.withoutThinking(entry.message);
       if (message !== entry.message) entries[index] = { ...entry, message };
     }
@@ -706,18 +879,18 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
               last.content?.filter((part: RuntimeEntry) => part.type === 'text').map((part: RuntimeEntry) => part.text).join('\n');
             const feedback = await hooks.gate(hooks.state, ctx.cwd, text);
             if (feedback) {
-              pi.sendUserMessage(feedback, { deliverAs: 'steer' });
+              pi.sendUserMessage?.(feedback, { deliverAs: 'steer' });
               return;
             }
           }
         }
         if (veritaserum) {
-          let auditResult: RuntimeEntry | undefined;
+          let auditResult: { blocked?: boolean; revisionMessage?: string } | undefined;
           try {
-            const { auditPiTurn } = await import(runtimeBase + '__PI_AUDIT_MODULE_FILE__');
+            const { auditPiTurn } = await import(runtimeBase + '__PI_AUDIT_MODULE_FILE__') as PiAuditCompanion;
             auditResult = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
           } catch { /* An unavailable audit must let the turn end. */ }
-          if (auditResult?.blocked && auditResult.revisionMessage) pi.sendUserMessage(auditResult.revisionMessage, { deliverAs: 'steer' });
+          if (auditResult?.blocked && auditResult.revisionMessage) pi.sendUserMessage?.(auditResult.revisionMessage, { deliverAs: 'steer' });
         }
       return;
     }
@@ -735,14 +908,15 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       ? error.request_bytes : 0;
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
-    const query = {
-      sessionId: ctx.sessionManager?.getSessionId?.(),
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    const query: RetryStatusQuery = {
+      ...(sessionId ? { sessionId } : {}),
       refusedRoutes: error.request_refused_routes ?? [], minPromptTokens,
       minPromptBytes: bounds.minBytes, requestBytes: reportedBytes,
       toolsRequired: typeof pi.getAllTools !== 'function' || tools.length > 0
     };
     if (!await waitForGruntRoute(baseUrl, signal, query, error.flattened, minResumeAt)
-      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()) return;
+      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages?.()) return;
     resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
     // Deliver the follow-up before the next request, including when Pi retries
     // the failed request automatically based on the provider's error text.
@@ -772,7 +946,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       },
       required: ['image_path', 'question']
     },
-    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: RuntimeEntry) {
+    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: PiSessionContext) {
       const imagePath = typeof params?.image_path === 'string' ? params.image_path.trim() : '';
       const question = typeof params?.question === 'string' ? params.question.trim() : '';
       if (!imagePath) return textResult('Provide an image_path to inspect.');
@@ -781,7 +955,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       const baseUrl = resolveGruntBaseUrl(ctx);
       if (!baseUrl) return textResult(NO_VISION_MESSAGE);
 
-      const fullPath = resolve(ctx?.cwd || process.cwd(), imagePath);
+      const fullPath = resolveExistingPiPath(imagePath, ctx?.cwd || process.cwd());
       let file;
       let bytes;
       try {
@@ -875,7 +1049,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       },
       required: ['query']
     },
-    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: RuntimeEntry) {
+    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: PiSessionContext) {
       const query = typeof params?.query === 'string' ? params.query.trim() : '';
       if (!query) return textResult('Provide a search query.');
       if (ctx?.model?.provider !== 'grunt') return textResult(WEB_SEARCH_UNAVAILABLE);
@@ -931,7 +1105,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
       },
       required: ['url']
     },
-    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: RuntimeEntry) {
+    async execute(_toolCallId: string, params: RuntimeEntry, signal: AbortSignal, _onUpdate: (update: RuntimeEntry) => void, ctx: PiSessionContext) {
       const rawUrl = typeof params?.url === 'string' ? params.url.trim() : '';
       if (!rawUrl) return textResult('Provide a public http:// or https:// URL to fetch.');
       const url = parsePublicHttpUrl(rawUrl);
@@ -964,7 +1138,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: RuntimeE
   });
 
   if (!outlineHashline) return;
-  return import(runtimeBase + '__PI_TOOLS_MODULE_FILE__')
+  return import(runtimeBase + '__PI_TOOLS_MODULE_FILE__').then(mod => mod as PiToolsCompanion)
     .then(mod => {
       if (typeof mod?.registerGruntPiTools !== 'function') return;
       mod.registerGruntPiTools(pi, {

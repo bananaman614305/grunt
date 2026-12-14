@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { vetArchive } from "./local/update.js";
+import { PI_BUNDLES } from "./local/pi-bundles.js";
 
 it("tracks only the local app, packaged skill, proof adapters, static site, registry, configuration and release workflows", () => {
   const paths = execFileSync("git", ["ls-files"], { encoding: "utf8" }).trim().split("\n");
@@ -64,6 +65,7 @@ it("packs a release archive accepted by vetArchive with the skill inside dist/",
     expect(() => vetArchive(names, verbose)).not.toThrow();
 
     const paths = names.trimEnd().split("\n");
+    for (const bundle of Object.values(PI_BUNDLES)) expect(paths).toContain(`package/dist/local/${bundle.file}`);
     expect(paths).toContain("package/dist/skills/grunt-status/SKILL.md");
     expect(paths.some((path) => path.startsWith("package/skills/"))).toBe(false);
     expect(execFileSync("tar", ["-xOf", archive, "package/dist/skills/grunt-status/SKILL.md"], { encoding: "utf8" }))

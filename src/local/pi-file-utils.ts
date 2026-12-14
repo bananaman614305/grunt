@@ -7,7 +7,7 @@ const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const IMAGE_SNIFF_BYTES = 4100;
 
 export function normalizePiPathInput(input: string): string {
-  let normalized = input.replace(UNICODE_SPACES_RE, ' ');
+  let normalized = input;
   if (normalized.startsWith('@')) normalized = normalized.slice(1);
   if (normalized === '~') return homedir();
   if (normalized.startsWith('~/') || (process.platform === 'win32' && normalized.startsWith('~\\'))) {
@@ -26,6 +26,7 @@ export function resolvePiPath(input: string, cwd: string): string {
 export function piPathFallbacks(path: string): string[] {
   return [
     path.replace(/ (AM|PM)\./gi, '\u202F$1.'),
+    path.replace(UNICODE_SPACES_RE, ' '),
     path.normalize('NFD'),
     path.replace(/'/g, '\u2019'),
     path.normalize('NFD').replace(/'/g, '\u2019'),
@@ -34,6 +35,7 @@ export function piPathFallbacks(path: string): string[] {
 
 export function resolveExistingPiPath(input: string, cwd: string): string {
   const resolved = resolvePiPath(input, cwd);
+  if (existsSync(resolved)) return resolved;
   return piPathFallbacks(resolved).find(candidate => existsSync(candidate)) ?? resolved;
 }
 
