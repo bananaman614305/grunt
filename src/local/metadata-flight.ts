@@ -9,7 +9,7 @@ interface Flight {
   result: Promise<unknown>;
   waiters: Set<Waiter>;
   budgetDeadlines: Map<number, number>;
-  releaseListeners: Set<() => void>;
+  onRelease?: (() => void) | undefined;
   deadlineAt?: number | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
   settled: boolean;
@@ -28,14 +28,16 @@ export class MetadataFlights {
     for (const waiter of flight.waiters) {
       if (waiter.cappedDeadline > target) target = waiter.cappedDeadline;
     }
-    if (target === flight.deadlineAt) return;
-    clearTimeout(flight.timer);
-    flight.deadlineAt = target;
     const remaining = target - Date.now();
     if (remaining <= 0) {
+      clearTimeout(flight.timer);
+      flight.deadlineAt = target;
       flight.controller.abort(flight.timeoutError());
       return;
     }
+    if (target === flight.deadlineAt) return;
+    clearTimeout(flight.timer);
+    flight.deadlineAt = target;
     flight.timer = setTimeout(() => {
       if (!flight.settled && !flight.controller.signal.aborted) {
         flight.controller.abort(flight.timeoutError());
@@ -79,7 +81,7 @@ export class MetadataFlights {
         result: Promise.resolve(),
         waiters: new Set(),
         budgetDeadlines: new Map(),
-        releaseListeners: new Set(),
+        onRelease,
         settled: false,
         timeoutError: timeoutError ?? (() => new SourceError('timeout', 'Metadata check timed out'))
       };
@@ -95,8 +97,9 @@ export class MetadataFlights {
         controller.signal.removeEventListener('abort', clearFlightDeadline);
         owned.settled = true;
         if (this.flights.get(key) === owned) this.flights.delete(key);
-        for (const release of owned.releaseListeners) release();
-        owned.releaseListeners.clear();
+        const release = owned.onRelease;
+        owned.onRelease = undefined;
+        release?.();
       };
       // Keep an aborted, uncooperative read in its slot until it really settles.
       // A timeout must not repeatedly launch replacement network requests.
@@ -104,7 +107,6 @@ export class MetadataFlights {
       this.flights.set(key, owned);
     }
     const shared = flight;
-    if (onRelease) shared.releaseListeners.add(onRelease);
     // An expired read can stay pending indefinitely. New callers must not
     // attach callbacks to it while it holds the slot.
     if (shared.controller.signal.aborted) return Promise.reject(shared.controller.signal.reason);
@@ -123,7 +125,7 @@ export class MetadataFlights {
         caller?.removeEventListener('abort', cancelled);
         shared.controller.signal.removeEventListener('abort', stopped);
         shared.waiters.delete(waiter);
-        if (!shared.waiters.size && !shared.settled) {
+        if (!shared.waiters.size && !shared.settled && !shared.controller.signal.aborted) {
           shared.controller.abort(abortReason ?? new SourceError('cancelled', 'Metadata check has no waiters'));
         } else {
           // Recompute the shared deadline when a longer-budget waiter leaves
@@ -137,7 +139,8 @@ export class MetadataFlights {
       caller?.addEventListener('abort', cancelled, { once: true });
       shared.controller.signal.addEventListener('abort', stopped, { once: true });
       void shared.result.then(value => finish(true, value), error => finish(false, error));
-      if (caller?.aborted) cancelled();
+      if (shared.controller.signal.aborted) stopped();
+      else if (caller?.aborted) cancelled();
     });
   }
 

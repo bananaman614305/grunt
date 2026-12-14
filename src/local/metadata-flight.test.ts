@@ -149,3 +149,48 @@ it('recomputes the shared deadline when a longer-budget waiter cancels without r
   expect(await flights.run('grant', read, undefined, 50)).toBe('recovered');
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it('registers onRelease only once when creating a flight instead of retaining a callback per retry on a hung probe', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  let releaseHung!: (value: string) => void;
+  let releaseCallbacks = 0;
+  const read = vi.fn(() => new Promise<string>(resolve => { releaseHung = resolve; }));
+
+  const first = expect(flights.run('grant', read, undefined, 50, undefined, () => { releaseCallbacks++; }))
+    .rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(50);
+  await first;
+
+  for (let i = 0; i < 80; i++) {
+    await expect(flights.run('grant', read, undefined, 50, undefined, () => { releaseCallbacks++; }))
+      .rejects.toMatchObject({ code: 'timeout' });
+  }
+  expect(read).toHaveBeenCalledOnce();
+
+  releaseHung('late');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(releaseCallbacks).toBe(1);
+});
+
+it('settles a joining waiter when deadline recalculation aborts the flight synchronously after a clock stall', async () => {
+  vi.useFakeTimers();
+  const start = new Date('2026-12-14T00:00:00.000Z').getTime();
+  vi.setSystemTime(start);
+  const flights = new MetadataFlights(50);
+  const read = vi.fn(() => new Promise<string>(() => {}));
+
+  const first = flights.run('grant', read, undefined, 50);
+  const firstRejected = expect(first).rejects.toMatchObject({ code: 'timeout' });
+  await Promise.resolve();
+
+  // Simulate an event-loop stall past the deadline before timers fire.
+  vi.setSystemTime(start + 60);
+  const second = flights.run('grant', read, undefined, 50);
+  const secondRejected = expect(second).rejects.toMatchObject({ code: 'timeout' });
+
+  // Both waiters reject via microtasks without waiting on second's 50ms timer.
+  await firstRejected;
+  await secondRejected;
+  expect(read).toHaveBeenCalledOnce();
+});
