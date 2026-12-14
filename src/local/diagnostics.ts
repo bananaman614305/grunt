@@ -25,6 +25,7 @@ import {
   traceDetailTypes
 } from './diagnostic-types.js';
 import type { AttemptUsageCounts, DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, DiagnosticUsageSnapshot, StoredDiagnosticEvent } from './diagnostic-types.js';
+export type { DiagnosticEvent } from './diagnostic-types.js';
 
 const uuid = diagnosticUuid;
 const identifier = diagnosticIdentifier;
