@@ -3,10 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { tsImport } from 'tsx/esm/api';
 
+const { exactDayValid, httpsUrl } = await tsImport('../src/validation-constants.ts', import.meta.url);
 const {
   BENCHMARK_BOARDS,
-  exactDayValid,
-  httpsUrl,
   modelKey,
   modelRecordErrors,
   normalizeBenchmarkScore
