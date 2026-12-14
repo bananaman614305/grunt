@@ -1,12 +1,11 @@
 import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { cp, mkdtemp, readFile, readdir, rename, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, relative } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { delimiter, dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
@@ -1922,29 +1921,20 @@ it('backs up original config bytes to distinct names during concurrent writes', 
 });
 
 it('upgrades an installed Pi profile, prunes its managed assets, and preserves an unverified same-name companion', async () => {
-  const { env } = await piFixture();
-  await configurePi(19878, { env });
-  const active = await runtime(dir);
-  const files = [PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_TOOLS_MODULE_FILE,
-    ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
-  const digest = createHash('sha256');
-  for (const name of files) {
-    const bytes = await readFile(join(active, name));
-    digest.update(`${name}:${bytes.length}:`).update(bytes);
-  }
-  const id = digest.digest('hex');
-  const legacy = join(dirname(active), id);
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-target-profile-upgrade-'));
+  // Captured by configurePi from target commit 07ab526f1e5fc0ba9a83d30a09d7f4bde527f0bb.
+  execFileSync('tar', ['-xzf', fileURLToPath(new URL('./fixtures/pi-target-profile.tar.gz', import.meta.url)), '-C', dir]);
+  const env = { PI_CODING_AGENT_DIR: dir };
   const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
   const installedScript = await readFile(extension, 'utf8');
-  expect(installedScript).toContain(`./grunt-pi-runtime/${basename(active)}/`);
-  await rename(active, legacy);
+  const targetGenerationId = /const runtimeBase = '\.\/grunt-pi-runtime\/([a-f0-9]{64})\/'/.exec(installedScript)?.[1];
+  expect(targetGenerationId).toBe('e22b3d4f4e5f11eeeada0ff73123ab7d4c59c50d7dc1079ebd41c005351ff4d4');
+  const legacy = join(dir, 'extensions', 'grunt-pi-runtime', targetGenerationId!);
+  const files = [PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_CONTEXT_MODULE_FILE, PI_TOOLS_MODULE_FILE,
+    ...PI_GRAMMAR_SPECS.map(spec => `${PI_GRAMMARS_DIR}/${spec.fileName}`), `${PI_GRAMMARS_DIR}/${PI_GRAMMARS_LICENSE_FILE}`];
   const companion = join(legacy, PI_SESSION_MODULE_FILE);
   await writeFile(companion, 'unverified session companion', { mode: 0o600 });
-  await writeFile(extension, installedScript.replace(`./grunt-pi-runtime/${basename(active)}/`, `./grunt-pi-runtime/${id}/`));
-  try {
-    staging.newBuild = true;
-    await configurePi(19878, { env });
-  } finally { staging.newBuild = false; }
+  await configurePi(19878, { env });
   for (const name of files) await expect(stat(join(legacy, name))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(companion, 'utf8')).toBe('unverified session companion');
 });
@@ -1981,11 +1971,24 @@ it('detects harnesses on PATH and checks one with a real non-interactive run', a
 
 it('preserves literal POSIX PATH entries and lets explicit Windows PATH overrides win', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-path-literal-'));
-  const spaced = join(dir, 'bin ');
-  await mkdir(spaced);
-  await writeFile(join(spaced, 'spaced-command'), '');
-  await chmod(join(spaced, 'spaced-command'), 0o755);
-  expect(await onPath('spaced-command', spaced, 'linux')).toBe(true);
+  if (process.platform !== 'win32') {
+    const spaced = join(dir, 'bin ');
+    await mkdir(spaced);
+    await writeFile(join(spaced, 'spaced-command'), '');
+    await chmod(join(spaced, 'spaced-command'), 0o755);
+    expect(await onPath('spaced-command', spaced, 'linux')).toBe(true);
+
+    const originalCwd = process.cwd();
+    const relativeRoot = join(dir, 'cwd');
+    const leading = join(relativeRoot, ' bin');
+    await mkdir(leading, { recursive: true });
+    await writeFile(join(leading, 'leading-command'), '');
+    await chmod(join(leading, 'leading-command'), 0o755);
+    try {
+      process.chdir(relativeRoot);
+      expect(await onPath('leading-command', ' bin', 'linux')).toBe(true);
+    } finally { process.chdir(originalCwd); }
+  }
 
   const inherited = join(dir, 'inherited');
   const explicit = join(dir, 'explicit');
