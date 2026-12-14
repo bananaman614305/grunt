@@ -444,10 +444,11 @@ it('does not retry a 400 error that merely echoes stream_options in the request 
 it('ignores echoed prompt text in truncated 400s, handles malformed validation arrays and structured policy refusals without retry, retries string-valued error rejections, and parses escaped SSE usage keys', async () => {
   const seenUsage: unknown[] = [];
   const calls: Record<string, unknown>[] = [];
-  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'string-error' = 'truncated-echo';
+  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'policy-doc-plain' | 'policy-doc-param' | 'string-error' = 'truncated-echo';
   const malformedCompleteContextBody = '{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"';
   const malformedCompleteJsonCtBody = 'malformed: context length exceeded (Unknown field: stream_options)';
   const bomJsonBody = '\uFEFF{"error":{"param":"stream_options","message":"Unknown field: stream_options"}}';
+  const policyDocText = 'Unsupported stream_options. See the prompt policy documentation for supported settings.';
   const encoder = new TextEncoder();
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init?.body));
@@ -486,6 +487,12 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     }
     if (mode === 'policy-type') {
       return Response.json({ error: { type: 'content_policy', message: 'stream_options is unsupported' } }, { status: 400 });
+    }
+    if (mode === 'policy-doc-plain' && body.stream_options?.include_usage === true) {
+      return new Response(policyDocText, { status: 400, headers: { 'content-type': 'text/plain' } });
+    }
+    if (mode === 'policy-doc-param' && body.stream_options?.include_usage === true) {
+      return Response.json({ error: { param: 'stream_options', message: policyDocText } }, { status: 400 });
     }
     if (body.stream_options?.include_usage === true) {
       return Response.json({ error: 'Unknown field: stream_options' }, { status: 400 });
@@ -531,19 +538,31 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
       expect(calls.length - before).toBe(1);
     }
 
-    mode = 'string-error';
-    const retried = await fetch(`${base}/chat/completions`, {
-      method: 'POST',
-      body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
-    });
-    expect(retried.status).toBe(200);
-    await retried.text();
+    for (const retryMode of ['string-error', 'policy-doc-plain', 'policy-doc-param'] as const) {
+      mode = retryMode;
+      const before = calls.length;
+      const retried = await fetch(`${base}/chat/completions`, {
+        method: 'POST',
+        body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
+      });
+      expect(retried.status).toBe(200);
+      await retried.text();
+      expect(calls.length - before).toBe(2);
+    }
   }, fetcher);
 
-  expect(calls).toHaveLength(8);
+  expect(calls).toHaveLength(12);
   for (let idx = 0; idx < 7; idx++) expect(calls[idx]).toMatchObject({ stream_options: { include_usage: true } });
   expect(calls[7]).not.toHaveProperty('stream_options');
-  expect(seenUsage).toEqual([{ inputTokens: 77, outputTokens: 11 }]);
+  expect(calls[8]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[9]).not.toHaveProperty('stream_options');
+  expect(calls[10]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[11]).not.toHaveProperty('stream_options');
+  expect(seenUsage).toEqual([
+    { inputTokens: 77, outputTokens: 11 },
+    { inputTokens: 77, outputTokens: 11 },
+    { inputTokens: 77, outputTokens: 11 }
+  ]);
 
   for (const policyMode of ['policy-code', 'policy-type'] as const) {
     mode = policyMode;
