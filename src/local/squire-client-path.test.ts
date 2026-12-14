@@ -14,6 +14,7 @@ import {
   parseStableSemver,
   probeSquireClientEntry,
   resolveNpmCommand,
+  resolveSquireCandidates,
   resolveSquirePackage,
   squireBrokerRuntimeMarker,
   squireClientPath
@@ -299,6 +300,219 @@ describe('on-need @trusty-squire/mcp updates', () => {
     }) as unknown as { SDK_MARKER: string };
     expect(third.SDK_MARKER).toBe('fallback-1.2.0');
     expect(brokenInstall).toHaveBeenCalledOnce();
+  });
+
+  it('keeps ordered local candidates when update lookup is cancelled before installation', async () => {
+    const packagedDir = join(root, 'packaged-1.2.0');
+    const hintedDir = join(root, 'hinted-1.2.1');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-local' });
+    await writeFakeSquirePackage(hintedDir, '1.2.1', { marker: 'hinted-local' });
+    await writeFile(join(configDir, 'squire-client-path'), join(hintedDir, 'dist', 'bin.js'), { mode: 0o600 });
+
+    const local = await resolveSquireCandidates(configDir, { bundled: true, packagedDir, autoUpdate: false });
+    expect(local.map(candidate => candidate.source)).toEqual(['hinted', 'packaged']);
+
+    const controller = new AbortController();
+    const installer = createFakeInstaller();
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      const reason = new Error('update cancelled');
+      controller.abort(reason);
+      throw reason;
+    });
+    await expect(resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir,
+      fetcher,
+      run: installer.run,
+      signal: controller.signal,
+      now: () => 1_700_000_000_000
+    })).rejects.toThrow('update cancelled');
+    expect(installer.run).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a managed runtime when cancellation arrives during install', async () => {
+    const controller = new AbortController();
+    const installer = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version);
+      controller.abort(new Error('install cancelled'));
+    });
+    await expect(resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir: null,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.8' })),
+      run: installer.run,
+      signal: controller.signal,
+      now: () => 1_700_000_000_000
+    })).rejects.toThrow('install cancelled');
+    await expect(stat(join(configDir, SQUIRE_RUNTIME_DIR, 'versions', '1.2.8'))).rejects.toThrow();
+  });
+
+  it('keeps every retained managed version and falls back past a broken newest copy', async () => {
+    let clock = 1_700_000_000_000;
+    const installer = createFakeInstaller();
+    for (const version of ['1.2.0', '1.2.1', '1.2.2']) {
+      await resolveSquireCandidates(configDir, {
+        bundled: true,
+        packagedDir: null,
+        fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version })),
+        run: installer.run,
+        now: () => clock
+      });
+      clock += 20 * 60 * 1000;
+    }
+
+    const versionsDir = join(configDir, SQUIRE_RUNTIME_DIR, 'versions');
+    expect((await resolveSquireCandidates(configDir, { bundled: true, packagedDir: null, autoUpdate: false }))
+      .map(candidate => candidate.version)).toEqual(['1.2.2', '1.2.1']);
+    await writeFile(join(versionsDir, '1.2.2', 'node_modules', '@trusty-squire', 'mcp', 'dist', 'client.js'),
+      'throw new Error("newest managed client is broken");\n', { mode: 0o600 });
+
+    const sdk = await loadClient(configDir, { bundled: true, packagedDir: null, autoUpdate: false }) as unknown as { SDK_MARKER: string };
+    expect(sdk.SDK_MARKER).toBe('managed-1.2.1');
+  });
+
+  it('preserves the verified managed candidate when a hint is a symlink alias to its client', async () => {
+    const installer = createFakeInstaller();
+    await resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir: null,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.4' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+
+    const managedDir = join(configDir, SQUIRE_RUNTIME_DIR, 'versions', '1.2.4', 'node_modules', '@trusty-squire', 'mcp');
+    const aliasDir = join(root, 'hint-alias', 'dist');
+    await mkdir(aliasDir, { recursive: true });
+    await writeFile(join(root, 'hint-alias', 'package.json'), JSON.stringify({ name: SQUIRE_PACKAGE_NAME, version: '1.2.4' }));
+    await symlink(join(managedDir, 'dist', 'client.js'), join(aliasDir, 'client.js'));
+    await writeFile(join(aliasDir, 'bin.js'), 'throw new Error("hint executable must not win");\n');
+    await writeFile(join(configDir, 'squire-client-path'), join(aliasDir, 'bin.js'), { mode: 0o600 });
+
+    const candidates = await resolveSquireCandidates(configDir, { bundled: true, packagedDir: null, autoUpdate: false });
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]?.source).toBe('managed');
+    expect(candidates[0]?.binPath).toBe(join(managedDir, 'dist', 'bin.js'));
+  });
+
+  it('prefers a healthy managed client over a newer implicit packaged SDK in bundled mode', async () => {
+    const installer = createFakeInstaller();
+    await resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir: null,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.5' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+
+    const candidates = await resolveSquireCandidates(configDir, {
+      bundled: true,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.5' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+    expect(candidates[0]?.source).toBe('managed');
+    const packaged = candidates.find(candidate => candidate.source === 'packaged');
+    expect(packaged).toBeDefined();
+    expect(compareSemver(parseSemver(packaged!.version!)!, parseSemver('1.2.5')!)).toBeGreaterThan(0);
+    const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
+    expect(loaded.entry.source).toBe('managed');
+  });
+
+  it.each(['older hint', 'hint alias to packaged client'])('keeps packaged SDK ahead of fallback candidates after the bundled primary (%s)', async hintKind => {
+    const baseline = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    const packaged = baseline.find(candidate => candidate.source === 'packaged');
+    expect(packaged).toBeDefined();
+
+    let hintedBin: string;
+    if (hintKind === 'older hint') {
+      const hintedDir = join(root, 'hinted-1.2.0');
+      await writeFakeSquirePackage(hintedDir, '1.2.0', { marker: 'old-hint' });
+      hintedBin = join(hintedDir, 'dist', 'bin.js');
+    } else {
+      const hintedDist = join(root, 'hinted-alias', 'dist');
+      await mkdir(hintedDist, { recursive: true });
+      await writeFile(join(root, 'hinted-alias', 'package.json'), JSON.stringify({
+        name: SQUIRE_PACKAGE_NAME,
+        version: packaged!.version
+      }));
+      await symlink(packaged!.clientEntry, join(hintedDist, 'client.js'));
+      hintedBin = join(hintedDist, 'bin.js');
+      await writeFile(hintedBin, 'throw new Error("aliased hint executable must not replace packaged SDK");\n');
+    }
+    await writeFile(join(configDir, 'squire-client-path'), hintedBin, { mode: 0o600 });
+
+    const installer = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
+        clientBody: 'throw new Error("broken managed client");\n'
+      });
+    });
+    await resolveSquireCandidates(configDir, {
+      bundled: true,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.9.0' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+
+    const candidates = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    expect(candidates[0]?.source).toBe('managed');
+    expect(candidates[1]?.source).toBe('packaged');
+    expect(candidates[1]?.binPath).toBe(packaged!.binPath);
+    const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
+    expect(loaded.entry.source).toBe('packaged');
+    expect(loaded.entry.binPath).toBe(packaged!.binPath);
+  });
+
+  it('discovers the default packaged SDK alongside a broken managed candidate in bundled mode', async () => {
+    const installer = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
+        clientBody: 'throw new Error("broken managed client");\n'
+      });
+    });
+    const result = await loadSquireClient(configDir, {
+      bundled: true,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.9.0' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+    expect(result.entry.source).toBe('packaged');
+    expect(typeof result.client.openSession).toBe('function');
+  });
+
+  it('surfaces outdated SDK instructions when managed import fails and packaged lacks openSession', async () => {
+    const packagedDir = join(root, 'packaged-old');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { clientBody: 'export const SDK_VERSION = "old";\n' });
+    const installer = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
+        clientBody: 'throw new Error("managed import failed");\n'
+      });
+    });
+    await expect(loadClient(configDir, {
+      bundled: false,
+      packagedDir,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.9' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    })).rejects.toThrow('must support the native browser client');
+  });
+
+  it('stops after an SDK import aborts the caller signal', async () => {
+    const controller = new AbortController();
+    const packagedDir = join(root, 'packaged-aborting-import');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', {
+      clientBody: 'globalThis.__abortSquireImport?.(); export function openSession() {}\n'
+    });
+    Object.assign(globalThis, { __abortSquireImport: () => controller.abort(new Error('import cancelled')) });
+    try {
+      await expect(loadSquireClient(configDir, {
+        bundled: false,
+        packagedDir,
+        autoUpdate: false,
+        signal: controller.signal
+      })).rejects.toThrow('import cancelled');
+    } finally {
+      delete (globalThis as typeof globalThis & { __abortSquireImport?: () => void }).__abortSquireImport;
+    }
   });
 
   it('falls back to the installed copy if a managed package fails verification or throws on import', async () => {
