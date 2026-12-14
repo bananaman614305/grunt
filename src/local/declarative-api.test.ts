@@ -203,16 +203,19 @@ it.each([...naraAccountScenarios, 'quota', 'payment', 'nonzero-usage', 'paid-req
   }
 );
 
-it.each(['captured', 'saved'].flatMap(mode => naraAccountScenarios.map(scenario => ({ mode, scenario }))))(
+it.each([
+  ...['captured', 'installed'].flatMap(mode => naraAccountScenarios.map(scenario => ({ mode, scenario }))),
+  ...['captured', 'vaulted', 'installed'].flatMap(mode => ['payment-required', 'rate-limited', 'timeout'].map(scenario => ({ mode, scenario })))
+])(
   'verifies NaraRouter zero credit before accepting a $mode key ($scenario)', async ({ mode, scenario }) => {
     const adapter = bundledDeclarativeEntry('nararouter')!;
     await approve(adapter);
     const grant = { base_url: adapter.declarative.baseUrl, token: 'synthetic-nara-setup-key' };
-    if (mode === 'saved') await writeDeclarativeProviderGrant(adapter.id, grant, directory);
+    if (mode === 'installed') await writeDeclarativeProviderGrant(adapter.id, grant, directory);
     let captured = false;
     const squire = {
       signup: vi.fn(async () => { captured = true; }),
-      call: vi.fn(async () => ({ credentials: captured ? [{
+      call: vi.fn(async () => ({ credentials: captured || mode === 'vaulted' || mode === 'installed' && scenario !== 'timeout' ? [{
         service: adapter.id, label: DECLARATIVE_STORE_LABEL, reference: 'vault://nara-synthetic',
         allowed_hosts: ['router.bynara.id'], field_names: ['api_key'], auth_strategy: 'api_key'
       }] : [] })),
@@ -222,20 +225,27 @@ it.each(['captured', 'saved'].flatMap(mode => naraAccountScenarios.map(scenario 
     const fetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe('https://router.bynara.id/v1/me');
       expect(init?.method).toBe('GET');
+      if (scenario === 'timeout') throw new SourceError('timeout', 'Synthetic account timeout');
+      if (scenario === 'payment-required' || scenario === 'rate-limited') return Response.json({
+        error: { type: scenario === 'payment-required' ? 'payment_required' : 'rate_limited' }
+      }, { status: scenario === 'payment-required' ? 402 : 429 });
       return Response.json(naraAccount(scenario));
     });
+    const notify = vi.fn();
     const setup = setupDeclarativeApi(adapter, {
-      directory, squire, fetcher, notify: () => {}, background: mode === 'saved',
+      directory, squire, fetcher, notify, background: mode === 'vaulted',
       now: () => Date.parse('2026-12-14T12:00:00Z')
     });
     if (scenario === 'ready') {
-      await expect(setup).resolves.toBe(mode === 'saved' ? 'reused' : undefined);
+      await expect(setup).resolves.toBe(mode === 'installed' ? 'reused' : undefined);
       expect(await readDeclarativeProviderGrant(adapter.id, directory)).toEqual(grant);
     } else {
       await expect(setup).rejects.toBeInstanceOf(Error);
-      if (mode === 'captured') await expect(readDeclarativeProviderGrant(adapter.id, directory)).rejects.toMatchObject({ code: 'ENOENT' });
+      if (mode !== 'installed') await expect(readDeclarativeProviderGrant(adapter.id, directory)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/connected|reused/));
     }
-    expect(fetcher).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalled();
+    expect(fetcher.mock.calls.every(([url, init]) => String(url) === 'https://router.bynara.id/v1/me' && init?.method === 'GET')).toBe(true);
     expect(squire.signup).toHaveBeenCalledTimes(mode === 'captured' ? 1 : 0);
   }
 );

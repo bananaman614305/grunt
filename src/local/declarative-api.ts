@@ -1465,11 +1465,18 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   });
 
   signal?.throwIfAborted();
-  if (await probeSource().available(signal).catch(error => {
+  const probeReuse = () => probeSource().available(signal).catch(error => {
     signal?.throwIfAborted();
-    if (error instanceof SourceError && error.code === 'quota') return true;
+    if (!adapter.declarative.account && error instanceof SourceError && error.code === 'quota') return true;
     throw error;
-  })) {
+  });
+  const reused = adapter.declarative.account ? await withAvailabilityFailureCapture(async slot => {
+    const available = await probeReuse();
+    // An account timeout is not evidence that the installed key needs replacing.
+    if (slot.error?.code === 'timeout') throw slot.error;
+    return available;
+  }) : await probeReuse();
+  if (reused) {
     notify(`${adapter.id}: declarative free route reused`);
     return 'reused';
   }
@@ -1556,9 +1563,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
           return false;
         });
         if (slot.error?.diagnostics?.httpStatus === 401) unauthorized++;
-        // Keep validated grants through an inconclusive provider response. Every
-        // request still checks that the route offers a free model.
-        if (slot.error?.code === 'quota' || slot.error?.code === 'timeout') deferred ??= candidate;
+        // Account-gated grants need a successful check before setup can persist them.
+        if (!adapter.declarative.account && (slot.error?.code === 'quota' || slot.error?.code === 'timeout')) deferred ??= candidate;
         return available;
       }),
       signal
