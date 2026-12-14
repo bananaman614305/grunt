@@ -1,3 +1,7 @@
+import type { Stats } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 export const systemdQuote = (value: string, expandVariables = true) => '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%').replaceAll('$', expandVariables ? '$$' : '$').replaceAll('\n', '\\n') + '"';
 export const xml = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 export const systemdEnvironment = (env: Record<string, string>) =>
@@ -48,4 +52,33 @@ export async function bootoutService(run: Run, domain: string, label: string) {
       throw new Error('Could not confirm the Grunt macOS service is stopped');
     }
   }
+}
+
+export const SERVICE_NAME = 'grunt';
+
+/** The systemd user unit (Linux) or LaunchAgent plist (macOS) for the Grunt service. */
+export function serviceFilePath(linux: boolean, env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
+  return linux
+    ? join(env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd', 'user', `${SERVICE_NAME}.service`)
+    : join(home, 'Library', 'LaunchAgents', `ai.${SERVICE_NAME}.service.plist`);
+}
+
+/** A service file this user owns, nobody else can write, and that is small enough to parse. */
+export function isSafeServiceFile(info: Stats): boolean {
+  return info.isFile() && info.uid === process.getuid?.() && (info.mode & 0o022) === 0 && info.size <= 262144;
+}
+
+/**
+ * Returns the service file contents pointed at `entry`, or undefined when the
+ * file runs neither `entry` nor the legacy entry `previous`.
+ */
+export function serviceEntryReplacement(contents: string, linux: boolean, previous: string, entry: string): string | undefined {
+  const replacement = replaceServiceEntry(contents, linux, previous, entry);
+  if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) return undefined;
+  return replacement;
+}
+
+/** Reads one property of the Grunt systemd user unit. */
+export function systemdServiceProperty(read: (binary: string, args: string[]) => Promise<string>, property: string): Promise<string> {
+  return read('systemctl', ['--user', 'show', `${SERVICE_NAME}.service`, '-p', property, '--value']);
 }
