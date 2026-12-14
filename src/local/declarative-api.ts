@@ -1294,8 +1294,6 @@ export class DeclarativeApi implements Source {
   }
 }
 
-type DeclarativeSetupSquire = SquireSetupClient;
-
 export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
   directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;
 }) {
@@ -1352,7 +1350,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
 export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: {
   directory: string;
   registry?: () => Registry;
-  squire: DeclarativeSetupSquire;
+  squire: SquireSetupClient;
   notify(line: string): void;
   connect?: () => Promise<void>;
   signal?: AbortSignal;
