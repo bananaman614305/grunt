@@ -661,7 +661,10 @@ it('honors resolved profile across sequential and concurrent calls, rejects conf
     // Class-based caller-supplied transport in `default` mode preserves prototype methods and `#private` receiver.
     class CustomClassTransport {
       #secretTag = 'receiver-intact';
-      lastOpenOptions: Record<string, unknown> | undefined;
+      #seenOptions: Array<Record<string, unknown> | undefined> = [];
+      get lastOpenOptions(): Record<string, unknown> | undefined {
+        return this.#seenOptions.at(-1);
+      }
       async capabilities() {
         if (this.#secretTag !== 'receiver-intact') throw new Error('lost private receiver');
         return { rpcV1: true, multiSessionV1: true, clientSdkV1: true };
@@ -674,7 +677,7 @@ it('honors resolved profile across sequential and concurrent calls, rejects conf
         replOpts?: Record<string, unknown>
       ) {
         if (this.#secretTag !== 'receiver-intact') throw new Error('lost private receiver');
-        this.lastOpenOptions = replOpts;
+        this.#seenOptions.push(replOpts);
         return { sessionId: 'class_sess_1', observation: { session_id: 'class_sess_1', url, elements: [] } };
       }
       async rpc() {
@@ -693,6 +696,51 @@ it('honors resolved profile across sequential and concurrent calls, rejects conf
     await classSession.close();
     expect(customTransport.lastOpenOptions).toBeDefined();
     expect(customTransport.lastOpenOptions?.profile).toBeUndefined();
+
+    // Frozen caller-supplied transports (both frozen class instance and frozen plain object) work in `default` mode.
+    const frozenClassTransport = Object.freeze(new CustomClassTransport());
+    const frozenClassSession = await defaultOptConn.openSession({
+      url: 'https://example.com/frozen-class-transport',
+      transport: frozenClassTransport as unknown as NonNullable<Parameters<typeof defaultOptConn.openSession>[0]['transport']>,
+    });
+    await frozenClassSession.close();
+    expect(frozenClassTransport.lastOpenOptions).toBeDefined();
+    expect(frozenClassTransport.lastOpenOptions?.profile).toBeUndefined();
+
+    let frozenPlainOpenOpts: Record<string, unknown> | undefined;
+    const frozenPlainTransport = Object.freeze({
+      marker: 'frozen-plain',
+      async capabilities(this: { marker: string }) {
+        if (this.marker !== 'frozen-plain') throw new Error('lost frozen plain receiver');
+        return { rpcV1: true, multiSessionV1: true, clientSdkV1: true };
+      },
+      async openReplSession(
+        this: { marker: string },
+        url: string,
+        _requestId?: string,
+        _signal?: AbortSignal,
+        _notifyUser?: (message: string) => Promise<void>,
+        replOpts?: Record<string, unknown>
+      ) {
+        if (this.marker !== 'frozen-plain') throw new Error('lost frozen plain receiver');
+        frozenPlainOpenOpts = replOpts;
+        return { sessionId: 'frozen_plain_1', observation: { session_id: 'frozen_plain_1', url, elements: [] } };
+      },
+      async rpc() {
+        return { rpcVersion: 1 as const, ok: true, receipt: {} };
+      },
+      async closeReplSession() {
+        return { closed: true };
+      },
+      async close() {},
+    });
+    const frozenPlainSession = await defaultOptConn.openSession({
+      url: 'https://example.com/frozen-plain-transport',
+      transport: frozenPlainTransport as unknown as NonNullable<Parameters<typeof defaultOptConn.openSession>[0]['transport']>,
+    });
+    await frozenPlainSession.close();
+    expect(frozenPlainOpenOpts).toBeDefined();
+    expect(frozenPlainOpenOpts?.profile).toBeUndefined();
   } finally {
     await new Promise<void>(resolve => mcpServer.close(() => resolve()));
     await new Promise<void>(resolve => rpcServer.close(() => resolve()));
@@ -762,6 +810,7 @@ it('refuses a mismatched broker service marker with profile_mismatch before conn
   const onDemandPkgDir = join(directory, 'ondemand-pkg');
   const stubBinDir = join(directory, 'ondemand-stub-bin');
   const brokerPidFile = join(directory, 'ondemand-broker.pid');
+  const brokerEnvFile = join(directory, 'ondemand-broker-env.json');
   await mkdir(onDemandChromeDir, { recursive: true, mode: 0o700 });
   await mkdir(join(onDemandProfilesDir, 'grunt', 'Default'), { recursive: true, mode: 0o700 });
   await mkdir(onDemandSessionsDir, { recursive: true, mode: 0o700 });
@@ -814,6 +863,11 @@ it('refuses a mismatched broker service marker with profile_mismatch before conn
       await unlink(wireSock).catch(() => {});
       await unlink(mcpSock).catch(() => {});
       await writeFile(${JSON.stringify(brokerPidFile)}, String(process.pid));
+      await writeFile(${JSON.stringify(brokerEnvFile)}, JSON.stringify({
+        profile: process.env.TRUSTY_SQUIRE_PROFILE ?? null,
+        accountId: process.env.TRUSTY_SQUIRE_ACCOUNT_ID ?? null,
+        profileDir: process.env.TRUSTY_SQUIRE_PROFILE_DIR ?? null,
+      }));
 
       const wire = createNetServer(sock => {
         let buf = '';
@@ -952,6 +1006,7 @@ it('refuses a mismatched broker service marker with profile_mismatch before conn
           TRUSTY_SQUIRE_PROFILES_DIR: onDemandProfilesDir,
           TRUSTY_SQUIRE_BROKER_SOCKET: '',
           TRUSTY_SQUIRE_PROFILE: 'grunt',
+          TRUSTY_SQUIRE_ACCOUNT_ID: 'acc_personal',
         },
       },
     });
@@ -959,6 +1014,13 @@ it('refuses a mismatched broker service marker with profile_mismatch before conn
     await onDemandSession.close();
     const spawnedPid = Number((await readFile(brokerPidFile, 'utf8')).trim());
     expect(spawnedPid).toBeGreaterThan(0);
+    const spawnedBrokerEnv = JSON.parse(await readFile(brokerEnvFile, 'utf8')) as {
+      profile: string | null;
+      accountId: string | null;
+      profileDir: string | null;
+    };
+    expect(spawnedBrokerEnv.profile).toBe('grunt');
+    expect(spawnedBrokerEnv.accountId).toBeNull();
     try { process.kill(spawnedPid, 'SIGTERM'); } catch {}
   } finally {
     const pid = await readFile(brokerPidFile, 'utf8').then(v => Number(v.trim()), () => 0);

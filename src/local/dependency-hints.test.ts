@@ -324,7 +324,12 @@ describe('dependency-hints', () => {
       expect(SQUIRE_UPDATE_COMMAND).toContain('BrokerClient.connect');
       expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
       expect(SQUIRE_UPDATE_COMMAND).toContain('SKIP_VERSION_CHECK');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('findLegacyBrokerProcesses');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerUnitMarkerSync(CHROME_PROFILE_DIR).kind === "absent"');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('/trusty-squire-broker');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerAccountBinding(resolveNamedProfileDir(p))');
+      expect(SQUIRE_UPDATE_COMMAND).not.toContain('!b.profileDir');
+      expect(SQUIRE_CONNECT_COMMAND).not.toContain('\\');
+      expect(SQUIRE_UPDATE_COMMAND).not.toContain('\\');
       expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
       expect(SQUIRE_UPDATE_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
 

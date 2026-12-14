@@ -787,13 +787,14 @@ function spawnIsolatedOnDemandBroker(
   profileDir: string,
   homeDir: string,
   rawEnv: NodeJS.ProcessEnv,
+  launchProfile: string,
   profileMod: SquireProfileModule,
   logPath: string
 ) {
   mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
   const logFd = openSync(logPath, 'w', 0o600);
   try {
-    const env: NodeJS.ProcessEnv = { ...sanitizeSquireEnv(rawEnv), HOME: homeDir };
+    const env: NodeJS.ProcessEnv = { ...buildGruntSquireEnv(rawEnv, launchProfile), HOME: homeDir };
     delete env.TRUSTY_SQUIRE_BROKER_UNIT;
     delete env.INVOCATION_ID;
     env.TRUSTY_SQUIRE_PROFILE_DIR = profileMod.profilePathIdentity(profileDir);
@@ -807,6 +808,38 @@ function spawnIsolatedOnDemandBroker(
   } finally {
     closeSync(logFd);
   }
+}
+
+function adaptDefaultProfileTransport(
+  callerTransport: NonNullable<ClientSdk.OpenClientSessionOptions['transport']>
+): NonNullable<ClientSdk.OpenClientSessionOptions['transport']> {
+  return new Proxy({} as NonNullable<ClientSdk.OpenClientSessionOptions['transport']>, {
+    get(_target, prop) {
+      if (prop === 'openReplSession') {
+        return (
+          url: string,
+          requestId?: Parameters<typeof callerTransport.openReplSession>[1],
+          signal?: Parameters<typeof callerTransport.openReplSession>[2],
+          notifyUser?: Parameters<typeof callerTransport.openReplSession>[3],
+          replOpts?: Parameters<typeof callerTransport.openReplSession>[4]
+        ) => {
+          const cleanOpts = replOpts && replOpts.profile === 'default'
+            ? (() => {
+                const copy = { ...replOpts };
+                delete copy.profile;
+                return copy;
+              })()
+            : replOpts;
+          return callerTransport.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
+        };
+      }
+      const value = Reflect.get(callerTransport, prop, callerTransport);
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(callerTransport) : value;
+    },
+    has(_target, prop) {
+      return prop in callerTransport;
+    },
+  });
 }
 
 async function connectIsolatedBrokerSocket(
@@ -1112,6 +1145,7 @@ function createProfileAwareOpenSession(
                           rootChromeProfileDir,
                           homeDir,
                           rawEnv,
+                          effectiveProfile ?? resolvedProfile,
                           profileMod,
                           spawnOpts.logPath
                         ),
@@ -1155,31 +1189,7 @@ function createProfileAwareOpenSession(
       ownedForwarder = new IsolatedOperatorForwarder(initialSocket, effectiveGuard);
       effectiveTransport = ownedForwarder as unknown as NonNullable<ClientSdk.OpenClientSessionOptions['transport']>;
     } else if (effectiveProfile === 'default') {
-      const callerTransport = effectiveTransport;
-      effectiveTransport = new Proxy(callerTransport, {
-        get(target, prop) {
-          if (prop === 'openReplSession') {
-            return (
-              url: string,
-              requestId?: Parameters<typeof target.openReplSession>[1],
-              signal?: Parameters<typeof target.openReplSession>[2],
-              notifyUser?: Parameters<typeof target.openReplSession>[3],
-              replOpts?: Parameters<typeof target.openReplSession>[4]
-            ) => {
-              const cleanOpts = replOpts && replOpts.profile === 'default'
-                ? (() => {
-                    const copy = { ...replOpts };
-                    delete copy.profile;
-                    return copy;
-                  })()
-                : replOpts;
-              return target.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
-            };
-          }
-          const value = Reflect.get(target, prop, target);
-          return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
-        },
-      });
+      effectiveTransport = adaptDefaultProfileTransport(effectiveTransport);
     }
 
     const nextOptions: Record<string, unknown> = {
