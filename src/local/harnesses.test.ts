@@ -1923,7 +1923,7 @@ it('backs up original config bytes to distinct names during concurrent writes', 
 it('upgrades an installed Pi profile, prunes its managed assets, and preserves an unverified same-name companion', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-target-profile-upgrade-'));
   // Captured by configurePi from target commit 07ab526f1e5fc0ba9a83d30a09d7f4bde527f0bb.
-  execFileSync('tar', ['-xzf', fileURLToPath(new URL('./fixtures/pi-target-profile.tar.gz', import.meta.url)), '-C', dir]);
+  execFileSync('tar', ['-xzf', fileURLToPath(new URL('./fixtures/pi-target-profile.tar.gz', import.meta.url)), '--no-same-owner', '-C', dir]);
   const env = { PI_CODING_AGENT_DIR: dir };
   const extension = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
   const installedScript = await readFile(extension, 'utf8');
@@ -1979,14 +1979,19 @@ it('preserves literal POSIX PATH entries and lets explicit Windows PATH override
     expect(await onPath('spaced-command', spaced, 'linux')).toBe(true);
 
     const originalCwd = process.cwd();
-    const relativeRoot = join(dir, 'cwd');
+    const relativeRoot = join(dir, 'workspace:notes');
     const leading = join(relativeRoot, ' bin');
     await mkdir(leading, { recursive: true });
     await writeFile(join(leading, 'leading-command'), '');
     await chmod(join(leading, 'leading-command'), 0o755);
+    const relative = join(relativeRoot, 'bin');
+    await mkdir(relative);
+    await writeFile(join(relative, 'colon-command'), '');
+    await chmod(join(relative, 'colon-command'), 0o755);
     try {
       process.chdir(relativeRoot);
       expect(await onPath('leading-command', ' bin', 'linux')).toBe(true);
+      expect(await onPath('colon-command', 'bin', 'linux')).toBe(true);
     } finally { process.chdir(originalCwd); }
   }
 

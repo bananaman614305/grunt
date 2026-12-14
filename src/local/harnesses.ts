@@ -3,7 +3,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
@@ -192,8 +192,8 @@ export async function onPath(binary: string, path?: string, platform: NodeJS.Pla
     env.PATH = env.PATH ?? '';
   }
   if (platform !== 'win32') {
-    // Make relative entries absolute and keep trailing spaces significant despite helper trimming.
-    env.PATH = (env.PATH ?? '').split(':').map(entry => entry ? `${resolve(entry)}/.` : '').join(':');
+    // Prefix relative entries so spaces survive helper trimming without adding cwd colons to PATH.
+    env.PATH = (env.PATH ?? '').split(':').map(entry => entry ? `${isAbsolute(entry) ? entry : `./${entry}`}/.` : '').join(':');
   }
   return defaultHasCommand(binary, env, platform);
 }
