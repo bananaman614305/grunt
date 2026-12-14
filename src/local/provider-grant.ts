@@ -9,9 +9,6 @@ import { AccountParkingError } from './provider-error.js';
 
 import { SetupOwnerAction } from './setup-failure.js';
 import { logSetupDebug } from './setup-debug.js';
-import type { SquireGrantSource } from './setup-squire.js';
-export { listSquireApiKeyCredentials } from './setup-squire.js';
-export type { SquireApiKeyLookup, SquireGrantSource } from './setup-squire.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -26,6 +23,29 @@ import {
   writeVaultEntry
 } from './vault.js';
 import type { DirectVaultGrant, VaultEntrySource, VaultProvider } from './vault.js';
+
+export interface SquireGrantSource {
+  credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
+  stagedGrant?(provider: string): { base_url: string; token: string } | undefined;
+  withStagedCapture?<T>(provider: string, work: () => Promise<T>): Promise<T>;
+  materializeDirectVaultGrant?(
+    provider: VaultProvider,
+    reference: string,
+    options?: {
+      directory?: string;
+      origin?: string;
+      field?: string;
+      reason?: string;
+      onApproval?: (info: { approvalId: string; approvalUrl: string }) => Promise<void> | void;
+      waitForApproval?: boolean;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      // Return the approved key without writing the local vault, so the caller can verify it first.
+      stage?: boolean;
+    }
+  ): Promise<{ base_url: string; token: string }>;
+}
 
 export interface ProviderGrant { base_url: string; token: string }
 export class ProviderGrantError extends Error {}
@@ -70,8 +90,7 @@ function validateSquireEgressGrant(value: unknown): ProviderGrant {
   return grant;
 }
 
-import { LOCAL_VAULT_REFERENCE_PREFIX } from './dead-key.js';
-export { LOCAL_VAULT_REFERENCE_PREFIX };
+export const LOCAL_VAULT_REFERENCE_PREFIX = 'vault://grunt-local/';
 export function localVaultReference(provider: string): string {
   return `${LOCAL_VAULT_REFERENCE_PREFIX}${provider}`;
 }

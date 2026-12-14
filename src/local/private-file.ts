@@ -352,6 +352,9 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
   }
 }
 
+const sameCanonicalPath = (actual: string, expected: string): boolean =>
+  process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+
 /**
  * Creates `directory` (mode 0700) when asked and fails with `message` unless it
  * is a real directory, not a symlink, owned by this user with mode 0700. Pass
@@ -368,15 +371,60 @@ export async function ensurePrivateDirectory(
   } = {}
 ): Promise<void> {
   const message = options.message ?? 'Unsafe private directory';
-  if (options.create) await mkdir(directory, { recursive: true, mode: 0o700 });
-  const stat = await lstat(directory);
+  if (options.canonical && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(directory)) {
+    throw new Error(message);
+  }
+  const configured = resolve(directory);
+  if (options.create && options.canonical) {
+    const missing: string[] = [];
+    let probe = configured;
+    let ancestorStat: Stats;
+    for (;;) {
+      try {
+        ancestorStat = await lstat(probe);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          const parent = dirname(probe);
+          if (parent === probe) throw new Error(message, { cause: error });
+          missing.push(basename(probe));
+          probe = parent;
+          continue;
+        }
+        throw new Error(message, { cause: error });
+      }
+    }
+    if (!ancestorStat.isDirectory() || ancestorStat.isSymbolicLink()) {
+      throw new Error(message);
+    }
+    const actualAncestor = await realpath(probe).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actualAncestor, probe)) {
+      throw new Error(message);
+    }
+    let step = probe;
+    for (const segment of missing.reverse()) {
+      step = join(step, segment);
+      try {
+        await mkdir(step, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      const stepStat = await lstat(step);
+      if (!stepStat.isDirectory() || stepStat.isSymbolicLink()) {
+        throw new Error(message);
+      }
+    }
+  } else if (options.create) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+  }
+  const target = options.canonical ? configured : directory;
+  const stat = await lstat(target);
   if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, options.mode ?? 0o700, options.mask)) {
     throw new Error(message);
   }
   if (options.canonical) {
-    const actual = await realpath(directory).catch(error => { throw new Error(message, { cause: error }); });
-    const configured = resolve(directory);
-    if (process.platform === 'win32' ? actual.toLowerCase() !== configured.toLowerCase() : actual !== configured) {
+    const actual = await realpath(configured).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actual, configured)) {
       throw new Error(message);
     }
   }
@@ -628,6 +676,20 @@ export async function removePrivateFile(path: string, options: { trackAttempt?: 
       observer({ path: resolve(path), prior, writtenHash: undefined });
     }
   }, { createDir: false });
+}
+
+export async function removePrivateDirectoryUnlocked(path: string): Promise<void> {
+  let stat: Stats;
+  try {
+    stat = await lstat(path);
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error('Unsafe private directory');
+  }
+  await rm(path, { recursive: true, force: true });
 }
 
 export type PrivateFileModifyOutcome<T> =

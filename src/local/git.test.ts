@@ -31,7 +31,15 @@ it('prepends pager, hooks, and fsmonitor guards and isolates interactive prompts
   expect(standard).toEqual({ PATH: '/usr/bin', GIT_TERMINAL_PROMPT: '0', CUSTOM: 'kept' });
 
   const isolated = safeGitEnv({
-    env: { PATH: '/usr/bin', HOME: '/tmp/home' },
+    env: {
+      PATH: '/usr/bin',
+      HOME: '/tmp/home',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'custom.injected',
+      GIT_CONFIG_VALUE_0: '1',
+      GIT_CONFIG_PARAMETERS: "'custom.param=1'",
+      GIT_SSH_COMMAND: 'evil'
+    },
     isolatedConfig: true,
     optionalLocks: false
   });
@@ -41,6 +49,7 @@ it('prepends pager, hooks, and fsmonitor guards and isolates interactive prompts
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1',
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_GRAFT_FILE: '/dev/null',
     GIT_OPTIONAL_LOCKS: '0'
@@ -84,4 +93,28 @@ it('ignores repository hooks and global gitconfig overrides in isolated mode for
     env: { PATH: process.env.PATH, HOME: home },
     isolatedConfig: true
   })).toThrow(/git exited with code 1/);
+
+  const hostileEnv: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: home,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'custom.injected',
+    GIT_CONFIG_VALUE_0: 'from-env',
+    GIT_CONFIG_PARAMETERS: "'custom.param=from-env'"
+  };
+  await expect(runSafeGit(['config', '--get', 'custom.injected'], {
+    cwd: repo,
+    env: hostileEnv,
+    isolatedConfig: true
+  })).rejects.toThrow();
+  expect(() => runSafeGitSync(['config', '--get', 'custom.param'], {
+    cwd: repo,
+    env: hostileEnv,
+    isolatedConfig: true
+  })).toThrow(/git exited with code 1/);
+
+  await runSafeGit(['config', '--local', 'custom.repoLocal', 'kept'], { cwd: repo, isolatedConfig: true });
+  await runSafeGit(['config', '--local', 'core.hooksPath', '/tmp/ignored-hooks'], { cwd: repo, isolatedConfig: true });
+  expect(runSafeGitSync(['config', '--get', 'custom.repoLocal'], { cwd: repo, isolatedConfig: true }).stdout.trim()).toBe('kept');
+  expect(runSafeGitSync(['config', '--get', 'core.hooksPath'], { cwd: repo, isolatedConfig: true }).stdout.trim()).toBe('/dev/null');
 });

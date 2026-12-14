@@ -481,13 +481,25 @@ it('emits missing-binary install guidance only on ENOENT and reports non-zero co
     .rejects.toThrow(new RegExp(`^${expectedBinary} failed while updating Grunt$`));
 });
 
-it('surfaces the directory permission fix command instead of reporting no installed runtime when permissions are loose', async () => {
+it('surfaces the directory permission fix command instead of reporting no installed runtime when permissions are loose or a parent blocks access', async () => {
   const f = await fixture();
   await expect(updateRuntime({ ...f.options, directory: join(f.directory, 'missing-install') }))
     .rejects.toThrow('No safe installed Grunt runtime was found; run npx usegrunt setup first');
-  if (process.platform !== 'win32') {
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     await chmod(f.directory, 0o755);
     await expect(updateRuntime(f.options))
       .rejects.toThrow(/Grunt update requires a private, owned installation directory\. Run: chmod 700 .* && usegrunt update/);
+    await chmod(f.directory, 0o700);
+
+    const parent = join(f.directory, '..', 'blocked-parent');
+    const nestedInstall = join(parent, 'grunt');
+    await mkdir(join(nestedInstall, 'runtime'), { recursive: true, mode: 0o700 });
+    await chmod(parent, 0o000);
+    try {
+      await expect(updateRuntime({ ...f.options, directory: nestedInstall }))
+        .rejects.toThrow(/Grunt update cannot access .*blocked-parent \(EACCES\)\. Run: chmod 700 .*blocked-parent && usegrunt update/);
+    } finally {
+      await chmod(parent, 0o700);
+    }
   }
 });

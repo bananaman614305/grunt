@@ -100,7 +100,7 @@ export async function fetchBoundedJson(
   fetcher: typeof fetch,
   limitBytes: number,
   signal?: AbortSignal,
-  options: { timeoutMs?: number; headers?: Record<string, string> } = {}
+  options: { timeoutMs?: number; headers?: Record<string, string>; empty?: 'object' | 'reject' } = {}
 ): Promise<unknown> {
   const timeout = AbortSignal.timeout(options.timeoutMs ?? 4000);
   const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
@@ -109,11 +109,14 @@ export async function fetchBoundedJson(
     redirect: 'error',
     headers: { Accept: 'application/json', ...options.headers }
   });
-  if (!response.ok || !response.body) {
+  if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    throw new Error(`HTTP ${response.status}`);
+    throw Object.assign(new Error(`HTTP ${response.status}`), { httpStatus: response.status });
   }
-  return readBoundedJson(response, combined, limitBytes);
+  if (!response.body) {
+    throw new Error('Empty response body');
+  }
+  return readBoundedJson(response, combined, limitBytes, options.empty);
 }
 
 // Runtime status is local, but never let provider metadata control the terminal.
@@ -299,21 +302,16 @@ export async function fetchObservation(options: FetchObservationOptions): Promis
     throw new Error('Invalid Grunt port');
   }
   const limit = options.limit ?? 0;
-  const timeout = AbortSignal.timeout(options.timeoutMs ?? 4000);
-  const combined = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
-  const response = await (options.fetcher ?? fetch)(
+  const payload = await fetchBoundedJson(
     `http://127.0.0.1:${options.port}${OBSERVATION_PATH}?limit=${limit}`,
+    options.fetcher ?? fetch,
+    options.maxBytes ?? MAX_OBSERVATION_BYTES,
+    options.signal,
     {
-      signal: combined,
-      redirect: 'error',
-      headers: { Accept: 'application/json' }
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      empty: 'reject'
     }
-  );
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw Object.assign(new Error(`HTTP ${response.status}`), { httpStatus: response.status });
-  }
-  const payload = await readBoundedJson(response, combined, options.maxBytes ?? MAX_OBSERVATION_BYTES, 'reject');
+  ) as Record<string, unknown>;
   if (payload.version !== 1) throw new Error('Invalid local observation');
   return payload;
 }

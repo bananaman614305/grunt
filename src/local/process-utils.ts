@@ -107,7 +107,6 @@ export async function runProcessGroup(
           killProcessGroup(child.pid, 'SIGKILL');
           done();
         }, graceMs);
-        forceTimer.unref();
       });
     };
 
@@ -124,7 +123,6 @@ export async function runProcessGroup(
         terminate();
       }, options.timeoutMs)
       : undefined;
-    timeoutTimer?.unref();
 
     const cleanupTimers = () => {
       if (timeoutTimer) clearTimeout(timeoutTimer);

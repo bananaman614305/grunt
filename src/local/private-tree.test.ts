@@ -1,4 +1,4 @@
-import { chmod, link, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -41,6 +41,10 @@ it('enforces canonical private directories, private SQLite sidecars, single-link
   await symlink(realDir, aliasParent);
   await expect(ensurePrivateDirectory(join(aliasParent, 'child'), { create: true, canonical: true, message: 'non-canonical' }))
     .rejects.toThrow('non-canonical');
+  await expect(ensurePrivateDirectory(`${aliasParent}/../escaped`, { create: true, canonical: true, message: 'non-canonical' }))
+    .rejects.toThrow('non-canonical');
+  expect(await readdir(realDir)).toEqual([]);
+  await expect(stat(join(root, 'escaped'))).rejects.toMatchObject({ code: 'ENOENT' });
 
   const dbPath = join(realDir, 'state.db');
   await ensurePrivateSqliteFile(dbPath, { maxBytes: 1024, requireSingleLink: true });

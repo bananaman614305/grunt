@@ -2,10 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { hashFileBuffer, modifyPrivateFileAtomic, readPrivateFileHash, readPrivateJson, readPrivateJsonSync } from './private-file.js';
+import { LOCAL_VAULT_REFERENCE_PREFIX } from './provider-grant.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.js';
 
-export const LOCAL_VAULT_REFERENCE_PREFIX = 'vault://grunt-local/';
 const DIRECTORY = 'dead-keys';
 const MAX_TRACKED = 16;
 const staleAuthRejections = new WeakSet<object>();

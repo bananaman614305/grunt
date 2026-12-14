@@ -74,7 +74,10 @@ export async function observeCommand(args: string[], dependencies: { env?: NodeJ
     if (error && typeof error === 'object' && 'httpStatus' in error) {
       throw new Error(`Local Grunt observation is unavailable on 127.0.0.1:${port}. Run: usegrunt status`);
     }
-    if (error instanceof SyntaxError || (error instanceof Error && error.message === 'Invalid local observation')) {
+    if (
+      error instanceof SyntaxError
+      || (error instanceof Error && (error.message === 'Invalid local observation' || error.message === 'Empty response body'))
+    ) {
       throw new Error('Invalid local Grunt observation. Run: usegrunt update');
     }
     throw new Error(`Local Grunt observation is unavailable on 127.0.0.1:${port}. Run usegrunt setup if the daemon is stopped.`);

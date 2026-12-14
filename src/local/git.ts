@@ -14,8 +14,14 @@ export const SAFE_GIT_ARGS = [
 export interface SafeGitEnvOptions {
   env?: NodeJS.ProcessEnv | undefined;
   /**
-   * Ignore host/user Git configs, replace refs, and graft files so repo-local
-   * or user-global settings cannot alter metadata queries or run helpers.
+   * Strip inherited `GIT_*` environment overrides (including inline
+   * `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS`), ignore system and user-global
+   * Git configuration and attribute files, and disable replacement refs and
+   * graft files. Repository-local `.git/config` settings other than the `-c`
+   * overrides in `SAFE_GIT_ARGS` (`core.hooksPath=/dev/null`,
+   * `core.fsmonitor=false`) and any caller `-c` flags remain in effect, so
+   * callers operating on untrusted repositories must still validate sensitive
+   * `.git/config` keys before running network, filter, or diff commands.
    */
   isolatedConfig?: boolean | undefined;
   /** Set false to pass `GIT_OPTIONAL_LOCKS=0` for read-only status/rev queries. */
@@ -37,13 +43,17 @@ export function safeGitEnv(options: SafeGitEnvOptions = {}): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = options.isolatedConfig
     ? (options.env ? { ...options.env } : { PATH: process.env.PATH, HOME: process.env.HOME })
     : { ...(options.env ?? process.env) };
-  base.GIT_TERMINAL_PROMPT = '0';
   if (options.isolatedConfig) {
+    for (const key of Object.keys(base)) {
+      if (key.toUpperCase().startsWith('GIT_')) delete base[key];
+    }
     base.GIT_CONFIG_NOSYSTEM = '1';
     base.GIT_CONFIG_GLOBAL = '/dev/null';
+    base.GIT_ATTR_NOSYSTEM = '1';
     base.GIT_NO_REPLACE_OBJECTS = '1';
     base.GIT_GRAFT_FILE = '/dev/null';
   }
+  base.GIT_TERMINAL_PROMPT = '0';
   if (options.optionalLocks === false) {
     base.GIT_OPTIONAL_LOCKS = '0';
   }

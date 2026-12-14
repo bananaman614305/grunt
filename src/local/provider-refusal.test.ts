@@ -5,7 +5,7 @@ import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RefusalSource, ROUTING_REFUSAL_MS, classifyRefusalResponse, clearProviderRefusal, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { RefusalSource, ROUTING_REFUSAL_MS, accountParkedLocally, classifyRefusalResponse, clearProviderRefusal, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { AccountBanError, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -299,4 +299,41 @@ it('rejects world-readable clearance spoofing and removes active clearance files
   await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
   expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
   await expect(readFile(clearedFile)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('removes all older clearance files on force clear, clears partially damaged parked records, and serializes same-provider record and clear', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
+
+  // Older clearance for 'reused-id' must not survive a force clear after a newer refusal overwrote the marker.
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'reused-id');
+  await clearRefusalById(directory, 'kilo', 'reused-id');
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'later-id');
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'reused-id');
+  expect((await readProviderRefusal(directory, 'kilo'))?.id).toBe('reused-id');
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+
+  // A partially damaged record (missing `reason`) that routing treats as parked must also clear with parkedOnly=true.
+  await mkdir(join(directory, 'refused-providers'), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(directory, 'refused-providers', 'kilo.json'),
+    JSON.stringify({ id: 'partial-ban', account_banned: true, refused_at: new Date().toISOString() }),
+    { mode: 0o600 }
+  );
+  expect(accountParkedLocally(directory, 'kilo')).toBe('banned');
+  expect(await clearProviderRefusal(directory, 'kilo', true)).toBe(true);
+  expect(accountParkedLocally(directory, 'kilo')).toBeUndefined();
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+
+  // Concurrent record and clear against the same provider serialize on the shared marker lock.
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'initial');
+  await Promise.all([
+    clearProviderRefusal(directory, 'kilo'),
+    recordProviderRefusal(directory, 'kilo', refusal(), true, 'concurrent')
+  ]);
+  const final = await readProviderRefusal(directory, 'kilo');
+  if (final !== undefined) {
+    expect(final.id).toBe('concurrent');
+  }
 });
