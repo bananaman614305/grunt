@@ -604,8 +604,7 @@ const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|viol
 
 export function hasPromptPolicySignal(value: unknown): boolean {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return /\b(?:ContentFilterError|PolicyError)\b/i.test(text)
-    || /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
+  return /\b(?:ContentFilterError|PolicyError|content[ _-]policy(?:[ _-](?:refused|violation))?|content[ _-]filter(?:ed)?|prompt[_-]policy(?:[_-](?:refused|violation))?|prompt[ _-]policy[ _-](?:refused|violation))\b/i.test(text)
     || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
     || /^content_policy$/i.test(text.trim())
     || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);

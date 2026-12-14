@@ -19,7 +19,7 @@ export interface BeatAPISetupOptions { directory: string; squire: BeatAPISetupSq
 const failure = (cause?: unknown) => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup', cause === undefined ? undefined : { cause });
 const connected = 'BeatAPI: verified free-only models connected; one successful request per minute';
 const deepseekOnly = 'BeatAPI: free DeepSeek V4.1 Flash connected; GLM 5.3 Flash is unavailable on this key';
-const ownedKey = (c: Credential) => Boolean(c)
+const ownedKey = (c: Credential) => typeof c?.service === 'string'
   && matchApiKeyCredential(c, 'beatapi') !== undefined
   && c.label === BEATAPI_STORE.label && typeof c.reference === 'string' && Boolean(c.reference)
   && Array.isArray(c.allowed_hosts) && c.allowed_hosts[0] === BEATAPI_STORE.api_hosts[0];

@@ -47,7 +47,8 @@ export interface PollinationsSetupOptions {
 const failure = (cause?: unknown) => new Error('Pollinations free signup or key guard verification did not complete; rerun usegrunt setup', cause !== undefined ? { cause } : undefined);
 const foregroundNeeded = () => new Error('Pollinations needs foreground setup; run usegrunt setup to verify or reconnect access');
 const eligible = (credential: Credential) =>
-  matchApiKeyCredential(credential, 'pollinations') !== undefined
+  typeof credential?.service === 'string'
+  && matchApiKeyCredential(credential, 'pollinations') !== undefined
   // Squire's egress grant selects its upstream from the first allowed host.
   // A matching service label alone cannot bind an opaque grant to this API.
   && Array.isArray(credential.allowed_hosts) && credential.allowed_hosts[0] === POLLINATIONS_STORE.api_hosts[0]!;

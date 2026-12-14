@@ -5,7 +5,7 @@ import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { sellerQuota } from './quota-policy.js';
 import type { SellerQuota } from './quota-policy.js';
 import { quotaRetryAfter, quotaSeconds, readQuotaError } from './quota-timing.js';
-import { clampMaxTokens, extractCatalogTokenLimits, SourceError, stripReasoningHistory, upstreamToolSelection } from './source-contract.js';
+import { clampMaxTokens, endingOf, extractCatalogTokenLimits, SourceError, stripReasoningHistory, upstreamToolSelection, withEnding } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import { object as record } from './selected-chat.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
@@ -95,6 +95,7 @@ export class AntseedVikey implements Source {
           verifyModel: isDeepSeekV41Model,
           singleChoice: true,
           requireMessage: true,
+          classifyQuotaNotice: false,
           toolCalls: 'strict',
           finish: reply => {
             if (!reply.calls?.length) return reply;
@@ -104,7 +105,9 @@ export class AntseedVikey implements Source {
               onInvalidCalls: () => { throw new SourceError('upstream', `${this.id} returned an invalid native tool call`); },
               onInvalidArguments: () => { throw new SourceError('upstream', `${this.id} returned malformed tool-call JSON`); }
             });
-            return { ...reply, calls };
+            const ended = endingOf(reply);
+            const next = { ...reply, calls };
+            return ended ? withEnding(next, { ...ended, toolCalls: calls.length > 0 }) : next;
           }
         }
       }, caller, this.shutdown.signal, undefined, deadline);
