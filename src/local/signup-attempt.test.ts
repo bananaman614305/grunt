@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { clearSupersededDeadKeys, hasDeadKey, isDeadGrant, readDeadKeys, recordDeadKey } from './dead-key.js';
+import { clearDeadKeysIfUnchanged, clearSupersededDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, readDeadKeyHash, readDeadKeys, recordDeadKey } from './dead-key.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { FreePi, FREEPI_BASE } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
@@ -1313,13 +1313,24 @@ describe('SignupAttempt unified lifecycle owner', () => {
       process.stdout.write('written\\n');
     `;
 
-    // Case 1: Parent holds cross-process lock, spawns child writer (which must block on the lock),
+    // Case 1: Parent holds cross-process lock, spawns child writer with DIFFERENT
+    // XDG_RUNTIME_DIR / HOME / TMPDIR (must STILL block on the exact same canonical receipt lock),
     // then parent deletes old file under the lock; child acquires the lock next and saves the newer grant.
+    const childRuntimeDir = await tempDir('grunt-child-xdg-');
+    const childHomeDir = await tempDir('grunt-child-home-');
+    const childTmpDir = await tempDir('grunt-child-tmp-');
+    const childEnv = {
+      ...process.env,
+      XDG_RUNTIME_DIR: childRuntimeDir,
+      HOME: childHomeDir,
+      TMPDIR: childTmpDir
+    };
     let child!: ReturnType<typeof spawn>;
     let childDone!: Promise<string>;
     await serializePrivateFile(grantFile, async () => {
       child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program, dir], {
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv
       });
       childDone = new Promise<string>((resolve, reject) => {
         let out = '';
@@ -1329,7 +1340,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
         child.once('error', reject);
         child.once('exit', code => code === 0 ? resolve(out) : reject(new Error(`child exit ${code}: ${err}`)));
       });
-      // Give child time to reach the cross-process lock; it must still be waiting.
+      // Give child time to reach the cross-process lock; it must still be waiting despite different runtime dirs.
       await new Promise(resolve => setTimeout(resolve, 150));
       expect(child.exitCode).toBeNull();
       await rm(grantFile, { force: true });
@@ -1337,8 +1348,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
     expect((await childDone).trim()).toBe('written');
     expect((await readBeatAPIGrant(dir)).token).toBe('second-process-newer-token');
 
-    // Case 2: Child process holds the lock and replaces the grant while parent's rollback waits on the lock;
-    // rollback must observe the newer grant hash and leave it intact.
+    // Case 2: Child process (with different XDG_RUNTIME_DIR / HOME / TMPDIR) holds the lock and replaces
+    // the grant while parent's rollback waits on the lock; rollback must observe the newer grant hash and leave it intact.
     await writeBeatAPIGrant(originalGrant, dir);
     const holdProgram = `
       import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath } from ${JSON.stringify(beatapiModule)};
@@ -1368,7 +1379,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
       });
     `;
     const holder = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', holdProgram, dir], {
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv
     });
     const holderExited = once(holder, 'exit');
     try {
@@ -1386,7 +1398,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
     }
   }, 20_000);
 
-  it('refuses to report opened and preserves newer BeatAPI rejection records when another writer replaces the grant during commit', async () => {
+  it('keeps the lease held atomically when a grant changes or an unchanged grant is rejected during commit, and preserves renewed rejection records', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['beatapi']);
     const oldRejected = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_0000000000000000', token: 'old-rejected-token' };
@@ -1412,19 +1424,23 @@ describe('SignupAttempt unified lifecycle owner', () => {
       token: 'newer-concurrent-token'
     };
 
+    // 1. Replacement BeatAPI grant installed during release -> release guard refuses to publish state.json
+    // so the lease is NEVER released even momentarily.
     const baseSession = await beginSetupSession(dir, ['beatapi']);
     sessions.push(baseSession);
-    // Simulate another writer installing a newer BeatAPI grant and recording its rejection right during commit.
+    let pendingRightAfterRelease: boolean | undefined;
     const racingSession: SetupSession = {
       ...baseSession,
-      release: async id => {
+      release: async (id, opts) => {
         await writeBeatAPIGrant(newerGrant, dir);
         await recordDeadKey(dir, 'beatapi', { grant: newerGrant, httpStatus: 401 });
-        await baseSession.release(id);
+        const admitted = await baseSession.release(id, opts);
+        pendingRightAfterRelease = (await readSetupSession(dir))?.pending.has('beatapi');
+        return admitted;
       }
     };
 
-    const result = await runSignupAttempt({
+    const replacedResult = await runSignupAttempt({
       id: 'beatapi',
       directory: dir,
       session: racingSession,
@@ -1436,24 +1452,73 @@ describe('SignupAttempt unified lifecycle owner', () => {
       verify: async () => ({ ok: true })
     });
 
-    expect(result).toEqual({
+    expect(replacedResult).toEqual({
       id: 'beatapi',
       status: 'failed',
       reused: false,
       reason: 'credential changed during verification',
       stage: 'commit'
     });
-    // Newer grant and its rejection record must remain intact and the lease must stay held.
+    expect(pendingRightAfterRelease).toBe(true);
     expect((await readBeatAPIGrant(dir)).token).toBe('newer-concurrent-token');
     expect(await isDeadGrant(dir, 'beatapi', newerGrant)).toBe(true);
     expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
 
-    // Also verify clearSupersededDeadKeys clears ONLY the earlier superseded record while preserving newer rejections.
-    const earlierSnapshot = await readDeadKeys(dir, 'beatapi');
-    expect(earlierSnapshot?.fingerprints.length).toBe(2);
-    const onlyOldSnapshot = { ...earlierSnapshot!, fingerprints: [earlierSnapshot!.fingerprints[0]!], references: [] };
-    await clearSupersededDeadKeys(dir, 'beatapi', onlyOldSnapshot);
-    expect(await isDeadGrant(dir, 'beatapi', oldRejected)).toBe(false);
-    expect(await isDeadGrant(dir, 'beatapi', newerGrant)).toBe(true);
+    // 2. An UNCHANGED BeatAPI grant rejected during commit must NOT return opened or release the lease.
+    const dir2 = await tempDir();
+    await recordDataSharingConsent(dir2, ['beatapi']);
+    const unchangedSession = await beginSetupSession(dir2, ['beatapi']);
+    sessions.push(unchangedSession);
+    let pendingAfterUnchangedReject: boolean | undefined;
+    const rejectDuringCommitSession: SetupSession = {
+      ...unchangedSession,
+      release: async (id, opts) => {
+        await recordDeadKey(dir2, 'beatapi', { grant: attemptGrant, httpStatus: 401 });
+        const admitted = await unchangedSession.release(id, opts);
+        pendingAfterUnchangedReject = (await readSetupSession(dir2))?.pending.has('beatapi');
+        return admitted;
+      }
+    };
+
+    const rejectedResult = await runSignupAttempt({
+      id: 'beatapi',
+      directory: dir2,
+      session: rejectDuringCommitSession,
+      skipPreflight: true,
+      acquire: async () => {
+        await writeBeatAPIGrant(attemptGrant, dir2);
+        return { status: 'acquired' };
+      },
+      verify: async () => ({ ok: true })
+    });
+
+    expect(rejectedResult).toEqual({
+      id: 'beatapi',
+      status: 'failed',
+      reused: false,
+      reason: 'credential rejected during verification',
+      stage: 'commit'
+    });
+    expect(pendingAfterUnchangedReject).toBe(true);
+    expect((await readSetupSession(dir2))?.pending.has('beatapi')).toBe(true);
+    expect(await isDeadGrant(dir2, 'beatapi', attemptGrant)).toBe(true);
+    await expect(readBeatAPIGrant(dir2)).rejects.toThrow();
+
+    // 3. Renewed rejection recording the exact same Squire reference again must NOT be removed by stale cleanup.
+    const dir3 = await tempDir();
+    await recordDeadKey(dir3, 'kilo', { reference: 'vault://renewed-ref', httpStatus: 401 });
+    const snapshotRecord = await readDeadKeys(dir3, 'kilo');
+    const snapshotHash = await readDeadKeyHash(dir3, 'kilo');
+    expect(snapshotRecord).toBeDefined();
+    expect(snapshotHash).toBeDefined();
+    // Renew the exact same Squire reference (even within the same millisecond).
+    await recordDeadKey(dir3, 'kilo', { reference: 'vault://renewed-ref', httpStatus: 401 });
+    expect(await clearSupersededDeadKeys(dir3, 'kilo', snapshotRecord)).toBe(false);
+    expect(await clearDeadKeysIfUnchanged(dir3, 'kilo', snapshotHash)).toBe(false);
+    expect(await isDeadReference(dir3, 'kilo', 'vault://renewed-ref')).toBe(true);
+    // Clearing with the current unchanged version removes it cleanly.
+    const latestRecord = await readDeadKeys(dir3, 'kilo');
+    expect(await clearSupersededDeadKeys(dir3, 'kilo', latestRecord)).toBe(true);
+    expect(await hasDeadKey(dir3, 'kilo')).toBe(false);
   });
 });

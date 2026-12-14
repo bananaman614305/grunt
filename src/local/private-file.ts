@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -16,7 +16,7 @@ export interface PrivateFileMutation {
 
 export type PrivateFileMutationObserver = (change: PrivateFileMutation) => void;
 const privateFileObserverStorage = new AsyncLocalStorage<PrivateFileMutationObserver>();
-const pathChains = new Map<string, Promise<void>>();
+const lockChains = new Map<string, Promise<void>>();
 const FILE_LOCK_TIMEOUT_MS = 15_000;
 
 export function withPrivateFileObserver<T>(
@@ -30,7 +30,7 @@ export function hashFileBuffer(content: Buffer | undefined): string | undefined 
   return content ? createHash('sha256').update(content).digest('hex') : undefined;
 }
 
-async function readSnapshot(path: string): Promise<Buffer | undefined> {
+export async function readPrivateFileSnapshotUnlocked(path: string): Promise<Buffer | undefined> {
   try { return await readFile(path); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -61,18 +61,31 @@ async function ensurePrivateLockFile(lockPath: string): Promise<void> {
   }
 }
 
+/**
+ * Resolves a caller-environment-independent lock directory on the local host so
+ * a daemon and CLI running with different `XDG_RUNTIME_DIR`, `HOME`, or `TMPDIR`
+ * values always select the exact same lock for a canonical file path.
+ */
 async function ensureLockDirectory(): Promise<string> {
   const candidates: string[] = [];
-  const runtime = process.env.XDG_RUNTIME_DIR?.trim();
-  if (runtime) candidates.push(join(runtime, 'usegrunt-private-file-locks'));
-  candidates.push(join(homedir(), '.cache', 'usegrunt-private-file-locks'));
+  try {
+    const osHome = userInfo().homedir;
+    if (osHome) {
+      candidates.push(process.platform === 'win32'
+        ? join(osHome, 'AppData', 'Local', 'usegrunt-private-file-locks')
+        : join(osHome, '.cache', 'usegrunt-private-file-locks'));
+    }
+  } catch { /* Fall through to host-fixed fallback. */ }
+  if (process.platform !== 'win32') {
+    candidates.push(join('/tmp', `usegrunt-private-file-locks-${process.getuid?.() ?? 'user'}`));
+  }
   candidates.push(join(tmpdir(), `usegrunt-private-file-locks-${process.getuid?.() ?? 'user'}`));
   for (const dir of candidates) {
     try {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const info = await lstat(dir);
       if (info.isDirectory() && !info.isSymbolicLink() && hasOwnerMode(info, 0o700)) {
-        return dir;
+        return await realpath(dir).catch(() => dir);
       }
     } catch {
       // Try next candidate lock root.
@@ -81,28 +94,35 @@ async function ensureLockDirectory(): Promise<string> {
   throw new Error('Could not prepare private file lock directory');
 }
 
-async function withCrossProcessFileLock<T>(
-  targetPath: string,
-  work: () => Promise<T>,
-  options: { createDir?: boolean | undefined; signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
-): Promise<T> {
-  options.signal?.throwIfAborted();
-  const canonical = resolve(targetPath);
-  const parent = dirname(canonical);
-  if (options.createDir) {
-    await mkdir(parent, { recursive: true, mode: 0o700 });
-  } else {
+async function canonicalizeLockTarget(targetPath: string): Promise<string> {
+  const abs = resolve(targetPath);
+  const parts: string[] = [];
+  let current = abs;
+  while (true) {
     try {
-      await lstat(parent);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return work();
-      throw error;
+      const real = await realpath(current);
+      return parts.length ? join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      parts.push(basename(current));
+      current = parent;
     }
   }
-  const realParent = await realpath(parent).catch(() => parent);
-  const lockRoot = await ensureLockDirectory();
-  const stripe = createHash('sha256').update(join(realParent, basename(canonical))).digest('hex').slice(0, 2);
-  const lockPath = join(lockRoot, `${stripe}.lock.db`);
+}
+
+async function lockPathForTarget(targetPath: string, lockRoot: string): Promise<string> {
+  const canonicalTarget = await canonicalizeLockTarget(targetPath);
+  const stripe = createHash('sha256').update(canonicalTarget).digest('hex').slice(0, 2);
+  return join(lockRoot, `${stripe}.lock.db`);
+}
+
+async function acquireSqliteLock<T>(
+  lockPath: string,
+  work: () => Promise<T>,
+  options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
+): Promise<T> {
+  options.signal?.throwIfAborted();
   await ensurePrivateLockFile(lockPath);
 
   const { createClient } = await import('@libsql/client');
@@ -143,25 +163,58 @@ async function withCrossProcessFileLock<T>(
   }
 }
 
+async function serializeLockKey<T>(
+  lockPath: string,
+  work: () => Promise<T>,
+  options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
+): Promise<T> {
+  options.signal?.throwIfAborted();
+  const previous = lockChains.get(lockPath) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolveLock => { release = resolveLock; });
+  const tail = previous.then(() => current);
+  lockChains.set(lockPath, tail);
+  await previous;
+  try {
+    return await acquireSqliteLock(lockPath, work, options);
+  } finally {
+    release();
+    if (lockChains.get(lockPath) === tail) lockChains.delete(lockPath);
+  }
+}
+
+/**
+ * Acquires the cross-process locks for one or more private file paths in a
+ * canonical sorted, deduplicated order so multi-file critical sections never
+ * self-deadlock or invert lock order.
+ */
+export async function withLockedPrivateFiles<T>(
+  paths: readonly string[],
+  work: () => Promise<T>,
+  options: { createDir?: boolean | undefined; signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
+): Promise<T> {
+  options.signal?.throwIfAborted();
+  if (paths.length === 0) return work();
+  if (options.createDir) {
+    for (const filePath of paths) {
+      await mkdir(dirname(resolve(filePath)), { recursive: true, mode: 0o700 });
+    }
+  }
+  const lockRoot = await ensureLockDirectory();
+  const lockPaths = [...new Set(await Promise.all(paths.map(filePath => lockPathForTarget(filePath, lockRoot))))].sort();
+  const runAt = (index: number): Promise<T> => {
+    if (index >= lockPaths.length) return work();
+    return serializeLockKey(lockPaths[index]!, () => runAt(index + 1), options);
+  };
+  return runAt(0);
+}
+
 export async function serializePrivateFile<T>(
   path: string,
   work: () => Promise<T>,
   options: { createDir?: boolean | undefined; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  options.signal?.throwIfAborted();
-  const key = resolve(path);
-  const previous = pathChains.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>(resolveLock => { release = resolveLock; });
-  const tail = previous.then(() => current);
-  pathChains.set(key, tail);
-  await previous;
-  try {
-    return await withCrossProcessFileLock(key, work, options);
-  } finally {
-    release();
-    if (pathChains.get(key) === tail) pathChains.delete(key);
-  }
+  return withLockedPrivateFiles([path], work, options);
 }
 
 // Windows uses the ACL inherited from the user's profile instead of Unix IDs
@@ -211,7 +264,7 @@ export async function writePrivateFileAtomic(
 ): Promise<void> {
   const observer = privateFileObserverStorage.getStore();
   await serializePrivateFile(path, async () => {
-    const prior = observer ? await readSnapshot(path) : undefined;
+    const prior = observer ? await readPrivateFileSnapshotUnlocked(path) : undefined;
     await writeAtomicUnlocked(path, content, options);
     if (observer) {
       const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
@@ -223,7 +276,7 @@ export async function writePrivateFileAtomic(
 export async function removePrivateFile(path: string): Promise<void> {
   const observer = privateFileObserverStorage.getStore();
   await serializePrivateFile(path, async () => {
-    const prior = observer ? await readSnapshot(path) : undefined;
+    const prior = observer ? await readPrivateFileSnapshotUnlocked(path) : undefined;
     await rm(path, { force: true });
     if (observer && prior !== undefined) {
       observer({ path: resolve(path), prior, writtenHash: undefined });
@@ -246,7 +299,7 @@ export async function modifyPrivateFileAtomic<T>(
 ): Promise<T> {
   const observer = privateFileObserverStorage.getStore();
   return serializePrivateFile(path, async () => {
-    const current = await readSnapshot(path);
+    const current = await readPrivateFileSnapshotUnlocked(path);
     const outcome = await modify(current);
     if (outcome.unchanged) return outcome.result;
     if (outcome.next === undefined) {
@@ -270,7 +323,7 @@ export async function modifyPrivateFileAtomic<T>(
  * lock used by writers and rollback.
  */
 export async function readPrivateFileHash(path: string): Promise<string | undefined> {
-  return serializePrivateFile(path, async () => hashFileBuffer(await readSnapshot(path)), { createDir: false });
+  return serializePrivateFile(path, async () => hashFileBuffer(await readPrivateFileSnapshotUnlocked(path)), { createDir: false });
 }
 
 /**
@@ -284,7 +337,7 @@ export async function restorePrivateFileIfCurrent(
   prior: Buffer | undefined
 ): Promise<boolean> {
   return serializePrivateFile(path, async () => {
-    const current = await readSnapshot(path);
+    const current = await readPrivateFileSnapshotUnlocked(path);
     if (hashFileBuffer(current) !== expectedWrittenHash) return false;
     if (prior !== undefined) {
       await writeAtomicUnlocked(path, prior, { mode: 0o600 });
