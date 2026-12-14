@@ -2,18 +2,10 @@ import { withObservedEnding, SourceError } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { observeServedModel } from './diagnostic-types.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
-import { decodeOpenAiChoice, openAiHttpFailure } from './http-completion.js';
+import { decodeOpenAiChoice } from './http-completion.js';
 import { asRecord } from './plain-object.js';
 
 export const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
-
-export async function selectedStatus(id: string, response: Response) {
-  if (response.ok) return;
-  throw await openAiHttpFailure(response, id, {
-    readErrorBody: response.status === 402 || response.status === 403,
-    paymentAsRefusal: true
-  });
-}
 
 export function selectedReply(id: string, payload: unknown, request: ModelRequest, exactModel: (model: unknown) => boolean): Completion {
   const body = object(payload);

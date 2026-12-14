@@ -10,7 +10,8 @@ import { serve } from '@hono/node-server';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { createUiApp } from './ui-server.js';
 import { createLocalApp } from './api.js';
-import { DiagnosticsStore, observeAttemptDispatch } from './diagnostics.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { SourceError, Sources } from './source.js';
 

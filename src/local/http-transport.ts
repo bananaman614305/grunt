@@ -1,7 +1,6 @@
 import { SourceError } from './source-contract.js';
 import { abortable, providerLiveness, readBoundedBytes, readBoundedJson, readBoundedText, ResponseTooLarge } from './provider-liveness.js';
 
-export { isPublicResolvedAddress } from './ip-safety.js';
 export { abortable, readBoundedBytes, readBoundedJson, readBoundedText, ResponseTooLarge };
 
 export interface ActivityTimeout {

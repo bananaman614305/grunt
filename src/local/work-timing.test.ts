@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { createWorkTimingObserver, measureWorkTiming, startWorkTiming } from './work-timing.js';
-import type { DiagnosticEvent } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { WorkTimingObserver } from './work-timing.js';
 
 it('correlates nested stages with monotonic durations without recording work contents', async () => {

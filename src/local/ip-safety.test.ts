@@ -1,10 +1,7 @@
 import { expect, it } from 'vitest';
 import { isPublicResolvedAddress } from './ip-safety.js';
-import { isPublicResolvedAddress as reExportedIsPublic } from './http-transport.js';
 
 it('rejects obsolete ::/96 IPv4-compatible IPv6 addresses alongside private, loopback, and non-IP inputs', () => {
-  expect(reExportedIsPublic).toBe(isPublicResolvedAddress);
-
   for (const publicIp of [
     '93.184.216.34',
     '::ffff:93.184.216.34',

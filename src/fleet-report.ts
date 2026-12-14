@@ -1,4 +1,5 @@
 import type { RecoveryAudit } from './recovery-audit.js';
+import { exactDayValid } from './validation-constants.js';
 
 const common = ['ok', 'failed', 'quota', 'auth', 'signup_ok', 'signup_failed'] as const;
 const bucket = ['ok_tool', 'tool_fault', 'transient_fail'] as const;
@@ -13,9 +14,8 @@ export interface FleetAudit {
 }
 
 function utcWindow(day: string) {
+  if (!exactDayValid(day)) throw new Error('Invalid UTC calendar day');
   const start = new Date(day + 'T00:00:00Z');
-  if (!/^\d{4}-\d\d-\d\d$/.test(day) || Number.isNaN(+start) || start.toISOString().slice(0, 10) !== day)
-    throw new Error('Invalid UTC calendar day');
   const end = new Date(+start + 86400000);
   if (+end > Date.now()) throw new Error('Use a completed UTC day');
   return { start: start.toISOString(), end: end.toISOString() };

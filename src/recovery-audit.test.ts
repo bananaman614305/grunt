@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { buildRecoveryAudit, measureBeatAPI } from './recovery-audit.js';
-import type { DiagnosticEvent, DiagnosticMetrics } from './local/diagnostics.js';
+import type { DiagnosticMetrics } from './local/diagnostic-metrics.js';
+import type { DiagnosticEvent } from './local/diagnostic-types.js';
 
 const hour = 3_600_000;
 const since = Date.UTC(2026, 10, 24, 5);

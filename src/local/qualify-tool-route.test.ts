@@ -1113,16 +1113,19 @@ describe('qualify-tool-route coding competency suite', () => {
     const prevSecret = process.env.QUALIFY_TOOL_API_KEY;
     process.env.QUALIFY_TOOL_API_KEY = 'secret-scout-token-never-leak';
     try {
-      // 1. Infinite loop inside a test callback is terminated by timeout instead of hanging.
+      // 1. Reproduction w6-3: infinite loop inside untrusted code triggers VM timeoutMs quickly instead of hanging until wallTimeoutMs SIGKILL.
+      const loopStarted = performance.now();
       const loopResult = runVirtualTestCode(
         { 'src/loop.js': 'module.exports = { run() { while (true) {} } };' },
         'tests/loop.test.js',
         'const { run } = require("../src/loop.js"); test("hangs", () => { run(); });',
         false,
-        { timeoutMs: 250, wallTimeoutMs: 1000 }
+        { timeoutMs: 150, wallTimeoutMs: 4000 }
       );
+      const loopElapsedMs = performance.now() - loopStarted;
       expect(loopResult.passed).toBe(false);
-      expect(loopResult.failures[0]).toMatch(/timed out|timeout|resource limits/i);
+      expect(loopResult.failures[0]).toMatch(/Script execution timed out after 150ms/);
+      expect(loopElapsedMs).toBeLessThan(2000);
 
       // 2. Untrusted code cannot read scout credentials, host files, or global fetch.
       const escapeResult = runVirtualTestCode(

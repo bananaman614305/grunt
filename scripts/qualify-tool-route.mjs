@@ -496,7 +496,7 @@ process.stdin.on('end', () => {
 
   function invokeInUntrusted(fn, thisArg, args) {
     untrustedCallInvoker(fn, thisArg, args);
-    return vm.runInContext('__grunt_run_call__()', untrustedCtx, { filename: 'untrusted-call.js' });
+    return vm.runInContext('__grunt_run_call__()', untrustedCtx, { filename: 'untrusted-call.js', timeout: timeoutMs });
   }
 
   function extractUntrustedErrorMessage(err) {
@@ -970,17 +970,8 @@ function sanitizeAssistantHistoryMessage(message) {
 
 function parseAnswer(message, tools, history, sample) {
   if (!message.tool_calls) {
-    if (sample.finishReason === 'length' && !message.content.trim()) {
-      throw new ProbeError('Response truncated at max_tokens without content or tool call', 'model');
-    }
-    if (sample.finishReason === 'length') {
-      throw new ProbeError('Response truncated at max_tokens before finishing', 'model');
-    }
     check(sample.finishReason === 'stop' && message.content.trim(), 'Expected a text reply or a function tool call', 'model');
     return [];
-  }
-  if (sample.finishReason === 'length') {
-    throw new ProbeError('Response truncated at max_tokens during tool call', 'model');
   }
   check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason', 'model');
 

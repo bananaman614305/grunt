@@ -1,5 +1,6 @@
 import type { Adapter } from './registry.js';
-import type { DiagnosticEvent, DiagnosticMetrics } from './local/diagnostics.js';
+import type { DiagnosticMetrics } from './local/diagnostic-metrics.js';
+import type { DiagnosticEvent } from './local/diagnostic-types.js';
 
 type Window = { since: number; until: number };
 type Coverage = Pick<DiagnosticMetrics, 'window' | 'coverage' | 'buckets'>;

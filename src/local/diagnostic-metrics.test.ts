@@ -7,8 +7,9 @@ import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createClient } from '@libsql/client';
-import { DiagnosticsStore, sanitizeDiagnosticEvent } from './diagnostics.js';
-import type { DiagnosticEvent } from './diagnostics.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { sanitizeDiagnosticEvent } from './diagnostic-types.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import { DIAGNOSTIC_LATENCY_BOUNDS_MS, DIAGNOSTIC_METRIC_MAX_SEEN, DIAGNOSTIC_METRIC_MAX_SERIES_PER_HOUR } from './diagnostic-metrics.js';
 
 const paths: string[] = [], stores: DiagnosticsStore[] = [];

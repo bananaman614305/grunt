@@ -10,8 +10,9 @@ import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fix
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './source-factory.js';
 import { createLocalApp } from './api.js';
-import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent } from './diagnostics.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { withProviderLiveness } from './provider-liveness.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';

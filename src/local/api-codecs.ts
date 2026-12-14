@@ -1,4 +1,4 @@
-import { httpsUrl } from '../model-gate.js';
+import { httpsUrl } from '../validation-constants.js';
 import { randomUUID } from 'node:crypto';
 import { codexProjectPrefix, userText } from './harness.js';
 import {
