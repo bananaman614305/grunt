@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   SANDBOX_HOME,
@@ -33,7 +34,7 @@ import {
 } from './app-sandbox.js';
 import { DECLARATIVE_APP_INSTALL } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { FREEBUFF_BINARY, resolveFreebuffTargetKey } from './freebuff-client.js';
+import { FREEBUFF_ARCHIVE_ENTRIES, FREEBUFF_BINARY, resolveFreebuffTargetKey } from './freebuff-client.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -101,6 +102,74 @@ describe('app-sandbox', () => {
     const symlinkTar = join(work, 'symlink.tar.gz');
     execFileSync('tar', ['-czf', symlinkTar, '-C', src, 'evil-link']);
     await expect(validateTarGzArchive(symlinkTar, AbortSignal.timeout(10000))).rejects.toThrow(/disallowed link or special file/i);
+  });
+
+  it('validates BSD/POSIX ustar and PAX tar.gz archives and enforces exact allowlisted member names without trimming spaces', async () => {
+    const work = await makeTemp('grunt-tar-bsd-');
+    const buildRawTarGz = (entries: { name: string; content: string; type?: string; magic?: string }[]) => {
+      const blocks: Buffer[] = [];
+      for (const entry of entries) {
+        const body = Buffer.from(entry.content, 'utf8');
+        const header = Buffer.alloc(512);
+        header.write(entry.name, 0, Math.min(100, Buffer.byteLength(entry.name)), 'utf8');
+        header.write('0000755\0', 100, 8, 'ascii');
+        header.write('0000000\0', 108, 8, 'ascii');
+        header.write('0000000\0', 116, 8, 'ascii');
+        header.write(body.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii');
+        header.write('14500000000\0', 136, 12, 'ascii');
+        header.fill(0x20, 148, 156);
+        header.write(entry.type ?? '0', 156, 1, 'ascii');
+        header.write(entry.magic ?? 'ustar\0', 257, 6, 'ascii');
+        header.write('00', 263, 2, 'ascii');
+        let sum = 0;
+        for (const byte of header) sum += byte;
+        header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii');
+        blocks.push(header);
+        if (body.length > 0) {
+          const padded = Buffer.alloc(Math.ceil(body.length / 512) * 512);
+          body.copy(padded);
+          blocks.push(padded);
+        }
+      }
+      blocks.push(Buffer.alloc(1024));
+      return gzipSync(Buffer.concat(blocks));
+    };
+
+    // macOS BSD-tar style ustar\0 archive with PAX extended header (e.g. Apple xattr) must validate cleanly.
+    const paxLine = '28 SCHILY.xattr.test=1\n';
+    const paxRecord = `${Buffer.byteLength(`${paxLine.length} SCHILY.xattr.test=1\n`)} SCHILY.xattr.test=1\n`;
+    const bsdArchive = join(work, 'bsd-pax.tar.gz');
+    await writeFile(bsdArchive, buildRawTarGz([
+      { name: 'PaxHeaders/freebuff', content: paxRecord, type: 'x', magic: 'ustar\0' },
+      { name: 'freebuff', content: '#!/bin/sh\necho ok\n', type: '0', magic: 'ustar\0' },
+      { name: 'tree-sitter.wasm', content: 'wasm', type: '0', magic: 'ustar\0' }
+    ]));
+    await expect(validateTarGzArchive(bsdArchive, AbortSignal.timeout(10000), {
+      allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
+      requiredEntries: ['freebuff']
+    })).resolves.toBeUndefined();
+
+    // Exact member name enforcement: trailing space on "tree-sitter.wasm " must be rejected.
+    const trailingSpaceArchive = join(work, 'trailing-space.tar.gz');
+    await writeFile(trailingSpaceArchive, buildRawTarGz([
+      { name: 'freebuff', content: '#!/bin/sh\n', type: '0', magic: 'ustar\0' },
+      { name: 'tree-sitter.wasm ', content: 'smuggled', type: '0', magic: 'ustar\0' }
+    ]));
+    await expect(validateTarGzArchive(trailingSpaceArchive, AbortSignal.timeout(10000), {
+      allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
+      requiredEntries: ['freebuff']
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/disallowed entry/i) });
+
+    // Duplicate member entry must be rejected when allowlisting.
+    const duplicateArchive = join(work, 'duplicate.tar.gz');
+    await writeFile(duplicateArchive, buildRawTarGz([
+      { name: 'freebuff', content: 'first', type: '0', magic: 'ustar\0' },
+      { name: 'freebuff', content: 'second', type: '0', magic: 'ustar\0' }
+    ]));
+    await expect(validateTarGzArchive(duplicateArchive, AbortSignal.timeout(10000), {
+      allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
+      requiredEntries: ['freebuff']
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/duplicate entry/i) });
   });
 
   it('proves real bwrap containment: blocks host-home and runtime-sibling canaries, mounts pkg read-only, captures xdg-open via host pipe FD, and cleans up completely', async () => {

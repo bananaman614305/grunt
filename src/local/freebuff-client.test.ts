@@ -20,14 +20,83 @@ import {
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { ModelRequest, Tool } from './source-contract.js';
 
-// The call sites in Freebuff 0.2.39's bundle, in the order they appear.
-const BUNDLE = [
-  '#!/usr/bin/env bun', '// @bun',
-  'var env={CODEBUFF_CLI_VERSION:"0.2.39"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-1nt2c2vg."});',
-  'requestToolCall:async({userInputId:M$,toolName:oA,input:w$,mcpConfig:r$,toolCallId:R$})=>{return M1L({action:{type:"tool-call-request",toolCallId:R$,mcpConfig:r$},overrides:O??{},readPage:1})},',
-  'requestFiles:async({filePaths:M$,fileWindows:oA})=>{let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:O?.read_files,fileFilter:g});if(!sA||O?.read_files)return w$(M$);}',
-  'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:O?.read_files,fileFilter:g});return oA[M$]}',
-].join('\n');
+// The call sites across all four distinct Freebuff 0.2.39 release bundles
+// (linux-x64 / linux-x64-baseline, linux-arm64, darwin-x64 / darwin-x64-baseline, darwin-arm64).
+const BUNDLE_VARIANTS = [
+  {
+    name: 'linux-x64',
+    rgName: 'rg-1nt2c2vg.',
+    rgMagic: [0x7f, 0x45, 0x4c, 0x46],
+    bundle: [
+      '#!/usr/bin/env bun', '// @bun',
+      'var env={CODEBUFF_CLI_VERSION:"0.2.39",CODEBUFF_CLI_TARGET:"linux-x64"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-1nt2c2vg."});',
+      'requestToolCall:async({userInputId:M$,toolName:oA,input:w$,mcpConfig:r$,toolCallId:R$})=>{return M1L({action:{type:"tool-call-request",toolCallId:R$,mcpConfig:r$},overrides:O??{},readPage:1})},',
+      'requestFiles:async({filePaths:M$,fileWindows:oA})=>{let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:O?.read_files,fileFilter:g});if(!sA||O?.read_files)return w$(M$);}',
+      'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:O?.read_files,fileFilter:g});return oA[M$]}',
+    ].join('\n'),
+    expected: [
+      'overrides:globalThis.__gruntFreebuffBridge?{...O,...globalThis.__gruntFreebuffBridge.tools}:O??{}',
+      'override:globalThis.__gruntFreebuffBridge?.readFiles??O?.read_files',
+      'if(!sA||O?.read_files||globalThis.__gruntFreebuffBridge)return w$(M$);',
+      'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:globalThis.__gruntFreebuffBridge?.readOptional??O?.read_files,'
+    ]
+  },
+  {
+    name: 'linux-arm64',
+    rgName: 'rg-bkfd568m.',
+    rgMagic: [0x7f, 0x45, 0x4c, 0x46],
+    bundle: [
+      '#!/usr/bin/env bun', '// @bun',
+      'var env={CODEBUFF_CLI_VERSION:"0.2.39",CODEBUFF_CLI_TARGET:"linux-arm64"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-bkfd568m."});',
+      'requestToolCall:async({userInputId:HT,toolName:r_,input:iT,mcpConfig:tT,toolCallId:aT})=>{return M1L({action:{type:"tool-call-request",toolCallId:aT,mcpConfig:tT},overrides:I??{},readPage:1})},',
+      'requestFiles:async({filePaths:HT,fileWindows:r_})=>{let iT=(UA)=>oF_({filePaths:UA,fileWindows:r_,override:I?.read_files,fileFilter:E});if(!s_||I?.read_files)return iT(HT);}',
+      'requestOptionalFile:async({filePath:HT})=>{let r_=await oF_({filePaths:[HT],override:I?.read_files,fileFilter:E});return r_[HT]}',
+    ].join('\n'),
+    expected: [
+      'overrides:globalThis.__gruntFreebuffBridge?{...I,...globalThis.__gruntFreebuffBridge.tools}:I??{}',
+      'override:globalThis.__gruntFreebuffBridge?.readFiles??I?.read_files',
+      'if(!s_||I?.read_files||globalThis.__gruntFreebuffBridge)return iT(HT);',
+      'requestOptionalFile:async({filePath:HT})=>{let r_=await oF_({filePaths:[HT],override:globalThis.__gruntFreebuffBridge?.readOptional??I?.read_files,'
+    ]
+  },
+  {
+    name: 'darwin-x64',
+    rgName: 'rg-xcw2q3fd.',
+    rgMagic: [0xcf, 0xfa, 0xed, 0xfe],
+    bundle: [
+      '#!/usr/bin/env bun', '// @bun',
+      'var env={CODEBUFF_CLI_VERSION:"0.2.39",CODEBUFF_CLI_TARGET:"darwin-x64"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-xcw2q3fd."});',
+      'requestToolCall:async({userInputId:FL,toolName:tA,input:kL,mcpConfig:rL,toolCallId:ZL})=>{return M1L({action:{type:"tool-call-request",toolCallId:ZL,mcpConfig:rL},overrides:S??{},readPage:1})},',
+      'requestFiles:async({filePaths:FL,fileWindows:tA})=>{let kL=(yI)=>wVA({filePaths:yI,fileWindows:tA,override:S?.read_files,fileFilter:C});if(!sA||S?.read_files)return kL(FL);}',
+      'requestOptionalFile:async({filePath:FL})=>{let tA=await wVA({filePaths:[FL],override:S?.read_files,fileFilter:C});return tA[FL]}',
+    ].join('\n'),
+    expected: [
+      'overrides:globalThis.__gruntFreebuffBridge?{...S,...globalThis.__gruntFreebuffBridge.tools}:S??{}',
+      'override:globalThis.__gruntFreebuffBridge?.readFiles??S?.read_files',
+      'if(!sA||S?.read_files||globalThis.__gruntFreebuffBridge)return kL(FL);',
+      'requestOptionalFile:async({filePath:FL})=>{let tA=await wVA({filePaths:[FL],override:globalThis.__gruntFreebuffBridge?.readOptional??S?.read_files,'
+    ]
+  },
+  {
+    name: 'darwin-arm64',
+    rgName: 'rg-87es5scq.',
+    rgMagic: [0xcf, 0xfa, 0xed, 0xfe],
+    bundle: [
+      '#!/usr/bin/env bun', '// @bun',
+      'var env={CODEBUFF_CLI_VERSION:"0.2.39",CODEBUFF_CLI_TARGET:"darwin-arm64"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-87es5scq."});',
+      'requestToolCall:async({userInputId:$R,toolName:rA,input:mR,mcpConfig:sR,toolCallId:ER})=>{return M1L({action:{type:"tool-call-request",toolCallId:ER,mcpConfig:sR},overrides:S??{},readPage:1})},',
+      'requestFiles:async({filePaths:$R,fileWindows:rA})=>{let mR=(b9)=>SLA({filePaths:b9,fileWindows:rA,override:S?.read_files,fileFilter:h});if(!tA||S?.read_files)return mR($R);}',
+      'requestOptionalFile:async({filePath:$R})=>{let rA=await SLA({filePaths:[$R],override:S?.read_files,fileFilter:h});return rA[$R]}',
+    ].join('\n'),
+    expected: [
+      'overrides:globalThis.__gruntFreebuffBridge?{...S,...globalThis.__gruntFreebuffBridge.tools}:S??{}',
+      'override:globalThis.__gruntFreebuffBridge?.readFiles??S?.read_files',
+      'if(!tA||S?.read_files||globalThis.__gruntFreebuffBridge)return mR($R);',
+      'requestOptionalFile:async({filePath:$R})=>{let rA=await SLA({filePaths:[$R],override:globalThis.__gruntFreebuffBridge?.readOptional??S?.read_files,'
+    ]
+  }
+] as const;
+const BUNDLE = BUNDLE_VARIANTS[0].bundle;
 
 // Lays out modules the way `bun build --compile` appends them to its runtime.
 function bunExecutable(files: [string, string | Buffer][]) {
@@ -70,14 +139,14 @@ describe('Freebuff patched client', () => {
   const dirs: string[] = [];
   afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
-  it('extracts the bundle from the pinned binary in pkgDir and patches only the local tool call sites', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'freebuff-client-'));
+  it.each(BUNDLE_VARIANTS)('extracts and patches the pinned $name bundle from pkgDir', async variant => {
+    const root = await mkdtemp(join(tmpdir(), `freebuff-client-${variant.name}-`));
     dirs.push(root);
     const pkg = join(root, 'pkg');
     await mkdir(join(pkg, 'bin'), { recursive: true });
-    const rg = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from('rg')]);
-    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/rg-1nt2c2vg.', rg]]));
-    expect(bunStandaloneModules(await readFile(join(pkg, FREEBUFF_BINARY))).modules.map(m => m.name)).toEqual(['/$bunfs/root/freebuff', '/$bunfs/root/rg-1nt2c2vg.']);
+    const rg = Buffer.concat([Buffer.from(variant.rgMagic), Buffer.from('rg')]);
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', variant.bundle], [`/$bunfs/root/${variant.rgName}`, rg]]));
+    expect(bunStandaloneModules(await readFile(join(pkg, FREEBUFF_BINARY))).modules.map(m => m.name)).toEqual(['/$bunfs/root/freebuff', `/$bunfs/root/${variant.rgName}`]);
 
     const options = { pkg, visiblePkg: '/sandbox/pkg' };
     const { bundle } = await prepareFreebuffClient(options);
@@ -85,20 +154,17 @@ describe('Freebuff patched client', () => {
     const hostDir = join(options.pkg, bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length));
     const source = await readFile(join(hostDir, 'freebuff.js'), 'utf8');
     expect(source.startsWith('#!/usr/bin/env bun\n// @bun\n' + FREEBUFF_PRELUDE)).toBe(true);
-    expect(source).toContain('overrides:globalThis.__gruntFreebuffBridge?{...O,...globalThis.__gruntFreebuffBridge.tools}:O??{}');
-    expect(source).toContain('override:globalThis.__gruntFreebuffBridge?.readFiles??O?.read_files');
-    expect(source).toContain('if(!sA||O?.read_files||globalThis.__gruntFreebuffBridge)return w$(M$);');
-    expect(source).toContain('requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:globalThis.__gruntFreebuffBridge?.readOptional??O?.read_files,');
-    expect(source).toContain(`t.exports="${join('/sandbox/pkg', bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length), 'rg-1nt2c2vg.')}"`);
+    for (const snippet of variant.expected) expect(source).toContain(snippet);
+    expect(source).toContain(`t.exports="${join('/sandbox/pkg', bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length), variant.rgName)}"`);
     expect(source).not.toContain('$bunfs');
-    expect(await readFile(join(hostDir, 'rg-1nt2c2vg.'))).toEqual(rg);
-    expect((await stat(join(hostDir, 'rg-1nt2c2vg.'))).mode & 0o100).toBe(0o100);
+    expect(await readFile(join(hostDir, variant.rgName))).toEqual(rg);
+    expect((await stat(join(hostDir, variant.rgName))).mode & 0o100).toBe(0o100);
     // The same binary reuses its extracted copy.
     expect(await prepareFreebuffClient(options)).toEqual({ bundle });
 
-    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('0.2.39', '0.2.38')]]));
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', variant.bundle.replace('0.2.39', '0.2.38')]]));
     await expect(prepareFreebuffClient(options)).rejects.toThrow(`Freebuff ${FREEBUFF_CLIENT_VERSION} is required for client tool calls`);
-    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('overrides:O??{}', 'overrides:H??{}')]]));
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', variant.bundle.replace(/overrides:\w\?\?\{\}/, 'overrides:H??{}')]]));
     await expect(prepareFreebuffClient(options)).rejects.toThrow('Freebuff bundle does not match the tool-call patch');
   });
 

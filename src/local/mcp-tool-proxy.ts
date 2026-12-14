@@ -159,6 +159,8 @@ class Session {
   private readonly terminal = deferred<Completion>();
   private batch: NodeJS.Timeout | undefined;
   private idle?: NodeJS.Timeout;
+  private abortGraceTimer: NodeJS.Timeout | undefined;
+  private abortedWith?: { reason: unknown };
   private listener?: ReturnType<typeof createServer>;
   private readonly validators: ReturnType<typeof compileToolSchemas>;
   private readonly names = new Map<string, string>();
@@ -478,10 +480,38 @@ class Session {
   }
 
   wait(signal: AbortSignal) {
-    const abort = () => this.close(signal.reason);
+    const abort = () => this.abort(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
+  }
+
+  abortedReason(fallback: unknown): unknown {
+    return this.abortedWith ? this.abortedWith.reason : fallback;
+  }
+
+  private tearDownResources(error: unknown) {
+    this.lifetime.abort(error);
+    clearTimeout(this.batch);
+    clearTimeout(this.idle);
+    this.waitingForUsage = false;
+    this.pendingByTurn.clear();
+    this.usageWaiters.length = 0;
+    this.listener?.close();
+    this.listener?.closeAllConnections();
+    for (const call of this.pending.values()) call.reject(error);
+    this.pending.clear();
+  }
+
+  abort(error: unknown) {
+    this.abortedWith ??= { reason: error };
+    this.tearDownResources(error);
+    // Let the launching transport finish its abort teardown (e.g. PTY screen error
+    // classification) before falling back to the raw abort reason.
+    if (!this.abortGraceTimer) {
+      this.abortGraceTimer = setTimeout(() => this.close(error), 3000);
+      this.abortGraceTimer.unref();
+    }
   }
 
   resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
@@ -527,17 +557,10 @@ class Session {
   }
 
   close(error: unknown) {
+    clearTimeout(this.abortGraceTimer);
+    this.abortGraceTimer = undefined;
     this.terminal.reject(error);
-    this.lifetime.abort(error);
-    clearTimeout(this.batch);
-    clearTimeout(this.idle);
-    this.waitingForUsage = false;
-    this.pendingByTurn.clear();
-    this.usageWaiters.length = 0;
-    this.listener?.close();
-    this.listener?.closeAllConnections();
-    for (const call of this.pending.values()) call.reject(error);
-    this.pending.clear();
+    this.tearDownResources(error);
   }
 }
 
@@ -589,8 +612,11 @@ export class McpToolProxy {
   }
 
   private startSession(session: Session, signal: AbortSignal, launch: (session: Session) => Promise<void>) {
-    const done = launch(session).catch(error => session.close(error)).finally(() => {
-      session.close(new SourceError('cancelled', 'MCP session ended'));
+    const done = launch(session).catch(error => {
+      const classified = error instanceof SourceError && ['quota', 'logged_out', 'refused'].includes(error.code);
+      session.close(classified ? error : session.abortedReason(error));
+    }).finally(() => {
+      session.close(session.abortedReason(new SourceError('cancelled', 'MCP session ended')));
       this.sessions.delete(session);
     });
     this.sessions.set(session, done);

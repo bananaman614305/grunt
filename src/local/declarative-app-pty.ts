@@ -9,7 +9,7 @@ import {
   withAppLock
 } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
-import { freebuffRuntimeHook } from './declarative-app-freebuff.js';
+import { freebuffRuntimeHook, hasFreebuffCliRefusal } from './declarative-app-freebuff.js';
 import { hermesRuntimeHook } from './declarative-app-hermes.js';
 import type {
   PreparedProviderTurn,
@@ -22,7 +22,8 @@ import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } 
 import { withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
-import { SourceError, preventReplay, requestRefusal, withUsageCounts } from './source-contract.js';
+import { PromptPolicyRefusal } from './provider-error.js';
+import { SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
 export const DEFAULT_TUI_TIMEOUT_MS = 30000;
@@ -34,6 +35,68 @@ export type {
   PtyTransportConfig,
   TuiExecutionOptions
 } from './declarative-app-hook.js';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripConversationSegment(sample: string, text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length < 3 || !sample) return sample;
+  const exactAt = sample.indexOf(trimmed);
+  if (exactAt >= 0) {
+    const before = exactAt > 0 ? sample[exactAt - 1]! : '';
+    const after = exactAt + trimmed.length < sample.length ? sample[exactAt + trimmed.length]! : '';
+    if (!/\w/.test(before) && !/\w/.test(after)) {
+      return sample.slice(0, exactAt) + sample.slice(exactAt + trimmed.length);
+    }
+  }
+  if (trimmed.length <= 4096) {
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1) {
+      const pattern = new RegExp(tokens.map(escapeRegExp).join('\\s+'));
+      const match = pattern.exec(sample);
+      if (match) {
+        const start = match.index;
+        const end = start + match[0].length;
+        const before = start > 0 ? sample[start - 1]! : '';
+        const after = end < sample.length ? sample[end]! : '';
+        if (!/\w/.test(before) && !/\w/.test(after)) {
+          return sample.slice(0, start) + sample.slice(end);
+        }
+      }
+    }
+  }
+  return sample;
+}
+
+function extractConversationTexts(root: unknown, errorLeaf?: string): string[] {
+  const collected: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed.length >= 4 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      collected.push(trimmed);
+    }
+  };
+  const visit = (node: unknown, depth: number) => {
+    if (depth > 8 || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (errorLeaf && key === errorLeaf) continue;
+      if (key === 'content' || key === 'text') add(value);
+      else if (value && typeof value === 'object') visit(value, depth + 1);
+    }
+  };
+  visit(root, 0);
+  // Strip longer conversation segments first so sub-fragments do not leave partial lines behind.
+  return collected.sort((a, b) => b.length - a.length);
+}
 
 export async function runTui(
   id: string,
@@ -83,31 +146,29 @@ export async function runTui(
     }
     return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
   };
-  const stripPromptEcho = (sample: string): string => {
-    const trimmed = prompt.trim();
-    if (!dispatched || trimmed.length < 3) return sample;
-    const at = sample.indexOf(trimmed);
-    if (at < 0) return sample;
-    const before = at > 0 ? sample[at - 1]! : '';
-    const after = at + trimmed.length < sample.length ? sample[at + trimmed.length]! : '';
-    if (/\w/.test(before) || /\w/.test(after)) return sample;
-    return sample.slice(0, at) + sample.slice(at + trimmed.length);
+  let transcriptTexts: string[] = [];
+  const errorLeaf = out.type === 'persisted-json' && out.errorPath ? out.errorPath.split('.').at(-1) : undefined;
+  const stripConversationText = (sample: string): string => {
+    let cleaned = replySpans ? sample.replace(replySpans, '') : sample;
+    if (dispatched) cleaned = stripConversationSegment(cleaned, prompt);
+    for (const text of transcriptTexts) cleaned = stripConversationSegment(cleaned, text);
+    return cleaned;
   };
-  const terminalError = (sample: string) => {
-    const cleaned = stripPromptEcho(replySpans ? sample.replace(replySpans, '') : sample);
-    return classifyCliError(id, cleaned.slice(-16384), transport.errors);
-  };
-  const classifyScreenError = (sample: string, excludeText = ''): SourceError | undefined => {
+  const terminalError = (sample: string) =>
+    classifyCliError(id, stripConversationText(sample).slice(-16384), transport.errors);
+  // Live persisted-json screen checks match provider status/modal errors (auth/quota/CLI-only)
+  // against screen text outside conversation text; prompt refusals arrive via errorPath or exit.
+  const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
+    const statusText = stripConversationText(sample);
+    if (hasFreebuffCliRefusal(statusText)) return new PromptPolicyRefusal(`${id} refused the prompt`);
     const patterns = transport.errors;
     if (!patterns) return undefined;
-    const matches = (pattern?: string) => {
-      if (!pattern) return false;
-      const re = new RegExp(pattern, 'i');
-      return re.test(sample) && (!excludeText || !re.test(excludeText));
-    };
-    if (matches(patterns.quota)) return new SourceError('quota', `${id} reported quota exhaustion`);
-    if (matches(patterns.loggedOut)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
-    if (matches(patterns.refused)) return preventReplay(new SourceError('refused', `${id} refused the request`), '');
+    if (patterns.quota && new RegExp(patterns.quota, 'i').test(statusText)) {
+      return new SourceError('quota', `${id} reported quota exhaustion`);
+    }
+    if (patterns.loggedOut && new RegExp(patterns.loggedOut, 'i').test(statusText)) {
+      return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+    }
     return undefined;
   };
   const classifyTerminal = () => {
@@ -126,7 +187,7 @@ export async function runTui(
       const state = await pane.state();
       if (state.exited) throw terminalError(screen);
       if (out.type === 'persisted-json') {
-        const screenError = classifyScreenError(screen);
+        const screenError = classifyLiveScreenStatus(screen);
         if (screenError) throw screenError;
       }
       const promptLine = promptPattern ? screen.split('\n').findLast(line => line.trim() && promptPattern.test(line)) : undefined;
@@ -149,6 +210,7 @@ export async function runTui(
     await pane.submit(prompt);
     let previousFile = initialOutput;
     let lastChange = performance.now();
+    let lastScreenChange = lastChange;
     const answers = (transport.answers ?? []).map(step => ({ pattern: new RegExp(step.match, 'm'), send: terminalPasteText(step.send, true), sent: false }));
     while (true) {
       const current = stripTerminalAnsi(await pane.screen(screenOptions));
@@ -157,15 +219,21 @@ export async function runTui(
         answer.sent = true;
         await pane.submit(answer.send);
         lastChange = performance.now();
+        lastScreenChange = lastChange;
       }
       const file = await readOutput();
-      if (current !== screen || file !== previousFile) {
+      if (current !== screen) {
         screen = current;
+        lastScreenChange = performance.now();
+        lastChange = lastScreenChange;
+      }
+      if (file !== previousFile) {
         previousFile = file;
         lastChange = performance.now();
       }
       const state = await pane.state();
       const idle = performance.now() - Math.max(lastChange, state.activity);
+      const screenIdle = performance.now() - lastScreenChange;
       diagnostics = stripTerminalAnsi(state.output);
       const recentOutputLines = diagnostics.split('\n')
         .map(line => line.replaceAll('\r', '').trimEnd())
@@ -180,24 +248,25 @@ export async function runTui(
       // A completion flag or an error report ends the reply even while the TUI keeps redrawing.
       const marked = out.type === 'persisted-json' && (out.completePath !== undefined || out.errorPath !== undefined);
       let reportedError: string | undefined;
-      if (marked || idle >= settle || state.exited) {
-        if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
-          try {
-            const parsed: unknown = JSON.parse(file);
+      if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
+        try {
+          const parsed: unknown = JSON.parse(file);
+          transcriptTexts = extractConversationTexts(parsed, errorLeaf);
+          if (marked || idle >= settle || state.exited) {
             const reported = out.errorPath === undefined ? undefined : getByDotPath(parsed, out.errorPath, true);
             if (typeof reported === 'string' && reported.trim()) reportedError = reported;
             const value = getByDotPath(parsed, out.textPath, true);
             const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
             if (reportedError === undefined && complete && typeof value === 'string' && value.trim()) return value;
-          } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
-        }
+          }
+        } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
       }
       if (reportedError !== undefined) {
         const classified = classifyCliError(id, reportedError, transport.errors);
         throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
       }
-      if (out.type === 'persisted-json' && (file === undefined || file === initialOutput)) {
-        const screenError = classifyScreenError(current, prompt);
+      if (out.type === 'persisted-json' && (screenIdle >= settle || state.exited)) {
+        const screenError = classifyLiveScreenStatus(current);
         if (screenError) throw screenError;
       }
       if (idle >= settle || state.exited) {

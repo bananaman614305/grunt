@@ -703,6 +703,8 @@ export interface Source {
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
   metadataOnlyMaintenance?: boolean | undefined;
+  // Terminal/PTY sources inspect their rendered screen during abort teardown to classify provider errors.
+  classifiesAbortError?: boolean | undefined;
   // Adapters may report meaningful output for latency observations.
   reportsOutput?: boolean;
   reportsProgress?: boolean;

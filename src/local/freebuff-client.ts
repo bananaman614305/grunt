@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { join, posix } from 'node:path';
+import { FREEBUFF_PINNED_VERSION } from '../registry.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { shellQuote } from './process-utils.js';
 
@@ -14,7 +15,7 @@ import { shellQuote } from './process-utils.js';
 // bundle out of that pinned binary, changes only where local tools run,
 // and starts that bundle with the same binary acting as Bun (BUN_BE_BUN=1).
 // Every other part of the app (agent, requests, device key, login) is stock.
-export const FREEBUFF_CLIENT_VERSION = '0.2.39';
+export const FREEBUFF_CLIENT_VERSION = FREEBUFF_PINNED_VERSION;
 export const FREEBUFF_BINARY = 'bin/freebuff';
 export const FREEBUFF_ARCHIVE_ENTRIES: ReadonlySet<string> = new Set(['freebuff', 'tree-sitter.wasm']);
 export const FREEBUFF_NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org';
@@ -149,33 +150,59 @@ export function bunStandaloneModules(binary: Buffer): { entry: number; modules: 
   return { entry, modules };
 }
 
-// Each anchor must occur exactly once in the pinned bundle. A different build
-// fails closed instead of being patched in the wrong place.
-const PATCHES: readonly { anchor: string; replacement: string }[] = [
-  {
-    // requestToolCall hands the local tools to Grunt through the SDK's own
-    // per-tool override hook; the app keeps its own overrides (ask_user).
-    anchor: 'mcpConfig:r$},overrides:O??{},',
-    replacement: 'mcpConfig:r$},overrides:globalThis.__gruntFreebuffBridge?{...O,...globalThis.__gruntFreebuffBridge.tools}:O??{},',
-  },
-  {
-    // read_files reaches the client through the same reader, so the app's
-    // ignore rules for secret files still apply.
-    anchor: 'let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:O?.read_files,',
-    replacement: 'let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:globalThis.__gruntFreebuffBridge?.readFiles??O?.read_files,',
-  },
-  {
-    // write_file and str_replace read the file they change through the
-    // client too, so Freebuff works out the change against the client's file.
-    anchor: 'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:O?.read_files,',
-    replacement: 'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:globalThis.__gruntFreebuffBridge?.readOptional??O?.read_files,',
-  },
-  {
-    // The app's project fence resolves paths in its own (empty) folder; the
-    // client applies its own rules to its project.
-    anchor: 'if(!sA||O?.read_files)return w$(M$);',
-    replacement: 'if(!sA||O?.read_files||globalThis.__gruntFreebuffBridge)return w$(M$);',
-  },
+interface FreebuffPatchSpec {
+  readonly mcpConfig: string;
+  readonly overrides: string;
+  readonly readFn: string;
+  readonly pathsArg: string;
+  readonly readHelper: string;
+  readonly fileWindows: string;
+  readonly filePath: string;
+  readonly optionalResult: string;
+  readonly projectFence: string;
+}
+
+function buildPatches(spec: FreebuffPatchSpec): readonly { anchor: string; replacement: string }[] {
+  return [
+    {
+      // requestToolCall hands the local tools to Grunt through the SDK's own
+      // per-tool override hook; the app keeps its own overrides (ask_user).
+      anchor: `mcpConfig:${spec.mcpConfig}},overrides:${spec.overrides}??{},`,
+      replacement: `mcpConfig:${spec.mcpConfig}},overrides:globalThis.__gruntFreebuffBridge?{...${spec.overrides},...globalThis.__gruntFreebuffBridge.tools}:${spec.overrides}??{},`,
+    },
+    {
+      // read_files reaches the client through the same reader, so the app's
+      // ignore rules for secret files still apply.
+      anchor: `let ${spec.readFn}=(${spec.pathsArg})=>${spec.readHelper}({filePaths:${spec.pathsArg},fileWindows:${spec.fileWindows},override:${spec.overrides}?.read_files,`,
+      replacement: `let ${spec.readFn}=(${spec.pathsArg})=>${spec.readHelper}({filePaths:${spec.pathsArg},fileWindows:${spec.fileWindows},override:globalThis.__gruntFreebuffBridge?.readFiles??${spec.overrides}?.read_files,`,
+    },
+    {
+      // write_file and str_replace read the file they change through the
+      // client too, so Freebuff works out the change against the client's file.
+      anchor: `requestOptionalFile:async({filePath:${spec.filePath}})=>{let ${spec.optionalResult}=await ${spec.readHelper}({filePaths:[${spec.filePath}],override:${spec.overrides}?.read_files,`,
+      replacement: `requestOptionalFile:async({filePath:${spec.filePath}})=>{let ${spec.optionalResult}=await ${spec.readHelper}({filePaths:[${spec.filePath}],override:globalThis.__gruntFreebuffBridge?.readOptional??${spec.overrides}?.read_files,`,
+    },
+    {
+      // The app's project fence resolves paths in its own (empty) folder; the
+      // client applies its own rules to its project.
+      anchor: `if(!${spec.projectFence}||${spec.overrides}?.read_files)return ${spec.readFn}(${spec.filePath});`,
+      replacement: `if(!${spec.projectFence}||${spec.overrides}?.read_files||globalThis.__gruntFreebuffBridge)return ${spec.readFn}(${spec.filePath});`,
+    },
+  ];
+}
+
+// Verified anchor sets for all six supported Freebuff 0.2.39 release artifacts
+// (linux-x64 / linux-x64-baseline, linux-arm64, darwin-x64 / darwin-x64-baseline, darwin-arm64).
+// Exactly one set must match uniquely; any other build fails closed.
+const PATCH_SETS: readonly (readonly { anchor: string; replacement: string }[])[] = [
+  // linux-x64 & linux-x64-baseline
+  buildPatches({ mcpConfig: 'r$', overrides: 'O', readFn: 'w$', pathsArg: 'zL', readHelper: 'dYA', fileWindows: 'oA', filePath: 'M$', optionalResult: 'oA', projectFence: 'sA' }),
+  // linux-arm64
+  buildPatches({ mcpConfig: 'tT', overrides: 'I', readFn: 'iT', pathsArg: 'UA', readHelper: 'oF_', fileWindows: 'r_', filePath: 'HT', optionalResult: 'r_', projectFence: 's_' }),
+  // darwin-x64 & darwin-x64-baseline
+  buildPatches({ mcpConfig: 'rL', overrides: 'S', readFn: 'kL', pathsArg: 'yI', readHelper: 'wVA', fileWindows: 'tA', filePath: 'FL', optionalResult: 'tA', projectFence: 'sA' }),
+  // darwin-arm64
+  buildPatches({ mcpConfig: 'sR', overrides: 'S', readFn: 'mR', pathsArg: 'b9', readHelper: 'SLA', fileWindows: 'rA', filePath: '$R', optionalResult: 'rA', projectFence: 'tA' }),
 ];
 
 // Runs before the bundle body. It reads the bridge address once, removes it
@@ -191,8 +218,14 @@ export function patchFreebuffBundle(source: string, assets: Map<string, string>)
   if (!source.includes(`CODEBUFF_CLI_VERSION:"${FREEBUFF_CLIENT_VERSION}"`)) {
     throw new Error(`Freebuff ${FREEBUFF_CLIENT_VERSION} is required for client tool calls`);
   }
+  const hasUniqueAnchor = (text: string, anchor: string) => {
+    const first = text.indexOf(anchor);
+    return first >= 0 && text.indexOf(anchor, first + 1) < 0;
+  };
+  const matchingSets = PATCH_SETS.filter(set => set.every(({ anchor }) => hasUniqueAnchor(source, anchor)));
+  if (matchingSets.length !== 1) throw new Error('Freebuff bundle does not match the tool-call patch');
   let patched = source;
-  for (const { anchor, replacement } of PATCHES) {
+  for (const { anchor, replacement } of matchingSets[0]!) {
     const first = patched.indexOf(anchor);
     if (first < 0 || patched.indexOf(anchor, first + 1) >= 0) throw new Error('Freebuff bundle does not match the tool-call patch');
     patched = patched.slice(0, first) + replacement + patched.slice(first + anchor.length);
@@ -215,7 +248,7 @@ export async function prepareFreebuffClient(options: { pkg: string; visiblePkg: 
     if (error.code === 'ENOENT') throw new Error('The Freebuff app binary is not installed');
     throw error;
   });
-  const key = createHash('sha256').update(binary).update(JSON.stringify(PATCHES)).update(FREEBUFF_PRELUDE).digest('hex').slice(0, 32);
+  const key = createHash('sha256').update(binary).update(JSON.stringify(PATCH_SETS)).update(FREEBUFF_PRELUDE).digest('hex').slice(0, 32);
   const hostDir = join(options.pkg, BUNDLE_DIR, key);
   const visibleDir = posix.join(options.visiblePkg, BUNDLE_DIR, key);
   const bundle = posix.join(visibleDir, 'freebuff.js');

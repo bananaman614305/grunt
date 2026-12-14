@@ -74,6 +74,12 @@ import { readTerminalVaultKey } from './vault.js';
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
 
+function isTimeoutAbortReason(reason: unknown): boolean {
+  if (reason instanceof SourceError && reason.code === 'timeout') return true;
+  return reason !== null && typeof reason === 'object' && 'name' in reason
+    && (reason as { name?: unknown }).name === 'TimeoutError';
+}
+
 const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | undefined) =>
   app?.execution === 'inference' && (app.transport.type === 'local-http' || Boolean(app.mcpToolProxy));
 
@@ -237,6 +243,10 @@ export class DeclarativeApp implements Source {
 
   get inferenceOnly(): boolean {
     return this.entry()?.declarativeApp.execution === 'inference';
+  }
+
+  get classifiesAbortError(): boolean {
+    return this.entry()?.declarativeApp.transport.type === 'pty-tui';
   }
 
   async hasConfiguredAccess() {
@@ -813,6 +823,7 @@ export class DeclarativeApp implements Source {
       const ptyTerminalError = transportType === 'pty-tui'
         && error instanceof SourceError
         && ['quota', 'logged_out', 'refused'].includes(error.code);
+      if (caller.aborted && !isTimeoutAbortReason(caller.reason)) caller.throwIfAborted();
       if (!ptyTerminalError) {
         caller.throwIfAborted();
         if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);

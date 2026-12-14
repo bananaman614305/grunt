@@ -3292,7 +3292,7 @@ if (process.argv[2] === 'login') {
   await source.close();
 });
 
-it.skipIf(!realBwrap || !hasTmux)('fast-fails persisted-json pty-tui with logged_out when the rendered screen shows Freebuff invalid-key login modal and preserves it on caller deadline abort', async () => {
+it.skipIf(!realBwrap || !hasTmux)('fast-fails persisted-json pty-tui on real login modals without rejecting healthy 403 replies and preserves logged_out across text, native tool, and maintenance deadlines', async () => {
   const fixture = `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
@@ -3305,35 +3305,63 @@ process.stdin.on('data', chunk => {
   if (end < 0 || !input.slice(end + 6).includes('\\r')) return;
   const prompt = input.slice(input.indexOf('\\x1b[200~') + 6, end);
   input = '';
+  const dir = path.join(process.env.HOME, '.config/manicode/projects/work/chats/' + Math.random().toString(16).slice(2));
+  const writeChat = (messages) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'chat-messages.json'), JSON.stringify(messages));
+  };
   if (prompt === 'EXPIRED_LOGIN') {
     setTimeout(() => {
-      // Simulate full-screen TUI redraws (>16 KiB of noise) followed by the invalid-key login screen.
       process.stdout.write('R'.repeat(20000));
       process.stdout.write('\\x1b[2J\\x1b[H⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
-    }, 100);
+    }, 80);
     return;
   }
-  if (prompt === 'DEADLINE_LOGIN') {
-    // Emit >16 KiB of full-screen redraw noise and generic 401/Unauthorized screen (not matching explicit loggedOut regex)
-    // so only the abort/timeout catch path classifies from rendered screen instead of truncated diagnostics.
+  if (prompt === 'PARTIAL_THEN_LOGIN') {
+    // Write an incomplete transcript first, then switch to the login modal.
+    writeChat([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Starting task...' }], isComplete: false }
+    ]);
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'Why does my app say Please log in again? EXPIRED') {
+    process.stdout.write('\\n> ' + prompt + '\\n');
+    setTimeout(() => {
+      process.stdout.write('\\n⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'EXPLAIN_403') {
+    // Ordinary healthy explanation of HTTP 403 Forbidden written on screen past settleMs before chat-messages.json finishes.
+    process.stdout.write('\\n> ' + prompt + '\\nHTTP 403 Forbidden means the server refused to authorize the request.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'HTTP 403 Forbidden means the server refused to authorize the request.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'DEADLINE_LOGIN' || prompt === 'Say hello in one short sentence.') {
+    // >16 KiB of full-screen redraw noise followed by generic 401/Unauthorized screen so only abort teardown classifies it.
     process.stdout.write('R'.repeat(20000));
     process.stdout.write('\\x1b[2J\\x1b[HAuthentication required: HTTP 401 unauthorized\\n');
     return;
   }
   if (prompt.includes('USER_CANCEL')) {
-    // Echo the user prompt (which contains "401 unauthorized") and stay busy with no provider error.
     process.stdout.write('\\n> ' + prompt + '\\nWorking...\\n');
     return;
   }
-  // Echo prompt containing "not logged in" and still finish normally via persisted JSON.
   process.stdout.write('\\n> ' + prompt + '\\n');
-  const dir = path.join(process.env.HOME, '.config/manicode/projects/work/chats/c1');
-  fs.mkdirSync(dir, { recursive: true });
   setTimeout(() => {
-    fs.writeFileSync(path.join(dir, 'chat-messages.json'), JSON.stringify([
+    writeChat([
       { variant: 'user', content: prompt },
       { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'echoed ok' }], isComplete: true }
-    ]));
+    ]);
   }, 150);
 });
 `;
@@ -3349,39 +3377,62 @@ process.stdin.on('data', chunk => {
       loggedOut: 'Press ENTER to login|not logged in|log ?in again',
       refused: 'usage policy|relaying requests|did not send this message|403|forbidden|refused'
     }
-  }, fixture, realBwrap!, 120000);
+  }, fixture, realBwrap!, 120000, undefined, { mcpToolProxy: { type: 'freebuff-client' } });
+  const readTool = [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
   try {
-    // 1) Invalid-key login modal fast-fails as logged_out well before the caller deadline.
-    const started = performance.now();
-    await expect(source.complete(
-      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'EXPIRED_LOGIN' }] },
-      AbortSignal.timeout(15000)
-    )).rejects.toMatchObject({ code: 'logged_out' });
-    expect(performance.now() - started).toBeLessThan(8000);
+    // 1) Ordinary explanation of HTTP 403 Forbidden succeeds and does not false-positive as refused.
+    const explained = await source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'EXPLAIN_403' }] },
+      AbortSignal.timeout(10000)
+    );
+    expect(explained.text).toContain('HTTP 403 Forbidden');
 
-    // 2) When caller deadline aborts before adapter timeout, rendered screen classification is preserved as logged_out
-    //    even after >16 KiB of full-screen redraws would have obscured raw diagnostics.
-    await expect(source.complete(
-      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
-      AbortSignal.timeout(1200)
-    )).rejects.toMatchObject({ code: 'logged_out' });
-
-    // 3) Genuine caller cancellation with no provider error on screen propagates the abort reason (even if prompt mentions 401).
-    const cancel = new AbortController();
-    const cancelReason = new Error('user cancelled request');
-    setTimeout(() => cancel.abort(cancelReason), 600);
-    await expect(source.complete(
-      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'USER_CANCEL explain 401 unauthorized' }] },
-      cancel.signal
-    )).rejects.toBe(cancelReason);
-
-    // 4) User prompt mentioning "not logged in" echoed on screen does not false-positive as logged_out.
+    // 2) Healthy prompt mentioning "not logged in" succeeds when echoed on screen.
     const normal = await source.complete(
       { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'why does my app say not logged in?' }] },
       AbortSignal.timeout(10000)
     );
     expect(normal.text).toBe('echoed ok');
+
+    // 3) Invalid-key login modal fast-fails as logged_out (fresh, with partial transcript, and when prompt mentions login wording).
+    for (const prompt of ['EXPIRED_LOGIN', 'PARTIAL_THEN_LOGIN', 'Why does my app say Please log in again? EXPIRED']) {
+      const started = performance.now();
+      await expect(source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(15000)
+      ), prompt).rejects.toMatchObject({ code: 'logged_out' });
+      expect(performance.now() - started, prompt).toBeLessThan(8000);
+    }
+
+    // 4) Direct text turn hitting caller deadline preserves logged_out from rendered screen (past >16 KiB redraw noise).
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
+      AbortSignal.timeout(1200)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+
+    // 5) Native tool turn (freebuff-client via McpToolProxy) hitting caller deadline also preserves logged_out.
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, sessionId: 'tool-deadline', tools: readTool, messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
+      AbortSignal.timeout(1200)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+
+    // 6) Maintenance check hitting deadline preserves { outcome: 'failed', code: 'logged_out' } (not deferred cancelled).
+    const sources = new Sources([source], undefined, new Set(), 1200);
+    const maintenanceResult = await sources.check(source.id, new AbortController().signal);
+    expect(maintenanceResult).toEqual({ outcome: 'failed', code: 'logged_out' });
+
+    // 7) Genuine cancellation propagates the cancel reason on text turn, native tool turn, and maintenance check (even on unauthorized screen).
+    for (const [label, run] of [
+      ['text', (sig: AbortSignal) => source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] }, sig)],
+      ['native-tool', (sig: AbortSignal) => source.complete({ model: 'local', cwd: '/', stream: false, sessionId: 'tool-cancel', tools: readTool, messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] }, sig)],
+      ['maintenance', (sig: AbortSignal) => new Sources([source]).check(source.id, sig)]
+    ] as const) {
+      const cancel = new AbortController();
+      const cancelReason = new Error(`user cancelled ${label}`);
+      setTimeout(() => cancel.abort(cancelReason), 600);
+      await expect(run(cancel.signal), label).rejects.toBe(cancelReason);
+    }
   } finally {
     await source.close();
   }
-}, 30000);
+}, 45000);

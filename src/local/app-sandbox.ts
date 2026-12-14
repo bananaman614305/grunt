@@ -1,7 +1,7 @@
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
+import { closeSync, constants, createReadStream, existsSync, openSync, watch } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
+import { createGunzip } from 'node:zlib';
 import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
@@ -986,58 +987,268 @@ async function fetchPublicHttpsBytes(
   throw new SourceError('upstream', 'Archive download failed');
 }
 
-/** Validate tar.gz entries before extraction: reject traversal, absolute paths, links, special files, and oversized archives. */
+const MAX_TAR_METADATA_BYTES = 64 * 1024;
+const TAR_BLOCK_BYTES = 512;
+
+function parseTarOctal(field: Buffer): number | undefined {
+  const nul = field.indexOf(0);
+  const text = field.subarray(0, nul >= 0 ? nul : field.length).toString('ascii').trim();
+  if (!text) return 0;
+  if (!/^[0-7]+$/.test(text)) return undefined;
+  const value = Number.parseInt(text, 8);
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function parseTarSize(field: Buffer): number | undefined {
+  if ((field[0]! & 0x80) !== 0) {
+    // GNU base-256 big-endian size; reject negative values.
+    if ((field[0]! & 0x40) !== 0) return undefined;
+    let value = BigInt(field[0]! & 0x7f);
+    for (let i = 1; i < field.length; i++) value = (value << 8n) | BigInt(field[i]!);
+    if (value > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+    return Number(value);
+  }
+  return parseTarOctal(field);
+}
+
+function verifyTarHeaderChecksum(header: Buffer): boolean {
+  const expected = parseTarOctal(header.subarray(148, 156));
+  if (expected === undefined) return false;
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_BYTES; i++) {
+    const byte = i >= 148 && i < 156 ? 0x20 : header[i]!;
+    unsignedSum += byte;
+    signedSum += byte >= 128 ? byte - 256 : byte;
+  }
+  return expected === unsignedSum || expected === signedSum;
+}
+
+function readTarNulString(field: Buffer): string {
+  const nul = field.indexOf(0);
+  return field.subarray(0, nul >= 0 ? nul : field.length).toString('utf8');
+}
+
+function parsePaxRecords(data: Buffer): { path?: string; size?: number } {
+  const result: { path?: string; size?: number } = {};
+  let offset = 0;
+  while (offset < data.length) {
+    const space = data.indexOf(0x20, offset);
+    if (space <= offset) throw new SourceError('refused', 'Could not parse archive PAX metadata');
+    const lenText = data.subarray(offset, space).toString('ascii');
+    if (!/^\d+$/.test(lenText)) throw new SourceError('refused', 'Could not parse archive PAX metadata');
+    const recordLen = Number(lenText);
+    if (!Number.isSafeInteger(recordLen) || recordLen <= space - offset + 1 || offset + recordLen > data.length) {
+      throw new SourceError('refused', 'Could not parse archive PAX metadata');
+    }
+    const record = data.subarray(space + 1, offset + recordLen);
+    if (record.at(-1) !== 0x0a) throw new SourceError('refused', 'Could not parse archive PAX metadata');
+    const eq = record.indexOf(0x3d);
+    if (eq <= 0) throw new SourceError('refused', 'Could not parse archive PAX metadata');
+    const key = record.subarray(0, eq).toString('utf8');
+    const value = record.subarray(eq + 1, record.length - 1).toString('utf8');
+    if (key === 'path') {
+      result.path = value;
+    } else if (key === 'size') {
+      if (!/^\d+$/.test(value)) throw new SourceError('refused', 'Invalid archive entry size');
+      const parsed = Number(value);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) throw new SourceError('refused', 'Invalid archive entry size');
+      result.size = parsed;
+    }
+    offset += recordLen;
+  }
+  return result;
+}
+
+/**
+ * Validate tar.gz entries directly from the decompressed POSIX/USTAR/GNU/PAX tar stream
+ * so validation is identical across GNU tar (Linux) and BSD tar (macOS) and checks exact
+ * member names without trimming whitespace.
+ */
 export async function validateTarGzArchive(
   archivePath: string,
   signal: AbortSignal,
   options?: { allowedEntries?: ReadonlySet<string>; requiredEntries?: readonly string[] }
 ): Promise<void> {
-  let stdout: string;
-  try {
-    ({ stdout } = await execFileAsync('tar', ['-tvzf', archivePath], { signal, maxBuffer: 8 * 1024 * 1024 }));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new SourceError('not_installed', withRunHint('Extracting app archives requires tar.', tarInstallCommand(), 'npx usegrunt setup'));
-    }
-    throw error;
-  }
-  const lines = stdout.split('\n').filter(Boolean);
-  if (lines.length > MAX_ARCHIVE_ENTRIES) throw new SourceError('refused', 'Archive contains too many entries');
-  let totalBytes = 0;
+  signal.throwIfAborted();
+  const maxStreamBytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES + MAX_ARCHIVE_ENTRIES * TAR_BLOCK_BYTES + 16 * 1024 * 1024;
+  const fileStream = createReadStream(archivePath);
+  const gunzip = createGunzip();
+  const onAbort = () => {
+    const err = signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    fileStream.destroy(err);
+    gunzip.destroy(err);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  fileStream.pipe(gunzip);
+
   const seenFiles = new Set<string>();
-  for (const line of lines) {
-    const typeChar = line[0];
-    if (typeChar !== '-' && typeChar !== 'd') {
+  let entryCount = 0;
+  let totalBytes = 0;
+  let streamBytes = 0;
+  let pending = Buffer.alloc(0);
+  let skipBytes = 0;
+  let collectMeta: { kind: 'pax' | 'pax-global' | 'gnu-longname'; size: number; padded: number; chunks: Buffer[]; collected: number } | undefined;
+  let globalPax: { path?: string; size?: number } = {};
+  let nextPax: { path?: string; size?: number } | undefined;
+  let nextLongName: string | undefined;
+  let eofReached = false;
+
+  const processHeader = (header: Buffer) => {
+    if (header.every(byte => byte === 0)) {
+      eofReached = true;
+      return;
+    }
+    if (!verifyTarHeaderChecksum(header)) {
+      throw new SourceError('refused', 'Could not parse archive entry metadata');
+    }
+    const typeByte = header[156]!;
+    const typeChar = typeByte === 0 ? '0' : String.fromCharCode(typeByte);
+    const headerSize = parseTarSize(header.subarray(124, 136));
+    if (headerSize === undefined) throw new SourceError('refused', 'Invalid archive entry size');
+
+    if (typeChar === 'x' || typeChar === 'g' || typeChar === 'L') {
+      if (headerSize > MAX_TAR_METADATA_BYTES) {
+        throw new SourceError('refused', 'Archive metadata entry exceeds limit');
+      }
+      const padded = Math.ceil(headerSize / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+      if (padded === 0) {
+        if (typeChar === 'x') nextPax = {};
+        else if (typeChar === 'g') globalPax = {};
+        else nextLongName = '';
+        return;
+      }
+      collectMeta = {
+        kind: typeChar === 'x' ? 'pax' : typeChar === 'g' ? 'pax-global' : 'gnu-longname',
+        size: headerSize,
+        padded,
+        chunks: [],
+        collected: 0
+      };
+      return;
+    }
+
+    const pax = nextPax ? { ...globalPax, ...nextPax } : globalPax;
+    const longName = nextLongName;
+    nextPax = undefined;
+    nextLongName = undefined;
+
+    if (typeChar !== '0' && typeChar !== '5') {
       throw new SourceError('refused', 'Archive contains disallowed link or special file');
     }
-    const match = line.match(/^\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/);
-    if (!match) throw new SourceError('refused', 'Could not parse archive entry metadata');
-    const size = Number(match[1]);
-    const entryPath = match[2]!.trim();
-    if (!Number.isSafeInteger(size) || size < 0) throw new SourceError('refused', 'Invalid archive entry size');
+    entryCount++;
+    if (entryCount > MAX_ARCHIVE_ENTRIES) {
+      throw new SourceError('refused', 'Archive contains too many entries');
+    }
+    const size = pax.size ?? headerSize;
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new SourceError('refused', 'Invalid archive entry size');
+    }
     totalBytes += size;
-    if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
-    if (entryPath.startsWith('/') || entryPath.includes('\\') || entryPath.split('/').some(seg => seg === '..')) {
+    if (totalBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+      throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
+    }
+
+    let entryPath: string;
+    if (pax.path !== undefined) {
+      entryPath = pax.path;
+    } else if (longName !== undefined) {
+      entryPath = longName;
+    } else {
+      const name = readTarNulString(header.subarray(0, 100));
+      const magic = header.subarray(257, 263).toString('ascii');
+      const prefix = magic === 'ustar\0' || magic === 'ustar ' ? readTarNulString(header.subarray(345, 500)) : '';
+      entryPath = prefix ? `${prefix}/${name}` : name;
+    }
+
+    if (!entryPath || entryPath.includes('\0') || entryPath.startsWith('/') || entryPath.includes('\\')
+      || entryPath.split('/').some(seg => seg === '..')) {
       throw new SourceError('refused', 'Archive contains unsafe path traversal');
     }
     const normalized = entryPath.startsWith('./') ? entryPath.slice(2) : entryPath;
     if (options?.allowedEntries) {
-      if (typeChar === 'd') {
+      if (typeChar === '5') {
         if (entryPath !== '.' && entryPath !== './') {
           throw new SourceError('refused', `Archive contains disallowed entry: ${entryPath}`);
         }
-      } else if (!options.allowedEntries.has(normalized)) {
-        throw new SourceError('refused', `Archive contains disallowed entry: ${entryPath}`);
+      } else {
+        if (!options.allowedEntries.has(normalized)) {
+          throw new SourceError('refused', `Archive contains disallowed entry: ${entryPath}`);
+        }
+        if (seenFiles.has(normalized)) {
+          throw new SourceError('refused', `Archive contains duplicate entry: ${entryPath}`);
+        }
       }
     }
-    if (typeChar === '-') seenFiles.add(normalized);
-  }
-  if (options?.requiredEntries) {
-    for (const required of options.requiredEntries) {
-      if (!seenFiles.has(required)) {
-        throw new SourceError('refused', `Archive is missing required entry: ${required}`);
+    if (typeChar === '0') seenFiles.add(normalized);
+    skipBytes = Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
+  };
+
+  try {
+    for await (const rawChunk of gunzip) {
+      const chunk = rawChunk as Buffer;
+      streamBytes += chunk.length;
+      if (streamBytes > maxStreamBytes) {
+        throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
+      }
+      if (eofReached) continue;
+      let offset = 0;
+      while (offset < chunk.length && !eofReached) {
+        if (collectMeta) {
+          const need = collectMeta.padded - collectMeta.collected;
+          const take = Math.min(need, chunk.length - offset);
+          collectMeta.chunks.push(chunk.subarray(offset, offset + take));
+          collectMeta.collected += take;
+          offset += take;
+          if (collectMeta.collected === collectMeta.padded) {
+            const payload = Buffer.concat(collectMeta.chunks).subarray(0, collectMeta.size);
+            if (collectMeta.kind === 'pax') nextPax = { ...nextPax, ...parsePaxRecords(payload) };
+            else if (collectMeta.kind === 'pax-global') globalPax = { ...globalPax, ...parsePaxRecords(payload) };
+            else nextLongName = payload.toString('utf8').replace(/\0+$/, '');
+            collectMeta = undefined;
+          }
+          continue;
+        }
+        if (skipBytes > 0) {
+          const skip = Math.min(skipBytes, chunk.length - offset);
+          skipBytes -= skip;
+          offset += skip;
+          continue;
+        }
+        if (pending.length === 0 && chunk.length - offset >= TAR_BLOCK_BYTES) {
+          processHeader(chunk.subarray(offset, offset + TAR_BLOCK_BYTES));
+          offset += TAR_BLOCK_BYTES;
+          continue;
+        }
+        const need = TAR_BLOCK_BYTES - pending.length;
+        const take = Math.min(need, chunk.length - offset);
+        pending = pending.length ? Buffer.concat([pending, chunk.subarray(offset, offset + take)]) : Buffer.from(chunk.subarray(offset, offset + take));
+        offset += take;
+        if (pending.length === TAR_BLOCK_BYTES) {
+          const header = pending;
+          pending = Buffer.alloc(0);
+          processHeader(header);
+        }
       }
     }
+    if (collectMeta || skipBytes > 0 || pending.length > 0 || entryCount === 0) {
+      throw new SourceError('refused', 'Could not parse archive entry metadata');
+    }
+    if (options?.requiredEntries) {
+      for (const required of options.requiredEntries) {
+        if (!seenFiles.has(required)) {
+          throw new SourceError('refused', `Archive is missing required entry: ${required}`);
+        }
+      }
+    }
+  } catch (error) {
+    if (error instanceof SourceError) throw error;
+    signal.throwIfAborted();
+    throw new SourceError('refused', 'Could not parse archive entry metadata');
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    fileStream.destroy();
+    gunzip.destroy();
   }
 }
 
