@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
-import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
+import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { openCodeApp } from './opencode-app.js';
 import { FreePi } from './freepi.js';
@@ -805,8 +805,6 @@ describe('confirmed exhaustion and demand checks', () => {
 
 it('counts only healthy, unexhausted coding routes and excludes public-only and low-quota routes', async () => {
   expect(RESERVE_CODING_ROUTES).toBe(4);
-  expect(MAX_OPEN_ROUTES).toBe(4);
-  expect(LOW_OPEN_ROUTES).toBe(4);
   const dir = await directory();
   const listed = (id: string) => legacyKiloRegistry.adapters.find(entry => entry.id === id);
   expect(countsTowardRecovery(openCodeApp(dir), dir, listed('opencode'))).toBe(true);

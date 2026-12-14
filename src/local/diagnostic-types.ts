@@ -1,3 +1,4 @@
+import { ID_PATTERN } from '../registry.js';
 import { providerLiveness } from './provider-liveness.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -9,6 +10,7 @@ export const traceDetailTypes = new Set<string>([...detailTypes, ...observationT
 export const diagnosticTypes = ['request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'attempt.usage', 'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker', ...detailTypes, ...observationTypes] as const;
 export const diagnosticStages = ['task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'] as const;
 export const diagnosticWorkDispositions = ['fresh', 'reused', 'deduplicated'] as const;
+export const diagnosticOutcomes = ['passed', 'failed', 'cancelled', 'skipped'] as const;
 export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
 export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
   'input_unsupported', 'context_not_approved', 'request_too_large', 'unavailable', 'already_attempted', 'request_refused', 'quality_tier_preferred', 'native_tools_preferred',
@@ -57,7 +59,7 @@ export type RequestComposition = Record<typeof requestCompositionFields[number],
 export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
   kind: typeof diagnosticKinds[number]; seq?: number; attemptId?: string; source?: string; model?: string;
-  outcome?: 'passed' | 'failed' | 'cancelled' | 'skipped'; durationMs?: number;
+  outcome?: typeof diagnosticOutcomes[number]; durationMs?: number;
   errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; free?: boolean;
   // Content-free reply ending on a successful attempt.finish: mapped finish_reason, whether the reply held tool calls, reasoning tokens when reported.
   codingToolTurn?: boolean; dispatchedToolCallPassed?: boolean; firstOutputMs?: number; acceptedMs?: number;
@@ -78,11 +80,47 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
 export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
 export interface DiagnosticHealth { enabled: true; available: boolean; queued: number; droppedEvents: number; lastWriteAt?: number; error?: 'storage_unavailable' | 'write_failed' | 'queue_full' }
 
-export interface DiagnosticAttemptSummary {
-  total: number; succeeded: number; failed: number; cancelled: number;
+export interface DiagnosticUsageCounters {
   inputTokens: number; cachedInputTokens: number; uncachedInputTokens: number;
   outputTokens: number; reasoningTokens: number;
   unknownInput: number; unknownCachedInput: number; unknownOutput: number; unknownReasoning: number;
+}
+export type DiagnosticUsageSnapshot = Pick<DiagnosticEvent, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'reasoningTokens'>;
+
+const usageCounterKeys = [
+  'inputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'outputTokens', 'reasoningTokens',
+  'unknownInput', 'unknownCachedInput', 'unknownOutput', 'unknownReasoning'
+] as const;
+
+export const emptyDiagnosticUsageCounters = (): DiagnosticUsageCounters => ({
+  inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0,
+  outputTokens: 0, reasoningTokens: 0,
+  unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
+});
+
+export function applyDiagnosticUsage(target: DiagnosticUsageCounters, usage: DiagnosticUsageSnapshot, sign: 1 | -1 = 1) {
+  if (usage.inputTokens === undefined) target.unknownInput += sign;
+  else target.inputTokens += sign * usage.inputTokens;
+  if (usage.inputTokens !== undefined && usage.cachedInputTokens !== undefined && usage.cachedInputTokens <= usage.inputTokens) {
+    target.cachedInputTokens += sign * usage.cachedInputTokens;
+    target.uncachedInputTokens += sign * (usage.inputTokens - usage.cachedInputTokens);
+  } else {
+    target.unknownCachedInput += sign;
+  }
+  if (usage.outputTokens === undefined) target.unknownOutput += sign;
+  else target.outputTokens += sign * usage.outputTokens;
+  if (usage.reasoningTokens === undefined) target.unknownReasoning += sign;
+  else target.reasoningTokens += sign * usage.reasoningTokens;
+}
+
+export function reconcileDiagnosticUsage(target: DiagnosticUsageCounters, before: DiagnosticUsageSnapshot, after: DiagnosticUsageSnapshot) {
+  applyDiagnosticUsage(target, before, -1);
+  applyDiagnosticUsage(target, after, 1);
+  for (const key of usageCounterKeys) target[key] = Math.max(0, target[key]);
+}
+
+export interface DiagnosticAttemptSummary extends DiagnosticUsageCounters {
+  total: number; succeeded: number; failed: number; cancelled: number;
 }
 export interface DiagnosticSummary {
   streamId: string | null;
@@ -130,13 +168,16 @@ export const currentDiagnosticContext = () => context.getStore();
 export const withDiagnosticContext = <T>(value: DiagnosticContext, fn: () => T): T => context.run(value, fn);
 
 export const diagnosticUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-export const diagnosticIdentifier = /^[a-z][a-z0-9-]{0,63}$/;
+export const diagnosticIdentifier = ID_PATTERN;
 const publicModel = /^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,159}$/;
 export const diagnosticRuntimeVersion = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[a-zA-Z0-9][a-zA-Z0-9.-]{0,39})?$/;
 const secret = /(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{12,}|AKIA[a-zA-Z0-9]{12,}|vault:|bearer|https?:|[?@\\\s])/i;
-const integer = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
-const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
-const member = <T extends string>(values: readonly T[], n: unknown): n is T => typeof n === 'string' && values.includes(n as T);
+export const isDiagnosticInteger = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+export const isDiagnosticFinite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
+export const isDiagnosticMember = <T extends string>(values: readonly T[], n: unknown): n is T => typeof n === 'string' && values.includes(n as T);
+const integer = isDiagnosticInteger;
+const finite = isDiagnosticFinite;
+const member = isDiagnosticMember;
 const object = (n: unknown): Record<string, unknown> | undefined => n && typeof n === 'object' && !Array.isArray(n) ? n as Record<string, unknown> : undefined;
 
 export function isDiagnosticModel(value: unknown): value is string {
@@ -182,7 +223,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (member(diagnosticWorkDispositions, v.workDisposition)) result.workDisposition = v.workDisposition;
   if (typeof v.source === 'string' && diagnosticIdentifier.test(v.source) && !secret.test(v.source)) result.source = v.source;
   if (isDiagnosticModel(v.model)) result.model = v.model;
-  if (member(['passed', 'failed', 'cancelled', 'skipped'] as const, v.outcome)) result.outcome = v.outcome;
+  if (member(diagnosticOutcomes, v.outcome)) result.outcome = v.outcome;
   if (member(diagnosticErrors, v.errorCode)) result.errorCode = v.errorCode;
   if (member(diagnosticReasons, v.reason)) result.reason = v.reason;
   if (result.type === 'attempt.failure' && typeof v.replaySafe === 'boolean') result.replaySafe = v.replaySafe;

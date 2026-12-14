@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
+import { modifyPrivateFileAtomic } from './private-file.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
 import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
@@ -135,6 +136,29 @@ it('preserves a deliberate local mode and edits made during activation', async (
   await rollback!();
   expect(await readFile(file, 'utf8')).toBe(manual);
   expect(await migrateAutomaticPool(path, configured)).toBeUndefined();
+});
+
+it('does not overwrite or register rollback over a concurrent selection published during migration', async () => {
+  const path = await directory(), file = join(path, AUTOMATIC_POOL_FILE);
+  await writeFile(join(path, 'installed-sources.json'), JSON.stringify(configured), { mode: 0o600 });
+  const manual = JSON.stringify({ version: 1, mode: 'manual', serviceSources: configured });
+  let releaseWriter!: () => void;
+  const writerGate = new Promise<void>(resolve => { releaseWriter = resolve; });
+  let lockHeld!: () => void;
+  const locked = new Promise<void>(resolve => { lockHeld = resolve; });
+  const concurrentWrite = modifyPrivateFileAtomic(file, async () => {
+    lockHeld();
+    await writerGate;
+    return { next: manual, result: undefined };
+  });
+  await locked;
+  const migration = migrateAutomaticPool(path, configured);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  releaseWriter();
+  await concurrentWrite;
+  const rollback = await migration;
+  expect(rollback).toBeUndefined();
+  expect(await readFile(file, 'utf8')).toBe(manual);
 });
 
 it('accepts and preserves a declarative:app provider arriving only through cached registry sync', async () => {

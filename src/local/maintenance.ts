@@ -1,11 +1,10 @@
 import { diagnosticErrors } from './diagnostic-types.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { constants } from 'node:fs';
-import { lstat, mkdir, rename, rm } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client } from '@libsql/client';
+import { ID_PATTERN } from '../registry.js';
 
 export const MAINTENANCE_INTERVAL = 24 * 60 * 60 * 1000;
 export const MAINTENANCE_GAP = 60000;
@@ -43,8 +42,35 @@ interface MaintenanceOptions {
   notify?: (message: string) => void;
 }
 const time = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8640000000000000;
-const idPattern = /^[a-z][a-z0-9-]{0,63}$/;
-const unsafeState = () => new Error('Provider maintenance requires private local state');
+const unsafeStateMessage = 'Provider maintenance requires private local state';
+const unsafeState = () => new Error(unsafeStateMessage);
+
+export function parseMaintenanceEntry(value: unknown, options?: { strict?: boolean }): MaintenanceEntry | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const strict = options?.strict === true;
+  const item = value as Record<string, unknown>;
+  if (!time(item.nextCheckAt)) return undefined;
+  const entry: MaintenanceEntry = { nextCheckAt: item.nextCheckAt };
+  for (const key of ['lastAttemptAt', 'lastCheckedAt'] as const) {
+    if (item[key] !== undefined) {
+      if (time(item[key])) entry[key] = item[key];
+      else if (strict) return undefined;
+    }
+  }
+  if (item.outcome !== undefined) {
+    if (typeof item.outcome === 'string' && outcomes.has(item.outcome)) entry.outcome = item.outcome as MaintenanceResult['outcome'];
+    else if (strict) return undefined;
+  }
+  if (item.evidence !== undefined) {
+    if (typeof item.evidence === 'string' && evidence.has(item.evidence)) entry.evidence = item.evidence as MaintenanceResult['evidence'];
+    else if (strict) return undefined;
+  }
+  if (item.code !== undefined) {
+    if (typeof item.code === 'string' && codes.has(item.code)) entry.code = item.code as MaintenanceCode;
+    else if (strict) return undefined;
+  }
+  return entry;
+}
 
 /** Independent from onboarding: one owned check, followed by a quiet gap. */
 export class DailyMaintenance {
@@ -82,7 +108,7 @@ export class DailyMaintenance {
     return MAINTENANCE_GAP + Math.floor(Math.max(0, Math.min(1, Number.isFinite(random) ? random : 0)) * MAINTENANCE_JITTER);
   }
   private ids() {
-    return [...new Set(this.options.providers().filter(id => idPattern.test(id)))].slice(0, 100);
+    return [...new Set(this.options.providers().filter(id => ID_PATTERN.test(id)))].slice(0, 100);
   }
   private reconcile() {
     const ids = this.ids();
@@ -109,41 +135,38 @@ export class DailyMaintenance {
       this.schedule();
     })();
   }
-  private async directory() {
-    await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-    const stat = await lstat(this.options.directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) throw unsafeState();
+  private directory() {
+    return ensurePrivateDirectory(this.options.directory, { create: true, message: unsafeStateMessage });
   }
   private async load() {
     await this.directory();
     this.entries.clear();
-    let file;
+    let value: unknown;
     try {
-      file = await openPrivateFile(join(this.options.directory, 'maintenance.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const stat = await file.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 65536) throw unsafeState();
-      let value: unknown;
-      try { value = JSON.parse(await file.readFile('utf8')); }
-      catch { this.nextStartAt = this.now() + MAINTENANCE_GAP; return; }
-      const saved = value as { version?: unknown; nextStartAt?: unknown; entries?: unknown } | null;
-      if (!saved || saved.version !== 1 || !time(saved.nextStartAt) || !saved.entries || typeof saved.entries !== 'object' || Array.isArray(saved.entries)
-        || Object.keys(saved.entries).length > 100) { this.nextStartAt = this.now() + MAINTENANCE_GAP; return; }
-      this.nextStartAt = Math.min(saved.nextStartAt, this.now() + CRASH_RESERVATION);
-      for (const [id, raw] of Object.entries(saved.entries)) {
-        if (!idPattern.test(id) || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const item = raw as Record<string, unknown>;
-        if (!time(item.nextCheckAt)) continue;
-        const entry: MaintenanceEntry = { nextCheckAt: item.nextCheckAt };
-        for (const key of ['lastAttemptAt', 'lastCheckedAt'] as const) if (time(item[key])) entry[key] = item[key];
-        if (typeof item.outcome === 'string' && outcomes.has(item.outcome)) entry.outcome = item.outcome as MaintenanceResult['outcome'];
-        if (typeof item.evidence === 'string' && evidence.has(item.evidence)) entry.evidence = item.evidence as MaintenanceResult['evidence'];
-        if (typeof item.code === 'string' && codes.has(item.code)) entry.code = item.code as MaintenanceCode;
-        this.entries.set(id, entry);
-      }
+      value = await readPrivateJson(join(this.options.directory, 'maintenance.json'), {
+        maxBytes: 65536,
+        message: unsafeStateMessage
+      });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw unsafeState();
+      if (error instanceof SyntaxError) {
+        this.nextStartAt = this.now() + MAINTENANCE_GAP;
+        return;
+      }
+      throw error;
+    }
+    if (value === undefined) {
       this.nextStartAt = this.now();
-    } finally { await file?.close(); }
+      return;
+    }
+    const saved = value as { version?: unknown; nextStartAt?: unknown; entries?: unknown } | null;
+    if (!saved || saved.version !== 1 || !time(saved.nextStartAt) || !saved.entries || typeof saved.entries !== 'object' || Array.isArray(saved.entries)
+      || Object.keys(saved.entries).length > 100) { this.nextStartAt = this.now() + MAINTENANCE_GAP; return; }
+    this.nextStartAt = Math.min(saved.nextStartAt, this.now() + CRASH_RESERVATION);
+    for (const [id, raw] of Object.entries(saved.entries)) {
+      if (!ID_PATTERN.test(id)) continue;
+      const entry = parseMaintenanceEntry(raw);
+      if (entry) this.entries.set(id, entry);
+    }
   }
   private async openCoordination() {
     const path = join(this.options.directory, 'maintenance-lock.db');
@@ -180,13 +203,11 @@ export class DailyMaintenance {
   }
   private async persist() {
     await this.directory();
-    const temporary = join(this.options.directory, `maintenance.${randomUUID()}.tmp`);
-    const file = await openPrivateFile(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try {
-      await file.writeFile(JSON.stringify({ version: 1, nextStartAt: this.nextStartAt, entries: Object.fromEntries(this.entries) }));
-      await file.close();
-      await rename(temporary, join(this.options.directory, 'maintenance.json'));
-    } finally { await file.close().catch(() => {}); await rm(temporary, { force: true }); }
+    await writeAtomicPrivateFileUnlocked(
+      join(this.options.directory, 'maintenance.json'),
+      JSON.stringify({ version: 1, nextStartAt: this.nextStartAt, entries: Object.fromEntries(this.entries) }),
+      { createDirectory: false }
+    );
   }
   private schedule() {
     if (this.closed || this.active) return;

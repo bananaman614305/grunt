@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
-import { DiagnosticsStore, diagnosticFetch, recordAttemptFailure, sanitizeDiagnosticEvent, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
+import { ID_PATTERN } from '../registry.js';
+import { DiagnosticsStore, diagnosticFetch, diagnosticIdentifier, recordAttemptFailure, sanitizeDiagnosticEvent, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
@@ -25,6 +26,7 @@ const source = (id: string, complete: Source['complete'] = async () => ({ text: 
 afterEach(async () => { await Promise.all(stores.splice(0).map(value => value.close())); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); vi.restoreAllMocks(); });
 
 it('projects only allowed metadata and rejects credential-bearing model and endpoint values', () => {
+  expect(diagnosticIdentifier).toBe(ID_PATTERN);
   const base = event();
   for (const model of ['https://secret.example/path', 'file:///private/code', 'vault://credential/key', 'Bearer secret', 'sk-abcdefghijklmnopqrstuvwxyz', 'model?token=secret', 'private model', 'user@example.com']) {
     expect(sanitizeDiagnosticEvent({ ...base, model, endpointLabel: 'https://secret.example', authorization: 'Bearer SECRET', cwd: '/private', text: 'SECRET' })).toEqual(base);

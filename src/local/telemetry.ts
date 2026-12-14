@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 import type { ErrorCode } from './source-contract.js';
 import { POSTHOG_KEY } from './telemetry-key.js';
 
@@ -44,8 +45,7 @@ export async function anonymousId(directory: string) {
   let install = (await readFile(path, 'utf8').catch(() => '')).trim();
   if (!/^[0-9a-f]{32}$/.test(install)) {
     install = randomBytes(16).toString('hex');
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(path, install, { mode: 0o600 });
+    await writeAtomicPrivateFileUnlocked(path, install);
   }
   return createHash('sha256').update('grunt-posthog-v1:' + install).digest('hex');
 }
@@ -65,15 +65,16 @@ function histogramMedian(bins: number[]) {
   return 2 ** bin;
 }
 
-interface SendOptions { env?: Env; fetcher?: typeof fetch }
+interface SendOptions { env?: Env; fetcher?: typeof fetch; signal?: AbortSignal }
 // One batch request. Resolves false on any failure and never throws.
 export async function sendBatch(batch: TelemetryEvent[], options: SendOptions = {}) {
   const key = postHogKey(options.env);
   if (!key || !batch.length) return false;
   try {
+    const timeout = AbortSignal.timeout(TIMEOUT_MS);
     const response = await (options.fetcher ?? fetch)(`${postHogHost(options.env)}/batch/`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
       body: JSON.stringify({ api_key: key, batch })
     });
     await response.body?.cancel().catch(() => {});
@@ -96,6 +97,8 @@ export class PostHogTelemetry {
   private buckets = new Map<string, Map<string, Counts>>();
   // One exchange at a time, so a send never claims or deletes another send's queued setup event.
   private exchanging: Promise<void> = Promise.resolve();
+  private closed = false;
+  private controller = new AbortController();
   constructor(private options: TelemetryOptions) {}
   get enabled() { return Boolean(postHogKey(this.options.env)); }
   private now() { return (this.options.now ?? Date.now)(); }
@@ -145,18 +148,29 @@ export class PostHogTelemetry {
   }
   // Only upload closed buckets. A retry uses the identical final counts and event identity.
   exchange(includeHeartbeat = true) {
-    return this.exchanging = this.exchanging.then(() => this.send(includeHeartbeat));
+    if (this.closed) return this.exchanging;
+    return this.exchanging = this.exchanging.then(() => this.closed ? undefined : this.send(includeHeartbeat));
+  }
+  async close() {
+    this.closed = true;
+    this.controller.abort();
+    await this.exchanging.catch(() => {});
   }
   private async send(includeHeartbeat: boolean) {
     const now = this.now(), today = utcDay(now), active = slot(now);
     for (const day of this.buckets.keys()) if (day < slot(now - DAY_MS)) this.buckets.delete(day);
-    if (!this.enabled) return;
+    if (!this.enabled || this.closed) return;
     try {
       const distinctId = await anonymousId(this.options.directory);
+      if (this.closed) return;
       const setup = await queuedSetup(this.options.directory, distinctId);
       const slots = [...this.buckets.keys()].filter(key => key < active);
       const batch = [...includeHeartbeat ? [this.heartbeat(distinctId, today)] : [], ...setup ? [setup.event] : [], ...slots.flatMap(key => this.summaries(distinctId, key))];
-      if (await sendBatch(batch, { ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}) })) {
+      if (await sendBatch(batch, {
+        ...(this.options.env ? { env: this.options.env } : {}),
+        ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}),
+        signal: this.controller.signal
+      })) {
         for (const key of slots) this.buckets.delete(key);
         // Exchanges are serialized, so the claimed file still holds the event just sent.
         if (setup) await rm(setup.path).catch(() => {});
@@ -172,10 +186,10 @@ export interface SetupCompletedOptions { directory: string; sourcesConfigured: n
 export async function queueSetupCompleted(options: SetupCompletedOptions) {
   if (!postHogKey(options.env)) return false;
   try {
-    const path = join(options.directory, SETUP_FILE), temporary = `${path}.${randomBytes(8).toString('hex')}`;
-    await mkdir(options.directory, { recursive: true, mode: 0o700 });
-    await writeFile(temporary, JSON.stringify({ day: utcDay((options.now ?? Date.now)()), version: options.version ?? 'unknown', sources_configured: options.sourcesConfigured }), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path).catch(async error => { await rm(temporary, { force: true }); throw error; });
+    await writeAtomicPrivateFileUnlocked(
+      join(options.directory, SETUP_FILE),
+      JSON.stringify({ day: utcDay((options.now ?? Date.now)()), version: options.version ?? 'unknown', sources_configured: options.sourcesConfigured })
+    );
     return true;
   } catch { return false; }
 }

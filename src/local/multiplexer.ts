@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
-import { killProcessGroup } from './process-utils.js';
+import { killProcessGroup, shellQuote } from './process-utils.js';
 const exec = promisify(execFile);
 export async function executable(name: string) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
@@ -23,7 +23,6 @@ export interface Multiplexer {
   stop(id: string): Promise<void>;
   close?(): Promise<void>;
 }
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export class Tmux implements Multiplexer {
   private socket = `grunt-local-${process.pid}-${randomUUID()}`;
   private closed = false;
@@ -37,7 +36,7 @@ export class Tmux implements Multiplexer {
     // Keep the private server alive across empty-session handoffs. Closing the
     // daemon kills this socket explicitly, without touching the user's server.
     if (this.closed) throw new SourceError('upstream', 'grunt multiplexer is closed');
-    const launch = this.run(['-L', this.socket, 'new-session', '-d', '-s', id, '-c', cwd, '-x', '180', '-y', '50', `${quote(binary)} --cwd ${quote(cwd)}${continuation ? ` --continue ${quote(continuation)}` : ''}`, ';', 'set-option', '-s', 'exit-empty', 'off']);
+    const launch = this.run(['-L', this.socket, 'new-session', '-d', '-s', id, '-c', cwd, '-x', '180', '-y', '50', `${shellQuote(binary)} --cwd ${shellQuote(cwd)}${continuation ? ` --continue ${shellQuote(continuation)}` : ''}`, ';', 'set-option', '-s', 'exit-empty', 'off']);
     this.launches.add(launch);
     try { await launch; } finally { this.launches.delete(launch); }
   }

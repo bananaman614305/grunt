@@ -1,15 +1,14 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, publishPrivateFileIfCurrent, readPrivateJson, restorePrivateFileIfCurrent, writePrivateFileAtomic } from './private-file.js';
 import { constants, lstatSync, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bundledRuntimeRegistry, disabledAdapters, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, ID_PATTERN, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { readEffectiveRegistry } from './registry.js';
 
 export const AUTOMATIC_POOL_FILE = 'automatic-pool.json';
 interface AutomaticPool { version: 1; mode: 'automatic'; serviceSources: string[]; selectedSources?: string[] }
-const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id);
+const validId = (id: unknown): id is string => typeof id === 'string' && ID_PATTERN.test(id);
 const idList = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 100
   && value.every(validId) && new Set(value).size === value.length;
 const ids = (value: unknown): value is string[] => idList(value) && value.length > 0;
@@ -70,9 +69,7 @@ export function automaticPoolSelection(directory: string, configured: readonly s
 export async function writeAutomaticPool(directory: string, serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry?: Registry) {
   const effective = registry ?? readEffectiveRegistry(directory);
   const value = serialized(serviceSources, selectedSources, effective);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const parent = lstatSync(directory);
-  if (!parent.isDirectory() || !owned(parent, 0o700)) throw new Error('Automatic pool selection requires private owned state');
+  await ensurePrivateDirectory(directory, { create: true, message: 'Automatic pool selection requires private owned state' });
   await writePrivateFileAtomic(join(directory, AUTOMATIC_POOL_FILE), value);
 }
 
@@ -81,28 +78,22 @@ export async function writeAutomaticPool(directory: string, serviceSources: read
 // GRUNT_SOURCES override or unowned/malformed state cannot enroll new sources.
 export async function migrateAutomaticPool(directory: string, serviceSources: readonly string[] | undefined, registry?: Registry): Promise<(() => Promise<void>) | undefined> {
   if (!serviceSources || !ids(serviceSources)) return;
-  let handle: Awaited<ReturnType<typeof openPrivateFile>> | undefined;
+  const poolPath = join(directory, AUTOMATIC_POOL_FILE);
   try {
-    handle = await openPrivateFile(join(directory, AUTOMATIC_POOL_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    return; // Existing explicit state, including an opt-out, remains authoritative.
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return; }
-  finally { await handle?.close(); }
-  try {
-    handle = await openPrivateFile(join(directory, 'installed-sources.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = await handle.stat();
-    if (!info.isFile() || !owned(info, 0o600) || info.size > 16384) return;
-    const installed: unknown = JSON.parse(await handle.readFile('utf8'));
-    if (!ids(installed) || !same(installed, serviceSources)) return;
+    if (await readPrivateJson(poolPath, { maxBytes: 16384 }) !== undefined) return;
   } catch { return; }
-  finally { await handle?.close(); }
+  let installed: unknown;
+  try {
+    installed = await readPrivateJson(join(directory, 'installed-sources.json'), { maxBytes: 16384 });
+  } catch { return; }
+  if (!ids(installed) || !same(installed, serviceSources)) return;
   const effective = registry ?? readEffectiveRegistry(directory);
   const selectedSources = serviceSources.filter(id => supported(id, effective));
-  await writeAutomaticPool(directory, serviceSources, selectedSources, effective);
-  const written = serialized(serviceSources, selectedSources, effective);
+  const content = Buffer.from(serialized(serviceSources, selectedSources, effective));
+  await ensurePrivateDirectory(directory, { create: true, message: 'Automatic pool selection requires private owned state' });
+  if (!await publishPrivateFileIfCurrent(poolPath, undefined, content)) return;
+  const writtenHash = hashFileBuffer(content);
   return async () => {
-    // Preserve any user change made during activation instead of rolling it back.
-    let current: string;
-    try { current = readFileSync(join(directory, AUTOMATIC_POOL_FILE), 'utf8'); } catch { return; }
-    if (current === written) await rm(join(directory, AUTOMATIC_POOL_FILE));
+    await restorePrivateFileIfCurrent(poolPath, writtenHash, undefined);
   };
 }

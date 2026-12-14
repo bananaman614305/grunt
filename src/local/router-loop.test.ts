@@ -10,7 +10,7 @@ import { runtimeBeamRegistry } from './fixtures/declarative-transport.js';
 import { RegistrySource } from './registry-source.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
-import { MAX_OPEN_ROUTES, SourceRecovery } from './recovery.js';
+import { RESERVE_CODING_ROUTES, SourceRecovery } from './recovery.js';
 import { recommendedAdapters, RETIRE_AFTER_FAILURES } from './routing.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { SourceError, Sources } from './source.js';
@@ -132,12 +132,12 @@ function pass(ids: string[], opened: number, succeeds: (id: string) => boolean) 
   return { order, setup, options: { candidates: async () => ids, open: async () => open, notify: () => {}, setup: setup as never } };
 }
 
-it(`stops at N = ${MAX_OPEN_ROUTES} open routes when the registry lists more`, async () => {
+it(`stops at N = ${RESERVE_CODING_ROUTES} open routes when the registry lists more`, async () => {
   const ids = ['tokenharbor', 'runcrate', 'beatapi', 'zro', 'kenari', 'numes', 'goedel', 'darus', 'openference', 'aperture-ai', 'millionseek', 'livekit'];
   const run = pass(ids, 2, () => true);
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
   recovery.trigger(); await finished(recovery); await recovery.close();
-  expect(run.order.map(entry => entry.id)).toEqual(ids.slice(0, MAX_OPEN_ROUTES - 2));
+  expect(run.order.map(entry => entry.id)).toEqual(ids.slice(0, RESERVE_CODING_ROUTES - 2));
 });
 
 it('makes at most N signup attempts even when the coding pool starts empty', async () => {
@@ -145,7 +145,7 @@ it('makes at most N signup attempts even when the coding pool starts empty', asy
   const run = pass(ids, 0, id => id === 'runcrate');
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
   recovery.trigger(); await finished(recovery); await recovery.close();
-  expect(run.order).toEqual(ids.slice(0, MAX_OPEN_ROUTES).map(id => ({ id })));
+  expect(run.order).toEqual(ids.slice(0, RESERVE_CODING_ROUTES).map(id => ({ id })));
 });
 
 it('moves last pass\'s failed signups to the end so they cannot starve the rest', async () => {
@@ -153,10 +153,10 @@ it('moves last pass\'s failed signups to the end so they cannot starve the rest'
   const run = pass(ids, 0, () => false);
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
   recovery.trigger(); await finished(recovery);
-  expect(run.order).toHaveLength(MAX_OPEN_ROUTES);
+  expect(run.order).toHaveLength(RESERVE_CODING_ROUTES);
   recovery.trigger(); await finished(recovery);
-  expect(run.order).toHaveLength(2 * MAX_OPEN_ROUTES);
-  expect(run.order.slice(MAX_OPEN_ROUTES, MAX_OPEN_ROUTES + 2).map(entry => entry.id)).toEqual(ids.slice(MAX_OPEN_ROUTES, MAX_OPEN_ROUTES + 2));
+  expect(run.order).toHaveLength(2 * RESERVE_CODING_ROUTES);
+  expect(run.order.slice(RESERVE_CODING_ROUTES, RESERVE_CODING_ROUTES + 2).map(entry => entry.id)).toEqual(ids.slice(RESERVE_CODING_ROUTES, RESERVE_CODING_ROUTES + 2));
   await recovery.close();
 });
 
@@ -253,11 +253,11 @@ it('reaches every candidate across capped passes with persistent failures', asyn
   const run = pass(ids, 0, () => false);
   const dir = await consented(ids);
   const recovery = new SourceRecovery({ directory: dir, ...run.options });
-  const passes = Math.ceil((2 * ids.length) / MAX_OPEN_ROUTES);
+  const passes = Math.ceil((2 * ids.length) / RESERVE_CODING_ROUTES);
   try {
     for (let i = 1; i <= passes; i++) {
       recovery.trigger();
-      await vi.waitFor(() => expect(run.order).toHaveLength(i * MAX_OPEN_ROUTES), { timeout: PASS_DEADLINE_MS });
+      await vi.waitFor(() => expect(run.order).toHaveLength(i * RESERVE_CODING_ROUTES), { timeout: PASS_DEADLINE_MS });
       await vi.waitFor(async () => expect(await readSetupSession(dir)).toBeUndefined(), { timeout: PASS_DEADLINE_MS });
     }
     expect(run.order.slice(0, ids.length).map(entry => entry.id)).toEqual(ids);

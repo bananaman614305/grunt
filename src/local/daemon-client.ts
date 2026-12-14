@@ -3,52 +3,58 @@ import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
+import { bundledRuntimeRegistry } from '../registry.js';
+import type { Registry } from '../registry.js';
+import { readBoundedJson } from './http-transport.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
 import { classifyPoolState, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
-import type { MaintenanceEntry } from './maintenance.js';
+import { parseMaintenanceEntry } from './maintenance.js';
 
 export { OBSERVATION_PATH } from './observe.js';
 
-export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+const BUILTIN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
   kilo: 'Kilo',
-  zro: 'Zro',
   tokenharbor: 'TokenHarbor',
-  runcrate: 'Runcrate',
   'mistral-vibe': 'Mistral Vibe',
   livekit: 'LiveKit',
   pollinations: 'Pollinations',
   beatapi: 'BeatAPI',
   perch: 'Perch',
   nous: 'Nous',
-  kenari: 'Kenari',
-  'aperture-ai': 'Aperture AI',
-  darus: 'Darus',
-  fikra: 'Fikra',
-  openference: 'Openference',
+  numes: 'Numes',
   crowllm: 'CrowLLM',
-  goedel: 'Goedel',
   millionseek: 'MillionSeek',
   ifm: 'IFM',
-  cloudflare: 'Cloudflare Workers AI',
   gemini: 'Gemini',
-  numes: 'Numes',
   freepi: 'Free-Pi',
   'antseed-vikey': 'Antseed Vikey',
-  'reflection-beam': 'Reflection Beam',
   nvidia: 'NVIDIA',
   apinex: 'APInex',
   codex: 'Codex'
 };
 
+export function registryDisplayNames(registry: Registry): Record<string, string> {
+  return Object.fromEntries(registry.adapters.flatMap(adapter => {
+    const name = adapter.declarative?.name ?? adapter.declarativeApp?.name;
+    return name ? [[adapter.id, name]] : [];
+  }));
+}
+
+export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  ...registryDisplayNames(bundledRuntimeRegistry),
+  ...BUILTIN_DISPLAY_NAMES
+};
+
 export function providerDisplayName(id: string): string {
-  return PROVIDER_DISPLAY_NAMES[id] ?? id;
+  return Object.hasOwn(PROVIDER_DISPLAY_NAMES, id) ? PROVIDER_DISPLAY_NAMES[id]! : id;
 }
 
 export function parsePort(
@@ -64,21 +70,42 @@ export function parsePort(
   return port;
 }
 
+const MAX_INSTALLED_PORT_BYTES = 32;
+
 export async function installedPort(env: NodeJS.ProcessEnv): Promise<number> {
-  const directory = configRoot(env);
   let file;
-  try { file = await openPrivateFile(join(directory, 'installed-port.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788; throw new Error('Cannot read installed Grunt port; use --port explicitly'); }
+  try {
+    file = await openPrivateFile(
+      join(configRoot(env), 'installed-port.json'),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788;
+    throw new Error('Cannot read installed Grunt port; use --port explicitly');
+  }
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32) throw new Error('Invalid installed Grunt port');
-    const raw = await file.readFile('utf8');
-    if (raw.length > 32) throw new Error('Invalid installed Grunt port');
-    const port: unknown = JSON.parse(raw);
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid installed Grunt port');
+    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > MAX_INSTALLED_PORT_BYTES) {
+      throw new Error('Invalid installed Grunt port');
+    }
+    const buffer = Buffer.alloc(MAX_INSTALLED_PORT_BYTES + 1);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const chunk = await file.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+    }
+    if (bytesRead > MAX_INSTALLED_PORT_BYTES) throw new Error('Invalid installed Grunt port');
+    const port: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid installed Grunt port');
+    }
     return port;
-  } catch { throw new Error('Invalid saved Grunt port; use --port explicitly or rerun setup'); }
-  finally { await file.close(); }
+  } catch {
+    throw new Error('Invalid saved Grunt port; use --port explicitly or rerun setup');
+  } finally {
+    await file.close();
+  }
 }
 
 export async function fetchBoundedJson(
@@ -99,22 +126,7 @@ export async function fetchBoundedJson(
     await response.body?.cancel().catch(() => {});
     throw new Error(`HTTP ${response.status}`);
   }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const part = await reader.read();
-      if (part.done) break;
-      total += part.value.byteLength;
-      if (total > limitBytes) throw new Error('Response exceeded size bound');
-      chunks.push(part.value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return readBoundedJson(response, combined, limitBytes);
 }
 
 // Runtime status is local, but never let provider metadata control the terminal.
@@ -141,36 +153,9 @@ export function isSnapshotStale(snapshot: Pick<PoolSnapshot, 'updatedAt'>, now =
 const errorCodes = new Set<string>(diagnosticErrors);
 const states = new Set(['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'limited', 'error', 'disabled', 'unavailable', 'approval']);
 const poolStates = new Set<PoolState>(['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted']);
-const maintenanceCodes = new Set([...errorCodes, 'busy', 'foreground', 'consent']);
 
 function nonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
-
-function parseMaintenance(value: unknown): MaintenanceEntry {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid local maintenance status');
-  const entry = value as Record<string, unknown>;
-  if (!nonNegativeFinite(entry.nextCheckAt) || entry.nextCheckAt > 8640000000000000) throw new Error('Invalid local maintenance status');
-  const result: MaintenanceEntry = { nextCheckAt: entry.nextCheckAt };
-  for (const key of ['lastAttemptAt', 'lastCheckedAt'] as const) {
-    if (entry[key] !== undefined) {
-      if (!nonNegativeFinite(entry[key]) || entry[key] > 8640000000000000) throw new Error('Invalid local maintenance status');
-      result[key] = entry[key];
-    }
-  }
-  if (entry.outcome !== undefined) {
-    if (!['passed', 'failed', 'deferred'].includes(String(entry.outcome))) throw new Error('Invalid local maintenance status');
-    result.outcome = entry.outcome as NonNullable<MaintenanceEntry['outcome']>;
-  }
-  if (entry.evidence !== undefined) {
-    if (!['reply', 'metadata', 'local'].includes(String(entry.evidence))) throw new Error('Invalid local maintenance status');
-    result.evidence = entry.evidence as NonNullable<MaintenanceEntry['evidence']>;
-  }
-  if (entry.code !== undefined) {
-    if (typeof entry.code !== 'string' || !maintenanceCodes.has(entry.code)) throw new Error('Invalid local maintenance status');
-    result.code = entry.code as NonNullable<MaintenanceEntry['code']>;
-  }
-  return result;
 }
 
 export function parseStatus(value: unknown): PoolSnapshot {
@@ -196,10 +181,14 @@ export function parseStatus(value: unknown): PoolSnapshot {
     if (limits) result.sellerQuota = limits;
     const window = source.quotaWindow as { startedAt?: unknown; resetAt?: unknown } | null | undefined;
     if (nonNegativeFinite(window?.startedAt) && nonNegativeFinite(window?.resetAt) && window.resetAt > window.startedAt
-      && window.resetAt - window.startedAt <= 31 * 86400000) result.quotaWindow = { startedAt: window.startedAt, resetAt: window.resetAt };
+      && window.resetAt - window.startedAt <= MAX_QUOTA_DELAY_SECONDS * 1000) result.quotaWindow = { startedAt: window.startedAt, resetAt: window.resetAt };
     const observed = observedQuota(source.quotaObserved);
     if (observed) result.quotaObserved = observed;
-    if (source.maintenance !== undefined) result.maintenance = parseMaintenance(source.maintenance);
+    if (source.maintenance !== undefined) {
+      const maintenance = parseMaintenanceEntry(source.maintenance, { strict: true });
+      if (!maintenance) throw new Error('Invalid local maintenance status');
+      result.maintenance = maintenance;
+    }
     if (source.modelKind !== undefined) {
       if (source.modelKind !== 'registry') throw new Error('Invalid local source status');
       result.modelKind = 'registry';
@@ -375,7 +364,7 @@ export async function fetchStatus(options: { port: number; fetcher?: typeof fetc
       { timeoutMs: 3000, headers }
     );
   } catch (error) {
-    if (error instanceof Error && error.message === 'Response exceeded size bound') throw new Error('Local status response too large');
+    if (error instanceof Error && error.message === 'Response body too large') throw new Error('Local status response too large');
     throw new Error('Local Grunt status unavailable');
   }
   return parseStatus(data);

@@ -1,5 +1,4 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { constants } from 'node:fs';
+import { readPrivateJson, writePrivateFileAtomic } from './private-file.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
@@ -168,16 +167,11 @@ export function dataSharingAccepted(provider: string, extraPolicies?: readonly D
 
 async function receipt(directory: string): Promise<Receipt> {
   try {
-    const file = await openPrivateFile(join(directory, fileName), constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) return emptyReceipt();
-      const value = JSON.parse(await file.readFile('utf8')) as Partial<Receipt>;
-      if (value.version !== 1 || !value.approved || typeof value.approved !== 'object' || Array.isArray(value.approved)) return emptyReceipt();
-      const approved = Object.fromEntries(Object.entries(value.approved).filter(([, item]) => item
-        && typeof item.policy === 'string' && typeof item.approvedAt === 'string' && Number.isFinite(Date.parse(item.approvedAt))));
-      return { version: 1, approved };
-    } finally { await file.close(); }
+    const value = await readPrivateJson(join(directory, fileName)) as Partial<Receipt> | undefined;
+    if (!value || value.version !== 1 || !value.approved || typeof value.approved !== 'object' || Array.isArray(value.approved)) return emptyReceipt();
+    const approved = Object.fromEntries(Object.entries(value.approved).filter(([, item]) => item
+      && typeof item.policy === 'string' && typeof item.approvedAt === 'string' && Number.isFinite(Date.parse(item.approvedAt))));
+    return { version: 1, approved };
   } catch { return emptyReceipt(); }
 }
 

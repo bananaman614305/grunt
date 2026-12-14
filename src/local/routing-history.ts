@@ -1,3 +1,4 @@
+import { ID_PATTERN } from '../registry.js';
 import { evidence, update, validEvidence, type Evidence, type Speed } from './bandit.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,6 @@ export const RETIRE_AFTER_FAILURES = 5;
 export const ROUTING_HISTORY_TTL_MS = 6 * 60 * 60 * 1000;
 // Longest bench any failure without an explicit provider quota hint can set.
 export const MAX_BENCH_SECONDS = 15 * 60;
-export const MAX_ADAPTIVE_BACKOFF_SECONDS = MAX_BENCH_SECONDS;
 export const OVERLOAD_RETRY_BASE_SECONDS = 60;
 export const routingWorkloads = ['interactive-text', 'interactive-tools', 'background-text', 'background-tools'] as const;
 export type RoutingWorkload = typeof routingWorkloads[number];
@@ -65,7 +65,6 @@ export function routingWorkload(request: ModelRequest, background = false): Rout
   return `${background ? 'background' : 'interactive'}-${request.tools.some(tool => tool.type === 'function') ? 'tools' : 'text'}`;
 }
 export const currentRoutingWorkload = (request: ModelRequest) => workloads.getStore() ?? routingWorkload(request);
-const identifier = /^[a-z][a-z0-9-]{0,63}$/;
 const validTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8640000000000000;
 const profiles = new Set<string>(['all', ...routingWorkloads]);
 const backoffCodes = new Set<ErrorCode>(['quota', 'upstream', 'timeout', 'refused']);
@@ -122,7 +121,6 @@ export function localRequestRefusal(error: SourceError) {
 // MAX_BENCH_SECONDS.
 // A provider's retry deadline is honored as sent: the parsers already bound it (MAX_QUOTA_DELAY_SECONDS),
 // and stored rows allow up to 32 days.
-export const MAX_PROVIDER_HINT_SECONDS = MAX_QUOTA_DELAY_SECONDS;
 export function providerQuotaHint(error: SourceError) {
   return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.diagnostics?.httpStatus === 402 || error.rateLimited === true);
 }
@@ -135,7 +133,7 @@ export function quotaHintSeconds(error: SourceError) {
   const hint = error.retryAfter;
   const provider = providerQuotaHint(error);
   if (hint !== undefined && Number.isFinite(hint) && hint >= 0) {
-    return Math.min(provider ? MAX_PROVIDER_HINT_SECONDS : MAX_BENCH_SECONDS, hint);
+    return Math.min(provider ? MAX_QUOTA_DELAY_SECONDS : MAX_BENCH_SECONDS, hint);
   }
   if (provider) return error.diagnostics?.httpStatus === 402 ? MAX_BENCH_SECONDS : 60;
 }
@@ -255,9 +253,9 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
   // Consecutive HTTP 529 overload responses escalate from a floor so short
   // server hints (e.g. 11s) still honor a first blip without thrashing during sustained overload.
   const overloadFloor = isOverload && streak > 1
-    ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, OVERLOAD_RETRY_BASE_SECONDS * 2 ** (streak - 2))
+    ? Math.min(MAX_BENCH_SECONDS, OVERLOAD_RETRY_BASE_SECONDS * 2 ** (streak - 2))
     : 0;
-  const baseDelay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
+  const baseDelay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_BENCH_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
   const delay = error.code === 'quota' ? Math.max(baseDelay, overloadFloor) : Math.min(MAX_BENCH_SECONDS, Math.max(baseDelay, overloadFloor));
   return mergeGeneral(previous, { code: error.code, signature, streak, at, until: at + delay * 1000 });
 }
@@ -432,7 +430,7 @@ export class RoutingHistory {
     }
   }
   updateInputLimit(source: string, change: InputLimitChange, now = Date.now()) {
-    if (!identifier.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1 || !change.refusal.model)) return Promise.reject(unsafe());
+    if (!ID_PATTERN.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1 || !change.refusal.model)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change, now)));
   }
   snapshot(now = Date.now()): Promise<RoutingHistorySnapshot> {
@@ -443,18 +441,18 @@ export class RoutingHistory {
         sql: "SELECT source,ceiling,revision,model,at FROM routing_input_limit WHERE model<>'' AND at>0 AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 500",
         args: [cutoff, now]
       })).rows) {
-        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling)
+        if (typeof row.source === 'string' && ID_PATTERN.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling)
           && row.ceiling >= -1 && typeof row.revision === 'string' && typeof row.model === 'string' && freshInputLimitAt(row.at, now)) {
           (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision, model: row.model, at: row.at });
         }
       }
       for (const row of (await (await this.connection()).execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
-        if (typeof row.source !== 'string' || !identifier.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
+        if (typeof row.source !== 'string' || !ID_PATTERN.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
         let value; try { value = performanceValue(JSON.parse(String(row.value))); } catch { continue; }
         if (value && value.at >= cutoff && value.at <= now) result.performance.push({ source: row.source, profile: row.profile as RoutingProfile, value });
       }
       for (const row of (await (await this.connection()).execute({ sql: 'SELECT source,value FROM routing_backoff ORDER BY at DESC LIMIT 100' })).rows) {
-        if (typeof row.source !== 'string' || !identifier.test(row.source)) continue;
+        if (typeof row.source !== 'string' || !ID_PATTERN.test(row.source)) continue;
         let value; try { value = backoffValue(JSON.parse(String(row.value))); } catch { continue; }
         if (!value) continue;
         const general = generalHold(value), tool = toolHold(value);
@@ -466,7 +464,7 @@ export class RoutingHistory {
     });
   }
   record(source: string, profile: RoutingWorkload, success: boolean, now: number, speed?: Speed, limitChange?: InputLimitChange, successAt = now): Promise<RoutingHistorySnapshot['performance']> {
-    if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
+    if (!ID_PATTERN.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
       for (const key of ['all', profile] as const) {
@@ -483,7 +481,7 @@ export class RoutingHistory {
     }));
   }
   failure(source: string, error: SourceError, seconds: number, adaptive: boolean, now: number, admittedAt = now): Promise<RoutingBackoff> {
-    if (!identifier.test(source) || !backoffCodes.has(error.code) || !validTime(now) || !validTime(admittedAt) || !Number.isFinite(seconds) || seconds < 0 || seconds > 32 * 86400) return Promise.reject(unsafe());
+    if (!ID_PATTERN.test(source) || !backoffCodes.has(error.code) || !validTime(now) || !validTime(admittedAt) || !Number.isFinite(seconds) || seconds < 0 || seconds > 32 * 86400) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const row = (await tx.execute({ sql: 'SELECT value FROM routing_backoff WHERE source=?', args: [source] })).rows[0];
       let old; try { old = backoffValue(JSON.parse(String(row?.value))); } catch { /* Discard corrupt advisory state. */ }
