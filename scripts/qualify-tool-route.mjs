@@ -940,7 +940,8 @@ function parseAnswer(message, tools, history, sample) {
       args = JSON.parse(call.function.arguments);
     } catch (error) {
       // Node's parse message can quote argument text past the excerpt cutoff, so keep only its offset.
-      const position = /\bat position (\d+)\b/.exec(error instanceof Error ? error.message : '')?.[1];
+      // Match only Node's own trailing suffix: messages that quote the text end in "is not valid JSON".
+      const position = / in JSON at position (\d+)(?: \(line \d+ column \d+\))?$/.exec(error instanceof Error ? error.message : '')?.[1];
       recordArgumentEvidence(sample, call, position === undefined ? 'invalid JSON' : `invalid JSON at position ${position}`);
       throw new ProbeError('Tool arguments are not valid JSON', 'model');
     }

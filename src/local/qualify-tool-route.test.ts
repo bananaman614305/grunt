@@ -13,7 +13,7 @@ interface ProbeRequest {
 }
 
 interface FixtureOptions {
-  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'long-invalid-json' | 'truncated-long-json' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
+  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'long-invalid-json' | 'truncated-long-json' | 'quoted-position' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
   required?: 'call' | 'text';
   named?: 'chosen' | 'other';
   l1?: 'pass' | 'pass-with-dollar-amp' | 'read-only' | 'skip-tests' | 'loop-after-green' | 'hallucinated-edit-schema' | 'fails-hidden-mutation' | 'edit-test-file';
@@ -71,6 +71,12 @@ function fixture(options: FixtureOptions = {}) {
           }
           if (opts.auto === 'bad-args') return call('read_file', { ...args, start_line: 0 });
           if (opts.auto === 'long-bad-args') return call('read_file', { ...args, path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0 });
+          if (opts.auto === 'quoted-position') {
+            // Node gives no offset here and quotes the text, which itself reads like a position.
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-quoted', type: 'function', function: { name: 'read_file', arguments: '! at position 9' } }]
+            }, 'tool_calls');
+          }
           if (opts.auto === 'long-invalid-json' || opts.auto === 'truncated-long-json') {
             // Node quotes text around an unexpected token and reports a position for a missing comma;
             // the bad spot sits past the 500-character excerpt cutoff in both.
@@ -414,6 +420,13 @@ describe('qualify-tool-route coding competency suite', () => {
       failure: 'Tool arguments are not valid JSON',
       excerpt: '{"path": "src/status.ts", ',
       argumentError: 'invalid JSON at position 26'
+    },
+    {
+      label: 'invalid JSON whose quoted text looks like a parse position',
+      auto: 'quoted-position' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: '! at position 9',
+      argumentError: 'invalid JSON'
     },
     {
       label: 'invalid JSON over 500 characters without a parse position',
