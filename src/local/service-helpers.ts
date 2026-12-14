@@ -80,21 +80,64 @@ export function systemdServiceProperty(read: (binary: string, args: string[]) =>
   return read('systemctl', ['--user', 'show', `${SERVICE_NAME}.service`, '-p', property, '--value']);
 }
 
-export function parseUnsetEnvironment(unset: string): ReadonlySet<string> {
-  return new Set(serviceEnvironmentTokens(unset).map(value => value.split('=', 1)[0]!));
+export const UNSUPPORTED_SYSTEMD_ENV_ERROR =
+  'The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service';
+
+export interface SystemdUnsetEntry {
+  key: string;
+  value?: string;
+}
+
+export function parseUnsetEnvironment(unset: string): SystemdUnsetEntry[] {
+  return serviceEnvironmentTokens(unset).map(token => {
+    const eq = token.indexOf('=');
+    return eq === -1 ? { key: token } : { key: token.slice(0, eq), value: token.slice(eq + 1) };
+  });
+}
+
+export function isUnsetBySystemd(entries: readonly SystemdUnsetEntry[], env: NodeJS.ProcessEnv, key: string): boolean {
+  const current = env[key];
+  return entries.some(entry => entry.key === key && (entry.value === undefined || entry.value === current));
+}
+
+export function applySystemdUnsetEnvironment(env: NodeJS.ProcessEnv, entries: readonly SystemdUnsetEntry[]): NodeJS.ProcessEnv {
+  const effective = { ...env };
+  for (const entry of entries) {
+    if (entry.value === undefined || effective[entry.key] === entry.value) delete effective[entry.key];
+  }
+  return effective;
+}
+
+export interface SystemdServiceEnvironment {
+  env: NodeJS.ProcessEnv;
+  hasEnvironmentFiles: boolean;
+  unsetEntries: SystemdUnsetEntry[];
+  hasEndpointOverride: boolean;
+  hasSelectionOverride: boolean;
+}
+
+export function parseSystemdServiceEnvironment(envValue: string, files: string, unset: string): SystemdServiceEnvironment {
+  const rawEnv = serviceEnvironment(envValue);
+  const unsetEntries = parseUnsetEnvironment(unset);
+  const env = applySystemdUnsetEnvironment(rawEnv, unsetEntries);
+  const hasEnvironmentFiles = Boolean(files.trim());
+  const unsetKey = (key: string) => isUnsetBySystemd(unsetEntries, rawEnv, key);
+  return {
+    env,
+    hasEnvironmentFiles,
+    unsetEntries,
+    hasEndpointOverride: hasEnvironmentFiles || unsetKey('GRUNT_PORT') || unsetKey('GRUNT_CONFIG_DIR'),
+    hasSelectionOverride: hasEnvironmentFiles || unsetKey('GRUNT_CONFIG_DIR') || unsetKey('GRUNT_SOURCES') || unsetKey('GRUNT_DAEMON')
+  };
 }
 
 export async function readSystemdServiceEnvironment(
   read: (binary: string, args: string[]) => Promise<string>
-): Promise<{ env: NodeJS.ProcessEnv; hasEnvironmentFiles: boolean; unsetKeys: ReadonlySet<string> }> {
+): Promise<SystemdServiceEnvironment> {
   const [envValue, files, unset] = await Promise.all([
     systemdServiceProperty(read, 'Environment'),
     systemdServiceProperty(read, 'EnvironmentFiles'),
     systemdServiceProperty(read, 'UnsetEnvironment')
   ]);
-  return {
-    env: serviceEnvironment(envValue),
-    hasEnvironmentFiles: Boolean(files.trim()),
-    unsetKeys: parseUnsetEnvironment(unset)
-  };
+  return parseSystemdServiceEnvironment(envValue, files, unset);
 }

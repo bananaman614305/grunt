@@ -27,7 +27,7 @@ import { beginSetupSession, readKiloRoute } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult, SignupAttemptVerifyResult } from './signup-attempt.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, isSafeServiceFile, launchAgent, readSystemdServiceEnvironment, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, launchAgent, readSystemdServiceEnvironment, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty, UNSUPPORTED_SYSTEMD_ENV_ERROR } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
@@ -176,14 +176,15 @@ async function readServiceEnvironment(
   linux: boolean,
   read: (binary: string, args: string[]) => Promise<string>,
   options: { requirePort?: boolean; requireLoaded?: boolean } = {}
-): Promise<{ env: NodeJS.ProcessEnv; trustedSources: boolean } | undefined> {
+): Promise<{ env: NodeJS.ProcessEnv; hasEndpointOverride: boolean; trustedSources: boolean } | undefined> {
   if (linux) {
     if (options.requireLoaded && (await systemdServiceProperty(read, 'LoadState')).trim() !== 'loaded') return undefined;
-    const { env, hasEnvironmentFiles, unsetKeys } = await readSystemdServiceEnvironment(read);
-    for (const key of unsetKeys) delete env[key];
-    // EnvironmentFiles or UnsetEnvironment can override Environment; skip source receipt anchoring when ambiguous.
-    const trustedSources = !hasEnvironmentFiles && !unsetKeys.has('GRUNT_CONFIG_DIR') && !unsetKeys.has('GRUNT_SOURCES') && !unsetKeys.has('GRUNT_DAEMON');
-    return { env, trustedSources };
+    const systemdEnv = await readSystemdServiceEnvironment(read);
+    return {
+      env: systemdEnv.env,
+      hasEndpointOverride: systemdEnv.hasEndpointOverride,
+      trustedSources: !systemdEnv.hasSelectionOverride
+    };
   }
   const plist = (key: string) => read('plutil', ['-extract', `EnvironmentVariables.${key}`, 'raw', '-o', '-', file]);
   return {
@@ -193,6 +194,7 @@ async function readServiceEnvironment(
       GRUNT_SOURCES: await plist('GRUNT_SOURCES').catch(() => undefined),
       ...(options.requirePort ? { GRUNT_PORT: await plist('GRUNT_PORT') } : {})
     },
+    hasEndpointOverride: false,
     trustedSources: true
   };
 }
@@ -415,7 +417,10 @@ export async function installBackgroundService(entry: string, env: Record<string
     const replacement = serviceEntryReplacement(contents, linux, join(dirname(entry), legacyDaemonFile), entry);
     if (replacement === undefined) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const property = (prop: string) => systemdServiceProperty(read, prop);
-    const { env: effective, trustedSources } = (await readServiceEnvironment(file, linux, read, { requirePort: true }))!;
+    const { env: effective, hasEndpointOverride, trustedSources } = (await readServiceEnvironment(file, linux, read, { requirePort: true }))!;
+    // Environment files or explicit removals can override Environment. Refuse
+    // an ambiguous endpoint rather than probing or saving the wrong port.
+    if (hasEndpointOverride) throw new Error(UNSUPPORTED_SYSTEMD_ENV_ERROR);
     if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error(`The existing Grunt service uses a different configuration directory; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const port = effective.GRUNT_PORT ?? '';
     parsePort(port, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}` });

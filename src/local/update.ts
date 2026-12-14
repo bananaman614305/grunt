@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, isSafeServiceFile, parseUnsetEnvironment, SERVICE_NAME, serviceEnvironment, systemdServiceProperty } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, parseSystemdServiceEnvironment, SERVICE_NAME, systemdServiceProperty, UNSUPPORTED_SYSTEMD_ENV_ERROR } from './service-helpers.js';
 import { migrateManagedPiWorkingContext } from './pi-setup.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
@@ -105,26 +105,25 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
     const properties = ['LoadState', 'ExecStart', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment', 'ActiveState'];
     const values = await Promise.all(properties.map(property => systemdServiceProperty((binary, args) => run(binary, args, opts), property))).catch(() => undefined);
     if (!values || values[0]?.trim() !== 'loaded') throw failed('No installed Grunt service was found; run npx usegrunt setup first');
-    const effective = serviceEnvironment(values[2] ?? '');
+    const [, rawExec, rawEnv, files, unset, state] = values as [string, string, string, string, string, string];
+    const systemdEnv = parseSystemdServiceEnvironment(rawEnv, files, unset);
+    const effective = systemdEnv.env;
+    // Environment files or explicit removals can override Environment. Refuse
+    // an ambiguous endpoint rather than probing another project's port.
+    if (systemdEnv.hasEndpointOverride) throw failed(UNSUPPORTED_SYSTEMD_ENV_ERROR);
     const stateDirectory = gruntEnv('CONFIG_DIR', effective);
     if (!stateDirectory?.startsWith('/') || resolve(stateDirectory) !== directory) {
       throw failed(`The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'linux' })}`);
     }
-    const [, rawExec, , files, unset, state] = values as [string, string, string, string, string, string];
     const exec = systemdDecode(rawExec), node = unquote(exec.match(/(?:^|[ {])path=([^;]+);/)?.[1]?.trim() ?? '');
     const argv = exec.match(/argv\[\]=(.*?);/)?.[1]?.trim();
     const managedEntry = supportedEntries.find(file => [`${node} ${file}`, `"${node}" "${file}"`, `${node} "${file}"`, `"${node}" ${file}`].includes(argv ?? ''));
     if (!node.startsWith('/') || !['node', 'nodejs'].includes(basename(node)) || !managedEntry) {
       throw failed(`The existing Grunt service does not use the managed runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand({ platform: 'linux' })}`);
     }
-    // Environment files or explicit removals can override Environment. Refuse
-    // an ambiguous endpoint rather than probing another project's port.
-    const removed = parseUnsetEnvironment(unset);
-    if (files.trim() || removed.has('GRUNT_PORT') || removed.has('GRUNT_CONFIG_DIR')) throw failed('The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service');
     const selected = port(gruntEnv('PORT', effective));
     if (!['active', 'inactive', 'failed'].includes(state.trim())) throw failed('The Grunt service is changing state; retry the update after it settles. Run: systemctl --user status grunt.service && usegrunt update');
-    const selectionOverride = removed.has('GRUNT_SOURCES') || removed.has('GRUNT_DAEMON');
-    const automaticSources = !selectionOverride && gruntEnv('DAEMON', effective) === '1' ? gruntEnv('SOURCES', effective)?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
+    const automaticSources = !systemdEnv.hasSelectionOverride && gruntEnv('DAEMON', effective) === '1' ? gruntEnv('SOURCES', effective)?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
     return { identity, port: selected, node, entry: managedEntry, active: state.trim() === 'active', ...(automaticSources ? { automaticSources } : {}),
       stop: () => run('systemctl', ['--user', 'stop', identity], { env, timeout: 210000 }).then(() => {}),
       start: () => run('systemctl', ['--user', 'start', identity], { env }).then(() => {}) };

@@ -88,10 +88,15 @@ export function taskTurns(request: ModelRequest): string[] {
   return userTurns(request).map(taskText).filter(s => s.length > 0);
 }
 export const HARNESS_NAMES = ['Pi', 'Codex', 'OpenCode', 'Claude Code'] as const;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const formatHarnessReadinessPrompt = (tool: string, check: string) =>
+  `Reply only: grunt is ready for ${tool} (check ${check}). Do not use tools or change files.`;
 // Free services refuse a message repeated word for word as automated use, so each check differs.
 export const harnessReadinessPrompt = (tool: (typeof HARNESS_NAMES)[number]) =>
-  `Reply only: grunt is ready for ${tool} (check ${randomInt(1000, 10000)}). Do not use tools or change files.`;
-const HARNESS_READINESS_PATTERN = String.raw`reply only: grunt is ready for (?:${HARNESS_NAMES.join('|')}) \(check \d+\)\. do not use tools or change files\.`;
+  formatHarnessReadinessPrompt(tool, String(randomInt(1000, 10000)));
+const HARNESS_READINESS_PATTERN = escapeRegExp(formatHarnessReadinessPrompt('\0TOOL\0', '\0CHECK\0'))
+  .replace('\0TOOL\0', `(?:${HARNESS_NAMES.map(escapeRegExp).join('|')})`)
+  .replace('\0CHECK\0', '\\d+');
 const HOUSEKEEPING_SIDE_RE = new RegExp(`^(?:generate a concise title for this conversation\\.?|quota (?:probe|check)\\.?|warm[- ]?up (?:probe|check)\\.?|${HARNESS_READINESS_PATTERN})$`, 'i');
 
 export function housekeeping(request: ModelRequest): string | undefined {

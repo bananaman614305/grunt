@@ -461,10 +461,9 @@ it('preserves a saved Kilo selection from automatic-pool.json in daemon status w
 });
 
 it.each([
-  { label: 'mismatched receipt serviceSources', envFiles: '', unsetEnv: '', receiptAnchor: ['kilo'] },
-  { label: 'EnvironmentFiles override', envFiles: '/etc/grunt.env (ignore_errors=no)', unsetEnv: '', receiptAnchor: ['opencode'] },
-  { label: 'UnsetEnvironment=GRUNT_SOURCES', envFiles: '', unsetEnv: 'GRUNT_SOURCES', receiptAnchor: ['opencode'] }
-])('does not revive providers from a stale automatic-pool receipt ($label)', async ({ envFiles, unsetEnv, receiptAnchor }) => {
+  { label: 'mismatched receipt serviceSources', unsetEnv: '', receiptAnchor: ['kilo'] },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES', unsetEnv: 'GRUNT_SOURCES', receiptAnchor: ['opencode'] }
+])('does not revive providers from a stale automatic-pool receipt ($label)', async ({ unsetEnv, receiptAnchor }) => {
   const config = join(directory, 'grunt');
   await installService(['opencode']);
   await writeAutomaticPool(config, receiptAnchor, [...receiptAnchor, 'antseed-vikey'], bundledRegistry);
@@ -473,7 +472,7 @@ it.each([
   fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
     stdout: args.includes('LoadState') ? 'loaded'
       : args.includes('ActiveState') ? 'active'
-      : args.includes('EnvironmentFiles') ? envFiles
+      : args.includes('EnvironmentFiles') ? ''
       : args.includes('UnsetEnvironment') ? unsetEnv
       : `GRUNT_DAEMON=1 GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`,
     stderr: ''
@@ -487,7 +486,7 @@ it.each([
   const listeners = signals.map(signal => process.listenerCount(signal));
   const startDaemon = () => {
     const env: NodeJS.ProcessEnv = { GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_DAEMON: '1', GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' };
-    if (!unsetEnv) env.GRUNT_SOURCES = envFiles ? 'zro' : 'opencode';
+    if (!unsetEnv) env.GRUNT_SOURCES = 'opencode';
     const running = start(env);
     dispatch = fixture.serve.mock.calls.at(-1)![0].fetch;
     return running;
@@ -520,6 +519,33 @@ it.each([
       }
     }
   }
+});
+
+it('refuses EnvironmentFiles override without reviving automatic-pool receipts or saving installation state', async () => {
+  const config = join(directory, 'grunt');
+  await installService(['opencode']);
+  await writeAutomaticPool(config, ['opencode'], ['opencode', 'antseed-vikey'], bundledRegistry);
+  await rm(join(config, 'installed-sources.json'));
+  await rm(join(config, 'installed-port.json'));
+  const poolBefore = await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8');
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('LoadState') ? 'loaded'
+      : args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') ? '/etc/grunt.env (ignore_errors=no)'
+      : args.includes('UnsetEnvironment') ? ''
+      : `GRUNT_DAEMON=1 GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`,
+    stderr: ''
+  }));
+  const fetcher = vi.fn(async () => new Response('ok', { status: 200 }));
+  vi.stubGlobal('fetch', fetcher);
+
+  expect(await installedSources()).not.toContain('antseed-vikey');
+  await expect(installService(['zro'])).rejects.toThrow('unsupported environment override');
+  expect(fetcher).not.toHaveBeenCalled();
+  await expect(readFile(join(config, 'installed-sources.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(join(config, 'installed-port.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8')).toBe(poolBefore);
 });
 
 it.each(['explicit', 'saved'] as const)('preserves an %s empty selection without creating an automatic-pool receipt', async mode => {

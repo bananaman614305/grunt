@@ -1002,10 +1002,7 @@ it.each([true, false])('uses Pi directly without select prompt and auto-installs
   else expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
 });
 
-it.skipIf(process.platform !== 'linux').each([
-  { label: 'EnvironmentFiles override', envFiles: '/etc/grunt.env (ignore_errors=no)', unsetEnv: '' },
-  { label: 'UnsetEnvironment=GRUNT_SOURCES', envFiles: '', unsetEnv: 'GRUNT_SOURCES' }
-])('installBackgroundService skips automatic-pool receipt when systemd sets $label', async ({ envFiles, unsetEnv }) => {
+async function setupSystemdInstallFixture(envFiles: string, unsetEnv: string) {
   dir = await mkdtemp(join(tmpdir(), 'grunt-wizard-env-guard-'));
   const config = join(dir, 'grunt');
   const xdg = join(dir, 'xdg');
@@ -1036,13 +1033,43 @@ process.stdout.write((map[prop] ?? '') + '\\n');
   );
   vi.stubEnv('XDG_CONFIG_HOME', xdg);
   vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
-  vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 404 })));
+  const fetcher = vi.fn(async () => new Response('ok', { status: 404 }));
+  vi.stubGlobal('fetch', fetcher);
+  return { config, entry, fetcher };
+}
 
+it.skipIf(process.platform !== 'linux').each([
+  { label: 'EnvironmentFiles override', envFiles: '/etc/grunt.env (ignore_errors=no)', unsetEnv: '' },
+  { label: 'UnsetEnvironment=GRUNT_PORT', envFiles: '', unsetEnv: 'GRUNT_PORT' },
+  { label: 'UnsetEnvironment=GRUNT_PORT=18792 (matching value)', envFiles: '', unsetEnv: 'GRUNT_PORT=18792' }
+])('installBackgroundService refuses to probe or save state when systemd sets $label', async ({ envFiles, unsetEnv }) => {
+  const { config, entry, fetcher } = await setupSystemdInstallFixture(envFiles, unsetEnv);
+  await expect(installBackgroundService(
+    entry,
+    { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_SOURCES: 'opencode' },
+    { selectedSources: ['opencode', 'zro'], registry: bundledRuntimeRegistry }
+  )).rejects.toThrow('unsupported environment override');
+  expect(fetcher).not.toHaveBeenCalled();
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it.skipIf(process.platform !== 'linux').each([
+  { label: 'UnsetEnvironment=GRUNT_PORT=1 (non-matching port)', unsetEnv: 'GRUNT_PORT=1', writesPool: true },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES=other (non-matching sources)', unsetEnv: 'GRUNT_SOURCES=other', writesPool: true },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES', unsetEnv: 'GRUNT_SOURCES', writesPool: false },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES=opencode (matching sources)', unsetEnv: 'GRUNT_SOURCES=opencode', writesPool: false }
+])('installBackgroundService applies systemd unset semantics for $label', async ({ unsetEnv, writesPool }) => {
+  const { config, entry } = await setupSystemdInstallFixture('', unsetEnv);
   const port = await installBackgroundService(
     entry,
     { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_SOURCES: 'opencode' },
     { selectedSources: ['opencode', 'zro'], registry: bundledRuntimeRegistry }
   );
   expect(port).toBe('18792');
-  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+  if (writesPool) {
+    const receipt = JSON.parse(await readFile(join(config, AUTOMATIC_POOL_FILE), 'utf8'));
+    expect(receipt.serviceSources).toEqual(['opencode']);
+  } else {
+    await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
+  }
 });
