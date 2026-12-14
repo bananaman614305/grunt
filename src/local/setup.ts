@@ -121,6 +121,7 @@ const transientFailure = (error: unknown) => error instanceof Error && error.nam
   || error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
 
 export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } ) {
+  const pending: string[] = [];
   const dropped: string[] = [];
   const reused: string[] = [];
   const ownerActions = new Map<string, string>();
@@ -311,7 +312,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     if (squire.withStagedCapture) await squire.withStagedCapture(provider, runProvision);
     else await runProvision();
   }
-  return { dropped, reused, ownerActions, dropReasons };
+  return { pending, dropped, reused, ownerActions, dropReasons };
 }
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
