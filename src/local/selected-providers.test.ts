@@ -9,7 +9,7 @@ import { AntseedVikey } from './antseed-vikey.js';
 import { Kilo, KILO_BEAM, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setup } from './setup.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
 import type { ModelRequest } from './source.js';

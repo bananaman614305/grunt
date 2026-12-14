@@ -40,7 +40,7 @@ import {
   setupDeclarativeApi
 } from './declarative-api.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { readDeclarativeProviderGrant } from './provider-grant.js';
 import { BrowserSquire, PROVIDERS, setup } from './setup.js';
 import { SignupModels } from './signup-models.js';

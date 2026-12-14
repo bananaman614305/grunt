@@ -18,8 +18,18 @@ export const BENCHMARK_BOARDS = [...LEGACY_BENCHMARK_BOARDS, 'terminal-bench-2.1
 export const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
 const DAY = /^\d{4}-\d\d-\d\d$/;
-const ROUTE_ID = /^[a-z][a-z0-9-]{0,63}$/;
+export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const BOARD_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+// JSON object key order is insignificant in tool arguments, schema definitions, and adapter fingerprints.
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(item => item === undefined ? 'null' : canonicalJson(item)).join(',') + ']';
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    return '{' + Object.keys(obj).sort().flatMap(key => obj[key] === undefined ? [] : [JSON.stringify(key) + ':' + canonicalJson(obj[key])]).join(',') + '}';
+  }
+  return JSON.stringify(value) ?? 'null';
+}
 
 export type BenchmarkBoard = typeof BENCHMARK_BOARDS[number];
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
@@ -87,7 +97,7 @@ export function modelRecordErrors(value: unknown): string[] {
         errors.push(`${index}.routeScores: must be a non-empty map of adapter IDs to numbers`);
       } else {
         for (const [routeId, routeScore] of Object.entries(routes)) {
-          if (!ROUTE_ID.test(routeId)) errors.push(`${index}.routeScores.${routeId}: must be a valid adapter ID`);
+          if (!ID_PATTERN.test(routeId)) errors.push(`${index}.routeScores.${routeId}: must be a valid adapter ID`);
           if (!finiteNumber(routeScore)) errors.push(`${index}.routeScores.${routeId}: must be a finite number`);
         }
       }
@@ -113,7 +123,7 @@ export function modelRecordErrors(value: unknown): string[] {
           errors.push(`${index}.source.reference: raw and reference must be provided together`);
         }
         if (s.url !== undefined && !httpsUrl(s.url)) errors.push(`${index}.source.url: must be the HTTPS source`);
-        if (s.route !== undefined && (typeof s.route !== 'string' || !ROUTE_ID.test(s.route))) {
+        if (s.route !== undefined && (typeof s.route !== 'string' || !ID_PATTERN.test(s.route))) {
           errors.push(`${index}.source.route: must be a valid adapter ID`);
         }
         if (percent(s.reference) && typeof s.board === 'string' && BENCHMARK_BOARDS.includes(s.board as BenchmarkBoard)) {

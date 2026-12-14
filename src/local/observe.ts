@@ -1,4 +1,4 @@
-import { localLimitDetail } from './source-contract.js';
+import { isLocalLimitReason, localLimitDetail } from './source-contract.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { Sources } from './source.js';
 
@@ -41,7 +41,7 @@ function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
   const { errorCode, failureReason, streamCause, httpStatus, networkCode, errorName, exitCode } = event;
   const description = failureReason === 'deadline' && errorCode === 'timeout'
     ? firstTokenAt == null ? 'First-output deadline elapsed' : 'Output idle deadline elapsed'
-    : failureReason === 'local_pacing' || failureReason === 'local_busy' ? localLimitDetail(failureReason)
+    : isLocalLimitReason(failureReason) ? localLimitDetail(failureReason)
     : errorCode ? errorDescriptions[errorCode] : event.outcome === 'failed' ? 'Request failed' : null;
   if (description === null) return null;
   const detail = [failureReason, streamCause, httpStatus === undefined ? undefined : `HTTP ${httpStatus}`,

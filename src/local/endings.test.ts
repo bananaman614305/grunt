@@ -24,7 +24,11 @@ const source = (reply: () => Completion): Source => ({ id: 'kilo', available: as
 it('retains exact known provider reasons and redacts arbitrary values', () => {
   expect(completionEnding('stop', {}, false)).toEqual({ finish: 'stop', providerFinish: 'stop', toolCalls: false });
   expect(completionEnding('tool_calls', {}, true)).toEqual({ finish: 'tool_calls', providerFinish: 'tool_calls', toolCalls: true });
+  expect(completionEnding('tool_use', {}, true)).toEqual({ finish: 'tool_calls', providerFinish: 'tool_use', toolCalls: true });
+  expect(completionEnding('tool-calls', {}, true)).toEqual({ finish: 'tool_calls', providerFinish: 'tool-calls', toolCalls: true });
   expect(completionEnding('max_tokens', {}, false)).toEqual({ finish: 'length', providerFinish: 'max_tokens', toolCalls: false });
+  expect(completionEnding('max_output_tokens', {}, false)).toEqual({ finish: 'length', providerFinish: 'max_output_tokens', toolCalls: false });
+  expect(completionEnding('model_context_window_exceeded', {}, false)).toEqual({ finish: 'length', providerFinish: 'model_context_window_exceeded', toolCalls: false });
   expect(completionEnding('eos', {}, false)).toEqual({ finish: 'other', providerFinish: 'eos', toolCalls: false });
   for (const raw of ['PRIVATE_SECRET_REASON', 7, {}, '']) expect(completionEnding(raw, {}, false)).toEqual({ finish: 'other', toolCalls: false });
   expect(completionEnding(null, {}, false)).toEqual({ toolCalls: false });

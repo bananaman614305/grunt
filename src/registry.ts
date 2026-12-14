@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { dispatchGate, effectiveModelScore, evaluateModel, exactDayValid, httpsUrl, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
+import { canonicalJson, dispatchGate, effectiveModelScore, evaluateModel, exactDayValid, httpsUrl, ID_PATTERN, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -367,7 +367,7 @@ export interface Registry {
 }
 export interface RegistryError { field: string; rule: string }
 // The schema constants below are shared by the validator and the published agent instructions.
-export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+export { ID_PATTERN };
 export const NPM_INSTALL = /^npm:[a-z0-9@/._-]+$/;
 export const PUBLISHED_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
 export const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
@@ -390,9 +390,7 @@ const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelRecords(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
 export function qualificationFingerprint(adapter: Adapter): string {
-  const serialized = JSON.stringify(adapter, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
-    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-  return createHash('sha256').update(serialized).digest('hex');
+  return createHash('sha256').update(canonicalJson(adapter)).digest('hex');
 }
 export function adapterModels(adapter: Adapter | undefined): string[] {
   if (isDeclarativeAppAdapter(adapter) && adapter.model) return [adapter.model];
@@ -456,38 +454,41 @@ export const DECLARATIVE_FIELDS = [
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
 interface BuiltinAdapterDescriptor {
+  name?: string;
   install?: string;
   kind?: 'agent' | 'model';
   migration?: 'declarative' | 'openAi';
   catalog?: 'catalog' | 'fixed';
   pinnedModel?: string;
+  publicContextOnly?: boolean;
+  hybridAnonymous?: boolean;
   retiredDefaults?: { signup?: string; expires?: string };
   // Explicit fallback descriptors do not enroll sources in the bundled registry.
   localOptIn?: 'pinned' | 'unpinned';
 }
 
 const BUILTIN_ADAPTERS: Readonly<Record<string, BuiltinAdapterDescriptor>> = {
-  opencode: { install: 'npm:opencode-ai', kind: 'agent', catalog: 'catalog' },
-  kilo: {},
-  nvidia: {},
+  opencode: { name: 'OpenCode', install: 'npm:opencode-ai', kind: 'agent', catalog: 'catalog' },
+  kilo: { name: 'Kilo', hybridAnonymous: true },
+  nvidia: { name: 'NVIDIA' },
   zro: { migration: 'openAi', catalog: 'fixed' },
-  tokenharbor: { migration: 'openAi', catalog: 'fixed' },
+  tokenharbor: { name: 'TokenHarbor', migration: 'openAi', catalog: 'fixed' },
   runcrate: { migration: 'openAi' },
   apinex: {},
-  'mistral-vibe': { kind: 'agent', catalog: 'fixed' },
-  livekit: { catalog: 'fixed' },
-  pollinations: { catalog: 'fixed' },
-  beatapi: { catalog: 'catalog' },
-  perch: { kind: 'agent', catalog: 'fixed' },
-  nous: { pinnedModel: 'qwen/qwen4-max:free' },
+  'mistral-vibe': { name: 'Mistral Vibe', kind: 'agent', catalog: 'fixed' },
+  livekit: { name: 'LiveKit', catalog: 'fixed' },
+  pollinations: { name: 'Pollinations', catalog: 'fixed' },
+  beatapi: { name: 'BeatAPI', catalog: 'catalog' },
+  perch: { name: 'Perch', kind: 'agent', catalog: 'fixed' },
+  nous: { name: 'Nous', catalog: 'catalog', pinnedModel: 'qwen/qwen4-max:free' },
   kenari: { migration: 'declarative' },
-  numes: { catalog: 'catalog' },
+  numes: { name: 'Numes', catalog: 'catalog' },
   goedel: {
     migration: 'declarative',
     pinnedModel: 'deepseek/deepseek-v4.1-flash',
     retiredDefaults: { signup: 'https://inference.goedelmachines.com/keys', expires: '2026-11-30' }
   },
-  crowllm: { pinnedModel: 'glm-5.3-flash:free', localOptIn: 'pinned' },
+  crowllm: { name: 'CrowLLM', pinnedModel: 'glm-5.3-flash:free', localOptIn: 'pinned' },
   fikra: {
     migration: 'openAi',
     pinnedModel: 'deepseek-v4-1-flash-economy-free',
@@ -497,13 +498,13 @@ const BUILTIN_ADAPTERS: Readonly<Record<string, BuiltinAdapterDescriptor>> = {
   darus: { migration: 'declarative', pinnedModel: 'darus/deepseek-v4.1-flash-1017-FREE' },
   'aperture-ai': { migration: 'declarative', pinnedModel: 'baidu/ernie-5.5-flash-preview:free' },
   'reflection-beam': { migration: 'openAi', pinnedModel: 'reflection/beam-free' },
-  'antseed-vikey': { pinnedModel: 'deepseek/deepseek-v4.1-flash-free', localOptIn: 'unpinned' },
-  millionseek: { migration: 'declarative', pinnedModel: 'deepseek-v4.1-flash-free' },
-  freepi: { catalog: 'catalog', pinnedModel: 'deepseek-v4.1-flash' },
+  'antseed-vikey': { name: 'Antseed Vikey', pinnedModel: 'deepseek/deepseek-v4.1-flash-free', localOptIn: 'unpinned' },
+  millionseek: { name: 'MillionSeek', migration: 'declarative', pinnedModel: 'deepseek-v4.1-flash-free' },
+  freepi: { name: 'Free-Pi', catalog: 'catalog', pinnedModel: 'deepseek-v4.1-flash', publicContextOnly: true },
   // Unverified price, terms and quality: opt-in only by explicit selection.
-  ifm: { pinnedModel: 'IFM/K2-Horizon-375B-A23B', localOptIn: 'pinned' },
+  ifm: { name: 'IFM', pinnedModel: 'IFM/K2-Horizon-375B-A23B', localOptIn: 'pinned' },
   cloudflare: { migration: 'openAi', catalog: 'fixed', pinnedModel: '@cf/google/gemma-4-26b-a4b-it' },
-  gemini: { pinnedModel: 'gemini-3.5-flash-lite' }
+  gemini: { name: 'Gemini', pinnedModel: 'gemini-3.5-flash-lite' }
 };
 
 const builtinEntries = Object.entries(BUILTIN_ADAPTERS);
@@ -551,6 +552,14 @@ const FIXED_MODEL_BUILTINS = new Set(builtinEntries.filter(([, spec]) => spec.ca
 // Clixad's installer/source are removed; its ID must not become an automatic
 // fallback alias or send an old setup request through legacy provisioning.
 export const disabledAdapters = new Set(['apinex', 'clixad']);
+export const publicContextAdapters = new Set(builtinEntries.filter(([, spec]) => spec.publicContextOnly).map(([id]) => id));
+export const hybridAnonymousAdapters = new Set(builtinEntries.filter(([, spec]) => spec.hybridAnonymous).map(([id]) => id));
+export const builtinDisplayNames: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(
+    builtinEntries.flatMap(([id, spec]) => spec.name && !disabledAdapters.has(id) ? [[id, spec.name]] : [])
+  ),
+  codex: 'Codex'
+};
 // Removed adapter IDs stay out of knownAdapters, disabledAdapters, and /v1/status,
 // while remaining filtered from saved GRUNT_SOURCES lists and rejected if named as a model.
 export const removedAdapters = new Set(['freebuff']);
@@ -1256,7 +1265,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(promoted || a.install === installers[id as string], 'install');
     check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || primary === pinnedModels[id as string]
-      || primary === undefined && (CATALOG_BACKED_BUILTINS.has(id as string) || originalMigrations.has(id as string) || id === 'nous'), 'model');
+      || primary === undefined && (CATALOG_BACKED_BUILTINS.has(id as string) || originalMigrations.has(id as string)), 'model');
     check(!FIXED_MODEL_BUILTINS.has(id as string) || primary !== undefined, 'model');
     if (promoted) {
       const config = record(a.declarative);

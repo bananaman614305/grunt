@@ -1,19 +1,51 @@
+import { appendFileSync } from 'node:fs';
+import type * as NodeFs from 'node:fs';
 import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   ensurePrivateDirectory,
   ensurePrivateSqliteFile,
   readPrivateFile,
   readPrivateJson,
-  readPrivateJsonSync,
-  removeGroupWrite,
-  syncDirectory
+  removeGroupWrite
 } from './private-file.js';
+import {
+  readPrivateJsonSync,
+  syncDirectory,
+  writeAtomicPrivateFileUnlocked
+} from './private-read.js';
+
+const fsHooks = vi.hoisted(() => ({
+  onLstatSync: undefined as ((target: string) => void) | undefined,
+  bytesReadTotal: 0
+}));
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const lstatSyncWithHook = ((...args: Parameters<typeof actual.lstatSync>) => {
+    fsHooks.onLstatSync?.(String(args[0]));
+    return actual.lstatSync(...args);
+  }) as typeof actual.lstatSync;
+  const readSyncWithHook = ((...args: Parameters<typeof actual.readSync>) => {
+    const count = actual.readSync(...args);
+    fsHooks.bytesReadTotal += count;
+    return count;
+  }) as typeof actual.readSync;
+  return {
+    ...actual,
+    lstatSync: lstatSyncWithHook,
+    readSync: readSyncWithHook,
+    default: { ...actual, lstatSync: lstatSyncWithHook, readSync: readSyncWithHook }
+  };
+});
 
 let root: string | undefined;
-afterEach(async () => { if (root) await rm(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  fsHooks.onLstatSync = undefined;
+  fsHooks.bytesReadTotal = 0;
+  if (root) await rm(root, { recursive: true, force: true });
+});
 
 it('clears group and other write bits through the tree and leaves symlinks alone', async () => {
   root = await mkdtemp(join(tmpdir(), 'private-tree-'));
@@ -76,4 +108,24 @@ it('enforces canonical private directories, private SQLite sidecars, single-link
     await chmod(realDir, 0o755);
     expect(() => readPrivateJsonSync(jsonPath, { requirePrivateParent: true, message: 'shared-parent' })).toThrow('shared-parent');
   }
+});
+
+it('caps synchronous private JSON reads at maxBytes + 1 when a file grows after fstatSync', async () => {
+  root = await mkdtemp(join(tmpdir(), 'private-sync-bound-'));
+  const filePath = join(root, 'growing.json');
+  await writeAtomicPrivateFileUnlocked(filePath, '{"ok":1}', { mode: 0o600, syncDirectory: true });
+
+  const maxBytes = 32;
+  let grew = false;
+  fsHooks.bytesReadTotal = 0;
+  fsHooks.onLstatSync = target => {
+    if (!grew && target === filePath) {
+      grew = true;
+      appendFileSync(filePath, ' '.repeat(256 * 1024));
+    }
+  };
+  expect(() => readPrivateJsonSync(filePath, { maxBytes, message: 'overgrown-private-json' }))
+    .toThrow('overgrown-private-json');
+  expect(grew).toBe(true);
+  expect(fsHooks.bytesReadTotal).toBe(maxBytes + 1);
 });

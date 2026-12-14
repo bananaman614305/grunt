@@ -2,43 +2,21 @@ import { diagnosticErrors } from './diagnostic-types.js';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
-import { bundledRuntimeRegistry } from '../registry.js';
+import { builtinDisplayNames, bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { readBoundedJson } from './http-transport.js';
+import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { readPrivateJson } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
-import { classifyPoolState, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
+import { classifyPoolState, POOL_STATES, SOURCE_STATES, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import { parseMaintenanceEntry } from './maintenance.js';
 
 export { OBSERVATION_PATH } from './observe.js';
-
-const BUILTIN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  opencode: 'OpenCode',
-  kilo: 'Kilo',
-  tokenharbor: 'TokenHarbor',
-  'mistral-vibe': 'Mistral Vibe',
-  livekit: 'LiveKit',
-  pollinations: 'Pollinations',
-  beatapi: 'BeatAPI',
-  perch: 'Perch',
-  nous: 'Nous',
-  numes: 'Numes',
-  crowllm: 'CrowLLM',
-  millionseek: 'MillionSeek',
-  ifm: 'IFM',
-  gemini: 'Gemini',
-  freepi: 'Free-Pi',
-  'antseed-vikey': 'Antseed Vikey',
-  nvidia: 'NVIDIA',
-  apinex: 'APInex',
-  codex: 'Codex'
-};
 
 export function registryDisplayNames(registry: Registry): Record<string, string> {
   return Object.fromEntries(registry.adapters.flatMap(adapter => {
@@ -49,7 +27,7 @@ export function registryDisplayNames(registry: Registry): Record<string, string>
 
 export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   ...registryDisplayNames(bundledRuntimeRegistry),
-  ...BUILTIN_DISPLAY_NAMES
+  ...builtinDisplayNames
 };
 
 export function providerDisplayName(id: string): string {
@@ -141,8 +119,8 @@ export function isSnapshotStale(snapshot: Pick<PoolSnapshot, 'updatedAt'>, now =
 }
 
 const errorCodes = new Set<string>(diagnosticErrors);
-const states = new Set(['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'limited', 'error', 'disabled', 'unavailable', 'approval']);
-const poolStates = new Set<PoolState>(['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted']);
+const states = new Set<string>(SOURCE_STATES);
+const poolStates = new Set<PoolState>(POOL_STATES);
 
 function nonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -388,7 +366,7 @@ export async function fetchStatus(options: { port: number; fetcher?: typeof fetc
       { timeoutMs: 3000, headers }
     );
   } catch (error) {
-    if (error instanceof Error && error.message === 'Response body too large') throw new Error('Local status response too large');
+    if (error instanceof ResponseTooLarge) throw new Error('Local status response too large');
     throw new Error('Local Grunt status unavailable');
   }
   return parseStatus(data);

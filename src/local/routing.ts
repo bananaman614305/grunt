@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { PROVIDER_TIMING } from './provider-liveness.js';
@@ -21,13 +21,11 @@ import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } 
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, routingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
+// Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
+// sent an explicit quota hint, and any success clears the bench (docs/router.md).
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
 const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
-// Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
-// sent an explicit quota hint, and any success clears the bench (docs/router.md).
-export { RETIRE_AFTER_FAILURES, MAX_BENCH_SECONDS } from './routing-history.js';
-export { scoutRetired } from '../registry.js';
 export function recommendedAdapters(registry: Registry, now = Date.now(), fleetPrior?: (id: string) => Prior | undefined) {
   const active = eligibleRegistryAdapters(registry, now);
   if (!fleetPrior) return active;
@@ -158,7 +156,7 @@ export function chainFailure(finalError: SourceError, automatic: boolean, attemp
   if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') return finalError;
   const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
   if (finalError.code === 'quota') {
-    const localOnly = !attempted && (finalError.diagnostics?.failureReason === 'local_pacing' || finalError.diagnostics?.failureReason === 'local_busy');
+    const localOnly = !attempted && isLocalLimitReason(finalError.diagnostics?.failureReason);
     const short = shortRetryWindow(finalError.retryAfter);
     const message = short || localOnly ? finalError.message : globalExhaustion(finalError.message + resetDetail(finalError.retryAfter));
     return poolExhausted(message, !short, routedRefused, finalError.retryAfter, finalError.diagnostics, finalError);
@@ -323,7 +321,6 @@ export class StickyRouter {
   }
   needsHealthCheck(id: string) { return this.barFailures.has(id); }
   healthy(id: string) { this.barFailures.delete(id); this.authFailures.delete(id); }
-  succeeded(id: string) { this.healthy(id); }
   nextRecoveryAt(id: string) {
     const hold = this.observation.routingBackoff(id);
     return hold && recoveryDeadline(hold);
@@ -1159,7 +1156,7 @@ export class StickyRouter {
             else delete task.lastTruncatedSource;
           } else {
             delete task.lastTruncatedSource;
-            this.succeeded(chosen);
+            this.healthy(chosen);
           }
           return result;
         } catch (error) {

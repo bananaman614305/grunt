@@ -32,24 +32,19 @@ import {
   completionResponseBytes,
   failureLabel,
   effectiveReasoningEffort,
-  extractCachedInputTokens,
-  extractReasoningText,
-  lengthLimited,
+  isLocalLimitReason,
   localLimitDetail,
   markProviderDeadlineFailure,
   withSkippedRoutes,
   needsFunctionTools,
   observeRequestInput,
   replayTimeout,
-  stripReasoningHistory,
   toolCapable,
   toolRouteBlockReason,
-  truncatedCompletion,
-  unsupportedToolTypes,
-  withObservedEnding
+  unsupportedToolTypes
 } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
-import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
+import type { Completion, ModelRequest, RouteSkip, Source, Tool } from './source-contract.js';
 import { routingAcceptance, routingAttemptHooks, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
@@ -551,7 +546,7 @@ export class Sources {
           if (newer) return newer;
           if (!available) {
             const reason = problem?.diagnostics?.failureReason;
-            if (reason === 'local_pacing' || reason === 'local_busy') {
+            if (isLocalLimitReason(reason)) {
               const retryAfter = problem?.retryAfter;
               return { outcome: 'deferred', code: reason === 'local_busy' ? 'busy' : 'quota',
                 ...(retryAfter === undefined ? {} : { retryAt: now() + retryAfter * 1000 }) };
@@ -872,7 +867,7 @@ export class Sources {
         }
         continue;
       } finally { release(); }
-      if (completion.finishReason !== 'length') this.registeredRouter?.succeeded(source.id);
+      if (completion.finishReason !== 'length') this.registeredRouter?.healthy(source.id);
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);
       return completion;
@@ -890,40 +885,5 @@ export class Sources {
     await this.availability.close();
     await Promise.allSettled(this.sources.map(s => s.close?.()));
     await this.flushRoutingHistory();
-  }
-}
-export class Gateway implements Source {
-  id = 'gateway';
-  readonly supportsFunctionTools = true;
-  readonly inferenceOnly = true;
-  private url: string;
-  constructor(url: string, private key: string, private fetcher: typeof fetch = fetch) {
-    const parsed = new URL(url);
-    if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error('Invalid GRUNT_GATEWAY_URL');
-    this.url = `${url.replace(/\/$/, '')}/chat/completions`;
-  }
-  async available() { return true; }
-  async complete(request: ModelRequest, signal: AbortSignal): Promise<Completion> {
-    if (request.tools.some(t => t.type !== 'function')) throw new SourceError('upstream', 'Gateway Chat Completions cannot forward native Responses tools; use the local app source');
-    let response: Response;
-    try {
-      response = await this.fetcher(this.url, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.key}` },
-        body: JSON.stringify({ model: 'grunt', messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined, stream: false, max_tokens: request.maxTokens })
-      });
-    } catch { signal.throwIfAborted(); throw new SourceError('upstream', 'grunt gateway is unavailable'); }
-    if (!response.ok) throw new SourceError(response.status === 401 || response.status === 403 ? 'logged_out' : response.status === 429 ? 'quota' : 'upstream', `grunt gateway returned HTTP ${response.status}`);
-    const body = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: ToolCall[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
-    const message = body.choices?.[0]?.message;
-    const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
-    if (lengthLimited(body.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, body.usage, body.choices?.[0]?.finish_reason, reasoning ? { reasoning } : undefined);
-    if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) throw new SourceError('upstream', 'grunt gateway returned an invalid completion');
-    const cachedInputTokens = extractCachedInputTokens(body.usage, body.usage?.prompt_tokens);
-    return withObservedEnding({ text: message.content ?? '', ...(reasoning ? { reasoning } : {}), ...(message.tool_calls ? { calls: message.tool_calls } : {}),
-      ...(body.usage?.prompt_tokens === undefined ? {} : { inputTokens: body.usage.prompt_tokens }),
-      ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-      ...(body.usage?.completion_tokens === undefined ? {} : { outputTokens: body.usage.completion_tokens }) },
-    body.choices?.[0]?.finish_reason, body.usage, !!message.tool_calls?.length);
   }
 }

@@ -14,7 +14,7 @@ import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { SourceAvailability } from './source-availability.js';
 import { SourceStatus } from './source-status.js';
 import { createLocalApp } from './api.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { legacyPoolRegistry } from './fixtures/declarative-transport.js';

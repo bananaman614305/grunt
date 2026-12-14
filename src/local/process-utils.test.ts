@@ -1,12 +1,15 @@
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { runProcessGroup } from './process-utils.js';
 
 const execFileAsync = promisify(execFile);
 const requireFromHere = createRequire(import.meta.url);
+
+afterEach(() => vi.restoreAllMocks());
 
 it('captures stdout, stdin, and trailing stderr within configured byte bounds', async () => {
   const result = await runProcessGroup(
@@ -108,4 +111,82 @@ it('keeps the escalation timer referenced in a standalone caller after the group
   expect(parsed).toMatchObject({ settled: true, aborted: true });
   expect(parsed.subPid).toBeGreaterThan(0);
   expect(() => process.kill(parsed.subPid, 0)).toThrow();
+});
+
+it('defaults maxStdoutBytes from maxOutputBytes and supports ignoreStdout/ignoreStderr', async () => {
+  const nineMiB = 9 * 1024 * 1024;
+  const large = await runProcessGroup(
+    process.execPath,
+    ['-e', `process.stdout.write(Buffer.alloc(${nineMiB}, 97));`],
+    { maxOutputBytes: 12 * 1024 * 1024 }
+  );
+  expect(large.code).toBe(0);
+  expect(large.oversized).toBe(false);
+  expect(large.stdout.length).toBe(nineMiB);
+
+  const ignored = await runProcessGroup(
+    process.execPath,
+    ['-e', 'process.stdout.write("hidden-out"); process.stderr.write("hidden-err");'],
+    { ignoreStdout: true, ignoreStderr: true }
+  );
+  expect(ignored).toMatchObject({
+    code: 0,
+    stdout: '',
+    stderr: '',
+    oversized: false,
+    timedOut: false,
+    aborted: false
+  });
+});
+
+it('reaps background group members before resolving when the leader exits normally', async () => {
+  const result = await runProcessGroup(
+    process.execPath,
+    [
+      '-e',
+      [
+        'const { spawn } = require("node:child_process");',
+        'const sub = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+        'process.stdout.write(String(sub.pid));',
+        'process.exit(0);'
+      ].join(' ')
+    ]
+  );
+  const orphanPid = Number(result.stdout.trim());
+  expect(orphanPid).toBeGreaterThan(0);
+  expect(() => process.kill(orphanPid, 0)).toThrow();
+});
+
+it('bounds post-SIGKILL cleanup with a monotonic deadline when the system clock moves backward', async () => {
+  let wallMs = 1_700_000_000_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => {
+    wallMs -= 1000;
+    return wallMs;
+  });
+  const realKill = process.kill.bind(process);
+  let targetPid: number | undefined;
+  vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: string | number) => {
+    const absPid = Math.abs(pid);
+    if (targetPid === undefined && absPid !== process.pid) targetPid = absPid;
+    if (targetPid !== undefined && absPid === targetPid && (signal === 0 || signal === undefined || signal === 'SIGKILL')) {
+      if (signal === 'SIGKILL') {
+        try { realKill(pid, 'SIGKILL'); } catch { /* Already exited. */ }
+      }
+      return true;
+    }
+    return realKill(pid, signal as NodeJS.Signals);
+  }) as typeof process.kill);
+
+  const started = performance.now();
+  const running = runProcessGroup(process.execPath, ['-e', 'process.exit(0);']);
+  const outcome = await Promise.race([
+    running.then(result => ({ settled: true as const, result })),
+    new Promise<{ settled: false }>(resolve => setTimeout(() => resolve({ settled: false }), 650))
+  ]);
+  const elapsedMs = performance.now() - started;
+  vi.restoreAllMocks();
+  await running;
+
+  expect(outcome.settled).toBe(true);
+  expect(elapsedMs).toBeLessThan(650);
 });

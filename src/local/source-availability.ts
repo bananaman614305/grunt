@@ -5,7 +5,6 @@ import { withAvailabilityFailureCapture } from './provider-error.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { AVAILABILITY_NEGATIVE_MS, AVAILABILITY_POSITIVE_MS, type SourceStatus } from './source-status.js';
-export { AVAILABILITY_NEGATIVE_MS, AVAILABILITY_POSITIVE_MS } from './source-status.js';
 
 export const AVAILABILITY_DEADLINE_MS = 5000;
 export const HEALTH_DEADLINE_MS = 30_000;

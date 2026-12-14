@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import type { DeclarativeAppInstaller } from '../registry.js';
 
-export { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 const MAX_VAULT_BYTES = 512 * 1024;
 const VAULT_LOCK_TIMEOUT_MS = 10_000;
 const TOKEN_PATTERN = /^[\x21-\x7e]{1,16384}$/;
@@ -424,18 +423,6 @@ export async function deleteVaultEntry(
     await persistVaultStore(store, directory);
     vaultMutationStorage.getStore()?.({ provider: id, directory, prior, written: undefined });
     return true;
-  });
-}
-
-export async function isVaultEntryCurrent(
-  provider: VaultProvider,
-  expectedWritten: VaultEntry | undefined,
-  directory = configRoot()
-): Promise<boolean> {
-  const id = assertVaultProvider(provider);
-  return withVaultLock(directory, async () => {
-    const store = await readVaultStore(directory);
-    return sameVaultEntryValue(store?.providers[id], expectedWritten);
   });
 }
 

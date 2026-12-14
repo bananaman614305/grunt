@@ -3,7 +3,7 @@ import { admittedModels, bundledRuntimeRegistry, selectableModels, type Registry
 import { dispatchGate } from '../model-gate.js';
 import type { LocalLimitReason, Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
-import { localLimitDetail, CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { isLocalLimitReason, localLimitDetail, CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingAttemptHooks, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -22,8 +22,10 @@ export const AVAILABILITY_NEGATIVE_MS = 30000;
 // A positive admission check is reused for routing this long.
 export const AVAILABILITY_POSITIVE_MS = 30000;
 
-export type SourceState = 'unknown' | 'available' | 'ready' | 'answering' | 'connecting' | 'verifying' | 'approval' | 'limited' | 'error' | 'disabled' | 'unavailable';
-export type PoolState = 'idle' | 'working' | 'switching' | 'transient_error' | 'provider_exhausted' | 'globally_exhausted';
+export const SOURCE_STATES = ['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'approval', 'limited', 'error', 'disabled', 'unavailable'] as const;
+export type SourceState = typeof SOURCE_STATES[number];
+export const POOL_STATES = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
+export type PoolState = typeof POOL_STATES[number];
 export interface PoolStateInfo {
   state: PoolState;
   detail: string;
@@ -107,7 +109,7 @@ const failureCode = (error: unknown): ErrorCode => {
 export type LocalLimit = LocalLimitReason;
 function localLimitOf(error: unknown): LocalLimit | undefined {
   const reason = error instanceof SourceError ? error.diagnostics?.failureReason : undefined;
-  return reason === 'local_pacing' || reason === 'local_busy' ? reason : undefined;
+  return isLocalLimitReason(reason) ? reason : undefined;
 }
 const detail: Record<SourceState, string> = {
   unknown: 'No runtime activity observed yet', available: 'Configured; awaiting a verified reply', ready: 'A successful reply was observed',
@@ -140,7 +142,6 @@ export class SourceStatus {
   private limitWrites = Promise.resolve();
   private history: RoutingHistory | undefined;
   private notifyRestoredHold?: (id: string, at: number) => void;
-  get schedulesRecovery() { return this.notifyRestoredHold !== undefined; }
   onRestoredBackoff(notify: (id: string, at: number) => void) {
     this.notifyRestoredHold = notify;
     for (const [id, hold] of this.backoffs) notify(id, recoveryDeadline(hold));
@@ -168,7 +169,6 @@ export class SourceStatus {
       if (this.activeSwitches === 0) { this.switchingFrom = undefined; this.switchingTo = undefined; }
     };
   }
-  noteTransientError() { this.lastTransientAt = this.now(); }
   needsSignup(id: string): boolean {
     const entry = this.observations.get(id);
     if (!entry) return true;

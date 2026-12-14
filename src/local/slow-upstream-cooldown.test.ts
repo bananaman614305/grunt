@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
-import { MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES } from './routing-history.js';
+import { StickyRouter } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';

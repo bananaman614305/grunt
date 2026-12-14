@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { realpath, unlink } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
-import { linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
-import type { ProcessLease } from './lease-lock.js';
+import { acquireProcessLease } from './lease-lock.js';
 import { ensurePrivateDirectory, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 export const isGitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
@@ -141,25 +140,12 @@ async function read(path: string): Promise<PublicationRecord> {
   return await readPrivateJson(path, { maxBytes: 128 * 1024, mode: 0, mask: 0o077, message: 'Unsafe publication record.', rawOpenErrors: true }) as PublicationRecord;
 }
 const invalidLease = () => new Error('Invalid publication owner lease; inspect it before recovery.');
-const lease = (value: unknown): ProcessLease => parseProcessLease(value, invalidLease);
-async function recoverLock(directory: string, path: string, previous: ProcessLease, next: ProcessLease) {
-  await recoverProcessLease({
-    claimsDirectory: join(directory, 'lock-claims'),
-    lockPath: path,
-    previous,
-    next,
-    ensureClaimsDir: privateDirectory,
-    readJson: read,
-    invalidLease,
-    stagedPrefix: '.owner-',
-    messages: {
-      liveOwner: 'Publication already has a live advancement owner.',
-      liveRecovery: 'Another publication process is recovering this owner.',
-      recoveryLimit: 'Publication owner recovery limit exceeded.',
-      ownerChanged: 'Publication owner changed during recovery.'
-    }
-  });
-}
+const leaseMessages = {
+  liveOwner: 'Publication already has a live advancement owner.',
+  liveRecovery: 'Another publication process is recovering this owner.',
+  recoveryLimit: 'Publication owner recovery limit exceeded.',
+  ownerChanged: 'Publication owner changed during recovery.'
+};
 export function publicationView(value: PublicationRecord) {
   return { id: value.id, head: value.snapshot.head, phase: value.phase, updatedAt: value.updatedAt,
     ...(value.reason ? { reason: value.reason } : {}), ...(value.pullRequest ? { pullRequest: value.pullRequest } : {}),
@@ -186,11 +172,17 @@ export class PublicationQueue {
     await writeAtomicPrivateFileUnlocked(this.path(value.id), JSON.stringify(value) + '\n', { mode: 0o600 });
   }
   private async locked<T>(action: () => Promise<T>) {
-    const path = join(this.options.directory, 'queue.lock'), ticks = await readProcessStartTicks(process.pid), owner: ProcessLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
-    try { await linkExclusiveJson(path, owner, '.owner-'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; await recoverLock(this.options.directory, path, lease(await read(path)), owner); }
+    const release = await acquireProcessLease({
+      lockPath: join(this.options.directory, 'queue.lock'),
+      claimsDirectory: join(this.options.directory, 'lock-claims'),
+      ensureClaimsDir: privateDirectory,
+      readJson: read,
+      invalidLease,
+      stagedPrefix: '.owner-',
+      messages: leaseMessages
+    });
     try { return await action(); }
-    finally { const current = lease(await read(path)); if (current.token === owner.token) await unlink(path); }
+    finally { await release(); }
   }
   private async verified(value: PublicationRecord) {
     const expected = value.snapshot, found = new Set<string>();

@@ -1,11 +1,11 @@
 import { recordVerifiedCredential } from './attempt-context.js';
 import { expect, it, vi } from 'vitest';
-import { createLocalApp, decode, encode, events } from './api.js';
+import { createLocalApp, decode } from './api.js';
 import { Sources } from './source.js';
 import { PoolExhaustedError, SourceError } from './source-contract.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { wireCodec } from './api-codecs.js';
+import { encode, events, wireCodec } from './api-codecs.js';
 
 const call = { id: 'lookup', type: 'function', function: { name: 'read', arguments: '{ "x": 1 }' } } as const;
 const question = { role: 'user', content: 'inspect this' };

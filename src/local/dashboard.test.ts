@@ -48,8 +48,8 @@ it('uses colors and text labels, collapses model columns, and preserves source d
   expect(detail).toContain('particle-ai/particle-1:free');
   expect(detail).toContain('Last success:');
   expect(detail).toContain('Free quota · The free gateway limit is shared by IP.');
-  expect(detail).not.toContain('APInex');
-  expect(renderDashboard(snapshot(), { width: 80, showDisabled: true, now })).toContain('APInex');
+  expect(detail).not.toContain('apinex');
+  expect(renderDashboard(snapshot(), { width: 80, showDisabled: true, now })).toContain('apinex');
 });
 it('keeps safe daily check evidence in JSON and shows last/next check in source details', async () => {
   const data = snapshot();

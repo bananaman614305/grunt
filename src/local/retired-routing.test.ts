@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { createLocalApp } from './api.js';
 import { RegistrySync } from './registry.js';
 import { bundledRegistry, bundledRuntimeRegistry, disabledAdapters, isSupportedAdapter, knownAdapters, localOptInAdapters, validateRegistry } from '../registry.js';

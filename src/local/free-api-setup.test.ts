@@ -10,7 +10,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { SourceError } from './source.js';
 import { readVaultEntry, writeVaultEntry } from './vault.js';
 import * as mistralSetup from './mistral-vibe-setup.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { clearProviderRefusal, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 
 let directory: string;
