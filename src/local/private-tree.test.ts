@@ -68,6 +68,11 @@ it('enforces canonical private directories, private SQLite sidecars, single-link
   await rm(hardLink);
 
   if (process.platform !== 'win32') {
+    const slashParent = join(root, 'slash-parent');
+    await mkdir(slashParent, { mode: 0o700 });
+    await ensurePrivateDirectory(join(slashParent, 'dir\\name'), { create: true, canonical: true });
+    expect(await readdir(slashParent)).toEqual(['dir\\name']);
+
     await chmod(realDir, 0o755);
     expect(() => readPrivateJsonSync(jsonPath, { requirePrivateParent: true, message: 'shared-parent' })).toThrow('shared-parent');
   }

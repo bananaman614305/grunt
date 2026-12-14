@@ -52,6 +52,11 @@ it('prepends pager, hooks, and fsmonitor guards and isolates interactive prompts
     GIT_ATTR_NOSYSTEM: '1',
     GIT_NO_REPLACE_OBJECTS: '1',
     GIT_GRAFT_FILE: '/dev/null',
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'core.attributesFile',
+    GIT_CONFIG_VALUE_0: '/dev/null',
+    GIT_CONFIG_KEY_1: 'core.excludesFile',
+    GIT_CONFIG_VALUE_1: '/dev/null',
     GIT_OPTIONAL_LOCKS: '0'
   });
 });
@@ -63,7 +68,9 @@ it('ignores repository hooks and global gitconfig overrides in isolated mode for
   const marker = join(root, 'hook-ran');
   await mkdir(home, { recursive: true, mode: 0o700 });
   await mkdir(repo, { recursive: true, mode: 0o700 });
+  await mkdir(join(home, '.config', 'git'), { recursive: true, mode: 0o700 });
   await writeFile(join(home, '.gitconfig'), '[user]\n\tname = Global Override\n\temail = global@example.invalid\n', { mode: 0o600 });
+  await writeFile(join(home, '.config', 'git', 'attributes'), '*.txt customattr=fromhome\n', { mode: 0o600 });
 
   await runSafeGit(['init', '-q'], { cwd: repo, isolatedConfig: true });
   await mkdir(join(repo, '.git', 'hooks'), { recursive: true, mode: 0o700 });
@@ -117,4 +124,10 @@ it('ignores repository hooks and global gitconfig overrides in isolated mode for
   await runSafeGit(['config', '--local', 'core.hooksPath', '/tmp/ignored-hooks'], { cwd: repo, isolatedConfig: true });
   expect(runSafeGitSync(['config', '--get', 'custom.repoLocal'], { cwd: repo, isolatedConfig: true }).stdout.trim()).toBe('kept');
   expect(runSafeGitSync(['config', '--get', 'core.hooksPath'], { cwd: repo, isolatedConfig: true }).stdout.trim()).toBe('/dev/null');
+
+  const attrEnv = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config') };
+  expect(runSafeGitSync(['check-attr', 'customattr', 'hello.txt'], { cwd: repo, env: attrEnv }).stdout.trim())
+    .toBe('hello.txt: customattr: fromhome');
+  expect((await runSafeGit(['check-attr', 'customattr', 'hello.txt'], { cwd: repo, env: attrEnv, isolatedConfig: true })).stdout.trim())
+    .toBe('hello.txt: customattr: unspecified');
 });

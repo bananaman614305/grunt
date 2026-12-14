@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
@@ -384,7 +384,8 @@ export async function ensurePrivateDirectory(
       throw new Error(message);
     }
     const remainder = parsedRoot !== undefined ? directory.slice(parsedRoot.length) : directory;
-    const segments = remainder.split(/[\\/]+/).filter(part => part.length > 0 && part !== '.');
+    const separator = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+    const segments = remainder.split(separator).filter(part => part.length > 0 && part !== '.');
     const missing: string[] = [];
     for (const part of segments) {
       if (part === '..') {
@@ -694,23 +695,45 @@ export async function removePrivateFile(path: string, options: { trackAttempt?: 
   }, { createDir: false });
 }
 
-export async function removePrivateDirectoryUnlocked(path: string): Promise<void> {
+async function removeEntryNoFollow(target: string): Promise<void> {
   let stat: Stats;
   try {
-    stat = await lstat(path);
+    stat = await lstat(target);
   } catch (error) {
     if (isMissing(error)) return;
     throw error;
   }
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    await unlink(target).catch(error => {
+      if (!isMissing(error)) throw error;
+    });
+    return;
+  }
+  for (const entry of await readdir(target)) {
+    await removeEntryNoFollow(join(target, entry));
+  }
+  await rmdir(target).catch(error => {
+    if (!isMissing(error)) throw error;
+  });
+}
+
+export async function removePrivateDirectoryUnlocked(path: string): Promise<void> {
+  let parentStat: Stats;
+  try {
+    parentStat = await lstat(dirname(resolve(path)));
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
     throw new Error('Unsafe private directory');
   }
-  await rm(path, { recursive: true, force: true });
+  await removeEntryNoFollow(path);
 }
 
 export type PrivateFileModifyOutcome<T> =
-  | { unchanged: true; result: T }
-  | { unchanged?: false; next: string | Uint8Array | undefined; result: T };
+  | { unchanged: true; result: T; afterCommit?: (() => Promise<void> | void) | undefined }
+  | { unchanged?: false; next: string | Uint8Array | undefined; result: T; afterCommit?: (() => Promise<void> | void) | undefined };
 
 export async function modifyPrivateFileAtomic<T>(
   path: string,
@@ -721,12 +744,16 @@ export async function modifyPrivateFileAtomic<T>(
   return serializePrivateFile(path, async () => {
     const current = await readPrivateFileSnapshotUnlocked(path);
     const outcome = await modify(current);
-    if (outcome.unchanged) return outcome.result;
+    if (outcome.unchanged) {
+      await outcome.afterCommit?.();
+      return outcome.result;
+    }
     if (outcome.next === undefined) {
       await rm(path, { force: true });
       if (observer && current !== undefined) {
         observer({ path: resolve(path), prior: current, writtenHash: undefined });
       }
+      await outcome.afterCommit?.();
       return outcome.result;
     }
     await writeAtomicPrivateFileUnlocked(path, outcome.next, options);
@@ -734,6 +761,7 @@ export async function modifyPrivateFileAtomic<T>(
       const buf = typeof outcome.next === 'string' ? Buffer.from(outcome.next, 'utf8') : Buffer.from(outcome.next);
       observer({ path: resolve(path), prior: current, writtenHash: hashFileBuffer(buf) });
     }
+    await outcome.afterCommit?.();
     return outcome.result;
   }, { createDir: options.createDir ?? true, signal: options.signal });
 }

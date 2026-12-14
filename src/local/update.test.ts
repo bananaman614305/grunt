@@ -501,5 +501,21 @@ it('surfaces the directory permission fix command instead of reporting no instal
     } finally {
       await chmod(parent, 0o700);
     }
+
+    const strayBundled = join(f.runtime, 'daemon.mjs');
+    await writeFile(strayBundled, 'unreadable stray bundle', { mode: 0o000 });
+    await chmod(strayBundled, 0o000);
+    expect((await updateRuntime(f.options)).version).toBe('1.2.3');
+
+    const bundledInstall = await fixture({ bundled: true });
+    await writeFile(join(bundledInstall.runtime, 'dist/local/main.js'), 'readable legacy fallback', { mode: 0o600 });
+    const bundledEntry = join(bundledInstall.runtime, 'daemon.mjs');
+    await chmod(bundledEntry, 0o000);
+    try {
+      await expect(updateRuntime(bundledInstall.options))
+        .rejects.toThrow(/Grunt update cannot access .*daemon\.mjs \(EACCES\)\. Run: chmod 600 .*daemon\.mjs && usegrunt update/);
+    } finally {
+      await chmod(bundledEntry, 0o600);
+    }
   }
 });

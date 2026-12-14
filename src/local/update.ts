@@ -227,17 +227,19 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     }
   }
   const bundledEntry = join(runtime, daemonFile);
+  const legacyEntry = join(runtime, legacyDaemonFile);
   try {
     await access(bundledEntry, constants.R_OK);
   } catch (firstError) {
-    if ((firstError as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      throw await preflightAccessError(bundledEntry, firstError, platform);
-    }
-    const legacyEntry = join(runtime, legacyDaemonFile);
     try {
       await access(legacyEntry, constants.R_OK);
     } catch (secondError) {
-      throw await preflightAccessError(legacyEntry, secondError, platform);
+      const firstMissing = (firstError as NodeJS.ErrnoException)?.code === 'ENOENT';
+      throw await preflightAccessError(
+        firstMissing ? legacyEntry : bundledEntry,
+        firstMissing ? secondError : firstError,
+        platform
+      );
     }
   }
   const lease = await beginSetupSession(directory, []);
@@ -265,7 +267,11 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
   try {
     signal.throwIfAborted();
     service = await serviceInfo(directory, platform, run, env, signal);
-    await access(service.entry, constants.R_OK);
+    try {
+      await access(service.entry, constants.R_OK);
+    } catch (error) {
+      throw await preflightAccessError(service.entry, error, platform);
+    }
     notify('Fetching the latest Grunt release from npm');
     const download = await latest(fetcher, AbortSignal.any([signal, AbortSignal.timeout(60000)]));
     signal.throwIfAborted();

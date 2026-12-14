@@ -1,17 +1,34 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { createHash } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import type * as FileSystem from 'node:fs/promises';
 import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RefusalSource, ROUTING_REFUSAL_MS, accountParkedLocally, classifyRefusalResponse, clearProviderRefusal, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { RefusalSource, ROUTING_REFUSAL_MS, accountParkedLocally, activeProviderRefusal, classifyRefusalResponse, clearProviderRefusal, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { AccountBanError, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 
+const fsHooks = vi.hoisted(() => ({ onUnlink: undefined as ((target: string) => void) | undefined }));
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof FileSystem>();
+  return {
+    ...actual,
+    unlink: async (...args: Parameters<typeof actual.unlink>) => {
+      const result = await actual.unlink(...args);
+      fsHooks.onUnlink?.(String(args[0]));
+      return result;
+    }
+  };
+});
+
 const directories: string[] = [];
-afterEach(async () => { await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
+afterEach(async () => {
+  fsHooks.onUnlink = undefined;
+  await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
+});
 const request: ModelRequest = { model: 'beatapi', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false };
 
 it('keeps a confirmed account ban local and skips automatic, named and maintenance requests after a restart', async () => {
@@ -336,4 +353,37 @@ it('removes all older clearance files on force clear, clears partially damaged p
   if (final !== undefined) {
     expect(final.id).toBe('concurrent');
   }
+  await clearProviderRefusal(directory, 'kilo');
+
+  // Force-clearing an already-cleared marker unlinks the marker before removing clearance files so readers never see reactivation.
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'cleared-first');
+  await clearRefusalById(directory, 'kilo', 'cleared-first');
+  expect(activeProviderRefusal(directory, 'kilo')).toBeUndefined();
+  const observedOnClearanceUnlink: Array<unknown> = [];
+  fsHooks.onUnlink = target => {
+    if (target.includes('kilo.cleared')) {
+      observedOnClearanceUnlink.push(activeProviderRefusal(directory, 'kilo'));
+    }
+  };
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+  fsHooks.onUnlink = undefined;
+  expect(observedOnClearanceUnlink).toEqual([undefined]);
+
+  // Malformed clearance entries (regular file or symlink) are cleaned up without blocking marker removal or following symlinks.
+  const clearedEntry = join(directory, 'refused-providers', 'kilo.cleared');
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'file-clearance');
+  await writeFile(clearedEntry, 'not-a-directory', { mode: 0o600 });
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  await expect(lstat(clearedEntry)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const externalTarget = await mkdtemp(join(tmpdir(), 'grunt-refusal-external-')); directories.push(externalTarget);
+  const sentinel = join(externalTarget, 'keep.txt');
+  await writeFile(sentinel, 'untouched', { mode: 0o600 });
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'symlink-clearance');
+  await symlink(externalTarget, clearedEntry);
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  await expect(lstat(clearedEntry)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(sentinel, 'utf8')).toBe('untouched');
 });

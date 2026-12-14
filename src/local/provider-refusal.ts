@@ -170,10 +170,14 @@ export async function clearRefusalById(directory: string, provider: string, id: 
 export async function clearProviderRefusal(directory: string, provider: string, parkedOnly = false): Promise<boolean> {
   if (parkedOnly && !accountParkedLocally(directory, provider)) return false;
   const path = markerPath(directory, provider);
-  return modifyPrivateFileAtomic<boolean>(path, async currentBuf => {
+  const clearance = clearanceDirectory(directory, provider);
+  return modifyPrivateFileAtomic<boolean>(path, currentBuf => {
     if (currentBuf === undefined) {
-      if (!parkedOnly) await removePrivateDirectoryUnlocked(clearanceDirectory(directory, provider));
-      return { unchanged: true, result: false };
+      return {
+        unchanged: true,
+        result: false,
+        ...(parkedOnly ? {} : { afterCommit: () => removePrivateDirectoryUnlocked(clearance) })
+      };
     }
     if (parkedOnly) {
       let active: Partial<ProviderRefusal> | undefined;
@@ -184,8 +188,11 @@ export async function clearProviderRefusal(directory: string, provider: string, 
       }
       if (!parkingReason(active)) return { unchanged: true, result: false };
     }
-    await removePrivateDirectoryUnlocked(clearanceDirectory(directory, provider));
-    return { next: undefined, result: true };
+    return {
+      next: undefined,
+      result: true,
+      afterCommit: () => removePrivateDirectoryUnlocked(clearance)
+    };
   }, { createDir: false });
 }
 export function accountParkedLocally(directory: string, provider: string): AccountParkingReason | undefined {

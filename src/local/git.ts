@@ -16,10 +16,11 @@ export interface SafeGitEnvOptions {
   /**
    * Strip inherited `GIT_*` environment overrides (including inline
    * `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS`), ignore system and user-global
-   * Git configuration and attribute files, and disable replacement refs and
-   * graft files. Repository-local `.git/config` settings other than the `-c`
+   * Git configuration, attribute, and exclude files (`core.attributesFile=/dev/null`,
+   * `core.excludesFile=/dev/null`), and disable replacement refs and graft files.
+   * Repository-local `.git/config` settings other than those overrides, the `-c`
    * overrides in `SAFE_GIT_ARGS` (`core.hooksPath=/dev/null`,
-   * `core.fsmonitor=false`) and any caller `-c` flags remain in effect, so
+   * `core.fsmonitor=false`), and any caller `-c` flags remain in effect, so
    * callers operating on untrusted repositories must still validate sensitive
    * `.git/config` keys before running network, filter, or diff commands.
    */
@@ -52,6 +53,11 @@ export function safeGitEnv(options: SafeGitEnvOptions = {}): NodeJS.ProcessEnv {
     base.GIT_ATTR_NOSYSTEM = '1';
     base.GIT_NO_REPLACE_OBJECTS = '1';
     base.GIT_GRAFT_FILE = '/dev/null';
+    base.GIT_CONFIG_COUNT = '2';
+    base.GIT_CONFIG_KEY_0 = 'core.attributesFile';
+    base.GIT_CONFIG_VALUE_0 = '/dev/null';
+    base.GIT_CONFIG_KEY_1 = 'core.excludesFile';
+    base.GIT_CONFIG_VALUE_1 = '/dev/null';
   }
   base.GIT_TERMINAL_PROMPT = '0';
   if (options.optionalLocks === false) {

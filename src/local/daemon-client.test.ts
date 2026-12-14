@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { appendFile, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -143,7 +143,8 @@ it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup 
     const port = (probe.address() as { port: number }).port;
     await new Promise<void>(resolve => probe.close(() => resolve()));
 
-    const subDir = await directory();
+    const startupParent = await directory();
+    const subDir = process.platform === 'win32' ? startupParent : join(startupParent, 'dir\\name');
     const running = start({
       GRUNT_CONFIG_DIR: subDir,
       GRUNT_PORT: format(port),
@@ -161,6 +162,9 @@ it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup 
       expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
     } finally {
       await running.close();
+    }
+    if (process.platform !== 'win32') {
+      expect(await readdir(startupParent)).toEqual(['dir\\name']);
     }
   }
 });
