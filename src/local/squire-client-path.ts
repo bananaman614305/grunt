@@ -986,9 +986,14 @@ async function orderLocalCandidates(
 
   if (isBundledDaemon(options) && options?.packagedDir === undefined) {
     const hasProfileModule = (candidate: LocalSquireCandidate) => existsSync(join(dirname(candidate.clientEntry), 'profile-env.js'));
-    const packagedProfileReady = ranked.some(candidate => candidate.source === 'packaged' && hasProfileModule(candidate));
+    const packagedCandidate = ranked.find(candidate => candidate.source === 'packaged');
+    const packagedProfileReady = packagedCandidate !== undefined && hasProfileModule(packagedCandidate);
     const preferred = ranked
-      .filter(candidate => candidate.source !== 'packaged' && (!packagedProfileReady || hasProfileModule(candidate)))
+      .filter(candidate =>
+        candidate.source !== 'packaged'
+        && (!packagedProfileReady || hasProfileModule(candidate))
+        && !(candidate.source === 'hinted' && packagedCandidate !== undefined && compareCandidates(packagedCandidate, candidate) < 0)
+      )
       .sort(compareCandidates)[0];
     const remaining = ranked.filter(candidate => candidate !== preferred).sort(compareCandidates);
     ranked.splice(0, ranked.length, ...(preferred ? [preferred, ...remaining] : remaining));

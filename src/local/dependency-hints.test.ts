@@ -319,8 +319,12 @@ describe('dependency-hints', () => {
       expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
       expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
       expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
+      expect(SQUIRE_CONNECT_COMMAND).toContain('SKIP_VERSION_CHECK');
       expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('BrokerClient.connect');
       expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('SKIP_VERSION_CHECK');
+      expect(SQUIRE_UPDATE_COMMAND).not.toContain('findLegacyBrokerProcesses');
       expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
       expect(SQUIRE_UPDATE_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
 

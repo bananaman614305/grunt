@@ -527,6 +527,14 @@ describe('on-need @trusty-squire/mcp updates', () => {
       packagedDir: null,
       autoUpdate: false
     })).rejects.toThrow(/package=@trusty-squire\/mcp@1\.4\.1-rc\.9.*installBrokerService.*--profile-name=grunt/);
+
+    // An older profile-capable hint (1.4.1-rc.8) also yields to the newer bundled packaged SDK (1.4.1-rc.9).
+    const olderProfileHintDir = join(root, 'hinted-profile-1.4.1-rc.8');
+    await writeFakeSquirePackage(olderProfileHintDir, '1.4.1-rc.8', { marker: 'older-rc8-hint' });
+    await writeFile(join(configDir, 'squire-client-path'), join(olderProfileHintDir, 'dist', 'bin.js'), { mode: 0o600 });
+    const withOlderRcHint = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    expect(withOlderRcHint[0]?.source).toBe('packaged');
+    expect(withOlderRcHint[0]?.version).toBe('1.4.1-rc.9');
   });
 
   it('stops after an SDK import aborts the caller signal', async () => {

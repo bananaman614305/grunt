@@ -657,9 +657,319 @@ it('honors resolved profile across sequential and concurrent calls, rejects conf
     const defaultBrowser = await defaultOptConn.openSession({ url: 'https://example.com' });
     await defaultBrowser.close();
     expect(openedSessions).toEqual([{ url: 'https://example.com' }]);
+
+    // Class-based caller-supplied transport in `default` mode preserves prototype methods and `#private` receiver.
+    class CustomClassTransport {
+      #secretTag = 'receiver-intact';
+      lastOpenOptions: Record<string, unknown> | undefined;
+      async capabilities() {
+        if (this.#secretTag !== 'receiver-intact') throw new Error('lost private receiver');
+        return { rpcV1: true, multiSessionV1: true, clientSdkV1: true };
+      }
+      async openReplSession(
+        url: string,
+        _requestId?: string,
+        _signal?: AbortSignal,
+        _notifyUser?: (message: string) => void,
+        replOpts?: Record<string, unknown>
+      ) {
+        if (this.#secretTag !== 'receiver-intact') throw new Error('lost private receiver');
+        this.lastOpenOptions = replOpts;
+        return { sessionId: 'class_sess_1', observation: { session_id: 'class_sess_1', url, elements: [] } };
+      }
+      async rpc() {
+        return { rpcVersion: 1 as const, ok: true, receipt: {} };
+      }
+      async closeReplSession() {
+        return { closed: true };
+      }
+      async close() {}
+    }
+    const customTransport = new CustomClassTransport();
+    const classSession = await defaultOptConn.openSession({
+      url: 'https://example.com/class-transport',
+      transport: customTransport as unknown as NonNullable<Parameters<typeof defaultOptConn.openSession>[0]['transport']>,
+    });
+    await classSession.close();
+    expect(customTransport.lastOpenOptions).toBeDefined();
+    expect(customTransport.lastOpenOptions?.profile).toBeUndefined();
   } finally {
     await new Promise<void>(resolve => mcpServer.close(() => resolve()));
     await new Promise<void>(resolve => rpcServer.close(() => resolve()));
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
+  }
+});
+
+it('refuses a mismatched broker service marker with profile_mismatch before connecting or sending credentials, and starts an eligible on-demand broker with the connection environment', async () => {
+  const realSquireDir = fileURLToPath(new URL('../../node_modules/@trusty-squire/mcp', import.meta.url));
+  const apiServer = createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.headers.authorization === 'Bearer tok_grunt') {
+      res.end(JSON.stringify({ account_id: 'acc_grunt', registry_enabled: true, consent_operator_inbox_otp: true, revision: 1 }));
+      return;
+    }
+    res.statusCode = 401;
+    res.end(JSON.stringify({ error: 'unauthorized' }));
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const apiBase = `http://127.0.0.1:${(apiServer.address() as { port: number }).port}`;
+
+  // 1. Mismatched service marker fixture: foreign RPC socket must receive zero connections or credentials.
+  const mismatchHome = join(directory, 'mismatch-home');
+  const mismatchSquireDir = join(mismatchHome, '.trusty-squire');
+  const mismatchChromeDir = join(mismatchSquireDir, 'chrome-profile');
+  const mismatchProfilesDir = join(mismatchSquireDir, 'profiles');
+  const mismatchSessionsDir = join(mismatchHome, '.config', 'trusty-squire', 'sessions');
+  await mkdir(mismatchChromeDir, { recursive: true, mode: 0o700 });
+  await mkdir(join(mismatchProfilesDir, 'grunt'), { recursive: true, mode: 0o700 });
+  await mkdir(mismatchSessionsDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(mismatchProfilesDir, 'grunt', 'trusty-squire-broker-account.json'), JSON.stringify({ version: 1, accountId: 'acc_grunt' }));
+  await writeFile(join(mismatchSessionsDir, 'acc_grunt.json'), JSON.stringify({
+    account_id: 'acc_grunt',
+    agent_session_token: 'tok_grunt',
+    machine_token: 'mt_grunt',
+    api_base_url: apiBase,
+    registry_base_url: apiBase,
+    agent_identity: 'grunt setup',
+    paired_at: '2026-12-14T00:00:00.000Z',
+    saved_at: '2026-12-14T00:00:00.000Z',
+  }), { mode: 0o600 });
+
+  const foreignRpcSocket = join(directory, 'foreign-rpc.sock');
+  let foreignConnections = 0;
+  const foreignFrames: string[] = [];
+  const foreignServer = createNetServer(sock => {
+    foreignConnections++;
+    sock.setEncoding('utf8');
+    sock.on('data', chunk => { foreignFrames.push(chunk); });
+  });
+  await new Promise<void>(resolve => foreignServer.listen(foreignRpcSocket, () => resolve()));
+
+  // Write a valid marker format belonging to a different physical profile anchor.
+  await writeFile(join(mismatchSquireDir, '.trusty-squire-broker-unit.json'), JSON.stringify({
+    version: 1,
+    socket: foreignRpcSocket,
+    profile: { dev: 999_999, ino: 888_888, name: 'other-chrome-profile' },
+    accountBinding: 'acc_foreign',
+  }), { mode: 0o600 });
+
+  // 2. Eligible on-demand startup fixture: cloned Squire dist with lightweight test broker in bin.js and isolated systemctl=exit 1 in options.env.PATH.
+  const onDemandHome = join(directory, 'ondemand-home');
+  const onDemandSquireDir = join(onDemandHome, '.trusty-squire');
+  const onDemandChromeDir = join(onDemandSquireDir, 'chrome-profile');
+  const onDemandProfilesDir = join(onDemandSquireDir, 'profiles');
+  const onDemandSessionsDir = join(onDemandHome, '.config', 'trusty-squire', 'sessions');
+  const onDemandPkgDir = join(directory, 'ondemand-pkg');
+  const stubBinDir = join(directory, 'ondemand-stub-bin');
+  const brokerPidFile = join(directory, 'ondemand-broker.pid');
+  await mkdir(onDemandChromeDir, { recursive: true, mode: 0o700 });
+  await mkdir(join(onDemandProfilesDir, 'grunt', 'Default'), { recursive: true, mode: 0o700 });
+  await mkdir(onDemandSessionsDir, { recursive: true, mode: 0o700 });
+  await mkdir(stubBinDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(stubBinDir, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  const Database = await loadBetterSqliteForTest(realSquireDir);
+  const cookiesDb = new Database(join(onDemandProfilesDir, 'grunt', 'Default', 'Cookies'));
+  cookiesDb.exec(`
+    CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER);
+    INSERT INTO cookies VALUES ('.google.com', 'SID', 'live', X'', 99999999999999999);
+  `);
+  cookiesDb.close();
+
+  await writeFile(join(onDemandProfilesDir, 'grunt', 'trusty-squire-broker-account.json'), JSON.stringify({ version: 1, accountId: 'acc_grunt' }));
+  await writeFile(join(onDemandSessionsDir, 'acc_grunt.json'), JSON.stringify({
+    account_id: 'acc_grunt',
+    agent_session_token: 'tok_grunt',
+    machine_token: 'mt_grunt',
+    api_base_url: apiBase,
+    registry_base_url: apiBase,
+    agent_identity: 'grunt setup',
+    paired_at: '2026-12-14T00:00:00.000Z',
+    saved_at: '2026-12-14T00:00:00.000Z',
+  }), { mode: 0o600 });
+
+  await mkdir(join(onDemandPkgDir, 'dist'), { recursive: true });
+  await writeFile(join(onDemandPkgDir, 'package.json'), await readFile(join(realSquireDir, 'package.json')));
+  const { cp, realpath, symlink, unlink } = await import('node:fs/promises');
+  await symlink(join(await realpath(realSquireDir), '..', '..'), join(onDemandPkgDir, 'node_modules'));
+  await cp(join(realSquireDir, 'dist'), join(onDemandPkgDir, 'dist'), { recursive: true });
+  await writeFile(join(onDemandPkgDir, 'dist', 'bin.js'), `
+    import { createServer as createNetServer } from 'node:net';
+    import { mkdir, unlink, writeFile } from 'node:fs/promises';
+    import { dirname } from 'node:path';
+    import { defaultBrokerSocket } from './bot/broker/discovery.js';
+    import { sharedMcpSocketPath } from './bot/broker/mcp-socket-path.js';
+
+    if (process.argv[2] === 'connect') {
+      console.log(JSON.stringify({ state: 'connected', terminal: true, account: { providers: ['google'] } }));
+      process.exit(0);
+    }
+    if (process.argv[2] === 'broker') {
+      const profileDir = process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+      const home = process.env.HOME;
+      const wireSock = defaultBrokerSocket(profileDir);
+      const mcpSock = sharedMcpSocketPath(home, profileDir);
+      await mkdir(dirname(wireSock), { recursive: true, mode: 0o700 });
+      await mkdir(dirname(mcpSock), { recursive: true, mode: 0o700 });
+      await unlink(wireSock).catch(() => {});
+      await unlink(mcpSock).catch(() => {});
+      await writeFile(${JSON.stringify(brokerPidFile)}, String(process.pid));
+
+      const wire = createNetServer(sock => {
+        let buf = '';
+        sock.setEncoding('utf8');
+        sock.on('data', chunk => {
+          buf += chunk;
+          let i;
+          while ((i = buf.indexOf('\\n')) >= 0) {
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line);
+            if (msg.method === 'connect') {
+              sock.write(JSON.stringify({ id: msg.id, result: { version: 1, clientId: 'od_1', capabilities: { rpcV1: true, multiSessionV1: true, clientSdkV1: true } } }) + '\\n');
+            } else if (msg.method === 'open') {
+              sock.write(JSON.stringify({ id: msg.id, result: { sessionId: 'od_sess', observation: { session_id: 'od_sess', url: msg.params?.serviceUrl, elements: [] } } }) + '\\n');
+            } else if (msg.method === 'close') {
+              sock.write(JSON.stringify({ id: msg.id, result: { closed: true } }) + '\\n');
+            }
+          }
+        });
+      });
+      const mcp = createNetServer(sock => {
+        let first = true;
+        let buf = '';
+        sock.setEncoding('utf8');
+        sock.on('data', chunk => {
+          buf += chunk;
+          let i;
+          while ((i = buf.indexOf('\\n')) >= 0) {
+            const line = buf.slice(0, i);
+            buf = buf.slice(i + 1);
+            if (first) {
+              first = false;
+              if (line.startsWith('\\u0000trusty-squire-relay/1 ')) {
+                const parsed = JSON.parse(line.slice('\\u0000trusty-squire-relay/1 '.length));
+                if (parsed.profile) {
+                  sock.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/trusty-squire/relay_profile', params: { profile: parsed.profile } }) + '\\n');
+                }
+              }
+              continue;
+            }
+          }
+        });
+      });
+      await new Promise(r => wire.listen(wireSock, r));
+      await new Promise(r => mcp.listen(mcpSock, r));
+      const stop = async () => {
+        await new Promise(r => mcp.close(r));
+        await new Promise(r => wire.close(r));
+        await unlink(wireSock).catch(() => {});
+        await unlink(mcpSock).catch(() => {});
+        process.exit(0);
+      };
+      process.on('SIGTERM', stop);
+      process.on('SIGINT', stop);
+      setInterval(() => {}, 60000);
+    }
+  `);
+
+  let startedBrokerWireSocket: string | undefined;
+  try {
+    // Assert mismatched marker fails closed with profile_mismatch and zero connections to foreign socket.
+    const mismatchErr = await connectSignupBrowser({
+      directory,
+      signal: new AbortController().signal,
+      noHuman: true,
+      options: {
+        packagedDir: realSquireDir,
+        bundled: false,
+        autoUpdate: false,
+        env: {
+          ...process.env,
+          HOME: mismatchHome,
+          XDG_CONFIG_HOME: join(mismatchHome, '.config'),
+          TRUSTY_SQUIRE_PROFILES_DIR: mismatchProfilesDir,
+          TRUSTY_SQUIRE_BROKER_SOCKET: foreignRpcSocket,
+          TRUSTY_SQUIRE_PROFILE: 'grunt',
+        },
+      },
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught as Error & { code?: string }
+    );
+    expect(mismatchErr).toBeInstanceOf(Error);
+    expect(mismatchErr?.code).toBe('profile_mismatch');
+    expect(foreignConnections).toBe(0);
+    expect(foreignFrames).toEqual([]);
+
+    // Also test default profile (which skips verifyLiveBrokerCompatibility) calling openSession against mismatched marker:
+    const defaultMismatchConn = await connectSignupBrowser({
+      directory,
+      signal: new AbortController().signal,
+      noHuman: true,
+      options: {
+        packagedDir: realSquireDir,
+        bundled: false,
+        autoUpdate: false,
+        env: {
+          ...process.env,
+          HOME: mismatchHome,
+          XDG_CONFIG_HOME: join(mismatchHome, '.config'),
+          TRUSTY_SQUIRE_PROFILES_DIR: mismatchProfilesDir,
+          TRUSTY_SQUIRE_BROKER_SOCKET: foreignRpcSocket,
+          TRUSTY_SQUIRE_PROFILE: 'default',
+        },
+      },
+    });
+    const openMismatchErr = await defaultMismatchConn.openSession({ url: 'https://example.com/signup' }).then(
+      () => undefined,
+      (caught: unknown) => caught as Error & { code?: string }
+    );
+    expect(openMismatchErr).toBeInstanceOf(Error);
+    expect(openMismatchErr?.code).toBe('profile_mismatch');
+    expect(foreignConnections).toBe(0);
+    expect(foreignFrames).toEqual([]);
+
+    // Assert on-demand broker starts automatically using connection's isolated options.env (with stub systemctl in options.env.PATH).
+    const discoveryMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'broker', 'discovery.js')).href) as {
+      defaultBrokerSocket(dir: string): string;
+    };
+    startedBrokerWireSocket = discoveryMod.defaultBrokerSocket(onDemandChromeDir);
+    const onDemandConn = await connectSignupBrowser({
+      directory,
+      signal: new AbortController().signal,
+      noHuman: true,
+      options: {
+        packagedDir: onDemandPkgDir,
+        bundled: false,
+        autoUpdate: false,
+        env: {
+          ...process.env,
+          PATH: `${stubBinDir}:${process.env.PATH ?? ''}`,
+          HOME: onDemandHome,
+          XDG_CONFIG_HOME: join(onDemandHome, '.config'),
+          TRUSTY_SQUIRE_PROFILES_DIR: onDemandProfilesDir,
+          TRUSTY_SQUIRE_BROKER_SOCKET: '',
+          TRUSTY_SQUIRE_PROFILE: 'grunt',
+        },
+      },
+    });
+    const onDemandSession = await onDemandConn.openSession({ url: 'https://example.com/on-demand' });
+    await onDemandSession.close();
+    const spawnedPid = Number((await readFile(brokerPidFile, 'utf8')).trim());
+    expect(spawnedPid).toBeGreaterThan(0);
+    try { process.kill(spawnedPid, 'SIGTERM'); } catch {}
+  } finally {
+    const pid = await readFile(brokerPidFile, 'utf8').then(v => Number(v.trim()), () => 0);
+    if (pid > 0) {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+    }
+    if (startedBrokerWireSocket) {
+      await unlink(startedBrokerWireSocket).catch(() => {});
+      await rm(join(startedBrokerWireSocket, '..'), { recursive: true, force: true }).catch(() => {});
+    }
+    await new Promise<void>(resolve => foreignServer.close(() => resolve()));
     await new Promise<void>(resolve => apiServer.close(() => resolve()));
   }
 });
