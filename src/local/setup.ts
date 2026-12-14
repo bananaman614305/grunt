@@ -1252,7 +1252,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
             const signup = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>).signup;
             if (!signup) throw new Error(`Free-Pi requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
             await ensureConnected();
-            // The device code is a fact Squire types; dropping it left the field empty.
             await signup.call(squire, service, url, instructions, facts);
           }
         },

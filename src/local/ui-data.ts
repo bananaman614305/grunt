@@ -237,7 +237,6 @@ export async function collectUiSnapshot(options: {
   }
   const needSeparateQuotaMetrics = earliestPolicySince !== null && earliestPolicySince < since;
 
-  // Fetch observe + display metrics (and independent policy-window metrics when wider) in parallel.
   const [observeRes, metricsRes, quotaMetricsRes] = await Promise.allSettled([
     fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=25`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<Observation>,
     fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal),
