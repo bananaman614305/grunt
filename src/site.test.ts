@@ -67,8 +67,9 @@ describe("grunt.run landing page", () => {
     expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json");
     expect(siteWorkflow).toContain("node scripts/registry-pages.mjs freeze dist/site");
     expect(siteWorkflow).toContain("cp dist/site/registry.json dist/site/v1/registry");
-    expect(siteWorkflow).toContain("src/registry-publish.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json");
-    expect(siteWorkflow).toContain("src/registry.ts dist/site/v10/registry.json");
+    expect(siteWorkflow).toContain("src/registry-publish.ts registry/adapters.json --publish-v11 dist/site/v11/registry.json");
+    expect(siteWorkflow).not.toContain('--publish-v10');
+    expect(siteWorkflow).toContain("src/registry.ts dist/site/v11/registry.json");
     expect(siteWorkflow).toContain("dist/site/.nojekyll");
     expect(siteWorkflow).toContain("site/CNAME");
     expect(siteWorkflow).toContain("site/favicon.svg");
@@ -81,7 +82,7 @@ describe("grunt.run landing page", () => {
     expect(deploy).toMatch(/run: npx --yes wrangler@\d+\.\d+\.\d+ pages deploy dist\/site --project-name grunt-run --branch main\n/);
 
     const freezeIndex = siteWorkflow.indexOf("scripts/registry-pages.mjs freeze");
-    const publishIndex = siteWorkflow.indexOf("--publish-v10");
+    const publishIndex = siteWorkflow.indexOf("--publish-v11");
     const checkIndex = siteWorkflow.indexOf("name: Check staged site");
     const deployIndex = siteWorkflow.indexOf("name: Deploy to Cloudflare Pages");
     expect(freezeIndex).toBeGreaterThan(-1);

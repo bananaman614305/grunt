@@ -200,7 +200,7 @@
       "signup": "https://bazaarlink.ai/free",
       "model": "deepseek/deepseek-flash-free",
       "expires": "2027-02-12",
-      "hints": "Start at /free, sign in or create a free account with no credit card, then open the API Keys dashboard. Create a standard inference key named with the supplied key_name and press Copy so Squire captures it. Reuse an existing vaulted key when available. Never fund the account or add a card. Grunt pins deepseek/deepseek-flash-free and sends X-Free-Fallback: false to stop at the free limit.",
+      "hints": "Open the API Keys dashboard, create a standard inference key, and press Copy so Squire captures it.",
       "declarative": {
         "baseUrl": "https://api.bazaarlink.ai",
         "apiPath": "/v1/chat/completions",
@@ -217,7 +217,8 @@
         "disclosure": "Prompts and tool context go to BazaarLink and its upstream providers. Its privacy policy permits truncated error records and content-safety review or retention, with no fixed deletion period for safety records. Upstream retention and training policies vary and are not guaranteed by BazaarLink.",
         "policyVersion": "2026-11-01",
         "policyUrl": "https://bazaarlink.ai/en/privacy",
-        "name": "BazaarLink"
+        "name": "BazaarLink",
+        "setupKeyName": "Grunt Free"
       }
     },
     {

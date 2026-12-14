@@ -10,6 +10,7 @@ import {
   ID_PATTERN,
   SQUIRE_EGRESS_HOST,
   admittedModels,
+  bazaarLinkGuardValid,
   bundledModels,
   bundledRuntimeRegistry,
   disabledAdapters,
@@ -567,6 +568,7 @@ export class DeclarativeApi implements Source {
     const { adapter, registry } = this.options;
     const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
+    if (!bazaarLinkGuardValid(candidate)) return undefined;
     const scores = registry?.().modelScores ?? bundledModels;
     // Context is checked against the provider's own catalog when a model is selected.
     if (candidate.model && effectiveModelScore(this.id, candidate.model, scores, MIN_SERVED_CONTEXT) < 0) return undefined;

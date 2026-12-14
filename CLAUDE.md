@@ -3,7 +3,7 @@
 One TypeScript Node CLI and local inference router. Read README.md and docs/reference.md for setup and behavior.
 
 - `src/local/main.ts`: CLI and local daemon entry point (`usegrunt`, `grunt-local`).
-- `registry/adapters.json` is the canonical source for the daemon and the v10 registry feed at `grunt.run`. Site publication copies the last pinned v1–v9 feeds unchanged for older daemons.
+- `registry/adapters.json` is the canonical source for the daemon and the v11 registry feed at `grunt.run`. Site publication copies the last pinned v1–v10 feeds unchanged for older daemons.
 
 Route health belongs to the runtime. Never open a thread for one flaky, slow, quota-limited or size-limited provider. Open one only when a class of failures escapes cooldown, demotion, learned input limits or eviction. Fix the general detector or routing policy. Provider-specific patches and hardcoded workarounds are out of scope.
 

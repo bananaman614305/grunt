@@ -1234,11 +1234,28 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   }
   return errors;
 }
+export function bazaarLinkGuardValid(value: unknown): boolean {
+  const adapter = asRecord(value);
+  const config = asRecord(adapter?.declarative);
+  if (adapter?.id !== 'bazaarlink' && safePublicHttpsOrigin(config?.baseUrl) !== 'https://api.bazaarlink.ai') return true;
+  const headers = asRecord(config?.requestHeaders);
+  const fallback = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === 'x-free-fallback');
+  return adapter?.install === DECLARATIVE_OPENAI_INSTALL
+    && adapter.model === 'deepseek/deepseek-flash-free' && adapter.models === undefined
+    && config?.baseUrl === 'https://api.bazaarlink.ai' && config.apiPath === '/v1/chat/completions'
+    && config.modelsEndpoint === '/v1/models' && config.zeroPriceCheck === 'models_catalog'
+    && config.catalogModel === 'deepseek/deepseek-flash-free:free'
+    && config.compatibleApi === undefined && config.freeOfferGate === undefined && config.anonymousGateway === undefined
+    && fallback.length === 1 && fallback[0]![1] === 'false'
+    && Array.isArray(config.rejectResponseHeaders) && config.rejectResponseHeaders.includes('x-bl-free-fallback');
+}
+
 // One adapter entry's schema violations, with fixed rule text. Empty means valid.
 export function adapterErrors(value: unknown, families = bundledModels): RegistryError[] {
   const a = asRecord(value);
   if (!a) return [{ field: 'entry', rule: 'must be a JSON object' }];
   const errors: RegistryError[] = [];
+  if (!bazaarLinkGuardValid(a)) errors.push({ field: 'declarative', rule: 'BazaarLink requires its exact free model, matching zero-price catalog row and disabled paid fallback' });
   const check = (ok: unknown, field: keyof typeof ADAPTER_RULES) => { if (!ok && !errors.some(error => error.field === field)) errors.push({ field, rule: ADAPTER_RULES[field] }); };
   const id = typeof a.id === 'string' && ID_PATTERN.test(a.id) ? a.id : undefined;
   const known = id !== undefined && knownAdapters.has(id);

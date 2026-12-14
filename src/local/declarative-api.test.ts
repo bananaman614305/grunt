@@ -119,11 +119,17 @@ const sampleRequest = (model = 'promo-free', tools: Tool[] = []): ModelRequest =
   stream: false
 });
 
-it.each(['tools', 'quota', 'fallback', 'cost', 'paid catalog', 'missing catalog', 'duplicate catalog', 'short context'])
+it.each(['tools', 'quota', 'fallback', 'cost', 'paid catalog', 'missing catalog', 'duplicate catalog', 'short context',
+  'missing guard', 'altered guard', 'duplicate guard', 'different pin'])
   ('serves BazaarLink tools or fails closed on %s through the local API', async scenario => {
     forgetServedContexts();
-    const entry = bundledDeclarativeEntry('bazaarlink')!;
+    const entry = structuredClone(bundledDeclarativeEntry('bazaarlink')!);
     expect(entry).toBeDefined();
+    const invalidGuard = ['missing guard', 'altered guard', 'duplicate guard', 'different pin'].includes(scenario);
+    if (scenario === 'missing guard') delete entry.declarative.requestHeaders;
+    if (scenario === 'altered guard') entry.declarative.requestHeaders = { 'x-free-fallback': 'true' };
+    if (scenario === 'duplicate guard') entry.declarative.requestHeaders = { 'x-free-fallback': 'false', 'X-Free-Fallback': 'true' };
+    if (scenario === 'different pin') entry.model = 'z-ai/glm-5.4';
     const registry = { ...bundledRegistry, adapters: [entry] };
     await approve(entry);
     let posts = 0;
@@ -174,9 +180,31 @@ it.each(['tools', 'quota', 'fallback', 'cost', 'paid catalog', 'missing catalog'
         expect(body.choices).toBeUndefined();
       }
       if (scenario === 'quota') expect(response.status).toBe(429);
-      expect(posts).toBe(scenario.includes('catalog') || scenario === 'short context' ? 0 : 1);
+      expect(posts).toBe(invalidGuard || scenario.includes('catalog') || scenario === 'short context' ? 0 : 1);
     } finally { await pool.close(); forgetServedContexts(); }
   });
+
+it('renders one BazaarLink signup key name in both the goal and form facts', async () => {
+  const { signupPlanner } = await import('./fixtures/signup-planner.js');
+  const entry = bundledDeclarativeEntry('bazaarlink')!;
+  await approve(entry);
+  const registry = { ...bundledRegistry, adapters: [entry] };
+  const fixture = await signupPlanner({ directory, registry: () => registry });
+  const signup = vi.spyOn(fixture.squire, 'signup');
+  try {
+    await expect(setupDeclarativeApi(entry, { directory, registry: () => registry, background: false, notify() {},
+      squire: { credentials: { list: async () => [] }, signup: fixture.squire.signup.bind(fixture.squire) } as never
+    })).rejects.toThrow();
+    expect(signup).toHaveBeenCalledWith(entry.id, entry.signup, expect.any(String), {
+      model: entry.model, key_name: 'Grunt Free'
+    });
+    const prompt = String(fixture.requests[0]?.messages[0]?.content);
+    expect(prompt).toContain('Reuse or create one key named Grunt Free.');
+    expect(prompt).not.toContain('named with the supplied key_name');
+    expect(prompt).toContain('API Keys dashboard');
+    expect(prompt).toContain('Copy');
+  } finally { await fixture.close(); }
+});
 
 async function approve(adapter: DeclarativeAdapter) {
   await recordDataSharingConsent(directory, [adapter.id], [declarativeDataSharingPolicy(adapter)]);
