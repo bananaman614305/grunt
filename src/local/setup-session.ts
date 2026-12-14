@@ -20,6 +20,11 @@ export interface SetupSessionReleaseOptions {
    */
   signal?: AbortSignal;
   /**
+   * Invoked synchronously as soon as `state.json` is atomically renamed so the
+   * caller records publication before any concurrent `session.close()` or abort.
+   */
+  onPublished?: () => void;
+  /**
    * Optional atomic admission guard invoked inside the serialized release write
    * right before `state.json` is atomically published. Must call `publish()`
    * only when the verified credential and its rejection state are safe to admit
@@ -175,6 +180,7 @@ export async function beginSetupSession(directory: string, ids: readonly string[
   const invalidCall = Symbol('invalidCall');
   const persist = (options?: {
     signal?: AbortSignal | undefined;
+    onPublished?: (() => void) | undefined;
     prepare?: () => {
       owned: ReadonlySet<string>;
       pending: ReadonlySet<string>;
@@ -210,9 +216,16 @@ export async function beginSetupSession(directory: string, ids: readonly string[
           await assertOwner();
           if (options?.signal?.aborted) return false;
           await rename(temporary, join(path, 'state.json'));
-          expires = nextExpiry; initialized = true; armExpiry();
+          // Publication occurred at rename. Notify the caller immediately so a
+          // concurrent session.close() or abort cannot roll back a committed release.
+          options?.onPublished?.();
+          expires = nextExpiry; initialized = true;
           transition?.apply();
-          if (controller.signal.aborted || expires <= Date.now()) throw unavailable();
+          if (!closed && !controller.signal.aborted) armExpiry();
+          if (controller.signal.aborted || expires <= Date.now()) {
+            if (options?.onPublished) return true;
+            throw unavailable();
+          }
           return true;
         };
         if (options?.commit) {
@@ -263,6 +276,7 @@ export async function beginSetupSession(directory: string, ids: readonly string[
     let routeExplicit = kiloRouteExplicit;
     const admitted = await persist({
       signal: state === 'release' ? releaseOptions?.signal : undefined,
+      onPublished: state === 'release' ? releaseOptions?.onPublished : undefined,
       prepare: () => {
         if (!owned.has(source)) throw invalidCall;
         const nextPending = new Set(pending);

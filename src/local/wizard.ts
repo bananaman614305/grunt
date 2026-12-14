@@ -577,6 +577,7 @@ export async function checkServiceSources(unavailable: string[], notify = consol
 const defaultFallbackWait = { limit: 180000, interval: 2000 };
 export async function checkFallbackServices(unavailable: string[], port = 8788, notify = console.log, adapters = ['opencode'], wait: {
   limit: number; interval: number; signal?: AbortSignal; retryPreparing?: boolean; onDeferred?: (reason: string) => void;
+  onVerifiedCredential?: (id: string, version: string) => void;
 } = defaultFallbackWait) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-check-'));
   try {
@@ -584,10 +585,11 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
       wait.signal?.throwIfAborted();
       if (unavailable.includes(source)) { notify(`${source}: FAIL — setup incomplete`); continue; }
       const deadline = Date.now() + wait.limit;
-      let failure: string | undefined, deferred: string | undefined, waiting = false;
+      let failure: string | undefined, deferred: string | undefined, verifiedVersion: string | undefined, waiting = false;
       for (let attempt = 1; ; attempt++) {
         wait.signal?.throwIfAborted();
         deferred = undefined;
+        verifiedVersion = undefined;
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -597,6 +599,7 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
           });
           preparing = response.headers.get('x-grunt-preparing')?.split(',').includes(source) ?? false;
           const answered = response.headers.get('x-grunt-source');
+          const headerVersion = response.headers.get('x-grunt-verified-credential-version');
           const result = await response.json().catch(() => ({})) as { error?: { code?: string }; choices?: { message?: { content?: string } }[] };
           if (!response.ok) {
             if (result.error?.code === 'quota' || result.error?.code === 'globally_exhausted' || response.status === 429 || response.status === 402) {
@@ -608,7 +611,10 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
           }
           else if (answered !== source) failure = `${answered ?? 'an unnamed source'} answered instead of ${source}`;
           else if (!result.choices?.[0]?.message?.content?.trim()) failure = 'no text returned';
-          else failure = undefined;
+          else {
+            failure = undefined;
+            if (headerVersion) verifiedVersion = headerVersion;
+          }
         } catch { failure = 'grunt did not answer'; }
         // Retry only while grunt still runs this adapter's background setup. Each attempt
         // is a new prompt, so the router does not keep a fallback source from an earlier try.
@@ -621,7 +627,10 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         if (deferred && wait.onDeferred) wait.onDeferred(deferred);
         else notify(`${source}: FAIL — ${failure}`);
       }
-      else notify(`${source}: PASS — ${source} answered through the grunt service`);
+      else {
+        if (verifiedVersion) wait.onVerifiedCredential?.(source, verifiedVersion);
+        notify(`${source}: PASS — ${source} answered through the grunt service`);
+      }
     }
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
@@ -947,6 +956,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       checkLabel?: string
     ): Promise<SignupAttemptVerifyResult> => {
       let reason: string | undefined;
+      let credentialVersion: string | undefined;
       const probeUnavailable: string[] = [];
       await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
         signal.throwIfAborted();
@@ -957,12 +967,20 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
             port,
             line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; },
             [id],
-            { limit: 180000, interval: 2000, signal, retryPreparing: false }
+            {
+              limit: 180000,
+              interval: 2000,
+              signal,
+              retryPreparing: false,
+              onVerifiedCredential: (verifiedId, version) => { if (verifiedId === id) credentialVersion = version; }
+            }
           );
         }
         signal.throwIfAborted();
       }), checkLabel ? { tty: true, log: false } : false);
-      if (!probeUnavailable.includes(id)) return { ok: true };
+      if (!probeUnavailable.includes(id)) {
+        return { ok: true, ...(credentialVersion ? { credentialVersion } : {}) };
+      }
       return {
         ok: false,
         reason: reason ?? 'key test failed',

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1847,5 +1847,184 @@ describe('SignupAttempt unified lifecycle owner', () => {
     });
     expect((await readBeatAPIGrant(dir)).token).toBe('beatapi-post-publish-token');
     expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(false);
+  });
+
+  it('refuses to admit a reused OpenCode native login when auth.json changes after verification and before release', async () => {
+    const dir = await tempDir();
+    const xdgData = await tempDir('grunt-oc-xdg-');
+    vi.stubEnv('XDG_DATA_HOME', xdgData);
+    vi.stubEnv('OPENCODE_AUTH_CONTENT', '');
+    await recordDataSharingConsent(dir, ['opencode']);
+    const authPath = join(xdgData, 'opencode', 'auth.json');
+    await mkdir(join(xdgData, 'opencode'), { recursive: true, mode: 0o700 });
+    await writeFile(authPath, JSON.stringify({ opencode: { type: 'api', key: 'oc-native-verified' } }), { mode: 0o600 });
+
+    const baseSession = await beginSetupSession(dir, ['opencode']);
+    sessions.push(baseSession);
+
+    const racingSession: SetupSession = {
+      ...baseSession,
+      release: async (id, opts) => {
+        await writeFile(authPath, JSON.stringify({ opencode: { type: 'api', key: 'oc-native-replacement' } }), { mode: 0o600 });
+        return baseSession.release(id, opts);
+      }
+    };
+
+    const result = await runSignupAttempt({
+      id: 'opencode',
+      directory: dir,
+      session: racingSession,
+      skipPreflight: true,
+      acquire: async () => ({ reused: true }),
+      verify: async () => ({ ok: true })
+    });
+
+    expect(result).toEqual({
+      id: 'opencode',
+      status: 'failed',
+      reused: false,
+      reason: 'credential changed during verification',
+      stage: 'commit'
+    });
+    expect((await readSetupSession(dir))?.pending.has('opencode')).toBe(true);
+  });
+
+  it('refuses to admit Free-Pi original token when the probe actually succeeded with a temporary replacement (ABA)', async () => {
+    const dir = await tempDir();
+    const lockDir = await tempDir('grunt-freepi-aba-lock-');
+    await recordDataSharingConsent(dir, ['freepi']);
+    const credsPath = join(dir, 'freepi', 'credentials.json');
+    const originalToken = `x.${Buffer.from(JSON.stringify({ sub: 'freepi-orig-aba' })).toString('base64url')}.t1`;
+    const tempToken = `x.${Buffer.from(JSON.stringify({ sub: 'freepi-temp-aba' })).toString('base64url')}.t2`;
+    await writePrivateFileAtomic(credsPath, JSON.stringify({ token: originalToken, issuer: FREEPI_BASE }));
+
+    const observedTokens: string[] = [];
+    const now = Date.parse('2026-11-20T12:00:00Z');
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/client-version') {
+        return Response.json({ latest: '0.6.30', min: '0.6.28', models: [{ id: FREEPI_MODEL, free: true, stats_id: 'deepseek/deepseek-v4.1-flash-1017' }] });
+      }
+      if (path === '/me/stats') {
+        return Response.json({
+          guest: false, lane: 'standard', refill_at: '2026-11-21T00:00:00Z',
+          remaining_usd_today: 1.125, remaining_credits_today: 15000,
+          credit_usd: 0, credit_credits: 0, bonus_credits: 0, bonus_wallet_credits: 0,
+          premium_credits: 0, premium_bought_credits: 0, premium_gifted_credits: 0
+        });
+      }
+      observedTokens.push(new Headers(init?.headers).get('authorization') ?? '');
+      return Response.json({
+        model: 'deepseek-ai/deepseek-v41-flash-1017',
+        choices: [{ message: { role: 'assistant', content: 'ready', tool_calls: null }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 }
+      });
+    });
+    const freepi = new FreePi({ directory: dir, lockDirectory: lockDir, fetcher, now: () => now });
+    const sources = new Sources([freepi]);
+    const session = await beginSetupSession(dir, ['freepi']);
+    sessions.push(session);
+
+    try {
+      const result = await runSignupAttempt({
+        id: 'freepi',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          // Temporarily swap to tempToken for the probe, then restore originalToken before release (ABA).
+          await writePrivateFileAtomic(credsPath, JSON.stringify({ token: tempToken, issuer: FREEPI_BASE }));
+          sources.pending.add('freepi');
+          sources.verifying.add('freepi');
+          try {
+            await sources.complete({
+              model: 'freepi',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16,
+              publicContext: true
+            }, signal);
+          } finally {
+            sources.verifying.delete('freepi');
+            sources.pending.delete('freepi');
+            await writePrivateFileAtomic(credsPath, JSON.stringify({ token: originalToken, issuer: FREEPI_BASE }));
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(observedTokens).toEqual([`Bearer ${tempToken}`]);
+      expect(result).toEqual({
+        id: 'freepi',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('freepi')).toBe(true);
+    } finally {
+      await sources.close();
+    }
+  });
+
+  it('keeps the committed outcome and verified BeatAPI grant when session.close runs immediately after state.json publishes release', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['beatapi']);
+    const grant = {
+      version: 1 as const,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop',
+      token: 'beatapi-session-close-cutoff-token',
+      upstream_origin: BEATAPI_ORIGIN,
+      model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(),
+      free_account_verified: true as const,
+      lifetime_paid: 0 as const,
+      payment_method_present: false as const,
+      auto_recharge: false as const,
+      credit_provenance: 'signup' as const,
+      baseline_balance: 2
+    };
+
+    const baseSession = await beginSetupSession(dir, ['beatapi']);
+    sessions.push(baseSession);
+    let closePromise: Promise<void> | undefined;
+
+    const closeOnPublishSession: SetupSession = {
+      ...baseSession,
+      release: async (id, opts) => {
+        return baseSession.release(id, {
+          ...opts,
+          onPublished: () => {
+            opts?.onPublished?.();
+            // Immediately close the session the instant rename(temporary, state.json) succeeds.
+            closePromise = baseSession.close();
+          }
+        });
+      }
+    };
+
+    const result = await runSignupAttempt({
+      id: 'beatapi',
+      directory: dir,
+      session: closeOnPublishSession,
+      skipPreflight: true,
+      acquire: async () => {
+        await writeBeatAPIGrant(grant, dir);
+        return { status: 'acquired' };
+      },
+      verify: async () => ({ ok: true })
+    });
+
+    await closePromise;
+    expect(result).toEqual({
+      id: 'beatapi',
+      status: 'opened',
+      reused: false,
+      stage: 'commit'
+    });
+    expect((await readBeatAPIGrant(dir)).token).toBe('beatapi-session-close-cutoff-token');
   });
 });

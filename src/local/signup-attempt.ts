@@ -1,15 +1,16 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
-import { readFreePiToken } from './freepi.js';
-import { hashFileBuffer, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
+import { hasOwnerMode, hashFileBuffer, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
@@ -42,6 +43,8 @@ export interface SignupAttemptVerifyResult {
   ownerAction?: boolean;
   /** Keep newly written credentials on documented quota/transient errors while holding the lease. */
   preserveCredential?: boolean;
+  /** Secret-free digest of the exact credential version that answered verification. */
+  credentialVersion?: string;
 }
 
 export interface SignupAttemptRollbackTracker {
@@ -331,11 +334,17 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
   return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
+function openCodeNativeAuthPath(): string {
+  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  return join(data, 'opencode', 'auth.json');
+}
+
 function providerCredentialFiles(id: string, directory: string): string[] {
   const files: string[] = [];
   if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) files.push(join(directory, `${id}.json`));
   if (id === 'opencode') {
     files.push(join(directory, 'opencode-free.json'));
+    files.push(openCodeNativeAuthPath());
     if (process.env.OPENCODE_CONFIG?.trim()) files.push(resolve(process.env.OPENCODE_CONFIG.trim()));
   } else if (id === 'freepi') {
     files.push(join(directory, 'freepi', 'credentials.json'));
@@ -354,12 +363,52 @@ function providerCredentialFiles(id: string, directory: string): string[] {
   return [...new Set(files.map(filePath => resolve(filePath)))];
 }
 
-async function readNativeCredentialVersion(id: string, directory: string): Promise<string | undefined> {
-  if (id === 'freepi') {
-    const token = await readFreePiToken(directory).catch(() => undefined);
-    return token ? createHash('sha256').update(token).digest('hex') : undefined;
+async function readOpenCodeEffectiveVersion(directory: string): Promise<string | undefined> {
+  const parseJson = (text: string | undefined): Record<string, unknown> | undefined => {
+    if (!text) return undefined;
+    try {
+      const value = JSON.parse(text);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+    } catch { return undefined; }
+  };
+  const grantPath = join(directory, 'opencode-free.json');
+  const metadata = await lstat(grantPath).catch(() => undefined);
+  if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
+    const raw = (await readPrivateFileSnapshotUnlocked(grantPath))?.toString('utf8');
+    const provider = parseJson(raw)?.provider as Record<string, unknown> | undefined;
+    const opencode = provider?.opencode as Record<string, unknown> | undefined;
+    const options = opencode?.options as Record<string, unknown> | undefined;
+    if (typeof options?.apiKey === 'string' && options.apiKey) {
+      return createHash('sha256').update(`opencode:free:${options.apiKey}`).digest('hex');
+    }
+  }
+  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(openCodeNativeAuthPath()))?.toString('utf8');
+  const login = parseJson(authText)?.opencode as Record<string, unknown> | undefined;
+  if (login?.type === 'api' && typeof login.key === 'string') {
+    return createHash('sha256').update(`opencode:native:${login.key}`).digest('hex');
   }
   return undefined;
+}
+
+/**
+ * Returns a secret-free version digest of the credential currently effective
+ * for `id` in `directory` (covering vault/receipt grants, Free-Pi tokens,
+ * OpenCode free and native logins, and native CLI credential/receipt files).
+ */
+export async function readEffectiveCredentialVersion(id: string, directory: string): Promise<string | undefined> {
+  if (id === 'freepi') {
+    const token = await readFreePiToken(directory).catch(() => undefined);
+    return token ? freePiCredentialVersion(token) : undefined;
+  }
+  if (id === 'opencode') {
+    return readOpenCodeEffectiveVersion(directory);
+  }
+  const grantFp = await installedCredentialFingerprint(id, directory).catch(() => undefined);
+  if (grantFp) return grantFp;
+  const files = providerCredentialFiles(id, directory);
+  const hashes = await Promise.all(files.map(async filePath => hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath))));
+  if (hashes.every(hash => hash === undefined)) return undefined;
+  return createHash('sha256').update(hashes.map(hash => hash ?? '').join(':')).digest('hex');
 }
 
 /**
@@ -543,8 +592,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     // declarative/receipt files, and native provider credential readers) and
     // the exact on-disk rejection record version it would supersede once admitted.
     const verifiedFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
-    const verifiedNativeVersion = await readNativeCredentialVersion(id, directory);
+    const preVerifyEffectiveVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
     const verifiedOpencodeConfig = id === 'opencode' ? process.env.OPENCODE_CONFIG : undefined;
+    const verifiedOpencodeAuthContent = id === 'opencode' ? process.env.OPENCODE_AUTH_CONTENT : undefined;
     const credentialFiles = providerCredentialFiles(id, directory);
     const verifiedFileHashes = new Map<string, string | undefined>();
     for (const filePath of credentialFiles) {
@@ -572,13 +622,17 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       return await cleanupAndFinish('cancelled', 'verify', 'cancelled', { cancelBrowser: true });
     }
 
+    let capturedVerifyCredentialVersion: string | undefined;
+    let reportedVerifyCredentialVersion: string | undefined;
     if (options.verify) {
       let verification: SignupAttemptVerifyResult | void;
       try {
-        verification = await withDeferredDeadKeyClear(
+        verification = await withVerifiedCredentialCapture((sourceId, version) => {
+          if (sourceId === id) capturedVerifyCredentialVersion = version;
+        }, () => withDeferredDeadKeyClear(
           () => { deferredDeadKeyClearRequested = true; },
           () => options.verify!({ id, reused, signal: attemptSignal })
-        );
+        ));
       } catch (error) {
         if (attemptSignal.aborted || isCancelledError(error)) {
           return await cleanupAndFinish('cancelled', 'verify', 'cancelled', { cancelBrowser: true });
@@ -602,7 +656,11 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
           preserveCredential: verification.preserveCredential === true
         });
       }
+      if (verification?.credentialVersion) {
+        reportedVerifyCredentialVersion = verification.credentialVersion;
+      }
     }
+    const expectedEffectiveVersion = reportedVerifyCredentialVersion ?? capturedVerifyCredentialVersion ?? preVerifyEffectiveVersion;
 
     // Stage 4: Commit / Release
     if (attemptSignal.aborted) {
@@ -637,7 +695,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         if (!(await tracker.writesStillCurrentUnlocked())) {
           return { ok: false, reason: 'credential changed during verification' };
         }
-        if (id === 'opencode' && process.env.OPENCODE_CONFIG !== verifiedOpencodeConfig) {
+        if (id === 'opencode' && (process.env.OPENCODE_CONFIG !== verifiedOpencodeConfig || process.env.OPENCODE_AUTH_CONTENT !== verifiedOpencodeAuthContent)) {
           return { ok: false, reason: 'credential changed during verification' };
         }
         for (const [filePath, expectedHash] of verifiedFileHashes) {
@@ -646,9 +704,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
             return { ok: false, reason: 'credential changed during verification' };
           }
         }
-        if (verifiedNativeVersion !== undefined) {
-          const currentNativeVersion = await readNativeCredentialVersion(id, directory);
-          if (currentNativeVersion !== verifiedNativeVersion) {
+        if (expectedEffectiveVersion !== undefined) {
+          const currentEffectiveVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
+          if (currentEffectiveVersion !== expectedEffectiveVersion) {
             return { ok: false, reason: 'credential changed during verification' };
           }
         }
@@ -699,6 +757,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         if (session.signal.aborted) throw new Error('Provider setup session ended');
         const releaseResult = await session.release(id, {
           signal: attemptSignal,
+          onPublished: () => { leasePublished = true; },
           commit: async publish => {
             guardInvoked = true;
             try {

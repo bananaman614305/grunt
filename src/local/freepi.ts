@@ -7,9 +7,10 @@ import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import type { Registry } from '../registry.js';
 import { constants } from 'node:fs';
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -49,6 +50,10 @@ export function assertFreePiAccount(account: Record<string, unknown>, now = Date
     throw new SourceError('refused', 'Free-Pi account allowance could not be verified');
   }
   if (!allowExhausted && (account.remaining_usd_today <= 0 || account.remaining_credits_today <= 0)) throw new SourceError('quota', 'Free-Pi daily allowance exhausted', Math.max(1, (reset - now) / 1000));
+}
+
+export function freePiCredentialVersion(token: string): string {
+  return createHash('sha256').update(`freepi:${token}`).digest('hex');
 }
 
 export async function readFreePiToken(directory: string): Promise<string> {
@@ -155,6 +160,7 @@ export class FreePi implements Source {
     if (Buffer.byteLength(JSON.stringify({ messages: request.messages, tools: request.tools }), 'utf8') > 1024 * 1024) throw new SourceError('refused', 'Free-Pi request exceeds the verified context envelope');
     const prepared = prepareTools(request);
     const token = await this.token();
+    recordVerifiedCredential(this.id, freePiCredentialVersion(token));
     // JWT sub is used only to derive a local account mutex, never as an auth assertion.
     let subject: unknown;
     try { subject = object(JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString())).sub; } catch { /* Fail closed below. */ }
