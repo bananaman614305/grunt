@@ -104,6 +104,18 @@ it.each([
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 
+it.each([
+  { service: 'Kenari', label: 'Grunt Free', reference: 'vault://cased-service', allowed_hosts: ['example.invalid'], field_names: ['api_key'] },
+  { service: 42, label: 'Grunt Free', reference: 'vault://malformed-service' },
+  null
+])('uses a valid saved key alongside an unrelated Squire row', async unrelated => {
+  const squire = squireClient();
+  squire.call.mockResolvedValueOnce({ credentials: [unrelated, metadata] });
+  await recordDataSharingConsent(directory, ['kenari']);
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
+  expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
+});
+
 it('refuses setup when the scoped Squire lookup returns no credential list', async () => {
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({});

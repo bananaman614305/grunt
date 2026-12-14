@@ -122,7 +122,7 @@ export async function resolveNpmCommand(
  * How a caller picks the npm executable: a program name or path it already
  * chose, or npm's JavaScript entry point found next to a Node runtime.
  */
-export type NpmExecutable = string | { nodeRuntime: { execPath?: string; env?: NodeJS.ProcessEnv } };
+export type NpmExecutable = string | { nodeRuntime: { execPath?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } };
 
 /**
  * Runs npm with `npmArgs` against blank config files written into

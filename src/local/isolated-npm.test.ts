@@ -22,11 +22,16 @@ it('runs the caller-chosen npm with blank configs and the caller runner result',
   expect(await readFile(join(config, 'global.npmrc'), 'utf8')).toBe('');
 });
 
-it('falls back to npm on PATH when no npm entry point sits next to the Node runtime', async () => {
+it.each(['linux', 'win32'] as const)('handles a Node runtime with no npm entry point on %s', async platform => {
   const config = await directory();
-  const [binary, args] = await runIsolatedNpm(config, ['install'], { nodeRuntime: { execPath: join(config, 'node'), env: {} } },
+  const run = runIsolatedNpm(config, ['install'], { nodeRuntime: { execPath: join(config, 'node'), env: {}, platform } },
     async (program, programArgs) => [program, programArgs] as const);
-  expect(process.platform === 'win32' ? undefined : binary).toBe(process.platform === 'win32' ? undefined : 'npm');
+  if (platform === 'win32') {
+    await expect(run).rejects.toThrow('Could not locate npm-cli.js');
+    return;
+  }
+  const [binary, args] = await run;
+  expect(binary).toBe('npm');
   expect(args.slice(0, 2)).toEqual(['install', '--ignore-scripts']);
 });
 

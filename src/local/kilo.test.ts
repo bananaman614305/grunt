@@ -1001,3 +1001,11 @@ it('names key verification when the Kilo profile response is malformed or oversi
   expect(oversized).toMatchObject({ code: 'upstream', message: 'Kilo key verification response exceeded the supported size' });
   for (const failure of [malformed, oversized]) expect((failure as Error).message).not.toContain('metadata');
 });
+
+it('keeps the catalog size error separate from the key-verification size error', async () => {
+  const oversized = JSON.stringify({ data: [], padding: 'x'.repeat(4 * 1024 * 1024 + 1) });
+  const respond = (async () => new Response(oversized, { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+  await expect(verifyKiloCatalog({ fetcher: respond })).rejects.toMatchObject({ code: 'upstream', message: 'Kilo response exceeded the supported size' });
+  await expect(verifyKiloGrant({ base_url: 'https://kilo.example', token: 'kilo-key' }, { fetcher: respond }))
+    .rejects.toMatchObject({ code: 'upstream', message: 'Kilo key verification response exceeded the supported size' });
+});

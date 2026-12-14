@@ -1423,7 +1423,10 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
         call: async (tool, args) => {
           const result = await call(tool, args);
           if (!Array.isArray(result.credentials)) throw new SetupRefusal('Provider credential lookup incomplete', `${adapter.id} vault lookup incomplete`);
-          return result;
+          // Match the service exactly, as the custom lookup does, so an unrelated
+          // or malformed row cannot fail the shared lookup's validation.
+          return { ...result, credentials: (result.credentials as unknown[]).filter(item =>
+            item !== null && typeof item === 'object' && (item as { service?: unknown }).service === store.service) };
         }
       }, {
         service: store.service,
