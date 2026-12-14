@@ -1,12 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hashFileBuffer, modifyPrivateFileAtomic, readPrivateFileHash } from './private-file.js';
+import { hashFileBuffer, modifyPrivateFileAtomic, readPrivateFileHash, readPrivateJson, readPrivateJsonSync } from './private-file.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.js';
 
+export const LOCAL_VAULT_REFERENCE_PREFIX = 'vault://grunt-local/';
 const DIRECTORY = 'dead-keys';
 const MAX_TRACKED = 16;
 const staleAuthRejections = new WeakSet<object>();
@@ -46,17 +45,14 @@ export interface DeadKeyRecord {
   revision?: string;
 }
 
-export const deadKeyMarkerPath = (directory: string, provider: string) => {
+export function providerMarkerPath(directory: string, subdirectory: string, provider: string): string {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider) || provider.includes('..')) throw new Error('Invalid provider id');
-  return join(directory, DIRECTORY, `${provider}.json`);
-};
+  return join(directory, subdirectory, `${provider}.json`);
+}
+
+export const deadKeyMarkerPath = (directory: string, provider: string) => providerMarkerPath(directory, DIRECTORY, provider);
 const markerPath = deadKeyMarkerPath;
 
-/**
- * Only auth rejections of a saved key (HTTP 401, or HTTP 403 explicitly
- * classified as auth_invalid / logged_out) mark a key dead. Transient 5xx,
- * timeouts, quota 429s, and account-ban 403 refusals never mark a key dead.
- */
 export function isKeyAuthRejection(error: unknown): boolean {
   if (!(error instanceof SourceError)) return false;
   if (error.failureCause === 'unconfigured' || error.failureCause === 'banned') return false;
@@ -86,10 +82,13 @@ function parseRecord(raw: unknown): DeadKeyRecord | undefined {
   };
 }
 
-export function parseDeadKeyBuffer(buf: Buffer | undefined): DeadKeyRecord | undefined {
-  if (!buf) return undefined;
-  try { return parseRecord(JSON.parse(buf.toString('utf8'))); }
+const parseDeadKeyText = (text: string): DeadKeyRecord | undefined => {
+  try { return parseRecord(JSON.parse(text)); }
   catch { return undefined; }
+};
+
+export function parseDeadKeyBuffer(buf: Buffer | undefined): DeadKeyRecord | undefined {
+  return buf ? parseDeadKeyText(buf.toString('utf8')) : undefined;
 }
 
 export async function readDeadKeyHash(directory: string, provider: string): Promise<string | undefined> {
@@ -98,19 +97,12 @@ export async function readDeadKeyHash(directory: string, provider: string): Prom
 
 export function activeDeadKeysSync(directory: string, provider: string): DeadKeyRecord | undefined {
   const path = markerPath(directory, provider);
-  if (!existsSync(path)) return undefined;
-  try { return parseRecord(JSON.parse(readFileSync(path, 'utf8'))); }
+  try { return readPrivateJsonSync(path, { maxBytes: 65536, parse: parseDeadKeyText }); }
   catch { return undefined; }
 }
 
 export async function readDeadKeys(directory: string, provider: string): Promise<DeadKeyRecord | undefined> {
-  let raw: string;
-  try { raw = await readFile(markerPath(directory, provider), 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-  return parseRecord(JSON.parse(raw));
+  return readPrivateJson(markerPath(directory, provider), { maxBytes: 65536, parse: parseDeadKeyText });
 }
 
 export function hasDeadKeySync(directory: string, provider: string): boolean {
@@ -121,34 +113,31 @@ export async function hasDeadKey(directory: string, provider: string): Promise<b
   return (await readDeadKeys(directory, provider)) !== undefined;
 }
 
+function pushBoundedUnique(list: string[], value: string) {
+  const index = list.indexOf(value);
+  if (index !== -1) list.splice(index, 1);
+  list.push(value);
+  if (list.length > MAX_TRACKED) list.splice(0, list.length - MAX_TRACKED);
+}
+
 export async function recordDeadKey(
   directory: string,
   provider: string,
   info: {
     grant?: { base_url: string; token: string };
+    fingerprint?: string;
     reference?: string;
     httpStatus?: number;
     reason?: string;
   }
 ): Promise<DeadKeyRecord> {
   return modifyPrivateFileAtomic(markerPath(directory, provider), current => {
-    const existing = current ? (() => { try { return parseRecord(JSON.parse(current.toString('utf8'))); } catch { return undefined; } })() : undefined;
+    const existing = parseDeadKeyBuffer(current);
     const fingerprints = [...(existing?.fingerprints ?? [])];
     const references = [...(existing?.references ?? [])];
-    if (info.grant) {
-      const fp = credentialFingerprint(info.grant);
-      const index = fingerprints.indexOf(fp);
-      if (index !== -1) fingerprints.splice(index, 1);
-      fingerprints.push(fp);
-      if (fingerprints.length > MAX_TRACKED) fingerprints.splice(0, fingerprints.length - MAX_TRACKED);
-    }
-    if (info.reference && info.reference.trim()) {
-      const ref = info.reference.trim();
-      const index = references.indexOf(ref);
-      if (index !== -1) references.splice(index, 1);
-      references.push(ref);
-      if (references.length > MAX_TRACKED) references.splice(0, references.length - MAX_TRACKED);
-    }
+    const fp = info.fingerprint ?? (info.grant ? credentialFingerprint(info.grant) : undefined);
+    if (fp) pushBoundedUnique(fingerprints, fp);
+    if (info.reference && info.reference.trim()) pushBoundedUnique(references, info.reference.trim());
     const record: DeadKeyRecord = {
       fingerprints,
       references,
@@ -181,7 +170,7 @@ export async function isDeadReference(
 ): Promise<boolean> {
   const record = await readDeadKeys(directory, provider);
   if (!record) return false;
-  const prefix = options.localVaultPrefix ?? 'vault://grunt-local/';
+  const prefix = options.localVaultPrefix ?? LOCAL_VAULT_REFERENCE_PREFIX;
   if (reference.startsWith(prefix)) {
     if (options.stagedGrant) return record.fingerprints.includes(credentialFingerprint(options.stagedGrant));
     if (isVaultProvider(provider)) {
@@ -215,30 +204,11 @@ export async function recordCurrentKeyDead(
     return false;
   }
   const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
-  if (typeof sent === 'string') {
-    await modifyPrivateFileAtomic(markerPath(directory, provider), current => {
-      const existing = current ? (() => { try { return parseRecord(JSON.parse(current.toString('utf8'))); } catch { return undefined; } })() : undefined;
-      const fingerprints = [...(existing?.fingerprints ?? [])];
-      const idx = fingerprints.indexOf(sentFp);
-      if (idx !== -1) fingerprints.splice(idx, 1);
-      fingerprints.push(sentFp);
-      if (fingerprints.length > MAX_TRACKED) fingerprints.splice(0, fingerprints.length - MAX_TRACKED);
-      const record: DeadKeyRecord = {
-        fingerprints,
-        references: [...(existing?.references ?? [])],
-        ...(status !== undefined ? { http_status: status } : existing?.http_status !== undefined ? { http_status: existing.http_status } : {}),
-        rejected_at: new Date().toISOString(),
-        ...(error instanceof Error ? { reason: error.message.slice(0, 240) } : {}),
-        revision: randomUUID()
-      };
-      return { next: JSON.stringify(record), result: true };
-    });
-    return true;
-  }
+  const reason = error instanceof Error ? error.message : typeof sent === 'string' ? undefined : 'key rejected';
   await recordDeadKey(directory, provider, {
-    grant: sent,
+    fingerprint: sentFp,
     ...(status !== undefined ? { httpStatus: status } : {}),
-    reason: error instanceof Error ? error.message : 'key rejected'
+    ...(reason !== undefined ? { reason } : {})
   });
   return true;
 }
@@ -269,11 +239,6 @@ function sameDeadKeyVersion(a: DeadKeyRecord, b: DeadKeyRecord): boolean {
   return true;
 }
 
-/**
- * Clears the dead-key marker only when its exact on-disk byte hash still
- * matches `expectedHash`, retaining the entire current record whenever a newer
- * or renewed rejection has been written since the snapshot.
- */
 export async function clearDeadKeysIfUnchanged(
   directory: string,
   provider: string,
@@ -287,12 +252,6 @@ export async function clearDeadKeysIfUnchanged(
   }, { createDir: false });
 }
 
-/**
- * Clears the dead-key marker only when the on-disk record still matches the
- * exact `superseded` version (including revision and timestamp). Any newer or
- * renewed rejection — even re-recording the same Squire reference — causes the
- * current record to be retained intact.
- */
 export async function clearSupersededDeadKeys(
   directory: string,
   provider: string,

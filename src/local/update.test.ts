@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -479,4 +479,15 @@ it('emits missing-binary install guidance only on ENOENT and reports non-zero co
   const expectedBinary = basename(process.execPath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   await expect(runCommand(process.execPath, ['-e', 'process.exit(2)']))
     .rejects.toThrow(new RegExp(`^${expectedBinary} failed while updating Grunt$`));
+});
+
+it('surfaces the directory permission fix command instead of reporting no installed runtime when permissions are loose', async () => {
+  const f = await fixture();
+  await expect(updateRuntime({ ...f.options, directory: join(f.directory, 'missing-install') }))
+    .rejects.toThrow('No safe installed Grunt runtime was found; run npx usegrunt setup first');
+  if (process.platform !== 'win32') {
+    await chmod(f.directory, 0o755);
+    await expect(updateRuntime(f.options))
+      .rejects.toThrow(/Grunt update requires a private, owned installation directory\. Run: chmod 700 .* && usegrunt update/);
+  }
 });

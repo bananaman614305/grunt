@@ -1,6 +1,4 @@
-import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, publishPrivateFileIfCurrent, readPrivateJson, readPrivateJsonSync, restorePrivateFileIfCurrent, writePrivateFileAtomic } from './private-file.js';
-import { lstatSync } from 'node:fs';
-import type { Stats } from 'node:fs';
+import { ensurePrivateDirectory, hashFileBuffer, publishPrivateFileIfCurrent, readPrivateJson, readPrivateJsonSync, restorePrivateFileIfCurrent, writePrivateFileAtomic } from './private-file.js';
 import { join } from 'node:path';
 import { bundledRuntimeRegistry, disabledAdapters, ID_PATTERN, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -14,7 +12,6 @@ const idList = (value: unknown): value is string[] => Array.isArray(value) && va
 const ids = (value: unknown): value is string[] => idList(value) && value.length > 0;
 const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
 const supported = isSupportedRuntimeAdapter;
-const owned = (stat: Stats, mode: number) => !stat.isSymbolicLink() && hasOwnerMode(stat, mode);
 const serialized = (serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry: Registry = bundledRuntimeRegistry) => {
   if (!idList(serviceSources) || !idList(selectedSources) || selectedSources.some(id => !supported(id, registry))) throw new Error('Invalid managed Grunt source selection');
   return JSON.stringify({ version: 1, mode: 'automatic', serviceSources, selectedSources: [...selectedSources] } satisfies AutomaticPool);
@@ -22,9 +19,10 @@ const serialized = (serviceSources: readonly string[], selectedSources: readonly
 
 function readValidatedAutomaticPool(directory: string): AutomaticPool | undefined {
   try {
-    const parent = lstatSync(directory);
-    if (!parent.isDirectory() || !owned(parent, 0o700)) return;
-    const value = readPrivateJsonSync(join(directory, AUTOMATIC_POOL_FILE), { maxBytes: 16384 }) as Partial<AutomaticPool> | undefined;
+    const value = readPrivateJsonSync(join(directory, AUTOMATIC_POOL_FILE), {
+      maxBytes: 16384,
+      requirePrivateParent: true
+    }) as Partial<AutomaticPool> | undefined;
     if (value?.version !== 1 || value.mode !== 'automatic' || !idList(value.serviceSources)) return;
     if (value.selectedSources !== undefined && !idList(value.selectedSources)) return;
     return value as AutomaticPool;

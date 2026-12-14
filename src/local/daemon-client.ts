@@ -1,12 +1,11 @@
 import { diagnosticErrors } from './diagnostic-types.js';
-import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { readBoundedJson } from './http-transport.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { readPrivateJson } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
@@ -73,39 +72,27 @@ export function parsePort(
 const MAX_INSTALLED_PORT_BYTES = 32;
 
 export async function installedPort(env: NodeJS.ProcessEnv): Promise<number> {
-  let file;
+  const invalidMessage = 'Invalid saved Grunt port; use --port explicitly or rerun setup';
+  let opened = false;
+  let port: unknown;
   try {
-    file = await openPrivateFile(
-      join(configRoot(env), 'installed-port.json'),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-    );
+    port = await readPrivateJson(join(configRoot(env), 'installed-port.json'), {
+      maxBytes: MAX_INSTALLED_PORT_BYTES,
+      rawOpenErrors: true,
+      message: invalidMessage,
+      afterOpen: async () => { opened = true; }
+    });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788;
-    throw new Error('Cannot read installed Grunt port; use --port explicitly');
+    if (!opened) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788;
+      throw new Error('Cannot read installed Grunt port; use --port explicitly');
+    }
+    throw new Error(invalidMessage);
   }
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > MAX_INSTALLED_PORT_BYTES) {
-      throw new Error('Invalid installed Grunt port');
-    }
-    const buffer = Buffer.alloc(MAX_INSTALLED_PORT_BYTES + 1);
-    let bytesRead = 0;
-    while (bytesRead < buffer.length) {
-      const chunk = await file.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
-      if (chunk.bytesRead === 0) break;
-      bytesRead += chunk.bytesRead;
-    }
-    if (bytesRead > MAX_INSTALLED_PORT_BYTES) throw new Error('Invalid installed Grunt port');
-    const port: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-      throw new Error('Invalid installed Grunt port');
-    }
-    return port;
-  } catch {
-    throw new Error('Invalid saved Grunt port; use --port explicitly or rerun setup');
-  } finally {
-    await file.close();
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(invalidMessage);
   }
+  return port;
 }
 
 export async function fetchBoundedJson(
@@ -296,11 +283,50 @@ export function parseStatus(value: unknown): PoolSnapshot {
   return snapshot;
 }
 
+export const MAX_OBSERVATION_BYTES = 4 * 1024 * 1024;
+
+export interface FetchObservationOptions {
+  port: number;
+  limit?: number | undefined;
+  fetcher?: typeof fetch | undefined;
+  signal?: AbortSignal | undefined;
+  timeoutMs?: number | undefined;
+  maxBytes?: number | undefined;
+}
+
+export async function fetchObservation(options: FetchObservationOptions): Promise<Record<string, unknown>> {
+  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+    throw new Error('Invalid Grunt port');
+  }
+  const limit = options.limit ?? 0;
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? 4000);
+  const combined = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+  const response = await (options.fetcher ?? fetch)(
+    `http://127.0.0.1:${options.port}${OBSERVATION_PATH}?limit=${limit}`,
+    {
+      signal: combined,
+      redirect: 'error',
+      headers: { Accept: 'application/json' }
+    }
+  );
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error(`HTTP ${response.status}`), { httpStatus: response.status });
+  }
+  const payload = await readBoundedJson(response, combined, options.maxBytes ?? MAX_OBSERVATION_BYTES, 'reject');
+  if (payload.version !== 1) throw new Error('Invalid local observation');
+  return payload;
+}
+
 export async function fetchStatusObservation(port: number, fetcher: typeof fetch = fetch, signal?: AbortSignal): Promise<Observation | null> {
-  const report = await fetchBoundedJson(
-    `http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=0`, fetcher, 2 * 1024 * 1024, signal
-  ).catch(() => null) as Observation | null;
-  return report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report : null;
+  const report = await fetchObservation({
+    port,
+    limit: 0,
+    fetcher,
+    signal,
+    maxBytes: 2 * 1024 * 1024
+  }).catch(() => null) as Partial<Observation> | null;
+  return report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report as Observation : null;
 }
 
 export function isStatusRouteRoutable(source: SourceSnapshot, now: number, observed?: Observation['routes'][number]): boolean {

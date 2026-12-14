@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export interface ProcessLease {
   ownerPid: number;
@@ -96,4 +97,110 @@ export async function recoverProcessLease(options: RecoverProcessLeaseOptions): 
   if (current.token !== previous.token || await isProcessLeaseAlive(current)) throw new Error(messages.ownerChanged);
   await unlink(lockPath);
   await linkExclusiveJson(lockPath, next, stagedPrefix);
+}
+
+export interface AcquireProcessLeaseOptions {
+  lockPath: string;
+  claimsDirectory: string;
+  ensureClaimsDir: (dir: string) => Promise<void>;
+  readJson: (path: string) => Promise<unknown>;
+  invalidLease: () => Error;
+  messages: {
+    liveOwner: string;
+    liveRecovery: string;
+    recoveryLimit: string;
+    ownerChanged: string;
+    releaseChanged?: string | undefined;
+  };
+  stagedPrefix?: string | undefined;
+  retryDeadlineMs?: number | undefined;
+  retryIntervalMs?: number | undefined;
+  busyError?: (() => Error) | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export async function acquireProcessLease(options: AcquireProcessLeaseOptions): Promise<() => Promise<void>> {
+  options.signal?.throwIfAborted();
+  const startTicks = await readProcessStartTicks(process.pid);
+  const next: ProcessLease = {
+    ownerPid: process.pid,
+    token: randomUUID(),
+    ...(startTicks ? { startTicks } : {})
+  };
+  const stagedPrefix = options.stagedPrefix ?? '.lease-';
+  if (options.retryDeadlineMs === undefined) {
+    try {
+      await linkExclusiveJson(options.lockPath, next, stagedPrefix);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const previous = parseProcessLease(await options.readJson(options.lockPath), options.invalidLease);
+      await recoverProcessLease({
+        claimsDirectory: options.claimsDirectory,
+        lockPath: options.lockPath,
+        previous,
+        next,
+        ensureClaimsDir: options.ensureClaimsDir,
+        readJson: options.readJson,
+        invalidLease: options.invalidLease,
+        messages: options.messages,
+        stagedPrefix
+      });
+    }
+  } else {
+    const busyError = options.busyError ?? (() => new Error(options.messages.liveOwner));
+    const retryMessages = new Set([
+      options.messages.liveOwner,
+      options.messages.liveRecovery,
+      options.messages.ownerChanged
+    ]);
+    for (;;) {
+      options.signal?.throwIfAborted();
+      try {
+        await linkExclusiveJson(options.lockPath, next, stagedPrefix);
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      if (Date.now() >= options.retryDeadlineMs) throw busyError();
+      const raw = await options.readJson(options.lockPath);
+      if (raw !== undefined) {
+        const previous = parseProcessLease(raw, options.invalidLease);
+        if (!await isProcessLeaseAlive(previous)) {
+          try {
+            await recoverProcessLease({
+              claimsDirectory: options.claimsDirectory,
+              lockPath: options.lockPath,
+              previous,
+              next,
+              ensureClaimsDir: options.ensureClaimsDir,
+              readJson: options.readJson,
+              invalidLease: options.invalidLease,
+              messages: options.messages,
+              stagedPrefix
+            });
+            break;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            const retryable = (error instanceof Error && retryMessages.has(error.message)) || code === 'EEXIST' || code === 'ENOENT';
+            if (!retryable) throw error;
+          }
+        }
+      }
+      if (Date.now() >= options.retryDeadlineMs) throw busyError();
+      await delay(options.retryIntervalMs ?? 50, undefined, options.signal ? { signal: options.signal } : undefined);
+    }
+  }
+  return async () => {
+    const raw = await options.readJson(options.lockPath);
+    if (raw === undefined) {
+      if (options.messages.releaseChanged) throw new Error(options.messages.releaseChanged);
+      return;
+    }
+    const current = parseProcessLease(raw, options.invalidLease);
+    if (current.token !== next.token) {
+      if (options.messages.releaseChanged) throw new Error(options.messages.releaseChanged);
+      return;
+    }
+    await unlink(options.lockPath);
+  };
 }

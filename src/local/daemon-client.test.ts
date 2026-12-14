@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { installedPort, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { fetchObservation, installedPort, MAX_OBSERVATION_BYTES, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { runningRuntimeVersion } from './runtime-version.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { start } from './main.js';
 import { SourceError } from './source-contract.js';
@@ -107,6 +108,21 @@ it('falls back to 8788 only when installed-port.json is absent, rejects file con
     return result;
   });
   await expect(installedPort({ GRUNT_CONFIG_DIR: dir })).rejects.toThrow('Invalid saved Grunt port');
+});
+
+it('bounds daemon observation payloads in fetchObservation and runningRuntimeVersion', async () => {
+  const oversized = `{"version":1,"daemon":{"version":"1.2.3"},"pad":"${'x'.repeat(1024)}"}`;
+  await expect(fetchObservation({
+    port: 8788,
+    maxBytes: 256,
+    fetcher: async () => new Response(oversized, { status: 200, headers: { 'Content-Type': 'application/json' } })
+  })).rejects.toThrow('Response body too large');
+
+  const hugeHeader = async () => new Response('{}', {
+    status: 200,
+    headers: { 'Content-Length': String(MAX_OBSERVATION_BYTES + 1) }
+  });
+  await expect(runningRuntimeVersion(8788, undefined, hugeHeader)).resolves.toBeUndefined();
 });
 
 it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup while rejecting blank or fractional values', async () => {

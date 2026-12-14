@@ -1,10 +1,11 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RefusalSource, ROUTING_REFUSAL_MS, classifyRefusalResponse, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { RefusalSource, ROUTING_REFUSAL_MS, classifyRefusalResponse, clearProviderRefusal, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { AccountBanError, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -276,4 +277,26 @@ it('still clears a legacy refusal record that has no id', async () => {
   await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
   expect(route.accountRefused()).toBe(false);
   await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+});
+
+it('rejects world-readable clearance spoofing and removes active clearance files on clearProviderRefusal', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'spoof-test');
+  const clearedFile = join(
+    directory,
+    'refused-providers',
+    'kilo.cleared',
+    createHash('sha256').update('spoof-test').digest('hex')
+  );
+  await mkdir(join(directory, 'refused-providers', 'kilo.cleared'), { recursive: true, mode: 0o700 });
+  await writeFile(clearedFile, '', { mode: 0o644 });
+  if (process.platform !== 'win32') {
+    await chmod(clearedFile, 0o644);
+    expect((await readProviderRefusal(directory, 'kilo'))?.id).toBe('spoof-test');
+  }
+  await chmod(clearedFile, 0o600);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  expect(await clearProviderRefusal(directory, 'kilo')).toBe(true);
+  await expect(readFile(clearedFile)).rejects.toMatchObject({ code: 'ENOENT' });
 });

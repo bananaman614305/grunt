@@ -70,7 +70,8 @@ function validateSquireEgressGrant(value: unknown): ProviderGrant {
   return grant;
 }
 
-export const LOCAL_VAULT_REFERENCE_PREFIX = 'vault://grunt-local/';
+import { LOCAL_VAULT_REFERENCE_PREFIX } from './dead-key.js';
+export { LOCAL_VAULT_REFERENCE_PREFIX };
 export function localVaultReference(provider: string): string {
   return `${LOCAL_VAULT_REFERENCE_PREFIX}${provider}`;
 }
