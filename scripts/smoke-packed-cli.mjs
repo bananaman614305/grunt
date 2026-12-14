@@ -43,12 +43,14 @@ if (mode === 'expect-fail-configure') {
   process.exit(0);
 }
 
-const { PI_AUDIT_MODULE_FILE } = await import(pathToFileURL(join(pkgDir, 'dist/local/pi-audit-bundle.js')).href);
-const { PI_CONTEXT_MODULE_FILE } = await import(pathToFileURL(join(pkgDir, 'dist/local/pi-context-bundle.js')).href);
-const { PI_RECEIPTS_MODULE_FILE } = await import(pathToFileURL(join(pkgDir, 'dist/local/pi-receipts-bundle.js')).href);
-const { PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } = await import(
-  pathToFileURL(join(pkgDir, 'dist/local/pi-tools-bundle.js')).href
+const { PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE } = await import(
+  pathToFileURL(join(pkgDir, 'dist/local/pi-bundles.js')).href
 );
+const PI_AUDIT_MODULE_FILE = PI_BUNDLES.audit.file;
+const PI_CONTEXT_MODULE_FILE = PI_BUNDLES.context.file;
+const PI_RECEIPTS_MODULE_FILE = PI_BUNDLES.receipts.file;
+const PI_TOOLS_MODULE_FILE = PI_BUNDLES.tools.file;
+const PI_SESSION_MODULE_FILE = PI_BUNDLES.session.file;
 
 async function writeOutlineFixtures(dir) {
   await mkdir(dir, { recursive: true });
@@ -175,6 +177,7 @@ async function verifyInstalledProfile() {
     [PI_CONTEXT_MODULE_FILE, ['createPiContext']],
     [PI_RECEIPTS_MODULE_FILE, ['PiReceipts', 'evaluatePiCompletionGate']],
     [PI_TOOLS_MODULE_FILE, ['registerGruntPiTools', 'createReadToolDefinition', 'createEditToolDefinition']],
+    [PI_SESSION_MODULE_FILE, ['default']],
   ];
 
   for (const [fileName, expectedExports] of standaloneModules) {
@@ -229,19 +232,6 @@ async function verifyInstalledProfile() {
 
 const change = await configurePi(19878, { env: { PI_CODING_AGENT_DIR: profileDir } });
 assert.equal(change.changed, true);
-
-if (mode === 'expect-fail-broken-session-import') {
-  const sessionPath = join(profileDir, 'extensions', PI_SESSION_EXTENSION_FILE);
-  const original = await readFile(sessionPath, 'utf8');
-  const mutated = original.replace(PI_TOOLS_MODULE_FILE, 'missing-pi-tools.mjs');
-  assert.notEqual(mutated, original, 'failed to mutate tools import in generated session extension');
-  await writeFile(sessionPath, mutated, 'utf8');
-  await assert.rejects(
-    () => verifyInstalledProfile(),
-    'verification must fail when the session extension tools import is broken'
-  );
-  process.exit(0);
-}
 
 if (mode === 'expect-fail-verify') {
   await assert.rejects(
@@ -320,13 +310,6 @@ try {
       { cwd: root, stdio: 'inherit' }
     );
   }
-
-  // Negative check (broken session extension import): redirecting the tools import must fail verification.
-  execFileSync(
-    process.execPath,
-    ['--input-type=module', '-e', PROBE_SCRIPT, '--', pkgDir, join(root, 'pi-broken-session'), join(root, 'fixtures-broken-session'), 'expect-fail-broken-session-import'],
-    { cwd: root, stdio: 'inherit' }
-  );
 
   // Negative checks (unusable header-only WASM): corrupting core or grammar WASM must fail outline verification.
   for (const [label, wasmAsset] of [

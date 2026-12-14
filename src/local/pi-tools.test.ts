@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateOutline } from './pi-outline.js';
-import { bundlePiTools, copyPiGrammars, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
+import { bundlePiModule, copyPiGrammars, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-bundles.js';
 import { createEditToolDefinition, createReadToolDefinition, hashLine, registerGruntPiTools, type PiToolDefinition } from './pi-tools.js';
 
 let tempDirs: string[] = [];
@@ -350,7 +350,7 @@ describe('pi-outline and pi-tools', () => {
 
   it('bundles grunt-pi-tools.mjs with license notices and executes cleanly with copied grammars', async () => {
     const dir = await makeTempDir('grunt-pi-bundle-exec-');
-    const bundleText = await bundlePiTools();
+    const bundleText = await bundlePiModule('tools');
     expect(bundleText.startsWith('// Managed by Grunt:')).toBe(true);
     expect(bundleText).toContain('Permission is hereby granted, free of charge');
 

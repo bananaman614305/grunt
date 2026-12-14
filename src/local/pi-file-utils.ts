@@ -1,0 +1,68 @@
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+const IMAGE_SNIFF_BYTES = 4100;
+
+export function normalizePiPathInput(input: string): string {
+  let normalized = input.replace(UNICODE_SPACES_RE, ' ');
+  if (normalized.startsWith('@')) normalized = normalized.slice(1);
+  if (normalized === '~') return homedir();
+  if (normalized.startsWith('~/') || (process.platform === 'win32' && normalized.startsWith('~\\'))) {
+    return join(homedir(), normalized.slice(2));
+  }
+  if (/^file:\/\//.test(normalized)) return fileURLToPath(normalized);
+  return normalized;
+}
+
+export function resolvePiPath(input: string, cwd: string): string {
+  const normalized = normalizePiPathInput(input);
+  const base = normalizePiPathInput(cwd);
+  return isAbsolute(normalized) ? resolve(normalized) : resolve(base, normalized);
+}
+
+export function piPathFallbacks(path: string): string[] {
+  return [
+    path.replace(/ (AM|PM)\./gi, '\u202F$1.'),
+    path.normalize('NFD'),
+    path.replace(/'/g, '\u2019'),
+    path.normalize('NFD').replace(/'/g, '\u2019'),
+  ];
+}
+
+export function detectPiImageMime(buffer: Buffer): string | null {
+  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return buffer[3] === 0xf7 ? null : 'image/jpeg';
+  }
+  if (buffer.length >= 16 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && buffer.subarray(12, 16).toString('ascii') === 'IHDR') {
+    let offset = 8;
+    while (offset + 8 <= buffer.length) {
+      const length = buffer.readUInt32BE(offset);
+      const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+      if (type === 'acTL') return null;
+      if (type === 'IDAT') return 'image/png';
+      const next = offset + 8 + length + 4;
+      if (next <= offset || next > buffer.length) return null;
+      offset = next;
+    }
+    return 'image/png';
+  }
+  const head6 = buffer.subarray(0, 6).toString('ascii');
+  if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif';
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buffer.length >= 26 && buffer.subarray(0, 2).toString('ascii') === 'BM') return 'image/bmp';
+  return null;
+}
+
+export async function sniffPiImageMime(file: { read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> }): Promise<string | null> {
+  const buffer = Buffer.alloc(IMAGE_SNIFF_BYTES);
+  const { bytesRead } = await file.read(buffer, 0, IMAGE_SNIFF_BYTES, 0);
+  return detectPiImageMime(buffer.subarray(0, bytesRead));
+}
+
+export const PI_READ_MORE_BANNER = (remaining: number, offset: number) => `[${remaining} more lines in file. Use offset=${offset} to continue.]`;
+export const PI_READ_WINDOW_BANNER = (first: number, last: number, total: number, reason = '') =>
+  `[Showing lines ${first}-${last} of ${total}${reason}. Use offset=${last + 1} to continue.]`;
+export const PI_READ_BANNER_LINE_RE = /^\[(?:Showing lines \d+-\d+ of \d+(?: \([^\]]*\))?\. |\d+ more lines in file\. )Use offset=\d+ to continue\.\]$/;
+export const PI_READ_CONTINUATION_RE = new RegExp(`\\n\\n${PI_READ_BANNER_LINE_RE.source.slice(1, -1)}$`);
