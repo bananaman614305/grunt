@@ -11,7 +11,6 @@ import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
-import { recordVerifiedCredential } from './attempt-context.js';
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { shellQuote } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
@@ -126,7 +125,6 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
   return paths;
 }
 
-/** Write non-secret initial configuration files into the sandbox home if absent. */
 // Returns the host path of a home-relative file after checking that every parent is a
 // private directory inside the home. Missing parents are created, or with
 // `create: false` the result is undefined.
@@ -163,6 +161,7 @@ async function appHomeFileTarget(homeDir: string, relPath: string, create = true
   return target;
 }
 
+/** Write non-secret initial configuration files into the sandbox home if absent. */
 export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
   if (!seedFiles) return;
   const entries = Object.entries(seedFiles);
@@ -652,20 +651,9 @@ export async function buildBwrapInvocation(
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
+// Exported for signup-attempt.ts (outside this thread's scope).
 export function openCodeApiKeyVersion(key: string): string {
   return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
-}
-
-export function parseOpenCodeAuthVersion(text: string): string | undefined {
-  if (!text) return undefined;
-  try {
-    const parsed = JSON.parse(text) as { opencode?: { type?: unknown; key?: unknown } } | null;
-    const login = parsed?.opencode;
-    if (login?.type === 'api' && typeof login.key === 'string') {
-      return openCodeApiKeyVersion(login.key);
-    }
-  } catch { /* Malformed auth JSON leaves version unrecorded. */ }
-  return undefined;
 }
 
 export async function sandboxInvocation(
@@ -674,15 +662,10 @@ export async function sandboxInvocation(
   spec: SandboxMountSpec,
   backend: SandboxBackend
 ) {
-  if (spec.mode === 'run' && typeof spec.env?.OPENCODE_AUTH_CONTENT === 'string') {
-    const version = parseOpenCodeAuthVersion(spec.env.OPENCODE_AUTH_CONTENT);
-    if (version) recordVerifiedCredential('opencode', version);
-  }
   if (backend.kind === 'bwrap') {
     const built = await buildBwrapInvocation(program, args, spec);
     return { binary: backend.binary, ...built };
   }
-  // macOS sandbox-exec
   const profile = buildMacOsSandboxProfile(spec);
   const home = spec.homeDir && spec.mode !== 'install' ? resolve(spec.homeDir) : resolve(spec.workDir);
   const pathEntries = [
@@ -1212,7 +1195,7 @@ export async function installDeclarativeApp(
         const platform = currentPlatform();
         const url = platform ? installer.urls[platform] : undefined;
         if (!url) throw new SourceError('not_installed', `${id} has no archive for platform ${platform ?? process.platform}. Use another free route with: usegrunt status`);
-        if (installer.format === 'zip') throw new SourceError('not_installed', `${id} zip archive format is not supported in Phase 1. Use another free route with: usegrunt status`);
+        if (installer.format === 'zip') throw new SourceError('not_installed', `${id} zip archive format is not supported. Use another free route with: usegrunt status`);
         const bytes = await fetchPublicHttpsBytes(url, options.signal, options.fetcher);
         const archivePath = join(stagingWork, 'release.tar.gz');
         await writeFile(archivePath, bytes, { mode: 0o600, flag: 'wx' });
@@ -1232,7 +1215,6 @@ export async function installDeclarativeApp(
       }
       await chmod(realBin, 0o755);
 
-      // Atomic swap stagingPkg -> paths.pkg
       const backup = join(paths.root, `.pkg-old-${randomUUID()}`);
       let hadOld = false;
       try {

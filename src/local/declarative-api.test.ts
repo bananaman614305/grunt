@@ -18,12 +18,12 @@ import {
   declarativeTransport,
   isCatalogOfferZeroPrice,
   isDeclarativeAllowedHost,
-  isPublicResolvedAddress,
   isUsageZeroCost,
   matchesDeclarativeModel,
   servesEnoughContext,
   setupDeclarativeApi
 } from './declarative-api.js';
+import { isPublicResolvedAddress } from './http-transport.js';
 import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContext } from '../model-gate.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './main.js';
@@ -425,6 +425,30 @@ it('reports a missing stored key as sign-in required instead of an unverifiable 
   await source.close();
 });
 
+it('propagates unexpected grant errors instead of masking them as unconfigured or unverifiable', async () => {
+  const promo = promoAdapter({ declarative: withoutCatalog() });
+  await approve(promo);
+  const promoSource = new DeclarativeApi(promo.id, {
+    directory, adapter: () => promo, now: () => NOW,
+    loadGrant: async () => { throw new Error('corrupt vault entry'); }
+  });
+  await expect(promoSource.complete(sampleRequest(promo.id), AbortSignal.timeout(1000)))
+    .rejects.toThrow('corrupt vault entry');
+  await promoSource.close();
+
+  const compatible = promoAdapter({
+    id: 'runcrate',
+    declarative: { ...promoAdapter().declarative, baseUrl: 'https://api.runcrate.ai', zeroPriceCheck: 'none', compatibleApi: { noConsent: true } }
+  });
+  const compatSource = new DeclarativeApi('runcrate', {
+    directory, adapter: () => compatible, now: () => NOW,
+    loadGrant: async () => { throw new SyntaxError('Unexpected token in vault'); }
+  });
+  await expect(compatSource.complete(sampleRequest('runcrate'), AbortSignal.timeout(1000)))
+    .rejects.toThrow('Unexpected token in vault');
+  await compatSource.close();
+});
+
 it('hot-adds a declarative adapter into an automatic pool without restart, routes tools, and retires immediately on status/expiry change', async () => {
   const promo = promoAdapter({ declarative: withoutCatalog() });
   await approve(promo);
@@ -763,9 +787,6 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   for (const host of ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai']) {
     expect(isDeclarativeAllowedHost('exaone', host, 'api.exaone.ai', 'id.exaone.ai')).toBe(true);
   }
-  for (const host of ['api.anyapi.ai', 'dash.anyapi.ai', '*.anyapi.ai']) {
-    expect(isDeclarativeAllowedHost('anyapi', host, 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(true);
-  }
   for (const host of ['api.orcarouter.ai', 'www.orcarouter.ai', '*.orcarouter.ai']) {
     expect(isDeclarativeAllowedHost('orcarouter', host, 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(true);
   }
@@ -774,7 +795,6 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   expect(isDeclarativeAllowedHost('exaone', 'evil.example', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
   expect(isDeclarativeAllowedHost('exaone', '*.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
   expect(isDeclarativeAllowedHost('exaone', '*.exaone.ai', 'api.github.io', 'id.github.io')).toBe(false);
-  expect(isDeclarativeAllowedHost('anyapi', 'other.anyapi.ai', 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(false);
   expect(isDeclarativeAllowedHost('orcarouter', 'other.orcarouter.ai', 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(false);
   // Shared-parent hosting suffixes and cross-tenant hosts/wildcards are always rejected.
   for (const host of ['other-tenant.github.io', '*.github.io', 'github.io']) {
@@ -2459,7 +2479,7 @@ it('clears obsolete served context when a refreshed free offer stops reporting c
 // Compatible and promotional routes share one HTTP completion lifecycle, so
 // each transcript below must classify the same way on both.
 const httpRoutes = ['compatible', 'promotional'] as const;
-async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch, live: () => boolean = () => true) {
+async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch, live: () => boolean = () => true, now: () => number = () => NOW) {
   if (mode === 'compatible') {
     const adapter = promoAdapter({
       id: 'runcrate',
@@ -2469,7 +2489,7 @@ async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch,
     return {
       model: 'deepseek-v4.1-v1',
       source: new DeclarativeApi('runcrate', {
-        directory, adapter: () => live() ? adapter : undefined, fetcher, now: () => NOW,
+        directory, adapter: () => live() ? adapter : undefined, fetcher, now,
         registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: ['deepseek-v4.1-v1'] }] }),
         loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' })
       })
@@ -2480,7 +2500,7 @@ async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch,
   return {
     model: PROMO_MODEL,
     source: new DeclarativeApi(adapter.id, {
-      directory, adapter: () => live() ? adapter : undefined, fetcher, now: () => NOW,
+      directory, adapter: () => live() ? adapter : undefined, fetcher, now,
       loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' })
     })
   };
@@ -2542,11 +2562,35 @@ it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body 
   }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), () => live);
   model = served;
   try {
-    // The route retires after the last chunk, so only the periodic check can see it.
+    // The route retires after the last chunk, so only the stalled-stream registry check can see it.
     const pending = source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(5000), firstChunk);
     await streaming;
     live = false;
     await expect(pending).rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    expect(cancelled).toHaveBeenCalled();
+  } finally { await source.close(); }
+});
+
+it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body when the offer expires mid-request', async mode => {
+  let model = '';
+  const cancelled = vi.fn();
+  let firstChunk!: () => void;
+  const streaming = new Promise<void>(resolve => { firstChunk = resolve; });
+  const base = Date.parse('2026-12-31T23:59:59.940Z');
+  const startedAt = performance.now();
+  const { source, model: served } = await httpRoute(mode, async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] })}\n\n`));
+    },
+    cancel: cancelled
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), () => true, () => base + (performance.now() - startedAt));
+  model = served;
+  try {
+    const pending = source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(5000), firstChunk);
+    await streaming;
+    await expect(pending).rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    // Expiry fires promptly via the exact deadline timer rather than waiting for a 1000ms poll.
+    expect(performance.now() - startedAt).toBeLessThan(500);
     expect(cancelled).toHaveBeenCalled();
   } finally { await source.close(); }
 });
@@ -2594,19 +2638,36 @@ async function catalogRoute(mode: typeof httpRoutes[number], chat: (model: strin
   }) };
 }
 
-it.each(httpRoutes)('re-picks another live catalog model after a model_not_found HTTP 400 on the %s route', async mode => {
-  let rejected: string | undefined;
-  const { source, dispatched } = await catalogRoute(mode, model => {
-    rejected ??= model;
-    return model === rejected
-      ? Response.json({ error: { code: 'model_not_found', message: 'no such model' } }, { status: 400 })
-      : Response.json({ model, choices: [{ finish_reason: 'stop', message: { content: `answered by ${model}` } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
-  });
+it.each(httpRoutes.flatMap(mode => [400, 502].map(status => ({ mode, status }))))(
+  're-picks another live catalog model after a model_not_found HTTP $status on the $mode route',
+  async ({ mode, status }) => {
+    let rejected: string | undefined;
+    const { source, dispatched } = await catalogRoute(mode, model => {
+      rejected ??= model;
+      return model === rejected
+        ? Response.json({ error: { code: 'model_not_found', message: 'no such model' } }, { status })
+        : Response.json({ model, choices: [{ finish_reason: 'stop', message: { content: `answered by ${model}` } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    });
+    try {
+      const reply = await source.complete(sampleRequest(source.id), AbortSignal.timeout(2000));
+      expect(dispatched).toHaveLength(2);
+      expect(dispatched[1]).not.toBe(dispatched[0]);
+      expect(reply.text).toBe(`answered by ${dispatched[1]}`);
+    } finally { await source.close(); }
+  }
+);
+
+it.each(httpRoutes)('classifies a policy refusal on HTTP 500 on the %s route', async mode => {
+  const { source } = await catalogRoute(mode, () => Response.json(
+    { error: { code: 'content_policy', message: 'prompt refused' } },
+    { status: 500 }
+  ));
   try {
-    const reply = await source.complete(sampleRequest(source.id), AbortSignal.timeout(2000));
-    expect(dispatched).toHaveLength(2);
-    expect(dispatched[1]).not.toBe(dispatched[0]);
-    expect(reply.text).toBe(`answered by ${dispatched[1]}`);
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'refused',
+      replay: 'unsafe',
+      diagnostics: { httpStatus: 500, failureReason: 'refusal' }
+    });
   } finally { await source.close(); }
 });
 
@@ -2614,6 +2675,22 @@ it.each(httpRoutes)('keeps the retry delay of a busy HTTP 503 on the %s route', 
   const { source } = await catalogRoute(mode, () => Response.json({ error: { code: 'upstream_busy', retry_after_s: 42 } }, { status: 503 }));
   try {
     await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 42 });
+  } finally { await source.close(); }
+});
+
+it('keeps promotional catalog HTTP 503 upstream_busy classified as upstream rather than quota', async () => {
+  const { source } = await catalogRoute(
+    'promotional',
+    () => Response.json({ model: PROMO_MODEL, choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }),
+    url => url.endsWith('/v1/models')
+      ? Response.json({ error: { code: 'upstream_busy', retry_after_s: 42 } }, { status: 503 })
+      : undefined
+  );
+  try {
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'upstream',
+      diagnostics: { httpStatus: 503, endpointLabel: 'models' }
+    });
   } finally { await source.close(); }
 });
 
@@ -2702,5 +2779,26 @@ it('rejects an attested compatible reply naming the wrong model before reading i
   });
   try {
     await expect(source.complete(sampleRequest('runcrate'), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: 502 } });
+  } finally { await source.close(); }
+});
+
+it('rejects a multi-choice refusal under strictJsonFinish as upstream before reading choice 0 refusal', async () => {
+  const adapter = promoAdapter({
+    declarative: { ...withoutCatalog(), stream: false, strictJsonFinish: true }
+  });
+  await approve(adapter);
+  const source = new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' }),
+    fetcher: async () => Response.json({
+      model: PROMO_MODEL,
+      choices: [
+        { finish_reason: 'content_filter', message: { content: '', refusal: 'blocked' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ]
+    })
+  });
+  try {
+    await expect(source.complete(sampleRequest(adapter.id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
   } finally { await source.close(); }
 });

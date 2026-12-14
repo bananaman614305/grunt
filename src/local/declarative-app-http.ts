@@ -12,18 +12,14 @@ import type { DeclarativeAppTransport } from '../registry.js';
 import { registerAppTransport, spawnSandboxed } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { openLinuxHttpNetwork, sandboxHttpBootstrap } from './app-http-network.js';
-import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
+import { buildOpenAiChatBody, COMPLETION_MAX_BYTES, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { readBoundedJson } from './http-transport.js';
 import { killProcessGroup, stripAnsi } from './process-utils.js';
-import { readPromotionalStream } from './promotional-api.js';
-import { object, selectedReply, selectedStatus } from './selected-chat.js';
-import { PromptPolicyRefusal } from './provider-error.js';
-import { SourceError, stripReasoningHistory } from './source-contract.js';
+import { SourceError, stripReasoningHistory, upstreamToolSelection } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 
 type Transport = Extract<DeclarativeAppTransport, { type: 'local-http' }>;
-const MAX_BYTES = 4 * 1024 * 1024;
 
 export function loopbackHttpOrigin(value: string): string | undefined {
   const match = /^http:\/\/(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/.exec(value);
@@ -116,7 +112,10 @@ function localRequest(origin: string, path: string, signal: AbortSignal, socket?
           throw new SourceError('upstream', 'Declarative HTTP app returned an invalid status');
         }
         const headers = new Headers();
-        for (const [name, value] of Object.entries(incoming.headers)) if (typeof value === 'string') headers.set(name, value);
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (Array.isArray(value)) for (const item of value) headers.append(name, item);
+          else if (value !== undefined) headers.set(name, value);
+        }
         const empty = status === 204 || status === 205 || status === 304;
         if (empty) incoming.resume();
         resolve(new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status, headers }));
@@ -164,53 +163,70 @@ export class LocalHttpApp {
       const origin = server.origin!;
       if (!await checkListener(origin, server.pid)) throw options.classify(server.log());
       active.throwIfAborted();
-      const body = JSON.stringify({
-        model: options.model, messages: stripReasoningHistory(request.messages), stream: request.stream,
-        ...(request.maxTokens === undefined ? {} : { max_tokens: request.maxTokens }),
-        ...(request.tools.length ? { tools: request.tools } : {}),
-        ...(request.expectedFunctionCall ? {
-          tool_choice: request.expectedFunctionCall.name
-            ? { type: 'function', function: { name: request.expectedFunctionCall.name } }
-            : 'required'
-        } : {})
+      const { tools, toolChoice } = upstreamToolSelection(request);
+      const body = buildOpenAiChatBody({
+        model: options.model,
+        messages: stripReasoningHistory(request.messages),
+        tools,
+        toolChoice,
+        stream: request.stream,
+        includeStreamUsage: false,
+        maxTokens: request.maxTokens
       });
-      options.dispatch();
       const liveness = providerLiveness();
-      if (request.stream) liveness?.awaitAcceptance();
-      const response = await server.request(origin, transport.apiPath, active, body);
-      if (response.status === 200) liveness?.accept();
-      let result;
-      if (!response.ok) {
-        const payload = await readBoundedJson(response, active, MAX_BYTES).catch(() => ({}));
-        const classified = options.classify(JSON.stringify(payload) + '\n' + server.log());
-        if (classified.code !== 'upstream') throw classified;
-        await selectedStatus(id, new Response(null, { status: response.status, headers: response.headers }));
-      }
-      if (response.headers.get('content-type')?.includes('text/event-stream')) {
-        result = await readPromotionalStream(response, undefined, active, {
-          failure() {}, cleanup() {},
-          ...(request.stream ? { text: emitStreamText, reasoning: emitStreamReasoning } : {})
-        });
-      } else {
-        const payload = await readBoundedJson(response, active, MAX_BYTES);
-        if (payload.error) throw options.classify(JSON.stringify(payload.error));
-        const choice = object(Array.isArray(payload.choices) ? payload.choices[0] : undefined);
-        if (object(choice.message).refusal || choice.finish_reason === 'content_filter') {
-          throw new PromptPolicyRefusal(`${id} refused the prompt`);
+      const result = await executeOpenAiHttpCompletion({
+        source: id,
+        url: `${origin}${transport.apiPath}`,
+        fetcher: async (_url, init) => {
+          if (request.stream) liveness?.awaitAcceptance();
+          const response = await server.request(origin, transport.apiPath, init?.signal ?? active, typeof init?.body === 'string' ? init.body : undefined);
+          if (response.status === 200) liveness?.accept();
+          return response;
+        },
+        credentialVersion: false,
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        stream: request.stream,
+        closedMessage: `${id} source closed`,
+        errors: 'route',
+        retire: server.stopped,
+        beforeDispatch: () => options.dispatch(),
+        failure: async response => {
+          const payload = await readBoundedJson(response, active, COMPLETION_MAX_BYTES).catch(() => {
+            active.throwIfAborted();
+            return {};
+          });
+          const classified = options.classify(JSON.stringify(payload) + '\n' + server.log());
+          if (classified.code !== 'upstream') return classified;
+          return openAiHttpFailure(response, id, { body: payload, paymentAsRefusal: true });
+        },
+        decode: {
+          servedModel: options.model,
+          body: payload => {
+            if (payload.error) throw options.classify(JSON.stringify(payload.error));
+          },
+          singleChoice: true,
+          rejectEmptyToolFinish: true,
+          classifyQuotaNotice: false,
+          requireMessage: true,
+          requireText: true,
+          jsonLimit: COMPLETION_MAX_BYTES,
+          toolCalls: 'strict',
+          clientStream: request.stream,
+          finish: reply => {
+            validateReturnedToolCalls(reply.calls, validators, {
+              historyMessages: [request.messages],
+              onInvalidCalls() { throw new SourceError('upstream', `${id} returned an invalid native tool call`); }
+            });
+            return reply;
+          }
         }
-        result = selectedReply(id, payload, request, () => true);
-      }
-      validateReturnedToolCalls(result.calls, validators, {
-        historyMessages: [request.messages],
-        onInvalidCalls() { throw new SourceError('upstream', `${id} returned an invalid native tool call`); }
-      });
+      }, signal, new AbortController().signal);
       if (options.hasProjectInstructions) await server.stop();
       else {
         this.idle = setTimeout(() => { void server.stop(); }, transport.idleTimeoutMs ?? 60000);
         this.idle.unref();
       }
-      result.free = true;
-      result.servedModel = options.model;
       return result;
     } catch (error) {
       await this.close();
@@ -218,7 +234,7 @@ export class LocalHttpApp {
     }
   }
 
-  private async start({ key, program, transport, paths, spec, backend, sandboxNode, signal, classify, retainWorkspace }: Parameters<LocalHttpApp['complete']>[0]) {
+  private async start({ id, key, program, transport, paths, spec, backend, sandboxNode, signal, classify, retainWorkspace }: Parameters<LocalHttpApp['complete']>[0]) {
     const startSignal = AbortSignal.any([signal, AbortSignal.timeout(transport.startupTimeoutMs ?? 15000)]);
     const urlPattern = transport.urlPattern && new RegExp(transport.urlPattern);
     const portPattern = transport.portPattern && new RegExp(transport.portPattern);
@@ -242,6 +258,7 @@ export class LocalHttpApp {
     retainWorkspace();
     const stopped = new AbortController();
     let output = '', stdout = '';
+    let spawnError: NodeJS.ErrnoException | undefined;
     const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
     let unregister: (() => void) | undefined;
     let closing: Promise<void> | undefined;
@@ -253,7 +270,9 @@ export class LocalHttpApp {
         catch (error) { socket?.destroy(); throw error; }
       },
       stop: () => closing ??= (async () => {
-        stopped.abort(classify(output));
+        stopped.abort(spawnError?.code === 'ENOENT'
+          ? new SourceError('not_installed', `${id} sandboxed app is not installed`)
+          : classify(output || (spawnError?.message ?? '')));
         unregister?.();
         killProcessGroup(child.pid);
         await closed;
@@ -263,7 +282,10 @@ export class LocalHttpApp {
       })()
     };
     this.server = server;
-    child.once('error', () => { void server.stop(); });
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      spawnError = error;
+      void server.stop();
+    });
     child.once('exit', () => { void server.stop(); });
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       stdout = (stdout + chunk).slice(-16384);
@@ -273,6 +295,7 @@ export class LocalHttpApp {
     try {
       unregister = registerAppTransport(paths, server.stop);
       const active = AbortSignal.any([startSignal, stopped.signal]);
+      let pollMs = 50;
       while (true) {
         active.throwIfAborted();
         const clean = stripAnsi(stdout.slice(0, stdout.lastIndexOf('\n') + 1));
@@ -294,15 +317,18 @@ export class LocalHttpApp {
             }
           }
         }
-        await delay(50, undefined, { signal: active });
+        await delay(pollMs, undefined, { signal: active });
+        pollMs = Math.min(250, pollMs + 50);
       }
     } catch (error) {
+      const stopReason = stopped.signal.aborted ? stopped.signal.reason : undefined;
       await server.stop();
       if (!signal.aborted && startSignal.aborted) {
         const classified = classify(output);
         if (classified.code !== 'upstream') throw classified;
         throw new SourceError('timeout', 'Declarative HTTP app did not become ready');
       }
+      if (!signal.aborted && stopReason !== undefined) throw stopReason;
       throw error;
     }
   }
