@@ -1,30 +1,73 @@
-import { readFileSync } from 'node:fs';
-import { access, lstat, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse } from 'jsonc-parser';
 import { bundledRuntimeRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { openCodeApiKeyVersion } from './app-sandbox.js';
 import { recordVerifiedCredential } from './attempt-context.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
-import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
-import { hasOwnerMode } from './private-file.js';
+import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
+import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { noModelRefusal, SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { Sources } from './source.js';
 
 const runtimePluginFile = 'grunt-opencode-runtime.mjs';
 const runtimeReadyFile = OPENCODE_RUNTIME_READY_FILE;
+let developmentRuntimePlugin: Promise<string> | undefined;
+
+async function bundleOpenCodeRuntimePlugin(): Promise<string> {
+  const { build } = await import('esbuild');
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { default } from './opencode-runtime-plugin.js';",
+      resolveDir: dirname(fileURLToPath(import.meta.url)),
+    },
+    bundle: true,
+    write: false,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    minify: false,
+  });
+  return outputFiles[0]!.text;
+}
+
 // This plugin runs inside OpenCode. Native tool schemas remain available to the
 // model, while the execution hook denies everything except Grunt's MCP tools.
-export const openCodeRuntimePlugin = typeof GRUNT_OPENCODE_RUNTIME_PLUGIN !== 'undefined'
-  ? GRUNT_OPENCODE_RUNTIME_PLUGIN
-  : readFileSync(new URL('./opencode-runtime-plugin.mjs', import.meta.url), 'utf8');
+export async function loadOpenCodeRuntimePlugin(): Promise<string> {
+  if (typeof GRUNT_OPENCODE_RUNTIME_PLUGIN !== 'undefined') {
+    return GRUNT_OPENCODE_RUNTIME_PLUGIN;
+  }
+  try {
+    return await readFile(new URL('./opencode-runtime-plugin.mjs', import.meta.url), 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!developmentRuntimePlugin) {
+      developmentRuntimePlugin = bundleOpenCodeRuntimePlugin().catch(failure => {
+        developmentRuntimePlugin = undefined;
+        throw failure;
+      });
+    }
+    return await developmentRuntimePlugin;
+  }
+}
+
+export function openCodeApiKeyVersion(key: string): string {
+  return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
+}
+
+export function opencodeNativeAuthPath(): string {
+  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+  return join(data, 'opencode', 'auth.json');
+}
 
 export async function verifyOpenCode(source: Source, signal = AbortSignal.timeout(120000)) {
   const sources = new Sources([source]);
@@ -33,29 +76,58 @@ export async function verifyOpenCode(source: Source, signal = AbortSignal.timeou
   } finally { await sources.close(); }
 }
 
-async function readOptional(path: string) {
-  try { return await readFile(path, 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return '{}';
+async function readPrivateJsonc(path: string, requireOwner0600: boolean): Promise<Record<string, unknown> | undefined> {
+  let file: Awaited<ReturnType<typeof openPrivateFile>> | undefined;
+  try {
+    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return undefined;
+    if (requireOwner0600 && (code === 'EACCES' || code === 'EPERM')) return undefined;
+    if (process.platform === 'win32' && error instanceof Error && error.message === 'Expected a regular file in the Grunt configuration directory') {
+      return undefined;
+    }
+    throw error;
+  }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
+    if (requireOwner0600 ? !hasOwnerMode(stat, 0o600) : (process.platform !== 'win32' && stat.uid !== process.getuid?.())) {
+      return undefined;
+    }
+    const parsed: unknown = parse(await file.readFile('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
+  } finally {
+    await file.close();
   }
 }
 
-async function openCodeLogin(directory: string) {
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+
+export async function readOpenCodeLogin(directory: string): Promise<{ opencode?: { type: 'api'; key: string } }> {
   // Import the Zen login only. An old Grunt grant may include the former
   // relay URL, which must never become the app's provider endpoint.
-  const grant = join(directory, 'opencode-free.json');
-  const metadata = await lstat(grant).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-    return undefined;
-  });
-  if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
-    const key = parse(await readOptional(grant))?.provider?.opencode?.options?.apiKey;
-    if (typeof key === 'string' && key) return { opencode: { type: 'api', key } };
-  }
-  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-  const login = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(data, 'opencode', 'auth.json')))?.opencode;
-  return login?.type === 'api' && typeof login.key === 'string' ? { opencode: { type: 'api', key: login.key } } : {};
+  const grantDoc = await readPrivateJsonc(join(directory, 'opencode-free.json'), true);
+  const key = asRecord(asRecord(asRecord(grantDoc?.provider)?.opencode)?.options)?.apiKey;
+  if (typeof key === 'string' && key) return { opencode: { type: 'api', key } };
+  const authEnv = process.env.OPENCODE_AUTH_CONTENT;
+  const authDoc = authEnv
+    ? asRecord(parse(authEnv))
+    : await readPrivateJsonc(opencodeNativeAuthPath(), false);
+  const login = asRecord(authDoc?.opencode);
+  return login?.type === 'api' && typeof login.key === 'string'
+    ? { opencode: { type: 'api', key: login.key } }
+    : {};
+}
+
+export async function readOpenCodeEffectiveVersion(directory: string): Promise<string | undefined> {
+  const auth = await readOpenCodeLogin(directory);
+  return auth.opencode ? openCodeApiKeyVersion(auth.opencode.key) : undefined;
 }
 
 export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRuntimeRegistry, signupModel?: string) {
@@ -71,9 +143,9 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     allowAcpToolUpdates: true,
     launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
-      await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
-      const auth = signupModel === undefined ? await openCodeLogin(directory) : {};
-      if ('opencode' in auth && auth.opencode.type === 'api' && typeof auth.opencode.key === 'string') {
+      await writeFile(join(hostWorkspace, runtimePluginFile), await loadOpenCodeRuntimePlugin(), { mode: 0o600, flag: 'wx' });
+      const auth = signupModel === undefined ? await readOpenCodeLogin(directory) : {};
+      if (auth.opencode) {
         recordVerifiedCredential('opencode', openCodeApiKeyVersion(auth.opencode.key));
       }
       return {

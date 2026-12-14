@@ -73,9 +73,8 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // SSE is transport even when the harness requests a non-streamed completion.
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
-export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  // Optional: runs before each event (and may abort the signal to stop it), receives each parsed chunk, reasoning or text delta, custom model verification, provider-scoped SSE tolerances, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
-  chunk?: (frame: Record<string, unknown>) => void; beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
+export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup?(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
+  beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
   const tagged = (error: unknown, reason: FailureReason, streamCause?: StreamCause) => {
@@ -111,7 +110,7 @@ export async function readPromotionalStream(response: Response, model: string | 
   const checkModel = observe?.verifyModel ?? (model !== undefined ? (value: unknown) => value === model : undefined);
   const requireModel = checkModel !== undefined;
   const reader = observed('stream_read', () => response.body!.getReader()), decoder = new TextDecoder();
-  const cleanupFailed = () => { try { observe?.cleanup(); } catch { /* Observation cannot change cleanup. */ } };
+  const cleanupFailed = () => { try { observe?.cleanup?.(); } catch { /* Observation cannot change cleanup. */ } };
   let cancelOnce: Promise<void> | undefined;
   const cancelReader = () => (cancelOnce ??= reader.cancel().catch(cleanupFailed));
   let pending = '', text = '', reasoning = '', bufferedText = '', bufferedReasoning = '', size = 0, finished = false, done = false, seenModel = false;
@@ -222,17 +221,13 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       throw invalid('stream_format', 'Stream failed', 'error_event');
     }
-    // Allow callers to inspect and reject a chunk (for example, top-level billing
-    // fields) before any model progress or text delta is emitted.
-    observe?.chunk?.(chunk);
+    // A charge must stop model rotation even when the same frame names a different model.
+    observe?.event?.(chunk);
     if (chunk.model !== undefined) {
       if (checkModel && !checkModel(chunk.model)) throw invalid('completion_model', 'Unexpected model');
       seenModel = true;
       observeServedModel(chunk.model);
     }
-    // Allow callers to inspect every parsed stream event (for example, to reject
-    // nonzero monetary fields even if a later chunk overwrites usage).
-    observe?.event?.(chunk);
     if (done) {
       if (Array.isArray(chunk.choices)) {
         for (const value of chunk.choices) {

@@ -1,25 +1,13 @@
-import { recordVerifiedCredential } from './attempt-context.js';
+import { attachCredentialFingerprint } from './dead-key.js';
+import { dispatchOpenAiCompletion } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
+import { observeAccountAvailable, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { constants } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
-import { providerGrantDirectory, registerAdapterGrantReader } from './provider-grant.js';
-import {
-  credentialFingerprint,
-  isCredentialFingerprint,
-  readVaultEnvGrant,
-  readVaultGrant,
-  validateProviderEndpoint,
-  validateVaultToken,
-  writeVaultEntry
-} from './vault.js';
-import { abortable, readBoundedJson } from './http-transport.js';
+import { createVaultReceiptStore, validatePinnedProviderGrant, type ProviderGrant } from './provider-grant.js';
+import { credentialFingerprint } from './vault.js';
+import { abortable, readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { modelKey, noteLiveOffers } from '../model-gate.js';
@@ -39,14 +27,13 @@ const sameOfferFamily = (offered: string, granted: string) => /[-:]free$/i.test(
 export const BEATAPI_ORIGIN = 'https://api.beatapi.io';
 export const BEATAPI_RECEIPT_MAX_AGE_MS = 30 * 86400000;
 const FREE_REQUEST_COOLDOWN_MS = 60_000;
-export interface BeatAPIAccess { base_url: string; token: string }
+export type BeatAPIAccess = ProviderGrant;
 interface VerifiedBeatAPIAccess extends BeatAPIAccess {
   upstream_origin: typeof BEATAPI_ORIGIN; model: typeof BEATAPI_MODEL; verified_at: string;
   free_account_verified: true; lifetime_paid: 0; payment_method_present: false; auto_recharge: false;
   credit_provenance: 'signup' | 'zero'; baseline_balance: number;
 }
 export type BeatAPIGrant = VerifiedBeatAPIAccess & ({ version: 1 } | { version: 2; models: typeof BEATAPI_MODELS });
-export const beatapiGrantPath = (directory = providerGrantDirectory()) => join(directory, 'beatapi.json');
 const obj = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const rejected = () => new SourceError('logged_out', 'BeatAPI private free-account verification is missing or expired; rerun usegrunt setup');
 function requestAborted(caller: AbortSignal) {
@@ -54,13 +41,8 @@ function requestAborted(caller: AbortSignal) {
   return reason instanceof SourceError && reason.code === 'timeout' ? reason : new SourceError('cancelled', 'BeatAPI request cancelled');
 }
 function access(value: unknown): BeatAPIAccess {
-  const grant = obj(value);
-  if (typeof grant.base_url !== 'string') throw rejected();
-  try {
-    const token = validateVaultToken(grant.token);
-    const endpoint = validateProviderEndpoint('beatapi', grant.base_url, { strictEgressLength: true });
-    return { base_url: endpoint.base_url, token };
-  } catch { throw rejected(); }
+  try { return validatePinnedProviderGrant('beatapi', value, { strictEgressLength: true }); }
+  catch { throw rejected(); }
 }
 function validate(value: unknown): BeatAPIGrant {
   const grant = obj(value), auth = access(value), checked = typeof grant.verified_at === 'string' ? Date.parse(grant.verified_at) : NaN;
@@ -78,85 +60,11 @@ function validate(value: unknown): BeatAPIGrant {
       || grant.models[0] !== BEATAPI_MODEL || grant.models[1] !== BEATAPI_GLM_MODEL) throw rejected();
   return { ...verified, version: 2, models: BEATAPI_MODELS };
 }
-async function privateDirectory(directory: string, create = false) {
-  if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
-  const stat = await lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) throw rejected();
-}
-// The grant plus where its key came from, from one read of the receipt and vault.
-export async function resolveBeatAPIGrant(
-  directory = providerGrantDirectory(),
-  env: NodeJS.ProcessEnv = process.env
-): Promise<{ grant: BeatAPIGrant; source: 'env' | 'vault' | 'file' }> {
-  let file;
-  try {
-    await privateDirectory(directory);
-    file = await openPrivateFile(beatapiGrantPath(directory), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32768) throw rejected();
-    const raw = obj(JSON.parse(await file.readFile('utf8')));
-    const vaulted = await readVaultGrant('beatapi', directory, env);
-    if (raw.credential_source === 'vault') {
-      if (raw.token !== undefined || raw.base_url !== BEATAPI_ORIGIN || !isCredentialFingerprint(raw.credential_sha256)
-        || !vaulted || credentialFingerprint(vaulted) !== raw.credential_sha256) {
-        throw rejected();
-      }
-      return { grant: validate({ ...raw, base_url: vaulted.base_url, token: vaulted.token }), source: vaulted.source === 'env' ? 'env' : 'vault' };
-    }
-    // Direct provider keys live exclusively in the local vault or env, never copied into beatapi.json.
-    if (typeof raw.base_url !== 'string' || validateProviderEndpoint('beatapi', raw.base_url, { strictEgressLength: true }).transport !== 'egress') {
-      throw rejected();
-    }
-    const saved = validate(raw);
-    if (vaulted) throw rejected();
-    return { grant: saved, source: 'file' };
-  } catch { throw rejected(); }
-  finally { await file?.close(); }
-}
-export async function readBeatAPIGrant(
-  directory = providerGrantDirectory(),
-  env: NodeJS.ProcessEnv = process.env
-): Promise<BeatAPIGrant> {
-  return (await resolveBeatAPIGrant(directory, env)).grant;
-}
-async function persistBeatAPIFile(payload: Record<string, unknown>, directory: string) {
-  await privateDirectory(directory, true);
-  await writePrivateFileAtomic(beatapiGrantPath(directory), JSON.stringify(payload));
-}
-// Refusal tracking reads the active BeatAPI key through this receipt-aware reader.
-registerAdapterGrantReader('beatapi', resolveBeatAPIGrant);
-/**
- * Persists verification metadata and a SHA-256 credential fingerprint for a
- * direct BeatAPI key stored in the local Grunt vault or environment, without
- * copying the raw API key into beatapi.json.
- */
-export async function writeBeatAPIVaultReceipt(grant: BeatAPIGrant, directory = providerGrantDirectory()) {
-  const value = validate(grant);
-  if (validateProviderEndpoint('beatapi', value.base_url, { strictEgressLength: true }).transport !== 'direct') throw rejected();
-  const { token, ...metadata } = value;
-  await persistBeatAPIFile({
-    ...metadata,
-    credential_source: 'vault',
-    credential_sha256: credentialFingerprint({ base_url: value.base_url, token })
-  }, directory);
-}
-export async function writeBeatAPIGrant(
-  grant: BeatAPIGrant,
-  directory = providerGrantDirectory(),
-  env: NodeJS.ProcessEnv = process.env
-) {
-  const value = validate(grant);
-  const endpoint = validateProviderEndpoint('beatapi', value.base_url, { strictEgressLength: true });
-  if (endpoint.transport === 'direct') {
-    const envGrant = readVaultEnvGrant('beatapi', env);
-    if (!envGrant || credentialFingerprint(envGrant) !== credentialFingerprint(value)) {
-      await writeVaultEntry('beatapi', { api_key: value.token, origin: BEATAPI_ORIGIN, source: 'local' }, directory);
-    }
-    await writeBeatAPIVaultReceipt(value, directory);
-    return;
-  }
-  await persistBeatAPIFile(value as unknown as Record<string, unknown>, directory);
-}
+export const {
+  path: beatapiGrantPath, resolve: resolveBeatAPIGrant, read: readBeatAPIGrant,
+  writeReceipt: writeBeatAPIVaultReceipt, write: writeBeatAPIGrant
+} = createVaultReceiptStore('beatapi', validate, rejected);
+
 async function json(response: Response, signal: AbortSignal, limit: number): Promise<Record<string, unknown>> {
   if (!response.body || Number(response.headers.get('content-length')) > limit) {
     void response.body?.cancel().catch(() => {});
@@ -164,13 +72,13 @@ async function json(response: Response, signal: AbortSignal, limit: number): Pro
   }
   try { return await readBoundedJson(response, signal, limit); }
   catch (error) {
-    if (error instanceof Error && error.message === 'Response body too large') {
+    if (error instanceof ResponseTooLarge) {
       throw new SourceError('upstream', 'BeatAPI response exceeded the supported size');
     }
     throw error;
   }
 }
-async function status(response: Response): Promise<void> {
+async function status(response: Response, grant: BeatAPIAccess): Promise<void> {
   if (response.ok) return;
   const timing = httpRetryDelay(response.headers, response.status);
   const quota = response.status === 429 ? await readQuotaError(response) : {};
@@ -190,7 +98,7 @@ async function status(response: Response): Promise<void> {
     paymentAsRefusal: true
   });
   if (response.status === 429 && retry === undefined) rateLimit(error);
-  throw error;
+  throw attachCredentialFingerprint(error, grant);
 }
 export interface BeatAPIUsage { credit_balance: number; credits_settled: 0 }
 // Public nonbillable API metadata. The published -free contract sets the price
@@ -198,7 +106,7 @@ export interface BeatAPIUsage { credit_balance: number; credits_settled: 0 }
 export async function verifyBeatAPIAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<BeatAPIUsage> {
   const auth = access(grant), signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
   try {
-    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, 'beatapi', 'account')(`${auth.base_url}/v1/usage`, { headers: { Authorization: `Bearer ${auth.token}` }, redirect: 'error', signal }), signal); await status(response);
+    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, 'beatapi', 'account')(`${auth.base_url}/v1/usage`, { headers: { Authorization: `Bearer ${auth.token}` }, redirect: 'error', signal }), signal); await status(response, grant);
     const usage = obj((await json(response, signal, 131072)).data);
     if (usage.object !== 'usage' || typeof usage.credit_balance !== 'number' || !Number.isFinite(usage.credit_balance) || usage.credit_balance < 0 || usage.credit_balance > 2
       || usage.credits_settled !== 0 || ('lifetime_paid' in usage && usage.lifetime_paid !== 0)
@@ -226,7 +134,7 @@ async function readBeatAPIModelRows(grant: BeatAPIAccess, options: { fetcher?: t
     const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, 'beatapi', 'models')(`${auth.base_url}/v1/models`, {
       headers: { Authorization: `Bearer ${auth.token}` }, redirect: 'error', signal
     }), signal);
-    await status(response);
+    await status(response, grant);
     const models = (await json(response, signal, 32768)).data;
     if (!Array.isArray(models)) throw new SourceError('upstream', 'BeatAPI model list is unavailable');
     return models.map(obj);
@@ -288,7 +196,7 @@ export class BeatAPI implements Source {
   private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private preflightUsage(grant: BeatAPIGrant, signal: AbortSignal) {
-    const key = createHash('sha256').update(JSON.stringify([grant.base_url, grant.token])).digest('hex');
+    const key = credentialFingerprint(grant);
     return this.metadata.run(key, async shared => {
       // The account helper races cancellation to bound callers. Keep the flight
       // occupied until its actual transport settles, even if fetch ignores abort.
@@ -303,7 +211,7 @@ export class BeatAPI implements Source {
     }, signal);
   }
   private liveCatalog(grant: BeatAPIGrant, signal: AbortSignal) {
-    const key = credentialFingerprint({ base_url: grant.base_url, token: grant.token });
+    const key = credentialFingerprint(grant);
     if (this.catalog?.key === key && this.now() - this.catalog.at < 60000) return Promise.resolve({ models: this.catalog.models, modelLimits: this.catalog.modelLimits });
     return this.metadata.run(`models:${key}`, async shared => {
       const catalog = await readBeatAPIFreeCatalog(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
@@ -394,15 +302,14 @@ export class BeatAPI implements Source {
         signal.throwIfAborted();
         const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
         awaitingInferenceResponse = true;
-        observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
-        recordVerifiedCredential(this.id, credentialFingerprint({ base_url: grant.base_url, token: grant.token }));
-        liveness?.awaitAcceptance();
-        const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
+        const response = await abortable(dispatchOpenAiCompletion({
+          source: this.id, grant, fetcher: this.options.fetcher ?? fetch, url: grant.base_url + '/v1/chat/completions', stream: true,
+          dispatch: { model: selected, account: 'vaulted', maxOutputTokens: maxTokens },
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,
             tools: request.tools.length ? request.tools : undefined, tool_choice: toolChoice,
             // Native named selection and tool history work in non-thinking mode.
             ...(toolTurn ? { thinking: { type: 'disabled' } } : {}),
-            stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens }) }), signal);
+            stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens }) }, signal), signal);
         awaitingInferenceResponse = false;
         if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
         return response;
@@ -410,7 +317,7 @@ export class BeatAPI implements Source {
       let response = await dispatch(model, resolved.limits);
       if (response.status === 404 || response.status === 410) {
         this.catalog = undefined;
-        const original = await status(response).catch((error: unknown) => error);
+        const original = await status(response, grant).catch((error: unknown) => error);
         const replacement = await resolveModel(model);
         if (!replacement) throw original;
         resolved = replacement;
@@ -418,7 +325,7 @@ export class BeatAPI implements Source {
         response = await dispatch(model, replacement.limits);
         if (response.status === 404 || response.status === 410) this.catalog = undefined;
       }
-      await status(response);
+      await status(response, grant);
       if (response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'text/event-stream') {
         const body = await json(response, signal, 2 * 1024 * 1024);
         await verifyBalance();
@@ -441,7 +348,6 @@ export class BeatAPI implements Source {
         reply = await readPromotionalStream(response, model, signal, {
           maxBytes: 2 * 1024 * 1024,
           failure: (failureReason, streamCause) => { streamFailure = { httpStatus: response.status, failureReason, ...(streamCause ? { streamCause } : {}) }; },
-          cleanup: () => {},
           event: chunk => {
             const usage = obj(chunk.usage);
             charged ||= ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0);

@@ -56,7 +56,7 @@ it('does not look up the key or send inference under the setup opt-out', async (
     const fetcher = vi.fn<typeof fetch>();
     const numes = source(fetcher);
     await expect(numes.available()).resolves.toBe(false);
-    await expect(numes.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+    await expect(numes.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused', failureCause: 'unconfigured' });
     expect(fetcher).not.toHaveBeenCalled();
   });
 });

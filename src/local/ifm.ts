@@ -1,3 +1,6 @@
+import { attachCredentialFingerprint } from './dead-key.js';
+import { classifyHttpFailure } from './provider-error.js';
+import { dispatchOpenAiCompletion } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
@@ -5,14 +8,14 @@ import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { isSquireEgressEndpoint } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAttemptQueue } from './diagnostic-types.js';
+import { diagnosticFetch, extractNetworkCode, observeAttemptQueue } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
-import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
+import { quotaRetryAfter, quotaDuration } from './quota-timing.js';
 import { claimsToolCallFinish, clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText, recordVerifiedCredential } from './attempt-context.js';
+import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import { credentialFingerprint } from './vault.js';
 import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 
@@ -50,10 +53,7 @@ async function json(response: Response, signal: AbortSignal, limit = 4 * 1024 * 
 
 // IFM sends Go-style durations in its reset headers: "1s", "250ms", "1m30s", "24h0m0s".
 export function ifmDuration(value: string | null): number | undefined {
-  if (value === null || !/^(?:\d+(?:\.\d+)?(?:ms|h|m|s))+$/.test(value)) return undefined;
-  let seconds = 0;
-  for (const [, amount, unit] of value.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) seconds += Number(amount) * (unit === 'h' ? 3600 : unit === 'm' ? 60 : unit === 's' ? 1 : 0.001);
-  return quotaSeconds(seconds);
+  return value?.includes('d') ? undefined : quotaDuration(value);
 }
 
 export function ifmRetryAfter(headers: Headers, now: number): number | undefined {
@@ -143,17 +143,27 @@ export class Ifm implements Source {
   private async checked(caller?: AbortSignal) {
     const directory = this.options.directory ?? configRoot();
     if (!dataSharingAccepted(this.id)) return;
-    const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readPrivateProviderGrant(this.id, directory)));
+    let grant: FreeApiGrant;
+    try { grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readPrivateProviderGrant(this.id, directory))); }
+    catch (error) {
+      if (error instanceof SourceError || error instanceof Error && error.name === 'TimeoutError' || extractNetworkCode(error)) throw error;
+      return;
+    }
     const url = new URL(grant.base_url);
     if (grant.base_url !== `https://${IFM_HOST}` && (url.pathname.endsWith('/') || !isSquireEgressEndpoint(url))) return;
-    const key = `${grant.base_url}\n${grant.token}`;
+    const key = credentialFingerprint(grant);
     if (this.verified?.key === key && this.now >= this.verified.at && this.now - this.verified.at < IFM_PREFLIGHT_MS) return { grant, limits: this.verified.limits };
     this.verified = undefined;
     // IFM publishes no price or entitlement endpoint, so there is nothing here to prove the route is free. The
     // catalog check only confirms the exact model and its documented context before a request is sent.
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000), ...(caller ? [caller] : [])]);
     const catalog = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}/v1/models`, { redirect: 'error', signal, headers: { Authorization: `Bearer ${grant.token}` } });
-    if (!catalog.ok) { await catalog.body?.cancel(); return; }
+    if (!catalog.ok) {
+      await catalog.body?.cancel();
+      throw attachCredentialFingerprint(classifyHttpFailure({
+        source: 'IFM', status: catalog.status, endpointLabel: 'models', httpMethod: 'GET', paymentAsRefusal: true
+      }), grant);
+    }
     const body = await json(catalog, signal, 1024 * 1024);
     const offers = Array.isArray(body.data) ? body.data.map(object).filter(row => row.id === IFM_MODEL) : [];
     if (offers.length !== 1 || offers[0]!.context_length !== IFM_DOCUMENTED_CONTEXT || offers[0]!.owned_by !== 'MBZUAI') return;
@@ -167,7 +177,7 @@ export class Ifm implements Source {
     let queued = false;
     for (;;) {
       signal.throwIfAborted();
-      const now = Date.now();
+      const now = this.now;
       this.starts = this.starts.filter(at => now - at < IFM_GUARD_WINDOW_MS);
       if (this.starts.length < IFM_GUARD_REQUESTS) { this.starts.push(now); return; }
       // This time-based gate has no FIFO order to report.
@@ -187,9 +197,23 @@ export class Ifm implements Source {
     try { validateToolConversation(request); } catch { throw requestRefusal('Invalid IFM function definitions or tool conversation'); }
     const validators = compileToolSchemas(request.tools, 'Invalid IFM function schema');
     let verified: { grant: FreeApiGrant; limits: ModelTokenLimits } | undefined;
-    try { verified = await this.checked(caller); } catch (e) { caller.throwIfAborted(); if (e instanceof SourceError) throw e; }
+    try { verified = await this.checked(caller); }
+    catch (error) {
+      caller.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'IFM source closed');
+      if (error instanceof SourceError) throw error;
+      const networkCode = extractNetworkCode(error);
+      throw new SourceError(error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'upstream',
+        'IFM verification failed', undefined, undefined, {
+          transport: 'http', httpMethod: 'GET', endpointLabel: 'models', ...(networkCode ? { networkCode } : {})
+        });
+    }
     caller.throwIfAborted();
-    if (!verified) throw new SourceError('refused', 'IFM route could not be verified; it needs current data-sharing approval and its vaulted key');
+    if (!verified) {
+      const missing = new SourceError('refused', 'IFM route could not be verified; it needs current data-sharing approval and its vaulted key');
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
     const { grant, limits } = verified;
     const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(IFM_TOTAL_MS)])]);
     // Outgoing max_tokens is clamped to the documented context and catalog output limit. Without one IFM's own default (the remaining context) applies.
@@ -222,14 +246,14 @@ export class Ifm implements Source {
     };
     try {
       await this.admit(signal);
-      observeAttemptDispatch({ model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
-      recordVerifiedCredential(this.id, credentialFingerprint(grant));
-      const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
-        headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' }, body: payload });
+      const response = await dispatchOpenAiCompletion({
+        source: this.id, grant, fetcher: this.options.fetcher ?? fetch, url: grant.base_url + '/v1/chat/completions', stream: true,
+        dispatch: { model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
+        headers: { Authorization: 'Bearer ' + grant.token, 'Content-Type': 'application/json' }, body: payload
+      }, signal);
       if (!response.ok) {
         await response.body?.cancel();
         if (response.status === 404) this.verified = undefined;
-        // Payment or billing is never acceptable on a free-only route.
         if (response.status === 402) throw new SourceError('refused', 'IFM reported a payment or billing requirement; grunt will not continue', undefined, undefined, { httpStatus: 402, transport: 'http', endpointLabel: 'chat.completions' });
         // A request IFM refuses for its shape (400, 413, 422) is not provider health: no cooldown, no retirement, and the
         // router moves this task to another source. The error body is never read or kept.
@@ -237,8 +261,10 @@ export class Ifm implements Source {
           { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions', failureReason: response.status === 413 ? 'request_size' : 'request_body' });
         const retry = response.status === 429 ? ifmRetryAfter(response.headers, this.now) : quotaRetryAfter(response.headers.get('retry-after'), this.now);
         if (response.status === 429 && response.headers.get('x-ratelimit-remaining-tokens-daily') === '0') this.markExhausted();
-        throw new SourceError(response.status === 401 ? 'logged_out' : response.status === 429 ? 'quota' : response.status === 403 ? 'refused' : 'upstream',
-          `IFM returned HTTP ${response.status}`, retry, undefined, { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions' });
+        throw attachCredentialFingerprint(classifyHttpFailure({
+          source: 'IFM', status: response.status, endpointLabel: 'chat.completions', httpMethod: 'POST',
+          ...(retry !== undefined ? { retryAfter: retry } : {})
+        }), grant);
       }
       const served = response.headers.get('ifm-served-model');
       if (served !== null && served !== IFM_MODEL) throw new Error('Unexpected model');
@@ -251,7 +277,7 @@ export class Ifm implements Source {
           leading = false;
           emitStreamText(text);
         } : undefined;
-        reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; }, cleanup: () => {},
+        reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; },
           maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_STANDALONE_REASONING_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
           // A stream without usage is not accepted: the token counts and the zero-charge check need it.
           result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
@@ -305,12 +331,10 @@ export class Ifm implements Source {
     } catch (e) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'IFM source closed');
-      // Whatever failed, the next request re-checks the catalog.
       this.verified = undefined;
       if (signal.aborted) throw new SourceError('timeout', 'IFM response timed out');
       if (e instanceof SourceError) throw e;
-      const cause = object(object(e).cause), code = object(e).code ?? cause.code;
-      const networkCode = diagnosticNetworks.find(known => known === code);
+      const networkCode = extractNetworkCode(e);
       throw new SourceError('upstream', 'IFM returned an invalid completion', undefined, undefined, streamFailure || networkCode
         ? { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', ...(streamFailure ? { failureReason: streamFailure } : {}), ...(streamCause ? { streamCause } : {}), ...(networkCode ? { networkCode } : {}) } : undefined);
     }

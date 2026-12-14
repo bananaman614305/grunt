@@ -1,3 +1,4 @@
+import { SetupOwnerAction } from './setup-failure.js';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -215,4 +216,13 @@ it('stops setup without a new signup when Pollinations answers the saved key wit
   await clearProviderRefusal(directory, 'pollinations');
   await setupPollinations({ directory, squire: browser, fetcher: metadata() });
   expect(browser.signup).toHaveBeenCalledOnce();
+});
+
+it('preserves an owner action while resolving a saved key', async () => {
+  await recordDataSharingConsent(directory, ['pollinations']);
+  const browser = squire(true);
+  const action = new SetupOwnerAction('Squire sign-in required');
+  browser.credentials.grant.mockRejectedValue(action);
+  await expect(setupPollinations({ directory, squire: browser, fetcher: metadata() })).rejects.toBe(action);
+  expect(browser.signup).not.toHaveBeenCalled();
 });

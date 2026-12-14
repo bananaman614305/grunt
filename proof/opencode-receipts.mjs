@@ -72,11 +72,11 @@ export function instrument(plugin, endpoint) {
 }
 
 export function instrumentStagedPlugin(source, endpoint) {
-  const write = 'await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin,';
+  const write = 'await writeFile(join(hostWorkspace, runtimePluginFile), await loadOpenCodeRuntimePlugin(),';
   assert.ok(source.includes(write), 'OpenCode runtime plugin staging was not found');
   const marker = '\n        return response;';
   const replacement = JSON.stringify(instrument(marker, endpoint));
-  return source.replace(write, () => `await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin.replace(${JSON.stringify(marker)}, () => ${replacement}),`);
+  return source.replace(write, () => `await writeFile(join(hostWorkspace, runtimePluginFile), (await loadOpenCodeRuntimePlugin()).replace(${JSON.stringify(marker)}, () => ${replacement}),`);
 }
 
 export function receiptText(receipt) {

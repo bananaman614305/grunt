@@ -39,7 +39,7 @@ it('stays off and sends nothing under the setup opt-out', async () => {
   await withDataSharingOptOut(async () => {
     const fetcher = api(() => Response.json(reply({ content: 'hi' })));
     expect(await source(fetcher).available()).toBe(false);
-    await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused', failureCause: 'unconfigured' });
     expect(fetcher).not.toHaveBeenCalled();
   });
 });
@@ -616,4 +616,10 @@ it('preserves IFM billing refusal (HTTP 424) when an empty tool_calls SSE reply 
     await history.close();
     await journal.close();
   }
+});
+
+it('reports a catalog connection failure without blaming the account', async () => {
+  await approved();
+  const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('fetch failed'));
+  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
 });

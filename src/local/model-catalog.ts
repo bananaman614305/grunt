@@ -1,6 +1,6 @@
 import { dispatchGate, effectiveModelScore, servedContextReading } from '../model-gate.js';
 import { adapterModels, admittedModels, bundledModels, bundledRuntimeRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
-import { SourceError } from './source-contract.js';
+import { extractCatalogTokenLimits, type ModelTokenLimits, SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
   constructor(source: string, readonly model?: string) { super('upstream', `${source} model is no longer offered`); }
@@ -51,4 +51,28 @@ export function preferredLiveModel(
   const liveSet = new Set(live);
   const admittedSet = new Set(admitted);
   return target.find(model => admittedSet.has(model) && liveSet.has(model));
+}
+
+const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
+function mergeTokenLimits(a?: ModelTokenLimits, b?: ModelTokenLimits): ModelTokenLimits | undefined {
+  const contextWindow = minPositive(a?.contextWindow, b?.contextWindow);
+  const maxOutputTokens = minPositive(a?.maxOutputTokens, b?.maxOutputTokens);
+  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
+  return {
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+  };
+}
+export function catalogTokenLimits(row: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
+  if (!row) return undefined;
+  const topProvider = row.top_provider && typeof row.top_provider === 'object' && !Array.isArray(row.top_provider)
+    ? row.top_provider as Record<string, unknown>
+    : undefined;
+  const rowLimits = extractCatalogTokenLimits(row);
+  const providerLimits = extractCatalogTokenLimits(topProvider);
+  const documentedOutput = extractCatalogTokenLimits({
+    max_output_tokens: row.maximum_output_length,
+    max_completion_tokens: topProvider?.maximum_output_length
+  });
+  return mergeTokenLimits(mergeTokenLimits(rowLimits, providerLimits), documentedOutput);
 }

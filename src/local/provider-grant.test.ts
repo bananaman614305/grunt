@@ -1,3 +1,4 @@
+import { AccountBanError } from './provider-error.js';
 import { expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,12 @@ it.each(['grant', 'validation', 'availability'] as const)('tries a later key aft
   });
   expect(await firstWorkingGrant(['first', 'second'], grant, works)).toEqual(valid);
   expect(grant.mock.calls).toEqual([['first'], ['second']]);
+});
+
+it.each([new SetupOwnerAction('approval required'), new AccountBanError()])('stops probing other keys on $message', async error => {
+  const grant = vi.fn(async () => valid);
+  await expect(firstWorkingGrant(['first', 'second'], grant, async () => { throw error; })).rejects.toBe(error);
+  expect(grant).toHaveBeenCalledOnce();
 });
 
 it('stops selecting keys when an availability check is cancelled', async () => {

@@ -134,15 +134,14 @@ export function calendarQuotaDelay(id: string, now = Date.now()): number | undef
   return reset === undefined ? undefined : Math.ceil((reset - now) / 1000);
 }
 
-const dailyExhaustionCodes: Readonly<Record<string, string>> = {
-  anyapi: 'free_daily_limit',
-  'aperture-ai': 'daily_quota_exceeded'
-};
+const dailyExhaustionCodes = new Map([
+  ['anyapi', 'free_daily_limit'],
+  ['aperture-ai', 'daily_quota_exceeded']
+]);
 
 export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number) {
-  if (!Object.hasOwn(dailyExhaustionCodes, id)) return;
-  const marker = dailyExhaustionCodes[id];
-  if (code === marker || type === marker) return calendarQuotaDelay(id, now);
+  const marker = dailyExhaustionCodes.get(id);
+  if (marker && (code === marker || type === marker)) return calendarQuotaDelay(id, now);
 }
 
 export interface SellerQuota {

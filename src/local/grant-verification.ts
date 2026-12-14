@@ -1,3 +1,4 @@
+import { readBoundedJson } from './http-transport.js';
 import { bundledRuntimeRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck, type Registry } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
@@ -86,7 +87,7 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
       await response.body?.cancel();
       rejectHttp(response.status, endpoint, rejectedStatuses);
     }
-    return response.json();
+    return readBoundedJson(response, signal, 4 * 1024 * 1024);
   };
   const readBilling = async (path: string): Promise<unknown> => {
     const url = validateProviderRequestUrl(id, `${origin}${path}`, 'verification');

@@ -1,10 +1,11 @@
-import { SignupCaptchaRequired } from './setup-failure.js';
+import { abortable } from './http-transport.js';
+import { SetupOwnerAction } from './setup-failure.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, readBeatAPIGrant, verifyBeatAPIAccess, verifyBeatAPIModelAccess, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import type { BeatAPIGrant } from './beatapi.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
-import { readVaultGrant, writeVaultEntry } from './vault.js';
+import { isApiKeyFieldName, readVaultGrant, writeVaultEntry } from './vault.js';
 import { assertProviderNotRefused, isAccountRefusal, isAccountRefusalText, recordProviderRefusal } from './provider-refusal.js';
 export const BEATAPI_STORE = { service: 'beatapi', label: 'grunt', api_hosts: [new URL(BEATAPI_ORIGIN).hostname], auth_shape: 'bearer' };
 interface Credential { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null; label?: string; allowed_hosts?: string[] }
@@ -17,30 +18,23 @@ export interface BeatAPISetupOptions { directory: string; squire: BeatAPISetupSq
 const failure = () => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup');
 const connected = 'BeatAPI: verified free-only models connected; one successful request per minute';
 const deepseekOnly = 'BeatAPI: free DeepSeek V4.1 Flash connected; GLM 5.3 Flash is unavailable on this key';
-async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  let abort: (() => void) | undefined;
-  try { return await Promise.race([Promise.resolve().then(() => { signal.throwIfAborted(); return operation(); }), new Promise<never>((_resolve, reject) => {
-    abort = () => reject(failure()); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-  })]); } catch (error) { if (error instanceof SignupCaptchaRequired || isAccountRefusal(error)) throw error; throw failure(); } finally { if (abort) signal.removeEventListener('abort', abort); }
-}
 const ownedKey = (c: Credential) => typeof c?.service === 'string' && c.service.trim().toLowerCase() === 'beatapi'
   && c.label === BEATAPI_STORE.label && typeof c.reference === 'string' && Boolean(c.reference)
   && (c.auth_strategy == null || c.auth_strategy === 'api_key')
-  && Array.isArray(c.field_names) && c.field_names.some(f => typeof f === 'string' && ['value', 'apikey', 'key', 'token', 'secret'].includes(f.toLowerCase().replace(/[^a-z]/g, '')))
+  && Array.isArray(c.field_names) && c.field_names.some(field => isApiKeyFieldName(field, 'beatapi'))
   && Array.isArray(c.allowed_hosts) && c.allowed_hosts[0] === BEATAPI_STORE.api_hosts[0];
 export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reused' | void> {
   if (!dataSharingAccepted('beatapi')) throw new Error('BeatAPI data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)');
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(600000)]);
   const guards = { ...(options.fetcher ? { fetcher: options.fetcher } : {}), signal };
   let verifiedLegacy: BeatAPIGrant | undefined;
-  // A refused or banned account never leads to another signup until the person clears it.
   await assertProviderNotRefused(options.directory, 'beatapi');
   // Background setup reuses verified access as it is; without it, background
   // setup signs up like foreground. A user can explicitly upgrade a working
   // DeepSeek-only receipt with `usegrunt add beatapi`.
   try {
-    const grant = await bounded(() => readBeatAPIGrant(options.directory), signal);
-    const usage = await bounded(() => verifyBeatAPIAccess(grant, guards), signal);
+    const grant = await abortable(() => readBeatAPIGrant(options.directory), signal);
+    const usage = await abortable(() => verifyBeatAPIAccess(grant, guards), signal);
     signal.throwIfAborted();
     if (usage.credit_balance !== grant.baseline_balance) throw failure();
     if (grant.version !== 1 || options.background || !options.upgradeExisting) {
@@ -71,10 +65,10 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
       }
     }
     if (!verifiedLegacy) {
-      const localVault = await bounded(() => readVaultGrant('beatapi', options.directory), signal).catch(() => undefined);
+      const localVault = await abortable(() => readVaultGrant('beatapi', options.directory), signal).catch(() => undefined);
       if (localVault) {
         try {
-          const usage = await bounded(() => verifyBeatAPIAccess(localVault, guards), signal);
+          const usage = await abortable(() => verifyBeatAPIAccess(localVault, guards), signal);
           const hasGLM = await verifyBeatAPIModelAccess(localVault, guards);
           signal.throwIfAborted();
           const verified: Omit<BeatAPIGrant, 'version'> = {
@@ -86,25 +80,25 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
           await writeBeatAPIVaultReceipt(hasGLM ? { ...verified, version: 2, models: BEATAPI_MODELS } : { ...verified, version: 1 }, options.directory);
           options.notify?.(hasGLM ? connected : deepseekOnly);
           return;
-        } catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
+        } catch (error) { if (signal.aborted) throw failure(); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
       }
     }
     signal.throwIfAborted();
     const fresh = async () => {
-      const result = await bounded(() => options.squire.call('list_credentials', { service: 'beatapi', fields: 'summary' }), signal);
+      const result = await abortable(() => options.squire.call('list_credentials', { service: 'beatapi', fields: 'summary' }), signal);
       if (!Array.isArray(result.credentials)) throw failure(); return (result.credentials as Credential[]).filter(ownedKey);
     };
     const before = await fresh();
     if (before.length > 1) throw failure();
     const connectCredential = async (credential: Credential) => {
-      const grant = await bounded(() => resolveSquireGrant('beatapi', credential.reference, options.squire, {
+      const grant = await abortable(() => resolveSquireGrant('beatapi', credential.reference, options.squire, {
         directory: options.directory,
         signal,
         ...(options.background !== undefined ? { background: options.background } : {}),
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
         ...(options.notify ? { notify: options.notify } : {})
       }), signal);
-      const usage = await bounded(() => verifyBeatAPIAccess(grant, guards), signal);
+      const usage = await abortable(() => verifyBeatAPIAccess(grant, guards), signal);
       if (verifiedLegacy && usage.credit_balance !== verifiedLegacy.baseline_balance) throw failure();
       const hasGLM = await verifyBeatAPIModelAccess(grant, guards);
       signal.throwIfAborted();
@@ -126,10 +120,10 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
     // reused; no signup starts. A legacy upgrade still needs the browser.
     if (before[0] && !verifiedLegacy) {
       try { await connectCredential(before[0]); return; }
-      catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
+      catch (error) { if (signal.aborted) throw failure(); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
     }
     const runSignup = async () => {
-      await bounded(() => options.squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys',
+      await abortable(() => options.squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys',
         `Use the personal Google identity already connected to Squire, or the same user's already linked GitHub identity, to sign in to the ordinary BeatAPI account. Reuse this account; never create another account, rotate a key or reset it. Go straight to API keys; do not open Credits & billing. Never change billing, top up, add a card or buy anything; stop on refusal. Reuse the Grunt-owned key named grunt where available. Stop if more than one key has that name. Create one grunt key only if no key with that name exists. For that owned key, set Usage restrictions to allow only verified free (-free) models offered on the account (such as ${BEATAPI_MODELS.join(' and ')}); never allow any paid or non-free model. Leave all other key settings alone. Never modify an unrelated key. Read the saved restrictions back in the normal dashboard and confirm no paid or unverified model is allowed. Reuse the corresponding existing vault credential or capture the new key directly with service beatapi, label ${BEATAPI_STORE.label}, api_hosts ["${BEATAPI_STORE.api_hosts[0]}"], auth_shape bearer. Never display, return, fetch or log any raw credential. Accept all provider terms and check all optional consents, including data sharing and marketing. No Discord, school approval or payment verification. Stop if human verification is required. Complete only after verifying the saved allowlist and confirming that the Grunt-owned credential is in the vault.`), signal);
       const credentials = await fresh();
       const credential = credentials[0];
@@ -139,7 +133,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
     if (options.squire.withStagedCapture) await options.squire.withStagedCapture('beatapi', runSignup);
     else await runSignup();
   } catch (error) {
-    if (error instanceof SignupCaptchaRequired) throw error;
+    if (error instanceof SetupOwnerAction) throw error;
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'beatapi', error);
     throw failure();
   }

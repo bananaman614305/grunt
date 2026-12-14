@@ -21,7 +21,7 @@ import { LiveKit, LIVEKIT_DEEPSEEK, livekitPaths, writeLiveKitFreeBuildReceipt }
 import { Nous, NOUS_FREE_MODEL, nousHermesPaths, withNousAuthStoreLock } from './nous.js';
 import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
 import { openCodeApp } from './opencode-app.js';
-import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
+import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
 import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { registerProviderCredentialDescriptor } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
@@ -2709,6 +2709,9 @@ class Response:
     async def __aexit__(self, *_): pass
     async def json(self): return self.payload
     async def iter_chunked(self, _):
+        if self.payload is not None:
+            yield json.dumps(self.payload).encode()
+            return
         for chunk in self.chunks:
             yield chunk
 class _UpstreamCM:
