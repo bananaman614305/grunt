@@ -1,6 +1,5 @@
 import type { Client, InValue, Transaction } from '@libsql/client';
-import type { DiagnosticAttemptSummary, DiagnosticSummary } from './diagnostics.js';
-import type { DiagnosticEvent, DiagnosticHealth } from './diagnostic-types.js';
+import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary } from './diagnostic-types.js';
 
 export const DIAGNOSTIC_METRIC_HOUR_MS = 3600000;
 /** Non-cumulative bucket upper bounds. The last bucket represents > 1 hour. */

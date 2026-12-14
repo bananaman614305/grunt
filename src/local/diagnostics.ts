@@ -19,7 +19,7 @@ import {
   sanitizeDiagnosticEvent,
   traceDetailTypes
 } from './diagnostic-types.js';
-import type { AttemptUsageCounts, DiagnosticEvent, DiagnosticHealth, StoredDiagnosticEvent } from './diagnostic-types.js';
+import type { AttemptUsageCounts, DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, StoredDiagnosticEvent } from './diagnostic-types.js';
 export * from './diagnostic-types.js';
 
 const integer = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
@@ -30,20 +30,6 @@ const identifier = diagnosticIdentifier;
 const runtimeVersion = diagnosticRuntimeVersion;
 export interface DiagnosticListOptions { after?: string; limit?: number; source?: string; requestId?: string; outcome?: DiagnosticEvent['outcome']; includeDetails?: boolean }
 export interface DiagnosticList { events: StoredDiagnosticEvent[]; nextCursor: string | null; streamId: string | null }
-export interface DiagnosticAttemptSummary {
-  total: number; succeeded: number; failed: number; cancelled: number;
-  inputTokens: number; cachedInputTokens: number; uncachedInputTokens: number;
-  outputTokens: number; reasoningTokens: number;
-  unknownInput: number; unknownCachedInput: number; unknownOutput: number; unknownReasoning: number;
-}
-export interface DiagnosticSummary {
-  streamId: string | null;
-  window: { since: number; until: number };
-  requests: { total: number; succeeded: number; failed: number; cancelled: number };
-  attempts: DiagnosticAttemptSummary;
-  providers: (DiagnosticAttemptSummary & { source: string })[];
-  health: DiagnosticHealth;
-}
 // Explicit SQLite transactions yield between statements. Serialize sibling stores in
 // this process to avoid blocking the event loop on each other's write locks.
 const diagnosticWriters = new Map<string, Promise<void>>();

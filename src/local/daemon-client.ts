@@ -9,10 +9,11 @@ import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
 import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
 import { formatResetCountdown } from './provider-error.js';
+import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import type { MaintenanceEntry } from './maintenance.js';
 
-export const OBSERVATION_PATH = '/v1/observe';
+export { OBSERVATION_PATH } from './observe.js';
 
 export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   opencode: 'OpenCode',
