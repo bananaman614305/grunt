@@ -1,5 +1,6 @@
 import { recordVerifiedCredential } from './attempt-context.js';
-import { hashPrivateFiles, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { hashPrivateFiles, hasOwnerMode, openPrivateFile, readPrivateJson, writePrivateFileAtomic } from './private-file.js';
+import { killProcessGroup } from './process-utils.js';
 import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
@@ -8,7 +9,7 @@ import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { addUsageCounts, endingOf, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, subtractUsageCounts, withEnding, withUsageCounts } from './source-contract.js';
@@ -36,9 +37,11 @@ export function mistralVibePaths(directory = configDirectory()) {
   return { home, binary: join(home, 'bin', process.platform === 'win32' ? 'vibe.exe' : 'vibe'), python: join(home, 'tools', 'mistral-vibe', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), work: join(home, 'work'), receipt: join(home, 'free-plan.json') };
 }
 // Native authentication remains CLI-owned. A shell's general Mistral API key
-// must never silently replace this private Free Vibe login.
-export function mistralVibeEnvironment(directory = configDirectory()): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^vibe_/i.test(key) && !/^mistral_api_key$/i.test(key))), VIBE_HOME: mistralVibePaths(directory).home, VIBE_TEST_DISABLE_KEYRING: '1', PYTHON_KEYRING_BACKEND: 'keyring.backends.fail.Keyring' };
+// must never silently replace this private Free Vibe login. `home` replaces
+// the live Vibe home, so a native login can write to an attempt-owned staging
+// directory instead.
+export function mistralVibeEnvironment(directory = configDirectory(), home?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^vibe_/i.test(key) && !/^mistral_api_key$/i.test(key))), VIBE_HOME: home ?? mistralVibePaths(directory).home, VIBE_TEST_DISABLE_KEYRING: '1', PYTHON_KEYRING_BACKEND: 'keyring.backends.fail.Keyring' };
   delete env.MISTRAL_API_KEY;
   return env;
 }
@@ -54,17 +57,17 @@ function validateReceipt(value: unknown): MistralVibeFreePlanReceipt {
 // This receipt records the browser's Free/billing check, not a new entitlement.
 // Recheck it at least every 30 days; never enable overage billing during setup.
 export async function readMistralVibeFreePlanReceipt(directory = configDirectory()) {
-  const file = await openPrivateFile(mistralVibePaths(directory).receipt, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const st = await file.stat();
-    if (!st.isFile() || !hasOwnerMode(st, 0o600) || st.size > 4096) throw new SourceError('logged_out', 'Unsafe Mistral Vibe plan receipt; rerun usegrunt setup');
-    return validateReceipt(JSON.parse(await file.readFile('utf8')));
-  } finally { await file.close(); }
+  let value: unknown;
+  // A missing receipt keeps its ENOENT error; an unsafe or corrupt one reads as logged out.
+  try { value = await readPrivateJson(mistralVibePaths(directory).receipt, { maxBytes: 4096, rawOpenErrors: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code) throw error;
+    throw new SourceError('logged_out', 'Unsafe Mistral Vibe plan receipt; rerun usegrunt setup');
+  }
+  return validateReceipt(value);
 }
 export async function writeMistralVibeFreePlanReceipt(directory: string, receipt: MistralVibeFreePlanReceipt) {
-  const value = validateReceipt(receipt), paths = mistralVibePaths(directory);
-  await mkdir(paths.home, { recursive: true, mode: 0o700 });
-  await writePrivateFileAtomic(paths.receipt, JSON.stringify(value));
+  await writePrivateFileAtomic(mistralVibePaths(directory).receipt, JSON.stringify(validateReceipt(receipt)));
 }
 
 export interface MistralVibeProcessResult { stdout: string; code: number | null }
@@ -79,10 +82,7 @@ export async function runMistralVibeProcess(binary: string, args: string[], opti
     const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let stdout = '', bytes = 0, oversized = false, failed = false;
     let force: ReturnType<typeof setTimeout> | undefined;
-    const kill = (signal: NodeJS.Signals) => {
-      try { if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal); else child.kill(signal); }
-      catch { /* Our process group has already stopped. */ }
-    };
+    const kill = (signal: NodeJS.Signals) => killProcessGroup(child.pid, signal);
     const abort = () => { kill('SIGTERM'); force ??= setTimeout(() => kill('SIGKILL'), 1000); };
     options.signal.addEventListener('abort', abort, { once: true });
     if (options.signal.aborted) abort();

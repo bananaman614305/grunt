@@ -22,7 +22,7 @@ import { Nous, NOUS_FREE_MODEL, nousHermesPaths, withNousAuthStoreLock } from '.
 import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
 import { openCodeApp } from './opencode-app.js';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
-import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
+import { hashFileBuffer, removePrivateFile, restorePrivateFileIfCurrent, serializePrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { registerProviderCredentialDescriptor } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
@@ -413,6 +413,40 @@ describe('SignupAttempt unified lifecycle owner', () => {
     expect(String(publishError)).toContain('Unsafe staged credential file');
     expect(await readFile(file, 'utf8')).toBe('prior-login');
   });
+
+  it('does not resurrect a receipt revoked without attempt tracking when the attempt rolls back', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['mistral-vibe']);
+    const receipt = join(dir, 'mistral-vibe', 'free-plan.json');
+    await writeDirectly(receipt, 'stale-receipt');
+    const result = await runSignupAttempt({
+      id: 'mistral-vibe',
+      directory: dir,
+      acquire: async () => { await removePrivateFile(receipt, { trackAttempt: false }); },
+      verify: async () => ({ ok: false, reason: 'key test failed' })
+    });
+    expect(result.status).toBe('failed');
+    await expect(access(receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses to stage over a live credential path that is not a regular file, without blocking on it', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['mistral-vibe']);
+    const file = join(dir, 'mistral-vibe', '.env');
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    execFileSync('mkfifo', ['-m', '600', file]);
+    let stageError: unknown;
+    const result = await runSignupAttempt({
+      id: 'mistral-vibe',
+      directory: dir,
+      acquire: async ({ tracker }) => {
+        stageError = await tracker.stageCredentialFile(file, { seed: true }).then(() => undefined, error => error as unknown);
+        throw stageError ?? new Error('staged a FIFO');
+      }
+    });
+    expect(result.status).toBe('failed');
+    expect(String(stageError)).toContain('Unsafe live credential file');
+  }, 10000);
 
   it('refuses to stage a file the active provider does not declare', async () => {
     const dir = await tempDir();

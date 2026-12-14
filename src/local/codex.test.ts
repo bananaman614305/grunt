@@ -86,6 +86,22 @@ it('kills the child on cancellation', async () => {
   await expect(pending).rejects.toBe(controller.signal.reason);
   expect(() => process.kill(pid, 0)).toThrow();
 });
+it('stops helper processes Codex started when the request is cancelled', async () => {
+  vi.stubEnv('FAKE_CODEX_MODE', 'wait-helper');
+  const controller = new AbortController();
+  const pending = new Codex().complete(request(), controller.signal);
+  const rejected = expect(pending).rejects.toBeInstanceOf(DOMException);
+  await vi.waitFor(async () => expect((await calls()).length).toBe(1));
+  const { helper } = (await calls())[0];
+  try {
+    controller.abort(); await rejected;
+    await vi.waitFor(() => expect(() => process.kill(helper, 0)).toThrow());
+  } finally { try { process.kill(helper, 'SIGKILL'); } catch { /* Already stopped. */ } }
+});
+it('reports a Codex binary that cannot start as not installed', async () => {
+  await writeFile(join(dir, 'codex'), '#!/nonexistent/interpreter\n', { mode: 0o755 });
+  await expect(new Codex().complete(request(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'not_installed' });
+});
 it('does not open files in Codex home from the grunt process', async () => {
   vi.stubEnv('CODEX_HOME', join(dir, 'codex-home'));
   const watched = ['readFile', 'open', 'readdir', 'realpath', 'access', 'stat'] as const;

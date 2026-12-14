@@ -7,6 +7,7 @@ import { lstat, open } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { killProcessGroup, shellQuote } from './process-utils.js';
 import { SourceError } from './source-contract.js';
 import { scriptUtilInstallCommand, withRunHint } from './dependency-hints.js';
 
@@ -39,10 +40,7 @@ export interface PerchProcesses {
   acp: typeof openPerchACP;
   memory?: typeof runPerchMemorySettings;
 }
-function kill(child: ReturnType<typeof spawn>) {
-  if (!child.pid) return;
-  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Only our owned process group. */ }
-}
+const kill = (child: ReturnType<typeof spawn>) => killProcessGroup(child.pid);
 function unsupported() {
   if (!['linux', 'darwin'].includes(process.platform)) throw new SourceError('not_installed', 'Perch requires the vetted Linux or macOS CLI. Inspect other routes with: usegrunt status');
 }
@@ -101,11 +99,10 @@ export async function runPerchMemorySettings(binary: string, options: PerchProce
   const native = [process.execPath, binary, '--no-local-tools', '--mode', 'ask', '--permission', 'plan', '--cwd', options.cwd];
   // Linux script invokes a shell. Every argument is fixed or an owned path, and
   // receives POSIX quoting; caller prompts never enter this command or stdin.
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
   const nonce = randomUUID().replaceAll('-', '');
   // forkpty gives this shell its own process group. Its first exact nonce frame
   // identifies that owned group before exec, before the CLI can produce output.
-  const command = `printf '\\036grunt-perch-${nonce}:%s\\037\\n' "$$"; exec ` + native.map(quote).join(' ');
+  const command = `printf '\\036grunt-perch-${nonce}:%s\\037\\n' "$$"; exec ` + native.map(shellQuote).join(' ');
   const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-q', '-e', '-c', command, '/dev/null'];
   return await new Promise((resolveResult, reject) => {
     const env = Object.fromEntries(Object.entries(options.env).filter(([key]) => !/^(?:SHELL|BASH_ENV|ENV|ZDOTDIR|LD_PRELOAD|DYLD_INSERT_LIBRARIES)$/i.test(key)));
@@ -123,7 +120,7 @@ export async function runPerchMemorySettings(binary: string, options: PerchProce
       if (nativeGroup) { stop(); return; }
       // Let script forward termination while an early startup frame is pending;
       // keep draining that frame so we can kill its separate native group too.
-      try { if (child.pid) process.kill(-child.pid, 'SIGTERM'); } catch { /* Already closed. */ }
+      killProcessGroup(child.pid, 'SIGTERM');
       cleanupTimer ??= setTimeout(stop, 250);
     };
     const abort = () => fail(options.signal.reason);

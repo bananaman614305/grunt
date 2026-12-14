@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -87,6 +87,18 @@ describe('Freebuff patched client', () => {
     await expect(prepareFreebuffClient(options)).rejects.toThrow('Freebuff 0.2.38 is required for client tool calls');
     await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('overrides:G??{}', 'overrides:H??{}')]]));
     await expect(prepareFreebuffClient(options)).rejects.toThrow('Freebuff bundle does not match the tool-call patch');
+  });
+
+  it('removes a partly extracted bundle when extraction fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'freebuff-client-'));
+    dirs.push(root);
+    const home = join(root, 'home');
+    await mkdir(join(home, '.config/manicode'), { recursive: true });
+    // A module named "." resolves to the staging folder itself, so writing it fails.
+    await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/.', 'asset']]));
+    const options = { home, pkg: join(root, 'pkg'), visiblePkg: '/sandbox/pkg' };
+    await expect(prepareFreebuffClient(options)).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(await readdir(join(options.pkg, '.grunt-freebuff-client'))).toEqual([]);
   });
 
   it('turns Freebuff tool calls into Pi tool calls and returns the results to the waiting calls', async () => {

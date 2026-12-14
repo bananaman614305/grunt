@@ -141,7 +141,8 @@ it('starts Runcrate and Zro concurrently, rejects retired APInex, and isolates a
   });
   const pending = setupFallbacks({ directory, adapters: ['runcrate', 'apinex', 'zro'],
     run: vi.fn(), notify: vi.fn(), squire, connect, setupProvider });
-  await vi.waitFor(() => expect(started).toEqual(['runcrate', 'zro']));
+  // Both start before either finishes; their start order depends on scheduling.
+  await vi.waitFor(() => expect([...started].sort()).toEqual(['runcrate', 'zro']));
   release();
   expect(await pending).toEqual({ unavailable: ['runcrate', 'apinex'] });
   expect(connect).toHaveBeenCalledOnce();

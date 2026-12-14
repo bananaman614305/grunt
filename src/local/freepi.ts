@@ -1,12 +1,10 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { readPrivateJson } from './private-file.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import type { Registry } from '../registry.js';
-import { constants } from 'node:fs';
-
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -57,14 +55,9 @@ export function freePiCredentialVersion(token: string): string {
 }
 
 export async function readFreePiToken(directory: string): Promise<string> {
-  const file = await openPrivateFile(join(directory, 'freepi', 'credentials.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 4096) throw new Error('Unsafe Free-Pi credential');
-    const credential = object(JSON.parse(await file.readFile('utf8')));
-    if (credential.issuer !== FREEPI_BASE || typeof credential.token !== 'string' || !credential.token) throw new Error('Invalid Free-Pi credential');
-    return credential.token;
-  } finally { await file.close(); }
+  const credential = object(await readPrivateJson(join(directory, 'freepi', 'credentials.json'), { maxBytes: 4096, message: 'Unsafe Free-Pi credential' }));
+  if (credential.issuer !== FREEPI_BASE || typeof credential.token !== 'string' || !credential.token) throw new Error('Invalid Free-Pi credential');
+  return credential.token;
 }
 
 export async function readFreePiJson(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
