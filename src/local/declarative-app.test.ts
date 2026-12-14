@@ -3328,6 +3328,18 @@ process.stdin.on('data', chunk => {
     }, 80);
     return;
   }
+  if (prompt === 'PARTIAL_THEN_SIMPLE_LOGIN') {
+    // Partial reply rendered and persisted before the login screen replaces the conversation.
+    process.stdout.write('\\n> ' + prompt + '\\nStarting task...\\n');
+    writeChat([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Starting task...' }], isComplete: false }
+    ]);
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[HPlease log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
   if (prompt === 'Why does my app say Please log in again? EXPIRED') {
     process.stdout.write('\\n> ' + prompt + '\\n');
     setTimeout(() => {
@@ -3406,9 +3418,35 @@ process.stdin.on('data', chunk => {
     }, 250);
     return;
   }
+  if (prompt === 'QUOTE_LOGIN_BOX_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample login dialog:\\n┌─────────────────────────┐\\n│ Login                   │\\n│ Press ENTER to login... │\\n└─────────────────────────┘\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample login dialog: Press ENTER to login...' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_ERROR_BOX_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample error dialog:\\n┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample error dialog: Request blocked by usage policy' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
   if (prompt === 'MODAL_LOGIN_ONLY') {
     setTimeout(() => {
       process.stdout.write('\\x1b[2J\\x1b[HFreebuff\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'MODAL_LOGIN_BOX') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H┌─────────────────────────┐\\n│ Login                   │\\n│ Press ENTER to login... │\\n└─────────────────────────┘\\n');
     }, 80);
     return;
   }
@@ -3475,7 +3513,9 @@ process.stdin.on('data', chunk => {
       ['EXPLAIN_RELAYING', 'relaying requests'],
       ['EXPLAIN_LOGIN_AGAIN', 'Please log in again to refresh the session'],
       ['QUOTE_LOGIN_REPLY', 'Press ENTER to login...'],
-      ['QUOTE_REFUSAL_REPLY', 'Request blocked by usage policy']
+      ['QUOTE_REFUSAL_REPLY', 'Request blocked by usage policy'],
+      ['QUOTE_LOGIN_BOX_REPLY', 'Sample login dialog'],
+      ['QUOTE_ERROR_BOX_REPLY', 'Sample error dialog']
     ] as const) {
       const explained = await source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
@@ -3501,8 +3541,16 @@ process.stdin.on('data', chunk => {
     );
     expect(normal.text).toBe('echoed ok');
 
-    // 3) Paired login modal screens fast-fail as logged_out (modal takeover, invalid-key modal, partial transcript, and login-worded prompt).
-    for (const prompt of ['MODAL_LOGIN_ONLY', 'EXPIRED_LOGIN', 'PARTIAL_THEN_LOGIN', 'Why does my app say Please log in again? EXPIRED']) {
+    // 3) Paired login modal screens fast-fail as logged_out well before the caller deadline
+    // (modal takeover, boxed login modal, invalid-key modal, partial reply replaced by login screen, and login-worded prompt).
+    for (const prompt of [
+      'MODAL_LOGIN_ONLY',
+      'MODAL_LOGIN_BOX',
+      'EXPIRED_LOGIN',
+      'PARTIAL_THEN_LOGIN',
+      'PARTIAL_THEN_SIMPLE_LOGIN',
+      'Why does my app say Please log in again? EXPIRED'
+    ]) {
       const started = performance.now();
       await expect(source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
