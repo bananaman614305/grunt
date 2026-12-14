@@ -28,7 +28,7 @@ import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, s
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
-import { validSetupCall } from './source-contract.js';
+import { validSetupCall } from './tool-validation.js';
 import { SetupRefusal, setupFailureReason } from './setup-failure.js';
 import { accountParkedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './daemon-client.js';
