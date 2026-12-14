@@ -395,6 +395,30 @@ describe('on-need @trusty-squire/mcp updates', () => {
     expect(candidates[0]?.binPath).toBe(join(managedDir, 'dist', 'bin.js'));
   });
 
+  it('prefers a healthy managed client over a newer implicit packaged SDK in bundled mode', async () => {
+    const installer = createFakeInstaller();
+    await resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir: null,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.5' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+
+    const candidates = await resolveSquireCandidates(configDir, {
+      bundled: true,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.5' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+    expect(candidates[0]?.source).toBe('managed');
+    const packaged = candidates.find(candidate => candidate.source === 'packaged');
+    expect(packaged).toBeDefined();
+    expect(compareSemver(parseSemver(packaged!.version!)!, parseSemver('1.2.5')!)).toBeGreaterThan(0);
+    const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
+    expect(loaded.entry.source).toBe('managed');
+  });
+
   it('discovers the default packaged SDK alongside a broken managed candidate in bundled mode', async () => {
     const installer = createFakeInstaller(async (prefix, version) => {
       await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
@@ -432,17 +456,14 @@ describe('on-need @trusty-squire/mcp updates', () => {
     const controller = new AbortController();
     const packagedDir = join(root, 'packaged-aborting-import');
     await writeFakeSquirePackage(packagedDir, '1.2.0', {
-      clientBody: 'globalThis.__abortSquireImport(); export function openSession() {}\n'
+      clientBody: 'globalThis.__abortSquireImport?.(); export function openSession() {}\n'
     });
-    const probeNode = join(root, 'probe-node');
-    await writeFile(probeNode, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
     Object.assign(globalThis, { __abortSquireImport: () => controller.abort(new Error('import cancelled')) });
     try {
       await expect(loadSquireClient(configDir, {
         bundled: false,
         packagedDir,
         autoUpdate: false,
-        execPath: probeNode,
         signal: controller.signal
       })).rejects.toThrow('import cancelled');
     } finally {

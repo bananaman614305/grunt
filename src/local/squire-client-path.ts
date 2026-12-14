@@ -651,10 +651,12 @@ async function readManagedSquirePackages(
     )
     .sort((a, b) => compareSemver(b.parsed, a.parsed));
 
-  const verified = await Promise.all(compatible.map(entry =>
-    verifyManagedVersionDir(join(versionsDir, entry.name), entry.name, expectedAbi)
-  ));
-  return verified.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
+  const verified: LocalSquireCandidate[] = [];
+  for (const entry of compatible) {
+    const candidate = await verifyManagedVersionDir(join(versionsDir, entry.name), entry.name, expectedAbi);
+    if (candidate) verified.push(candidate);
+  }
+  return verified;
 }
 
 function sourcePriority(source: LocalSquireCandidate['source']): number {
@@ -913,13 +915,12 @@ async function installManagedVersion(
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EEXIST' || code === 'ENOTEMPTY') {
         const raced = await verifyManagedVersionDir(targetDir, targetVersion, abi);
-        if (raced) {
-          options?.signal?.throwIfAborted();
-          return raced;
-        }
+        if (raced) return raced;
+        options?.signal?.throwIfAborted();
         await rename(targetDir, staleBackup);
         movedStale = true;
         try {
+          options?.signal?.throwIfAborted();
           await rename(staging, targetDir);
         } catch (swapError) {
           if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
@@ -930,23 +931,15 @@ async function installManagedVersion(
       }
     }
 
-    if (options?.signal?.aborted) {
-      await rm(targetDir, { recursive: true, force: true }).catch(() => {});
-      if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
-      options.signal.throwIfAborted();
-    }
+    const publishedTarget: LocalSquireCandidate = {
+      ...verifiedStaging,
+      packageDir: join(targetDir, 'node_modules', '@trusty-squire', 'mcp'),
+      binPath: join(targetDir, 'node_modules', '@trusty-squire', 'mcp', 'dist', 'bin.js'),
+      clientEntry: join(targetDir, 'node_modules', '@trusty-squire', 'mcp', 'dist', 'client.js')
+    };
 
-    const verifiedTarget = await verifyManagedVersionDir(targetDir, targetVersion, abi);
-    if (!verifiedTarget) {
-      await rm(targetDir, { recursive: true, force: true }).catch(() => {});
-      if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
-      throw new Error('Published Squire runtime failed verification');
-    }
-
-    options?.signal?.throwIfAborted();
     await pruneOldManagedVersions(versionsDir, targetVersion);
-    options?.signal?.throwIfAborted();
-    return verifiedTarget;
+    return publishedTarget;
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
@@ -974,12 +967,21 @@ async function resolveLocalCandidates(
     bundled ? readHintedSquirePackage(directory) : Promise.resolve(undefined),
     readPackagedSquirePackage(options)
   ]);
-  return orderLocalCandidates([...managed, packaged, hinted]);
+  return orderLocalCandidates([...managed, packaged, hinted], options);
 }
 
-async function orderLocalCandidates(candidates: readonly (LocalSquireCandidate | undefined)[]): Promise<LocalSquireCandidate[]> {
+async function orderLocalCandidates(
+  candidates: readonly (LocalSquireCandidate | undefined)[],
+  options?: SquireResolutionOptions
+): Promise<LocalSquireCandidate[]> {
   const ranked = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
+  const preferBundledLocal = isBundledDaemon(options) && options?.packagedDir === undefined;
   ranked.sort((a, b) => {
+    if (preferBundledLocal) {
+      const aImplicitPackaged = a.source === 'packaged' ? 1 : 0;
+      const bImplicitPackaged = b.source === 'packaged' ? 1 : 0;
+      if (aImplicitPackaged !== bImplicitPackaged) return aImplicitPackaged - bImplicitPackaged;
+    }
     if (a.parsedVersion && b.parsedVersion) {
       const cmp = compareSemver(b.parsedVersion, a.parsedVersion);
       if (cmp !== 0) return cmp;
