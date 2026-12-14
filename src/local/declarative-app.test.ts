@@ -79,6 +79,9 @@ async function packCliTarGz(name: string, script: string): Promise<Buffer> {
 const bwrap = await detectSandboxBackend();
 const realBwrap = bwrap?.kind === 'bwrap' ? bwrap : undefined;
 const realSeatbelt = bwrap?.kind === 'sandbox-exec' ? bwrap : undefined;
+// Real sandbox tests launch bwrap or Seatbelt plus nested Node processes. Under the
+// 4-worker suite that takes far longer than Vitest's 5s default.
+const SANDBOX_TEST_TIMEOUT_MS = 30_000;
 let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
@@ -222,7 +225,7 @@ process.stdin.on('data', chunk => {
   } finally {
     await source.close();
   }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 const httpFixture = `#!/usr/bin/env node
 const { createServer } = require('node:http');
@@ -303,7 +306,7 @@ server.listen(Number(port), host, () => {
 `;
 const localHttp = {
   type: 'local-http', args: ['{{port}}', '127.0.0.1'], apiPath: '/v1/chat/completions', healthPath: '/health',
-  urlPattern: 'Listening at (http://[^\\s]+)', startupTimeoutMs: 2000, idleTimeoutMs: 700
+  urlPattern: 'Listening at (http://[^\\s]+)', startupTimeoutMs: 15000, idleTimeoutMs: 5000
 } satisfies DeclarativeAppTransport;
 
 it.each([
@@ -386,7 +389,7 @@ FIXTURE
     vi.unstubAllEnvs();
     await source.close();
   }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upgrade (on-demand install: %s)', async optIn => {
   const script = '#!/bin/sh\necho fixture-reply\n';
@@ -423,7 +426,7 @@ it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upg
   } finally {
     await source.close();
   }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap).each(['fresh', 'upgraded'])('launches the admitted secondary model through automatic chat (%s registry)', async cache => {
   const { adapter, directory, source } = await setupTransport({
@@ -458,10 +461,10 @@ it.skipIf(!realBwrap).each(['fresh', 'upgraded'])('launches the admitted seconda
     expect((await response.json()).choices[0].message.content).toBe(models[1]);
     expect(new RegistrySync({ directory }).current.adapters[0]).not.toHaveProperty('model');
   } finally { await pool.close(); await sync.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {
-  const { source, chat, complete, paths, directory, adapter } = await setupTransport(localHttp, httpFixture, realBwrap!, 1700);
+  const { source, chat, complete, paths, directory, adapter } = await setupTransport(localHttp, httpFixture, realBwrap!, 5000);
   const origin = () => readFile(join(paths.home, 'fixture-origin'), 'utf8');
   async function down(address: string) {
     await expect.poll(async () => fetch(address + '/health', { signal: AbortSignal.timeout(200) }).then(() => true, () => false)).toBe(false);
@@ -482,7 +485,8 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
     expect(sse).toContain('lookup');
     expect(sse).toContain('data: [DONE]');
     expect((await complete('third')).text).toBe(first.replace(':1:first', ':3:third'));
-    await expect.poll(() => readdir(paths.tmp)).toEqual([]);
+    // The idle shutdown removes the app workspace once localHttp.idleTimeoutMs passes.
+    await expect.poll(() => readdir(paths.tmp), { timeout: localHttp.idleTimeoutMs * 3 }).toEqual([]);
     expect((await complete('after idle')).text).toMatch(/:1:after idle$/);
 
     const beforeCrash = await origin();
@@ -499,7 +503,7 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
     await down(beforeClean);
     await expect(complete('after clean')).rejects.toMatchObject({ code: 'not_installed' });
   } finally { await source.close(); }
-}, 20000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('stops on native SSE refusal and falls back on an HTTP access denial', async () => {
   const { source, directory } = await setupTransport(localHttp, httpFixture, realBwrap!);
@@ -516,7 +520,7 @@ it.skipIf(!realBwrap)('stops on native SSE refusal and falls back on an HTTP acc
     expect(backup.complete).toHaveBeenCalledOnce();
     expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'access denial']);
   } finally { await pool.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('starts a fresh HTTP app for each set of project rules and discards that workspace', async () => {
   const { source, chat, paths } = await setupTransport(localHttp, httpFixture, realBwrap!);
@@ -537,7 +541,7 @@ it.skipIf(!realBwrap)('starts a fresh HTTP app for each set of project rules and
     expect(await readdir(paths.tmp)).toEqual([]);
     await run();
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realBwrap!);
@@ -549,7 +553,7 @@ it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app ann
     expect(await refused).toMatchObject({ code: 'refused' });
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('contains other wildcard listeners opened during a warm turn and rejects further dispatch', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, idleTimeoutMs: 30000 }, httpFixture, realBwrap!);
@@ -562,7 +566,7 @@ it.skipIf(!realBwrap)('contains other wildcard listeners opened during a warm tu
     await expect(complete('new isolated process')).resolves.toMatchObject({ text: expect.stringContaining(':1:new isolated process') });
     await expect(complete('test egress')).resolves.toMatchObject({ text: expect.stringContaining(':2:test egress') });
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('keeps Grunt responsive after an invalid HTTP status and starts a fresh server', async () => {
   const { source, complete, chat } = await setupTransport(localHttp, httpFixture, realBwrap!);
@@ -572,7 +576,7 @@ it.skipIf(!realBwrap)('keeps Grunt responsive after an invalid HTTP status and s
     expect(response.status).toBe(200);
     expect((await response.json()).choices[0].message.content).toMatch(/:1:recovered$/);
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realSeatbelt)('denies wildcard API binds under Seatbelt before the socket opens', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realSeatbelt!);
@@ -580,7 +584,7 @@ it.skipIf(!realSeatbelt)('denies wildcard API binds under Seatbelt before the so
     await expect(complete('never sent')).rejects.toMatchObject({ code: 'upstream' });
     await expect(readFile(join(paths.home, 'fixture-origin'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('stops the warm HTTP listener at source shutdown', async () => {
   const { urlPattern: _pattern, ...fixedPort } = localHttp;
@@ -592,7 +596,7 @@ it.skipIf(!realBwrap)('stops the warm HTTP listener at source shutdown', async (
     await expect(fetch(origin + '/health', { signal: AbortSignal.timeout(500) })).rejects.toThrow();
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the sandboxed offline persisted JSON TUI', async () => {
   const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
@@ -614,7 +618,7 @@ it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the s
     expect((await next.json()).choices[0].message.content).toBe('follow-up');
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 const freebuffOutput = {
   type: 'persisted-json', path: '.config/manicode/projects/*/chats/*/chat-messages.json',
@@ -633,7 +637,7 @@ it.skipIf(!realBwrap || !hasTmux)('answers a terminal prompt, reads the newest w
     // The TUI keeps redrawing past the deadline, so only the flag can end this reply.
     expect((await complete('STREAMED')).text).toBe('final answer');
   } finally { await source.close(); }
-}, 15000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('serves plain chat only and sends the CLI only user text', async () => {
   const fixture = `#!/usr/bin/env node
@@ -680,7 +684,7 @@ process.stdin.on('data', part => {
     const prompts = (await readFile(join(paths.home, 'prompts.log'), 'utf8')).split('\n');
     expect(prompts.slice(1, 3)).toEqual(['second', 'first']);
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 const mcpConfigFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } } satisfies Pick<DeclarativeAppConfig, 'mcpToolProxy'>;
 const foreignConfig = JSON.stringify({ mcpServers: { mine: { command: 'my-server' } } });
@@ -782,7 +786,7 @@ it.skipIf(!realBwrap)('runs a one-shot app with file input and MCP tools, with t
     expect((await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
       { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text).toBe('tool said ok');
   } finally { await source.close(); }
-}, 20000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap)('keeps the MCP config in the work directory, so home writes during a session persist', async () => {
   const { source, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
@@ -863,7 +867,7 @@ process.stdin.on('data', part => {
     await expect(complete('hung')).rejects.toMatchObject({ code: 'timeout' });
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
-}, 10000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux).each([
   { name: 'reports the request cwd in a boxed TUI without exposing its host files', tools: {}, withTools: false, client: true },
@@ -915,7 +919,7 @@ process.stdin.on('data', part => {
       : ['const double = x => x * 2;', '/sandbox/work', '/sandbox/work', '/sandbox/work', '', false, true, ['/sandbox/pkg/patched-freebuff.js']]);
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
-}, 10000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it('replaces the native Hermes system cwd when it cannot mount the workspace at the request path', async () => {
   const sandbox = '/sandbox/work';
@@ -968,7 +972,7 @@ process.stdin.on('data', part => {
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body.choices[0].message.content).toBe('exit reply');
   } finally { await source.close(); }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!hasTmux || process.platform === 'win32')('terminates the pane process group even when a child ignores terminal hangup', async () => {
   const directory = await makeTemp('grunt-pane-group-');
@@ -1011,9 +1015,8 @@ it.skipIf(process.platform === 'win32')('refuses reads through a symlinked app o
 });
 
 describe('DeclarativeApp end-to-end inside real bwrap', () => {
-  it('supports browser-url auth (via xdg-open), single-login reuse, delegated oneshot-exec continuation, replay safety, and quiet maintenance', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('supports browser-url auth (via xdg-open), single-login reuse, delegated oneshot-exec continuation, replay safety, and quiet maintenance', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-oneshot-');
     const hostProjectDir = await makeTemp('grunt-secret-project-');
@@ -1183,11 +1186,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(completeSpy).toHaveBeenCalledOnce();
 
     await source.close();
-  }, 15000);
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it.each([false, true])('sends user text and enforces the ACP tool boundary (MCP: %s)', async native => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap).each([false, true])('sends user text and enforces the ACP tool boundary (MCP: %s)', async native => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-acp-');
     const acpScript = [
@@ -1357,11 +1359,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
 
     await source.close();
-  }, 15000);
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('records durable signup backoff when browser login fails', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('records durable signup backoff when browser login fails', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-backoff-');
     const cliScript = '#!/usr/bin/env node\nconsole.log("https://auth.fail.example/go"); process.exit(1);\n';
@@ -1411,11 +1412,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     })).rejects.toThrow(/backed off/i);
     expect(secondSignup).not.toHaveBeenCalled();
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('serializes concurrent setup calls so only one login runs and persists backoff before login starts', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('serializes concurrent setup calls so only one login runs and persists backoff before login starts', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-lock-');
     const cliScript = [
@@ -1504,11 +1504,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     })).rejects.toThrow();
     expect(await isDeclarativeAppBackedOff(hangAdapter.id, abortDir)).toBe(true);
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('preserves the original Squire failure reason instead of masking it with AbortError', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('preserves the original Squire failure reason instead of masking it with AbortError', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-err-');
     const cliScript = '#!/usr/bin/env node\nconsole.log("https://auth.err.example/go");\nsetInterval(() => {}, 1000);\n';
@@ -1553,11 +1552,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(seenGoal).toContain('Err CLI sign-in');
     expect(seenGoal).not.toContain('CLI CLI');
     expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('classifies ACP HTTP 403 / pricingUrl errors as refused and supports stdin promptInput with fstat(0).isFile()', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('classifies ACP HTTP 403 / pricingUrl errors as refused and supports stdin promptInput with fstat(0).isFile()', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-regress-');
     const acpScript = [
@@ -1674,11 +1672,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     }, AbortSignal.timeout(15000));
     expect(reply.text).toBe('got:hello stdin');
     await stdinSource.close();
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('seeds seedFiles before login, honors force over signupBackoffUntil, and cancels a lingering browser signup once CLI login succeeds', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('seeds seedFiles before login, honors force over signupBackoffUntil, and cancels a lingering browser signup once CLI login succeeds', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-dapp-seed-cancel-');
     const cliScript = [
@@ -1781,12 +1778,11 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(signup).toHaveBeenCalledTimes(1);
     expect(cancelSignup).toHaveBeenCalledWith('seed-app');
     expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 
-  it('Reproduction omi-squire-unavailable: recovers from Omi 2-device backoff with force, verifies available(), and runs omi logout on clean', async () => {
+  it('Reproduction omi-squire-unavailable: recovers from Omi 2-device backoff with force, verifies available(), and runs omi logout on clean', async ctx => {
     const omi = historicalAdapter('omi');
-    expect(isDeclarativeAppAdapter(omi)).toBe(true);
-    if (!isDeclarativeAppAdapter(omi)) return;
+    if (!isDeclarativeAppAdapter(omi)) throw new Error('omi must stay a declarative app adapter');
     expect(omi.declarativeApp.auth.type).toBe('device-code');
     if (omi.declarativeApp.auth.type === 'device-code') {
       expect(omi.declarativeApp.auth.logoutArgs).toEqual(['logout']);
@@ -1795,8 +1791,8 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(omi.hints).toContain('cli.builditomi.com/account');
     expect(omi.hints).toContain('Sign out');
 
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+    if (!realBwrap) return ctx.skip('needs a real bwrap sandbox');
+    const backend = realBwrap;
 
     const configDir = await makeTemp('grunt-dapp-omi-repro-');
     const cliScript = [
@@ -1892,12 +1888,11 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
 
     // Teardown runs omi logout before deleting the sandbox directory.
     expect(await cleanAppSandbox(adapter.id, configDir, { adapter, backend })).toBe(true);
-  });
+  }, SANDBOX_TEST_TIMEOUT_MS);
 });
 
-it('drives parallel native tool turns through a live sandbox process and reaps abandoned work', async ctx => {
-  const backend = await detectSandboxBackend();
-  if (backend?.kind !== 'bwrap') return ctx.skip();
+it.skipIf(!realBwrap)('drives parallel native tool turns through a live sandbox process and reaps abandoned work', async () => {
+  const backend = realBwrap!;
   const directory = await makeTemp('grunt-native-mcp-');
   const archive = await packCliTarGz('fixture', `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -1969,7 +1964,7 @@ async function rpc(method, params) {
       await vi.waitFor(async () => { await expect(probe()).rejects.toThrow(); }, { timeout: 6000 });
     }
   } finally { await source.close(); }
-}, 25000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('bounds pty-tui startup and quiet replies by configured timeoutMs over streaming HTTP while keeping fallback terminal cutoffs when unconfigured', async () => {
   const makeFixture = (bootDelayMs: number, replyDelayMs: number) => `#!/usr/bin/env node
@@ -2208,7 +2203,7 @@ process.stdin.on('data', part => {
     await pool.close();
     await store.close();
   }
-}, 25000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('Reproduction cli-history-user-turn-1: replays full multi-turn history ending in a user message on Hermes tool and plain turns', async () => {
   const directory = await makeTemp('grunt-hermes-history-');
@@ -2336,7 +2331,7 @@ process.stdin.on('data', part => {
     vi.unstubAllGlobals();
     await pool.close();
   }
-}, 25000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP turns, rejects aborted concurrent waiters without corrupting the paused session, and releases the lock on completion', async () => {
   const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
@@ -3108,7 +3103,7 @@ process.stdin.on('data', part => {
     probe.close();
     await session.close();
   }
-}, 25000);
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it('classifies missing sandbox binary ENOENT on LocalHttpApp.start as not_installed and rethrows quota/aborts in DeclarativeApp.available', async () => {
   const dir = await makeTemp('grunt-http-enoent-');
@@ -3268,7 +3263,7 @@ server.listen(port, '127.0.0.1', () => process.stdout.write('READY:' + port + '\
   } finally {
     await source.close();
   }
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it.skipIf(!realBwrap || !hasTmux)('reserves a final terminal-auth status probe before confirmation expires', async () => {
   const { source } = await setupTransport({
@@ -3296,7 +3291,7 @@ if (process.argv[2] === 'login') {
     squire: () => ({})
   });
   await source.close();
-});
+}, SANDBOX_TEST_TIMEOUT_MS);
 
 it('reads Freebuff login and refusal screens from the Freebuff runtime hook, not the generic PTY transport', () => {
   const base = {

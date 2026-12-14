@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -30,6 +30,9 @@ import createOpenCodeRuntimePlugin, {
 import { createJsonUsageScanner, isStreamOptionsRejection } from './wire-inspection.js';
 import { Sources } from './source.js';
 
+const detectedBackend = await sandbox.detectSandboxBackend();
+// Real OpenCode sandbox tests need Linux bwrap; elsewhere they report as skipped.
+const realBwrap = detectedBackend?.kind === 'bwrap' ? detectedBackend : undefined;
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -180,9 +183,8 @@ plugin.event({ event: { type: 'message.part.updated', properties: { part: { id: 
   ]);
 });
 
-it('Reproduction meter-gap-1: meters OpenCode ACP tool turns and text turns into DiagnosticsStore without unknownInput', async () => {
-  const backend = await sandbox.detectSandboxBackend();
-  if (!backend || backend.kind !== 'bwrap') return;
+it.skipIf(!realBwrap)('Reproduction meter-gap-1: meters OpenCode ACP tool turns and text turns into DiagnosticsStore without unknownInput', async () => {
+  const backend = realBwrap!;
 
   const configDir = await makeTemp('grunt-opencode-acp-meter-');
   const diagDir = await makeTemp('grunt-opencode-diag-');
@@ -564,9 +566,8 @@ process.stdout.write(JSON.stringify(calls));
   }
 });
 
-it('waits for delayed OpenCode ACP tool-turn usage (>300ms) and prevents late frames from landing on the resumed turn', async () => {
-  const backend = await sandbox.detectSandboxBackend();
-  if (!backend || backend.kind !== 'bwrap') return;
+it.skipIf(!realBwrap)('waits for delayed OpenCode ACP tool-turn usage (>300ms) and prevents late frames from landing on the resumed turn', async () => {
+  const backend = realBwrap!;
 
   const configDir = await makeTemp('grunt-opencode-delayed-');
   const diagDir = await makeTemp('grunt-opencode-delayed-diag-');
@@ -752,9 +753,8 @@ process.stdout.write(JSON.stringify({ pulledBeforeCancel, cancelled, calls }));
   expect(usages).toEqual([{ inputTokens: 321, outputTokens: 54 }]);
 });
 
-it('keeps post-USAGE_END step-finish fallback usage eligible on OpenCode ACP tool sessions, deduplicates wire usage, and ignores malformed IDs', async () => {
-  const backend = await sandbox.detectSandboxBackend();
-  if (!backend || backend.kind !== 'bwrap') return;
+it.skipIf(!realBwrap)('keeps post-USAGE_END step-finish fallback usage eligible on OpenCode ACP tool sessions, deduplicates wire usage, and ignores malformed IDs', async () => {
+  const backend = realBwrap!;
 
   const configDir = await makeTemp('grunt-opencode-fallback-');
   const diagDir = await makeTemp('grunt-opencode-fallback-diag-');
@@ -856,7 +856,8 @@ it('keeps post-USAGE_END step-finish fallback usage eligible on OpenCode ACP too
   }
 }, 20000);
 
-it('backfills the originating attempt when OpenCode emits fallback usage after tool publication, and handles string errors, truncated echoes, and escaped SSE keys', async () => {
+it.skipIf(!realBwrap)('backfills the originating attempt when OpenCode emits fallback usage after tool publication, and handles string errors, truncated echoes, and escaped SSE keys', async () => {
+  const backend = realBwrap!;
   // 1. Plugin-level checks: truncated echoed prompt (no retry), string-valued error (retries), escaped SSE usage key.
   const dir = await makeTemp('grunt-opencode-str-err-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
@@ -941,8 +942,6 @@ process.stdout.write(JSON.stringify(calls));
   ]);
 
   // 2. End-to-end ACP event order: Turn 1 publishes tool call & writes attempt.finish before fallback arrives.
-  const backend = await sandbox.detectSandboxBackend();
-  if (!backend || backend.kind !== 'bwrap') return;
 
   const configDir = await makeTemp('grunt-opencode-postpub-');
   const diagDir = await makeTemp('grunt-opencode-postpub-diag-');
@@ -1349,13 +1348,11 @@ it('copies and bundles the extracted OpenCode runtime plugin reliably in built d
     }
   }
 
-  // Verify standalone daemon.mjs copied to an isolated folder with no sibling plugin file still embeds the plugin source.
+  // Verify the built daemon.mjs copied to an isolated folder with no sibling plugin file still embeds the plugin source.
+  // This reuses the single build above; daemon-bundle.test.ts covers the --daemon-only entry point.
   const isolated = await makeTemp('grunt-opencode-daemon-isolated-');
   const standaloneDaemon = join(isolated, 'daemon.mjs');
-  execFileSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--daemon-only', standaloneDaemon], {
-    cwd: repoRoot,
-    stdio: 'pipe'
-  });
+  await copyFile(join(builtOutDir, 'local/daemon.mjs'), standaloneDaemon);
   const daemonSource = await readFile(standaloneDaemon, 'utf8');
   expect(daemonSource).toContain('GRUNT_ACP_USAGE ');
   expect(daemonSource).toContain(OPENCODE_RUNTIME_READY_FILE);

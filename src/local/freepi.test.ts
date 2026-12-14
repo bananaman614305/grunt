@@ -85,14 +85,24 @@ describe('Free-Pi guarded official API', () => {
   });
   it('enforces its fixed request deadline on stalled Free-Pi POST requests', async () => {
     const f = fixture();
+    // Hand Free-Pi a request deadline the test fires once the POST is stalled, instead of shrinking the real one.
     const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => realTimeout(ms === 180000 ? 25 : ms));
+    const deadline = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 180_000 ? deadline.signal : realTimeout(ms));
     const base = f.fetcher.getMockImplementation()!;
-    f.fetcher.mockImplementation((url, init) => new URL(String(url)).pathname === '/v1/chat/completions'
-      ? new Promise<Response>(() => {})
-      : base(url, init));
+    let stalled!: () => void;
+    const posted = new Promise<void>(resolve => { stalled = resolve; });
+    f.fetcher.mockImplementation((url, init) => {
+      if (new URL(String(url)).pathname !== '/v1/chat/completions') return base(url, init);
+      stalled();
+      return new Promise<Response>(() => {});
+    });
     try {
-      await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+      const completion = f.source.complete(request(), new AbortController().signal);
+      await posted;
+      expect(timeoutSpy).toHaveBeenCalledWith(180_000);
+      deadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+      await expect(completion).rejects.toMatchObject({ code: 'timeout' });
     } finally { timeoutSpy.mockRestore(); }
   });
   it('fails closed on a postflight wallet change', async () => {

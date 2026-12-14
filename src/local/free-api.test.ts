@@ -30,7 +30,7 @@ it('uses the idle watchdog after progress on a buffered FreeApi call', async () 
   }), { headers: { 'content-type': 'text/event-stream' } }) });
   const pool = new Sources([source], undefined, new Set(), 50);
   try {
-    await expect(pool.complete({ ...request, model: 'nous' }, AbortSignal.timeout(500), onText)).rejects.toMatchObject({
+    await expect(pool.complete({ ...request, model: 'nous' }, AbortSignal.timeout(10_000), onText)).rejects.toMatchObject({
       code: 'timeout', replay: 'safe', message: expect.stringContaining('was silent')
     });
     expect(cancelled).toHaveBeenCalledOnce();
@@ -536,18 +536,14 @@ it('reports a response timeout after headers without diagnostics', async () => {
 });
 
 it.each(['caller', 'shutdown', 'timeout'] as const)('returns no reply when the %s stops the attempt while a JSON body is still arriving', async phase => {
-  // The body ignores the abort signal, so only an abort-aware read can stop it.
-  const body = () => new Response(new ReadableStream<Uint8Array>({
-    async start(controller) {
-      await new Promise(resolve => setTimeout(resolve, 60));
-      controller.enqueue(new TextEncoder().encode(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'late' } }] })));
-      controller.close();
-    }
-  }), { headers: { 'Content-Type': 'application/json' } });
-  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => body(), timeout: phase === 'timeout' ? 20 : 1000 });
+  // The body ignores the abort signal and never finishes, so only an abort-aware read can stop it.
+  let arriving!: () => void;
+  const bodyStarted = new Promise<void>(resolve => { arriving = resolve; });
+  const body = () => new Response(new ReadableStream<Uint8Array>({ start() { arriving(); } }), { headers: { 'Content-Type': 'application/json' } });
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => body(), timeout: phase === 'timeout' ? 20 : 60_000 });
   const caller = new AbortController();
   const pending = source.complete(request, caller.signal);
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await bodyStarted;
   if (phase === 'caller') caller.abort(new Error('caller cancellation fixture'));
   if (phase === 'shutdown') await source.close();
   if (phase === 'caller') await expect(pending).rejects.toThrow('caller cancellation fixture');

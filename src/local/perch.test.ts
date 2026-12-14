@@ -395,12 +395,13 @@ it('cancels the owned PTY native group even when its child ignores terminal hang
   const controller = new AbortController(), pending = runPerchMemorySettings(path, { cwd: directory, env: process.env, signal: controller.signal });
   const rejected = expect(pending).rejects.toBeInstanceOf(Error); let pid: number | undefined;
   try {
-    for (let n = 0; n < 50; n++) { try { pid = Number(await readFile(pidFile, 'utf8')); break; } catch { await new Promise(resolveWait => setTimeout(resolveWait, 10)); } }
-    expect(pid).toBeGreaterThan(1); controller.abort(); await rejected;
-    for (let n = 0; n < 20; n++) { try { process.kill(pid!, 0); } catch { break; } await new Promise(resolveWait => setTimeout(resolveWait, 10)); }
-    expect(() => process.kill(pid!, 0)).toThrow(); expect(() => process.kill(unrelated.pid!, 0)).not.toThrow();
+    // Wait for the native child to start, then for its whole group to be gone, however long a loaded host takes.
+    await expect.poll(async () => (pid = Number(await readFile(pidFile, 'utf8').catch(() => ''))), { timeout: 10_000, interval: 10 }).toBeGreaterThan(1);
+    controller.abort(); await rejected;
+    const alive = () => { try { process.kill(pid!, 0); return true; } catch { return false; } };
+    await expect.poll(alive, { timeout: 5_000, interval: 10 }).toBe(false); expect(() => process.kill(unrelated.pid!, 0)).not.toThrow();
   } finally {
     controller.abort(); await pending.catch(() => {}); if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* Already cleaned. */ }
     unrelated.kill('SIGKILL'); await new Promise(resolveExit => unrelated.once('close', resolveExit));
   }
-});
+}, 20_000);

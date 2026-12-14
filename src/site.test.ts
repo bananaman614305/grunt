@@ -9,6 +9,15 @@ const registry = JSON.parse(readFileSync(new URL("../site/registry.json", import
   adapters: { id: string }[];
   retired?: string[];
 };
+// Steps of the site workflow's single job: each one's full text, name and run script.
+const workflowSteps = siteWorkflow.split(/^      - /m).slice(1).map((body) => {
+  const name = body.startsWith("name: ") ? body.slice("name: ".length, body.indexOf("\n")) : "";
+  const block = body.match(/^ {8}run: \|\n((?: {10}.*\n?)+)/m)?.[1];
+  const run = block ? block.replace(/^ {10}/gm, "").trim() : (body.match(/^(?: {8})?run: (.+)$/m)?.[1] ?? "").trim();
+  return { name, body, run };
+});
+const workflowTriggers = { push: JSON.parse(siteWorkflow.match(/^    paths: (\[.*\])$/m)?.[1] ?? "[]") as string[] };
+const stagedChecks = () => [...(workflowSteps.find((step) => step.name === "Check staged site")?.run ?? "").matchAll(/^test -f (\S+)$/gm)].map((match) => match[1]);
 const enabled = registry.adapters.map((a) => a.id).filter((id) => !disabledAdapters.has(id));
 const idOf = (name: string) => name.toLowerCase().replace(/\s+/g, "");
 const texts = (pattern: RegExp) => [...html.matchAll(pattern)].map((m) => m[1].trim());
@@ -57,38 +66,37 @@ describe("grunt.run landing page", () => {
     expect(existsSync(new URL("../site/_redirects", import.meta.url))).toBe(false);
     expect(existsSync(new URL("../site/_headers", import.meta.url))).toBe(false);
 
-    expect(siteWorkflow).toContain('"site/**"');
-    expect(siteWorkflow).toContain('"registry/adapters.json"');
-    expect(siteWorkflow).toContain('"registry/mcp-tool-proxies.json"');
-    expect(siteWorkflow).toContain('"registry/v5-apps.json"');
-    expect(siteWorkflow).toContain('"src/registry-publish.ts"');
-    expect(siteWorkflow).toContain('".github/workflows/site.yml"');
-    expect(siteWorkflow).toContain("contents: read");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json");
-    expect(siteWorkflow).toContain("node scripts/registry-pages.mjs freeze dist/site");
-    expect(siteWorkflow).toContain("cp dist/site/registry.json dist/site/v1/registry");
-    expect(siteWorkflow).toContain("src/registry-publish.ts registry/adapters.json --publish-v11 dist/site/v11/registry.json");
-    expect(siteWorkflow).not.toContain('--publish-v10');
-    expect(siteWorkflow).toContain("src/registry.ts dist/site/v11/registry.json");
-    expect(siteWorkflow).toContain("dist/site/.nojekyll");
-    expect(siteWorkflow).toContain("site/CNAME");
-    expect(siteWorkflow).toContain("site/favicon.svg");
-    expect(siteWorkflow).toContain("printf '/v1/registry\\n  Content-Type: application/json; charset=utf-8\\n' > dist/site/_headers");
+    // Structural workflow invariants rather than a copy of each shell line.
+    expect(workflowTriggers.push).toEqual(expect.arrayContaining(["site/**", "registry/adapters.json", "src/registry-publish.ts", ".github/workflows/site.yml"]));
+    expect(siteWorkflow).toMatch(/^  push:\n    branches: \[main\]$/m);
+    expect(siteWorkflow).toMatch(/^  workflow_dispatch:$/m);
+    expect(siteWorkflow).toMatch(/^permissions:\n  contents: read\n(?! )/m);
 
-    const deploy = siteWorkflow.match(/- name: Deploy to Cloudflare Pages\n([\s\S]*)$/)?.[1] ?? "";
-    expect(deploy).toContain("if: github.ref == 'refs/heads/main'");
-    expect(deploy).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}");
-    expect(deploy).toContain("CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}");
-    expect(deploy).toMatch(/run: npx --yes wrangler@\d+\.\d+\.\d+ pages deploy dist\/site --project-name grunt-run --branch main\n/);
+    const names = workflowSteps.map((step) => step.name);
+    const stepWith = (pattern: RegExp) => workflowSteps.findIndex((step) => pattern.test(step.run));
+    const freeze = stepWith(/scripts\/registry-pages\.mjs freeze dist\/site/);
+    const publish = stepWith(/src\/registry-publish\.ts registry\/adapters\.json --publish-v\d+ dist\/site\//);
+    const check = names.indexOf("Check staged site");
+    const deploy = names.indexOf("Deploy to Cloudflare Pages");
+    expect(freeze).toBeGreaterThan(-1);
+    expect(publish).toBeGreaterThanOrEqual(freeze);
+    // Within the staging step, the frozen registries exist before the current version is published.
+    expect(workflowSteps[publish]!.run.indexOf("--publish-v")).toBeGreaterThan(workflowSteps[freeze]!.run.indexOf("freeze"));
+    expect(check).toBeGreaterThan(publish);
+    expect(deploy).toBe(workflowSteps.length - 1);
+    expect(deploy).toBeGreaterThan(check);
 
-    const freezeIndex = siteWorkflow.indexOf("scripts/registry-pages.mjs freeze");
-    const publishIndex = siteWorkflow.indexOf("--publish-v11");
-    const checkIndex = siteWorkflow.indexOf("name: Check staged site");
-    const deployIndex = siteWorkflow.indexOf("name: Deploy to Cloudflare Pages");
-    expect(freezeIndex).toBeGreaterThan(-1);
-    expect(freezeIndex).toBeLessThan(publishIndex);
-    expect(publishIndex).toBeLessThan(checkIndex);
-    expect(checkIndex).toBeLessThan(deployIndex);
+    // Every site file the staging step copies exists, and the check step verifies the staged entry points.
+    const copied = [...workflowSteps[freeze]!.run.matchAll(/(?<![\w/])site\/[\w.-]+/g)].map((match) => match[0]);
+    expect(copied).toEqual(expect.arrayContaining(["site/index.html", "site/CNAME", "site/favicon.svg"]));
+    for (const file of copied) expect(existsSync(new URL(`../${file}`, import.meta.url)), file).toBe(true);
+    expect(stagedChecks()).toEqual(expect.arrayContaining(["dist/site/index.html", "dist/site/.nojekyll", "dist/site/registry.json", "dist/site/v1/registry"]));
+
+    const deployStep = workflowSteps[deploy]!;
+    expect(deployStep.body).toContain("if: github.ref == 'refs/heads/main'");
+    expect(deployStep.body).toContain("CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}");
+    expect(deployStep.body).toContain("CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}");
+    expect(deployStep.run).toMatch(/^npx --yes wrangler@\d+\.\d+\.\d+ pages deploy dist\/site --project-name grunt-run --branch main$/);
 
     for (const forbidden of ["pages: write", "id-token: write", "github-pages", "actions/configure-pages@", "actions/upload-pages-artifact@", "actions/deploy-pages@"]) {
       expect(siteWorkflow).not.toContain(forbidden);
@@ -101,10 +109,8 @@ describe("grunt.run landing page", () => {
     const harnessesHtml = readFileSync(harnessesPath, "utf8");
 
     expect(html).toContain('href="/harnesses"');
-    expect(siteWorkflow).toContain("site/harnesses.html");
-    expect(siteWorkflow).toContain("dist/site/harnesses/index.html");
-    expect(siteWorkflow).toContain("test -f dist/site/harnesses.html");
-    expect(siteWorkflow).toContain("test -f dist/site/harnesses/index.html");
+    // The site workflow stages and checks both /harnesses.html and /harnesses/.
+    expect(stagedChecks()).toEqual(expect.arrayContaining(["dist/site/harnesses.html", "dist/site/harnesses/index.html"]));
 
     expect(harnessesHtml).toContain("https://grunt.run/harnesses");
     expect(harnessesHtml).toContain("http://127.0.0.1:8788/v1");

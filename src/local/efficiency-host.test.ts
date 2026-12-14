@@ -186,24 +186,27 @@ it('observes a pending verification once while the execution host continues poll
   const f = await fixture();
   const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
+  let runs = 0;
   const host = await openExecutionHost(f.policy, { exec: f.exec, runner: async () => {
+    runs++;
     started.resolve();
     await finish.promise;
     return { exitCode: 0 };
   } });
   const verification = createVerificationBrokerFileClient({ projectRoot: f.projectRoot, inboxDirectory: join(f.policy.channelDirectory, 'verification-inbox'), resultDirectory: join(f.policy.channelDirectory, 'verification-results') });
   const check = await verification.start({ planId: 'release', checkId: 'tests' }, { cwd: f.projectRoot });
-  const observeRejection = vi.spyOn(Promise.prototype, 'catch');
   const controller = new AbortController();
   const serving = host.serve(controller.signal);
   try {
     await started.promise;
+    // The host polls every 300ms. Across at least two polls the pending check is neither launched again nor finished.
     await delay(750);
-    expect(new Set(observeRejection.mock.contexts).size).toBe(observeRejection.mock.contexts.length);
+    expect(runs).toBe(1);
+    expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).not.toMatchObject({ state: 'completed' });
     finish.resolve();
     await vi.waitFor(async () => expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).toMatchObject({ state: 'completed' }));
+    expect(runs).toBe(1);
   } finally {
-    observeRejection.mockRestore();
     finish.resolve();
     controller.abort();
     await serving;
@@ -352,7 +355,7 @@ it('awaits group escalation after a redirected descendant ignores TERM and its p
   const root = await mkdtemp(join(tmpdir(), 'grunt-host-cancellation-')); roots.push(root); const marker = join(root, 'descendant.pid');
   const controller = new AbortController();
   const running = executionHostExec(['/bin/sh', '-c', 'sh -c \'trap "" TERM; echo $$ > "$1"; exec sleep 30\' child "$1" >/dev/null 2>&1 & wait', 'parent', marker], { signal: controller.signal, timeoutMs: 5000 });
-  for (let retry = 0; retry < 100; retry++) { try { await readFile(marker); break; } catch { await new Promise(done => setTimeout(done, 10)); } }
+  await expect.poll(() => readFile(marker, 'utf8').then(() => true, () => false), { timeout: 4000, interval: 10 }).toBe(true);
   const pid = Number(await readFile(marker, 'utf8')); controller.abort(); await running;
   let live = false;
   try { const stat = await readFile('/proc/' + pid + '/stat', 'utf8'); live = stat.split(') ').at(-1)!.split(' ')[0] !== 'Z'; } catch { /* process already reaped */ }

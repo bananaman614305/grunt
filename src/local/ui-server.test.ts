@@ -16,6 +16,7 @@ import { collectUiSnapshot, withSummaries } from './ui-data.js';
 import type { UiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, renderUiHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
+import { fmtNum } from './ui-format.js';
 import { encodeQrMatrix, renderTerminalQr } from './ui-qr.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
@@ -625,12 +626,6 @@ describe('UI server security boundaries, DESIGN.md assets, and headless modes', 
     expect(UI_CSS).toContain('prefers-reduced-motion');
     expect(UI_CLIENT_JS).not.toContain('innerHTML');
     expect(UI_CLIENT_JS).not.toContain('style:');
-    // Reasoning tokens are a subset of outputTokens and must never be added on top of output.
-    expect(UI_CLIENT_JS).not.toContain('+ t.reasoning');
-    expect(UI_CLIENT_JS).not.toContain('+ b.reasoning');
-    expect(UI_CLIENT_JS).not.toContain('+ cur.reasoning');
-    expect(UI_CLIENT_JS).not.toContain('+ r.tokens.reasoning');
-    expect(UI_CLIENT_JS).not.toContain('+ trsn');
 
     // Host rebinding rejected.
     const badHost = await app.request('http://evil.example:8789/', { headers: { Host: 'evil.example:8789' } });
@@ -1164,6 +1159,51 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     await dom.setSnapshot(withSummaries({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' }));
     expect(dom.el('sumState').textContent).toBe('Daemon offline');
     expect(dom.el('sumDot').className).toBe('dot failure');
+  });
+
+  it('counts reasoning tokens inside output and never adds them on top', async () => {
+    const now = Date.UTC(2026, 11, 2, 0, 45, 0);
+    const curHour = Math.floor(now / 3600000) * 3600000;
+    const hist = Array.from({ length: 18 }, () => 0);
+    // 1,000 input + 300 output, of which 200 are reasoning: every total is 1,300, never 1,500.
+    const snap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: { version: 1, updatedAt: now, activeRequests: 0, poolState: 'idle', sources: [{ id: 'tokenharbor', state: 'ready', active: 0, routable: true }] },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        },
+        metrics: {
+          version: 1,
+          streamId: '00000000-0000-4000-8000-000000000079',
+          window: { since: now - 86400000, until: now, alignedSince: curHour, alignedUntil: curHour + 3600000 },
+          coverage: { startedAt: curHour, retainedFrom: curHour, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: true, droppedEvents: 0, persistentDroppedEvents: 0 },
+          ingestionHealth: { enabled: true, available: true, queued: 0, droppedEvents: 0 },
+          histogram: { upperBoundsMs: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000], overflowBucket: true, cumulative: false },
+          buckets: [{
+            hour: curHour,
+            dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+            count: 1, durationCount: 1, durationSumMs: 500, durationMaxMs: 500, durationHistogram: hist,
+            inputTokens: 1000, cachedInputTokens: 0, uncachedInputTokens: 0,
+            outputTokens: 300, reasoningTokens: 200, unknownInput: 0, unknownCachedInput: 1, unknownOutput: 0, unknownReasoning: 0
+          }],
+          limits: { retentionDays: 30, maxRows: 50000, maxSeriesPerHour: 256, maxSeenEventIds: 200000 }
+        }
+      })
+    });
+    expect(snap.totals).toMatchObject({ input: 1000, output: 300, reasoning: 200 });
+
+    const dom = await renderClientDom(snap, now);
+    expect(dom.el('sumTok').textContent).toBe(fmtNum(1300));
+    expect(dom.el('chartReadout').textContent).toContain(`${fmtNum(1300)} tok (in ${fmtNum(1000)} · out ${fmtNum(300)}, incl. ${fmtNum(200)} rsn)`);
+    expect(dom.el('chartBars').children).toHaveLength(1);
+    expect(renderStaticSnapshotHtml(snap)).toContain(fmtNum(1300));
+    expect(renderStaticSnapshotHtml(snap)).not.toContain(fmtNum(1500));
   });
 
   it('leads with cache hit rate pill, guards low samples (<1000 measured tokens), and smart-selects the latest substantive chart hour', async () => {

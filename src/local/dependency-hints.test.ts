@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -45,10 +46,51 @@ import { observeCommand } from './observe-cli.js';
 import { vaultCommand } from './vault-cli.js';
 import { installMistralVibe } from './mistral-vibe-setup.js';
 import { setupNous } from './nous-setup.js';
-import { installDeclarativeApp } from './app-sandbox.js';
-import { command } from './wizard.js';
+import { installDeclarativeApp, requireSandboxBackend } from './app-sandbox.js';
+import { command, preflight } from './wizard.js';
 
 const has = (...bins: string[]) => (name: string) => bins.includes(name);
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+// The Trusty Squire version Grunt pins in package.json; recovery commands must install exactly that build.
+const PINNED_SQUIRE_VERSION = (JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+  dependencies: Record<string, string>;
+}).dependencies['@trusty-squire/mcp']!;
+
+// Returns the inline ES module a Squire recovery command runs, checking the shell wrapper around it.
+function squireProgram(command: string) {
+  const prefix = `npx --yes --package=@trusty-squire/mcp@${PINNED_SQUIRE_VERSION} node --input-type=module -e '`;
+  expect(command.startsWith(prefix), command.slice(0, prefix.length)).toBe(true);
+  expect(command.endsWith("'")).toBe(true);
+  const program = command.slice(prefix.length, -1);
+  // A single quote would end the shell argument early.
+  expect(program).not.toContain("'");
+  return program;
+}
+
+// Checks that the program parses and that every Squire module and export it loads exists in the pinned package.
+function expectSquireProgramMatchesPinnedPackage(program: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'grunt-squire-program-'));
+  tempDirs.push(dir);
+  const file = join(dir, 'program.mjs');
+  writeFileSync(file, program);
+  execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  const imports = [...program.matchAll(/(?:const|let)\s*\{([^{}]*)\}\s*=\s*await import\(u\(([^()]*)\)\)/g)].map(([, names, path]) => ({
+    path: (JSON.parse(`[${path}]`) as string[]).join('/'),
+    names: names!.split(',').map(name => name.split(':')[0]!.trim()).filter(Boolean)
+  }));
+  expect(imports.length).toBe([...program.matchAll(/import\(u\(/g)].length);
+  const missing = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const imports = ${JSON.stringify(imports)};
+    const missing = [];
+    for (const { path, names } of imports) {
+      const mod = await import(${JSON.stringify(pathToFileURL(join(repoRoot, 'node_modules', '@trusty-squire', 'mcp', 'dist')).href)} + '/' + path);
+      for (const name of names) if (!(name in mod)) missing.push(path + ' ' + name);
+    }
+    console.log(JSON.stringify(missing));
+    process.exit(0);
+  `], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, TRUSTY_SQUIRE_PROFILE: 'grunt' } });
+  expect(JSON.parse(missing.trim().split('\n').at(-1)!)).toEqual([]);
+}
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -230,12 +272,8 @@ describe('dependency-hints', () => {
   });
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
-    expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
-    expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
+    expect(squireProgram(SQUIRE_CONNECT_COMMAND)).toContain('--profile-name=grunt');
+    squireProgram(SQUIRE_UPDATE_COMMAND);
 
     expect(harnessInstallCommand('pi')).toBe('npm install --global @earendil-works/pi-coding-agent');
     expect(harnessInstallCommand('opencode')).toBe('npm install --global opencode-ai');
@@ -313,26 +351,9 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
       expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
-      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('SKIP_VERSION_CHECK');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('BrokerClient.connect');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('SKIP_VERSION_CHECK');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerUnitMarkerSync(CHROME_PROFILE_DIR).kind === "absent"');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('/trusty-squire-broker');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('parseSquireBrokerArgv');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('versionFromBrokerEntry');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('processBirthIdentityState');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('lsof is unavailable');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('/proc/net/unix');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('launchctl');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('if (process.platform !== "linux") return true;');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('b.version === null');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerAccountBinding(resolveNamedProfileDir(p))');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('!b.profileDir');
+      // Contract: both commands run a valid module against the pinned package and load only modules and
+      // exports that package provides. squire-connection.test.ts runs the update program against live brokers.
+      for (const command of [SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND]) expectSquireProgramMatchesPinnedPackage(squireProgram(command));
       expect(SQUIRE_CONNECT_COMMAND).not.toContain('\\');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('\\');
       expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
@@ -451,18 +472,25 @@ describe('dependency-hints', () => {
         expect(content, `${file} must not suggest removed @trusty-squire/mcp install/login subcommands`)
           .not.toMatch(/npx\s+@trusty-squire\/mcp(?:@latest)?\s+(?:install|login)\b/);
       }
+    });
 
-      const appSandboxSrc = await readFile(join(localDir, 'app-sandbox.ts'), 'utf8');
-      expect(appSandboxSrc).toContain('bwrapInstallCommand(');
-      expect(appSandboxSrc).toContain('npmInstallCommand(');
-      expect(appSandboxSrc).toContain('uvInstallCommand(');
-      expect(appSandboxSrc).toContain('tarInstallCommand(');
+    it.skipIf(process.platform !== 'linux')('tells a Linux user without bubblewrap how to install it', async () => {
+      vi.stubEnv('PATH', '');
+      const err = await requireSandboxBackend().then(() => undefined, e => e as SourceError);
+      expect(err).toBeInstanceOf(SourceError);
+      expect(err!.code).toBe('not_installed');
+      expect(err!.message).toContain(`Run: ${bwrapInstallCommand()}`);
+      expect(setupFailureReason(err)).toBe('required software unavailable');
+    });
 
-      const wizardSrc = await readFile(join(localDir, 'wizard.ts'), 'utf8');
-      expect(wizardSrc).toContain('nodeVersionError(');
-      expect(wizardSrc).toContain('serviceManagerCheckCommand(');
-      expect(wizardSrc).toContain('serviceStatusCommand(');
-      expect(wizardSrc).toContain('windowsTaskEnableCommand(');
+    it('tells setup how to check the service manager, or how to install a supported Node.js', async () => {
+      const linux = { platform: 'linux' as const, hasCommand: has() };
+      const run = vi.fn(async () => { throw new Error('no user service manager'); });
+      const err = await preflight(run, linux).then(() => undefined, e => e as Error);
+      expect(err).toBeInstanceOf(Error);
+      // preflight checks the running Node.js version before it probes the service manager.
+      if (run.mock.calls.length) expect(err!.message).toContain(`Run: ${serviceManagerCheckCommand(linux)}`);
+      else expect(err!.message).toBe(nodeVersionError(process.versions.node, linux));
     });
   });
 });

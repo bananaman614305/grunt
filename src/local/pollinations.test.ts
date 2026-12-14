@@ -375,7 +375,7 @@ it('ignores flat options.timeout when providerLiveness is active', async () => {
     }
   });
   const item = source({ directory: path, fetcher, timeout: 15 });
-  const liveness = { caller: AbortSignal.timeout(1000), awaitAcceptance: vi.fn(), accept: vi.fn(), activity: vi.fn() };
-  const reply = await withProviderLiveness(liveness, () => item.complete(request, AbortSignal.timeout(1000)));
+  const liveness = { caller: AbortSignal.timeout(10_000), awaitAcceptance: vi.fn(), accept: vi.fn(), activity: vi.fn() };
+  const reply = await withProviderLiveness(liveness, () => item.complete(request, AbortSignal.timeout(10_000)));
   expect(reply.text).toBe('alive');
 });

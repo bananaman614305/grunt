@@ -75,6 +75,8 @@ it('resolves Pi profile paths from the supplied environment', () => {
 
 let dir: string;
 let auditTestRoot: string;
+// Live Pi tests need the pi CLI; without it they report as skipped instead of passing silently.
+const hasPi = await onPath('pi');
 beforeAll(async () => { auditTestRoot = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-config-')); });
 beforeEach(() => {
   vi.stubEnv('GRUNT_CONFIG_DIR', auditTestRoot);
@@ -291,8 +293,7 @@ it('Pi reuses successful companion imports across session resets and retries fai
   delete globalState.__gruntPiReceiptModuleLoads;
 });
 
-it('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
   const spillDir = join(dir, 'spills-' + 'long-path-'.repeat(12));
   await mkdir(spillDir);
@@ -448,10 +449,9 @@ it('Pi adds the latest same-directory final report only to a fresh session', asy
   expect(sendMessage).not.toHaveBeenCalled();
 });
 
-it.each([
+it.skipIf(!hasPi).each([
   'default', 'carry-over disabled', 'Veritaserum disabled', 'saved switches', 'environment overrides',
 ])('Pi starts a fresh session with %s', async scenario => {
-  if (!await onPath('pi')) return;
   const savedOff = scenario === 'saved switches';
   const overrideSaved = scenario === 'environment overrides';
   const carryOver = !savedOff && scenario !== 'carry-over disabled';
@@ -508,7 +508,7 @@ it.each([
   }
 }, 20000);
 
-it.each([
+it.skipIf(!hasPi).each([
   'no claim', 'missing receipt', 'clean test', 'verbose test', 'test then edit',
   'verbose test without pruner', 'verbose test without receipts',
   'verbose test with saved switches', 'verbose test with environment overrides',
@@ -520,7 +520,6 @@ it.each([
   const overrideSaved = scenario === 'verbose test with environment overrides';
   const prunerOff = savedOff || scenario === 'verbose test without pruner';
   const receiptsOff = savedOff || scenario === 'verbose test without receipts';
-  if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
   const payloads = [
@@ -777,8 +776,7 @@ it('Pi keeps Grunt notes ahead of the instruction and tool chain after the worki
   ]);
 });
 
-it('Pi retries the user instruction after auto-compaction without appending a receipt state message', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi retries the user instruction after auto-compaction without appending a receipt state message', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-compact-state-'));
   const instruction = 'Report the code from the previous turn.';
   const summary = 'The code from the previous turn is violet-17.';
@@ -1378,7 +1376,7 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
   expect(sendUserMessage).toHaveBeenCalledTimes(2);
 });
 
-it.each([
+it.skipIf(!hasPi).each([
   { scenario: 'global exhaustion', terminal: true, sizeLimited: false, scoredUnavailable: false },
   { scenario: 'transient exhaustion', terminal: false, sizeLimited: false, scoredUnavailable: false },
   { scenario: 'scored model unavailable', terminal: false, sizeLimited: false, scoredUnavailable: true },
@@ -1387,7 +1385,6 @@ it.each([
   { scenario: 'resume disabled in saved settings', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true },
   { scenario: 'environment overrides saved resume setting', terminal: true, sizeLimited: false, scoredUnavailable: false, resumeSavedOff: true, resumeEnv: '1' },
 ])('Pi handles Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable, resumeSavedOff, resumeEnv }) => {
-  if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
   const requests: Array<{ session: string | null; messages: Array<{ role: string; text: string }>; statusReads: number; at: number }> = [];
   const statusReads: PoolSnapshot[] = [];
@@ -2110,8 +2107,7 @@ it.each([
   expect(setupFailureReason(failure)).toBe(reason);
 });
 
-it('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-png-read-'));
   const sessionDir = join(dir, 'sessions');
   const pngPath = join(dir, 'openra.png');
@@ -2403,8 +2399,7 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
     .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
 });
 
-it('Pi saves a screenshot, calls look via Grunt managed extension, gets the vision route answer, and stays pinned to the primary text route', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi saves a screenshot, calls look via Grunt managed extension, gets the vision route answer, and stays pinned to the primary text route', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-e2e-'));
   const sessionDir = join(dir, 'sessions');
   const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -2553,8 +2548,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
   }
 }, 30_000);
 
-it('Pi continues cleanly on the primary text route when look has no vision model available', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi continues cleanly on the primary text route when look has no vision model available', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-novision-'));
   const sessionDir = join(dir, 'sessions');
   const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -2832,8 +2826,7 @@ it('Pi managed extension registers keyless web_search and web_fetch with Firecra
   expect(calls).toHaveLength(0);
 });
 
-it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs search end-to-end, and continues cleanly when unavailable', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs search end-to-end, and continues cleanly when unavailable', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-web-e2e-'));
   const sessionDir = join(dir, 'sessions');
 
@@ -3026,8 +3019,7 @@ it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs sea
   }
 }, 30_000);
 
-it('Pi with reasoning:true preserves streamed reasoning_content across multi-turn tool calls while Grunt strips unsupported params on strict free routes', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi with reasoning:true preserves streamed reasoning_content across multi-turn tool calls while Grunt strips unsupported params on strict free routes', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-reasoning-e2e-'));
   const sessionDir = join(dir, 'sessions');
   const notePath = join(dir, 'hello.txt');
@@ -3150,8 +3142,7 @@ it('serializes reactivation while a migration is about to prune the same generat
   }
 });
 
-it.each(['versioned', 'legacy'])('keeps the first lazy audit and grammars available across a live Pi migration from %s', async layout => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi).each(['versioned', 'legacy'])('keeps the first lazy audit and grammars available across a live Pi migration from %s', async layout => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-live-update-'));
   let port: number;
   const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_VERITASERUM: '1' };
@@ -3334,8 +3325,7 @@ it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs 
   await expect(configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).rejects.toThrow(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
 });
 
-it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi process', async tools => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi).each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi process', async tools => {
   const outlineHashline = tools === 'managed';
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-live-tools-'));
   const sessionDir = join(dir, 'sessions');
@@ -3457,8 +3447,7 @@ it.each(['managed', 'native'])('Pi uses %s read and edit tools in a live Pi proc
   }
 }, 25_000);
 
-it('Pi restores native read and edit tools, guidelines, and diff details for non-Grunt providers', async () => {
-  if (!await onPath('pi')) return;
+it.skipIf(!hasPi)('Pi restores native read and edit tools, guidelines, and diff details for non-Grunt providers', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-native-non-grunt-'));
   const sessionDir = join(dir, 'sessions');
   const htmlLines = [

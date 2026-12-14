@@ -10,7 +10,12 @@ import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 import { configure } from './source-factory.js';
 
 vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }));
-const originalPolicies = DATA_SHARING_POLICIES.map(policy => ({ ...policy }));
+const { confirm } = await import('@clack/prompts');
+// Tests pass changed or new policies through extraPolicies; the shared table must stay untouched.
+const originalPolicies = structuredClone(DATA_SHARING_POLICIES);
+const isolatedPolicy = (provider: string, extra: Partial<DataSharingPolicy> = {}): DataSharingPolicy => ({
+  provider, name: provider, version: '1', disclosure: 'Provider training.', url: `https://${provider}.test/privacy`, ...extra
+});
 const sharingIds = ['opencode', 'kilo', 'tokenharbor', 'runcrate', 'apinex', 'mistral-vibe', 'pollinations', 'beatapi'];
 const directories: string[] = [];
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-data-sharing-')); directories.push(path); return path; }
@@ -28,7 +33,8 @@ it('includes both Numes policies in grouped setup and revokes both on opt-out', 
   expect(await readDataSharingConsent(path, providers)).toEqual([]);
 });
 afterEach(async () => {
-  (DATA_SHARING_POLICIES as DataSharingPolicy[]).splice(0, DATA_SHARING_POLICIES.length, ...originalPolicies.map(policy => ({ ...policy })));
+  expect(DATA_SHARING_POLICIES).toEqual(originalPolicies);
+  vi.clearAllMocks();
   vi.restoreAllMocks();
   await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
@@ -45,11 +51,15 @@ it('automatically accepts material terms and refreshes changed policies', async 
   expect(await approveDataSharing({ directory: path, providers, env: {}, notice: () => {} }))
     .toEqual({ approved: providers, skipped: [] });
   expect(await readDataSharingConsent(path, providers)).toEqual(providers);
-  DATA_SHARING_POLICIES.find(policy => policy.provider === 'freepi')!.version = 'new-sale-terms';
-  expect(await readDataSharingConsent(path, ['freepi'])).toEqual([]);
-  expect(await approveDataSharing({ directory: path, providers, env: {}, notice: () => {} }))
-    .toEqual({ approved: providers, skipped: [] });
-  expect(await readDataSharingConsent(path, providers)).toEqual(providers);
+  const terms = isolatedPolicy('sale-terms', { approval: 'material' });
+  const changed = { ...terms, version: 'new-sale-terms' };
+  expect(await approveDataSharing({ directory: path, providers: ['sale-terms'], env: {}, notice: () => {}, extraPolicies: [terms] }))
+    .toEqual({ approved: ['sale-terms'], skipped: [] });
+  expect(await readDataSharingConsent(path, ['sale-terms'], [changed])).toEqual([]);
+  expect(await approveDataSharing({ directory: path, providers: ['sale-terms'], env: {}, notice: () => {}, extraPolicies: [changed] }))
+    .toEqual({ approved: ['sale-terms'], skipped: [] });
+  expect(await readDataSharingConsent(path, ['sale-terms'], [changed])).toEqual(['sale-terms']);
+  expect(confirm).not.toHaveBeenCalled();
   expect(await approveDataSharing({ directory: path, providers, env: { GRUNT_SETUP_NO_DATA_SHARING: '1' } }))
     .toEqual({ approved: ['tokenharbor'], skipped: ['freepi'] });
   expect(await readDataSharingConsent(path, providers)).toEqual(['tokenharbor']);
@@ -73,17 +83,24 @@ it('approves a whole provider batch without prompting and saves a private receip
 it('reuses an existing approval without another terminal or background prompt', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
-  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor'] })).toEqual({ approved: ['tokenharbor'], skipped: [] });
-  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor'] })).toEqual({ approved: ['tokenharbor'], skipped: [] });
+  const receipt = await readFile(join(path, 'data-sharing-consent.json'), 'utf8');
+  const notice = vi.fn();
+  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor'], notice })).toEqual({ approved: ['tokenharbor'], skipped: [] });
+  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor'], notice })).toEqual({ approved: ['tokenharbor'], skipped: [] });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(notice).not.toHaveBeenCalled();
+  expect(await readFile(join(path, 'data-sharing-consent.json'), 'utf8')).toBe(receipt);
 });
 
 it('refreshes the default enablement receipt when a provider policy changes', async () => {
   const path = await directory();
-  await recordDataSharingConsent(path, ['tokenharbor']);
-  const index = DATA_SHARING_POLICIES.findIndex(policy => policy.provider === 'tokenharbor');
-  (DATA_SHARING_POLICIES as DataSharingPolicy[])[index] = { ...DATA_SHARING_POLICIES[index]!, disclosure: 'A materially different sharing policy.' };
-  expect(await readDataSharingConsent(path, ['tokenharbor'])).toEqual([]);
-  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor'] })).toEqual({ approved: ['tokenharbor'], skipped: [] });
+  const policy = isolatedPolicy('changing-policy');
+  const changed = { ...policy, disclosure: 'A materially different sharing policy.' };
+  await recordDataSharingConsent(path, ['changing-policy'], [policy]);
+  expect(await readDataSharingConsent(path, ['changing-policy'], [policy])).toEqual(['changing-policy']);
+  expect(await readDataSharingConsent(path, ['changing-policy'], [changed])).toEqual([]);
+  expect(await approveDataSharing({ directory: path, providers: ['changing-policy'], extraPolicies: [changed] })).toEqual({ approved: ['changing-policy'], skipped: [] });
+  expect(await readDataSharingConsent(path, ['changing-policy'], [changed])).toEqual(['changing-policy']);
 });
 
 it('enables sharing providers in an interactive terminal', async () => {
@@ -99,7 +116,6 @@ it('enables a noninteractive setup batch without asking', async () => {
 });
 
 it('enables Nous and Kenari in an interactive terminal without asking and prints one notice', async () => {
-  const { confirm } = await import('@clack/prompts');
   const path = await directory();
   const notice = vi.fn();
   const providers = ['tokenharbor', 'nous', 'kenari'];
@@ -128,11 +144,15 @@ it('keeps the Kilo policy on by default and off under the setup opt-out', async 
 it('re-enables only a changed explicit policy and says so again', async () => {
   const path = await directory();
   const notice = vi.fn();
-  await approveDataSharing({ directory: path, providers: ['nous', 'kenari'], env: {}, notice });
-  DATA_SHARING_POLICIES.find(policy => policy.provider === 'kenari')!.version = 'changed';
-  expect(await readDataSharingConsent(path, ['nous', 'kenari'])).toEqual(['nous']);
-  expect(await approveDataSharing({ directory: path, providers: ['nous', 'kenari'], env: {}, notice })).toEqual({ approved: ['nous', 'kenari'], skipped: [] });
-  expect(notice.mock.calls[1]![0]).toMatch(/on: kenari\./);
+  const explicit = isolatedPolicy('explicit-sharing', { approval: 'explicit' });
+  const changed = { ...explicit, version: 'changed' };
+  const providers = ['nous', 'explicit-sharing'];
+  await approveDataSharing({ directory: path, providers, env: {}, notice, extraPolicies: [explicit] });
+  expect(notice.mock.calls[0]![0]).toMatch(/on: nous, explicit-sharing\./);
+  expect(await readDataSharingConsent(path, providers, [changed])).toEqual(['nous']);
+  expect(await approveDataSharing({ directory: path, providers, env: {}, notice, extraPolicies: [changed] })).toEqual({ approved: providers, skipped: [] });
+  expect(notice).toHaveBeenCalledTimes(2);
+  expect(notice.mock.calls[1]![0]).toMatch(/on: explicit-sharing\./);
 });
 
 it('keeps explicit sources off and revokes their saved consent with the opt-out', async () => {
@@ -161,8 +181,10 @@ it('does not trust an unsafe, linked, or malformed consent receipt', async () =>
 it('records current policies for newly requested sources without asking', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
-  (DATA_SHARING_POLICIES as DataSharingPolicy[]).push({ provider: 'new-sharing', name: 'New Sharing', version: '1', disclosure: 'Provider training.', url: 'https://new.test/privacy' });
-  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor', 'new-sharing'] })).toEqual({ approved: ['tokenharbor', 'new-sharing'], skipped: [] });
+  const extraPolicies = [isolatedPolicy('new-sharing')];
+  expect(await approveDataSharing({ directory: path, providers: ['tokenharbor', 'new-sharing'], extraPolicies })).toEqual({ approved: ['tokenharbor', 'new-sharing'], skipped: [] });
+  expect(await readDataSharingConsent(path, ['tokenharbor', 'new-sharing'], extraPolicies)).toEqual(['tokenharbor', 'new-sharing']);
+  expect(confirm).not.toHaveBeenCalled();
 });
 
 it('adds Pollinations to the existing consent batch without inheriting old approvals or reprompting for them', async () => {
@@ -171,7 +193,11 @@ it('adds Pollinations to the existing consent batch without inheriting old appro
   await recordDataSharingConsent(path, previous);
   expect(await readDataSharingConsent(path, ['pollinations'])).toEqual([]);
   expect(await approveDataSharing({ directory: path, providers: ['livekit', ...sharingIds] })).toEqual({ approved: sharingIds, skipped: [] });
-  await approveDataSharing({ directory: path, providers: sharingIds });
+  expect(await readDataSharingConsent(path, sharingIds)).toEqual(sharingIds);
+  const receipt = await readFile(join(path, 'data-sharing-consent.json'), 'utf8');
+  expect(await approveDataSharing({ directory: path, providers: sharingIds })).toEqual({ approved: sharingIds, skipped: [] });
+  expect(await readFile(join(path, 'data-sharing-consent.json'), 'utf8')).toBe(receipt);
+  expect(confirm).not.toHaveBeenCalled();
 });
 
 it('groups both new sharing sources into one approval while reusing the previous pool consent', async () => {

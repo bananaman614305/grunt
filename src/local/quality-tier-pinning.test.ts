@@ -339,8 +339,9 @@ function runPi(args: string[], env: NodeJS.ProcessEnv) {
   });
 }
 
-it('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and draws fresh for a new Pi session', async () => {
-  if (!await onPath('pi')) return;
+const hasPi = await onPath('pi');
+
+it.skipIf(!hasPi)('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and draws fresh for a new Pi session', async () => {
   const piDir = await mkdtemp(join(tmpdir(), 'grunt-pi-e2e-'));
   dirs.push(piDir);
   const sessionDir = join(piDir, 'sessions');

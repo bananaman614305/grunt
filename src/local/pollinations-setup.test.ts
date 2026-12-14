@@ -155,12 +155,23 @@ it('sanitizes an already cancelled setup before starting external work', async (
 });
 
 it('enforces a signup deadline even if Squire never resolves its promise', async () => {
-  const realTimeout = globalThis.setTimeout;
-  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, milliseconds?: number, ...args: unknown[]) => realTimeout(callback, milliseconds === 600000 ? 100 : milliseconds, ...args)) as typeof setTimeout);
-  const browser = squire();
-  browser.signup.mockImplementation(async () => { await new Promise<void>(() => {}); });
-  await expect(setupPollinations({ directory, squire: browser, fetcher: metadata() })).rejects.toThrow('free signup or key guard verification did not complete');
-  expect(browser.signup).toHaveBeenCalledOnce();
+  // Setup gives a hung signup 10 minutes. Fake that clock and advance it once signup is pending.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const browser = squire();
+    let signingUp!: () => void;
+    const pending = new Promise<void>(resolve => { signingUp = resolve; });
+    browser.signup.mockImplementation(async () => { signingUp(); await new Promise<void>(() => {}); });
+    let settled = false;
+    const setup = setupPollinations({ directory, squire: browser, fetcher: metadata() }).finally(() => { settled = true; });
+    const outcome = expect(setup).rejects.toThrow('free signup or key guard verification did not complete');
+    await pending;
+    await vi.advanceTimersByTimeAsync(600_000 - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await outcome;
+    expect(browser.signup).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
 });
 
 it('persists only the scoped backend grant and declared verification facts', async () => {

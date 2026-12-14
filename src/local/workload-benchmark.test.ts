@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript';
@@ -156,11 +156,24 @@ it('runs the compiled harness in a source-free installed package without Git or 
     await mkdir(join(root, '.config'));
     await writeFile(join(root, '.config', 'secret.json'), 'must never enter fingerprints');
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'usegrunt', version: '0.0.0-fixture', type: 'module' }));
-    const localModules = ['workload-benchmark', 'fallback-replay', 'provider-liveness', 'diagnostic-types', 'quota-timing', 'git', 'plain-object'];
-    for (const name of ['validation-constants', ...localModules.map(name => `local/${name}`)]) {
+    // Compile workload-benchmark.ts and every local module it loads at run time, found by following the
+    // compiled imports. Type-only imports disappear in compilation. Sources is stubbed below.
+    const stubbed = new Set(['local/source']);
+    const pending = ['local/workload-benchmark'];
+    const compiled = new Set<string>();
+    while (pending.length) {
+      const name = pending.pop()!;
+      if (compiled.has(name) || stubbed.has(name)) continue;
+      compiled.add(name);
       const source = await readFile(new URL(`../${name}.ts`, import.meta.url), 'utf8');
-      await writeFile(join(root, 'dist', `${name}.js`), transpileModule(source, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText);
+      const output = transpileModule(source, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText;
+      await mkdir(dirname(join(root, 'dist', name)), { recursive: true });
+      await writeFile(join(root, 'dist', `${name}.js`), output);
+      for (const [, specifier] of output.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.{1,2}\/[^'"]+)\.js['"]/g)) {
+        pending.push(posix.join(posix.dirname(name), specifier!));
+      }
     }
+    expect(compiled.has('local/fallback-replay')).toBe(true);
     // This fixed local runtime makes packaging behavior testable without compiling
     // the whole project or loading any provider modules in a child process.
     await writeFile(join(root, 'dist/local/source.js'), `export class SourceError extends Error { constructor(code, message) { super(message); this.code = code; } }
