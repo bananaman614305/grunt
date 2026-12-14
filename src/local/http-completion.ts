@@ -217,9 +217,10 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   decode.body?.(body);
   decode.usage?.(usage, false);
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
+  if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
-  if ((decode.strictJsonFinish || decode.singleChoice) && body.choices.length !== 1) throw new Error('Unexpected choice count');
+  if (decode.singleChoice && body.choices.length !== 1) throw new Error('Unexpected choice count');
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);

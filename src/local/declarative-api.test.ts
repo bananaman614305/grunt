@@ -2781,3 +2781,24 @@ it('rejects an attested compatible reply naming the wrong model before reading i
     await expect(source.complete(sampleRequest('runcrate'), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: 502 } });
   } finally { await source.close(); }
 });
+
+it('rejects a multi-choice refusal under strictJsonFinish as upstream before reading choice 0 refusal', async () => {
+  const adapter = promoAdapter({
+    declarative: { ...withoutCatalog(), stream: false, strictJsonFinish: true }
+  });
+  await approve(adapter);
+  const source = new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' }),
+    fetcher: async () => Response.json({
+      model: PROMO_MODEL,
+      choices: [
+        { finish_reason: 'content_filter', message: { content: '', refusal: 'blocked' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ]
+    })
+  });
+  try {
+    await expect(source.complete(sampleRequest(adapter.id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
+  } finally { await source.close(); }
+});
