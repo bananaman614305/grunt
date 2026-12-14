@@ -28,7 +28,6 @@ function messageUserTextBlocks(message: Message): string[] {
     : content.flatMap(part => part.type === 'text' ? [part.text] : []));
 }
 
-// Remove known harness context envelopes only; never rewrite the person's text.
 export function userText(value: string | string[]): string {
   const parts = typeof value === 'string' ? [value] : value;
   return parts.filter(part => !codexProjectFiles(part).length)
@@ -77,7 +76,6 @@ export function cliPrompt(request: ModelRequest): string | undefined {
 // them in <subagent_notification>, Claude Code in <task-notification>. They
 // are tool-result-like events for the same task, not a person starting a new one.
 const notifications = /<(subagent_notification|task-notification)>[\s\S]*?<\/\1>\r?\n?/g;
-// The person's text with harness notifications removed; empty when nothing else is left.
 export function taskText(value: string): string {
   const text = userText(value).replace(notifications, '');
   return text.trim().length ? text : '';

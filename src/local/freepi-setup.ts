@@ -2,7 +2,8 @@ import { nativeBrowserAuth } from './native-browser-auth.js';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { dataSharingAccepted } from './data-sharing.js';
-import { FreePi, FREEPI_BASE, FREEPI_CLIENT_VERSION, FREEPI_CONSENT_VERSION, readFreePiJson } from './freepi.js';
+import { FreePi, FREEPI_BASE, FREEPI_CLIENT_VERSION, FREEPI_CONSENT_VERSION } from './freepi.js';
+import { readBoundedJson } from './http-transport.js';
 import { writePrivateFileAtomic } from './private-file.js';
 
 // The provider's pinned official device OAuth protocol (free-pi-cli 0.6.30).
@@ -20,7 +21,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
     const response = await fetcher(`${FREEPI_BASE}${path}`, { method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', 'x-client-version': FREEPI_CLIENT_VERSION, 'User-Agent': 'grunt' }, body: JSON.stringify(body) });
     if (!response.ok) { await response.body?.cancel(); throw new Error(`Free-Pi device sign-in returned HTTP ${response.status}`); }
-    return readFreePiJson(response, signal, 65536);
+    return readBoundedJson(response, signal, 65536);
   };
   const device = await post('/auth/github/device', {});
   if (typeof device.session_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(device.session_id)

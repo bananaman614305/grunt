@@ -2,7 +2,7 @@ import { readPrivateJson, writePrivateFileAtomic } from './private-file.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { bundledRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
@@ -27,11 +27,8 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   provider: 'ifm', name: 'IFM K2 Horizon 375B (experimental, unverified terms)', version: '2026-11-25-unverified',
   disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Anything sent may be retained or trained on.',
   url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material'
-}, ...bundledMigrationPolicy('cloudflare'), {
-  provider: 'opencode', name: 'OpenCode free model pool', version: '2026-11-15',
-  disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',
-  url: 'https://opencode.ai/docs/console/models/#privacy', approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('cloudflare'),
+...registryDataSharingPolicies(bundledRuntimeRegistry).filter(policy => policy.provider === 'opencode'), {
   provider: 'kilo', name: 'Kilo free models', version: '2026-11-21-free-models',
   disclosure: 'Prompts, code and tool results pass through Kilo Gateway and the upstream hosting whichever listed free model answers: Particle AI by default, or another free model such as Reflection Beam, NVIDIA Nemotron or Baidu ERNIE when Particle is rate-limited. Free models may train on prompts; retention, staff-review and training practices vary by upstream and are not established. Do not submit personal or confidential data.',
   url: 'https://kilo.ai/docs/getting-started/using-kilo-for-free',

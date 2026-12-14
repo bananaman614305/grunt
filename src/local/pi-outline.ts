@@ -378,6 +378,27 @@ function isJavaScriptScriptType(typeAttr: string | undefined): boolean {
     normalized === 'application/ecmascript';
 }
 
+async function withTreeSitterTree<T>(grammar: OutlineGrammarName, text: string, explicitDir: string | undefined,
+  read: (root: SyntaxNode) => T | Promise<T>): Promise<T | undefined> {
+  const language = await loadGrammar(grammar, explicitDir);
+  if (!language) return;
+  const parser = new Parser();
+  try {
+    parser.setLanguage(language);
+    const tree = parser.parse(text);
+    if (!tree) return;
+    try {
+      return await read(tree.rootNode);
+    } finally {
+      tree.delete();
+    }
+  } catch {
+    return undefined;
+  } finally {
+    parser.delete();
+  }
+}
+
 async function subParseBlock(
   grammar: OutlineGrammarName,
   text: string,
@@ -385,26 +406,9 @@ async function subParseBlock(
   explicitDir?: string
 ): Promise<OutlineEntry[]> {
   if (!text.trim()) return [];
-  const lang = await loadGrammar(grammar, explicitDir);
-  if (lang) {
-    const parser = new Parser();
-    try {
-      parser.setLanguage(lang);
-      const tree = parser.parse(text);
-      try {
-        if (tree) {
-          if (grammar === 'css') return extractCssEntries(tree.rootNode, lineOffset);
-          return extractJsTsEntries(tree.rootNode, lineOffset);
-        }
-      } finally {
-        tree?.delete();
-      }
-    } catch {
-      // Fall back to deterministic JS parser below.
-    } finally {
-      parser.delete();
-    }
-  }
+  const parsed = await withTreeSitterTree(grammar, text, explicitDir, root =>
+    grammar === 'css' ? extractCssEntries(root, lineOffset) : extractJsTsEntries(root, lineOffset));
+  if (parsed) return parsed;
   return grammar === 'css'
     ? extractCssFallback(text, lineOffset)
     : extractBraceLanguageFallback(text, lineOffset);
@@ -480,8 +484,6 @@ async function extractHtmlEntries(root: SyntaxNode, explicitDir?: string): Promi
   };
   return walk(root, 0);
 }
-
-// --- Zero-dependency deterministic fallback parsers ---
 
 type OutlineStackEntry = { label: string; startLine: number; children: OutlineEntry[] };
 function flushOutlineStackEntry<T extends OutlineStackEntry>(stack: T[], endLine: number, entries: OutlineEntry[]) {
@@ -680,7 +682,7 @@ async function extractHtmlFallback(content: string, explicitDir?: string): Promi
     });
   }
 
-  // Also add top-level landmarks and elements with an id.
+  // The fallback recognizes a fixed set of landmarks and includes their IDs when present.
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
@@ -756,28 +758,13 @@ export async function generateOutlineEntries(
   const explicitDir = options.grammarsDir;
 
   if (kind !== 'markdown' && kind !== 'generic') {
-    const lang = await loadGrammar(kind, explicitDir);
-    if (lang) {
-      const parser = new Parser();
-      try {
-        parser.setLanguage(lang);
-        const tree = parser.parse(content);
-        if (tree) {
-          try {
-            if (kind === 'html') return await extractHtmlEntries(tree.rootNode, explicitDir);
-            if (kind === 'css') return extractCssEntries(tree.rootNode);
-            if (kind === 'python') return extractPythonEntries(tree.rootNode);
-            return extractJsTsEntries(tree.rootNode);
-          } finally {
-            tree.delete();
-          }
-        }
-      } catch {
-        // Fall through to zero-dependency fallback.
-      } finally {
-        parser.delete();
-      }
-    }
+    const parsed = await withTreeSitterTree(kind, content, explicitDir, root => {
+      if (kind === 'html') return extractHtmlEntries(root, explicitDir);
+      if (kind === 'css') return extractCssEntries(root);
+      if (kind === 'python') return extractPythonEntries(root);
+      return extractJsTsEntries(root);
+    });
+    if (parsed) return parsed;
   }
 
   if (kind === 'html') return extractHtmlFallback(content, explicitDir);

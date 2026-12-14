@@ -125,9 +125,9 @@ it('bounds daemon observation payloads in fetchObservation and runningRuntimeVer
   await expect(runningRuntimeVersion(8788, undefined, hugeHeader)).resolves.toBeUndefined();
 });
 
-it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup while rejecting blank or fractional values', async () => {
+it('accepts only decimal digits in GRUNT_PORT at startup', async () => {
   const dir = await directory();
-  for (const invalid of ['   ', '18801.5']) {
+  for (const invalid of ['   ', '18801.5', '  18801\n', '18801.0', '0x4971']) {
     expect(() => start({
       GRUNT_CONFIG_DIR: dir,
       GRUNT_PORT: invalid,
@@ -137,35 +137,33 @@ it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup 
     })).toThrow('Invalid GRUNT_PORT');
   }
 
-  for (const format of [(port: number) => `  ${port}\n`, (port: number) => `${port}.0`]) {
-    const probe = createServer().listen(0, '127.0.0.1');
-    await once(probe, 'listening');
-    const port = (probe.address() as { port: number }).port;
-    await new Promise<void>(resolve => probe.close(() => resolve()));
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>(resolve => probe.close(() => resolve()));
 
-    const startupParent = await directory();
-    const subDir = process.platform === 'win32' ? startupParent : join(startupParent, 'dir\\name');
-    const running = start({
-      GRUNT_CONFIG_DIR: subDir,
-      GRUNT_PORT: format(port),
-      GRUNT_SOURCES: '',
-      GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
-      GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
-      GRUNT_POSTHOG_KEY: ''
+  const startupParent = await directory();
+  const subDir = process.platform === 'win32' ? startupParent : join(startupParent, 'dir\\name');
+  const running = start({
+    GRUNT_CONFIG_DIR: subDir,
+    GRUNT_PORT: String(port),
+    GRUNT_SOURCES: '',
+    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
+    GRUNT_POSTHOG_KEY: ''
+  });
+  try {
+    const response = await vi.waitFor(async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/observe`);
+      expect(res.ok).toBe(true);
+      return res;
     });
-    try {
-      const response = await vi.waitFor(async () => {
-        const res = await fetch(`http://127.0.0.1:${port}/v1/observe`);
-        expect(res.ok).toBe(true);
-        return res;
-      });
-      expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
-    } finally {
-      await running.close();
-    }
-    if (process.platform !== 'win32') {
-      expect(await readdir(startupParent)).toEqual(['dir\\name']);
-    }
+    expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
+  } finally {
+    await running.close();
+  }
+  if (process.platform !== 'win32') {
+    expect(await readdir(startupParent)).toEqual(['dir\\name']);
   }
 });
 

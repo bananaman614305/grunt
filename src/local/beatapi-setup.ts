@@ -15,7 +15,7 @@ export interface BeatAPISetupSquire extends SquireGrantSource {
   credentials: { list(): Promise<Credential[]>; grant(reference: string): Promise<{ base_url: string; token: string }> };
 }
 export interface BeatAPISetupOptions { directory: string; squire: BeatAPISetupSquire; signal?: AbortSignal; notify?(line: string): void; fetcher?: typeof fetch; background?: boolean; upgradeExisting?: boolean; exportToVault?: boolean }
-const failure = () => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup');
+const failure = (cause?: unknown) => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup', cause === undefined ? undefined : { cause });
 const connected = 'BeatAPI: verified free-only models connected; one successful request per minute';
 const deepseekOnly = 'BeatAPI: free DeepSeek V4.1 Flash connected; GLM 5.3 Flash is unavailable on this key';
 const ownedKey = (c: Credential) => typeof c?.service === 'string' && c.service.trim().toLowerCase() === 'beatapi'
@@ -116,11 +116,9 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
       }
       options.notify?.(hasGLM ? connected : deepseekOnly);
     };
-    // A saved Grunt-owned key that passes the free-account and model checks is
-    // reused; no signup starts. A legacy upgrade still needs the browser.
     if (before[0] && !verifiedLegacy) {
       try { await connectCredential(before[0]); return; }
-      catch (error) { if (signal.aborted) throw failure(); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
+      catch (error) { if (signal.aborted) throw failure(error); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
     }
     const runSignup = async () => {
       await abortable(() => options.squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys',
@@ -135,6 +133,6 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
   } catch (error) {
     if (error instanceof SetupOwnerAction) throw error;
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'beatapi', error);
-    throw failure();
+    throw failure(error);
   }
 }

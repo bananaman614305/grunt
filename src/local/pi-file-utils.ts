@@ -85,3 +85,5 @@ export const PI_READ_WINDOW_BANNER = (first: number, last: number, total: number
   `[Showing lines ${first}-${last} of ${total}${reason}. Use offset=${last + 1} to continue.]`;
 export const PI_READ_BANNER_LINE_RE = /^\[(?:Showing lines \d+-\d+ of \d+(?: \([^\]]*\))?\. |\d+ more lines in file\. )Use offset=\d+ to continue\.\]$/;
 export const PI_READ_CONTINUATION_RE = new RegExp(`\\n\\n${PI_READ_BANNER_LINE_RE.source.slice(1, -1)}$`);
+export const PI_OUTLINE_BANNER_LINE_RE = /^\[Outline of .+ \(\d+ lines\) — .*\]$/;
+export const PI_OUTLINE_OMITTED_BANNER_LINE_RE = /^\[\.\.\. \d+ more outline entries omitted; .*\]$/;

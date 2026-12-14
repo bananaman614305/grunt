@@ -4,6 +4,7 @@ import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFil
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { acquireExecutionHostLease, createPublicationFileChannel, executionHostCommand, executionHostExec, executionHostPolicy, loadExecutionHostChannels, loadExecutionHostPolicy, openExecutionHost } from './efficiency-host.js';
 import type { ExecutionHostPolicy, HostExec } from './efficiency-host.js';
@@ -180,6 +181,34 @@ it('awaits a pending synthetic verification in one-shot mode and stops a managed
   const controller = new AbortController(); const serve = host.serve(controller.signal); controller.abort(); await serve;
 });
 
+
+it('observes a pending verification once while the execution host continues polling', async () => {
+  const f = await fixture();
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const host = await openExecutionHost(f.policy, { exec: f.exec, runner: async () => {
+    started.resolve();
+    await finish.promise;
+    return { exitCode: 0 };
+  } });
+  const verification = createVerificationBrokerFileClient({ projectRoot: f.projectRoot, inboxDirectory: join(f.policy.channelDirectory, 'verification-inbox'), resultDirectory: join(f.policy.channelDirectory, 'verification-results') });
+  const check = await verification.start({ planId: 'release', checkId: 'tests' }, { cwd: f.projectRoot });
+  const observeRejection = vi.spyOn(Promise.prototype, 'catch');
+  const controller = new AbortController();
+  const serving = host.serve(controller.signal);
+  try {
+    await started.promise;
+    await delay(750);
+    expect(new Set(observeRejection.mock.contexts).size).toBe(observeRejection.mock.contexts.length);
+    finish.resolve();
+    await vi.waitFor(async () => expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).toMatchObject({ state: 'completed' }));
+  } finally {
+    observeRejection.mockRestore();
+    finish.resolve();
+    controller.abort();
+    await serving;
+  }
+});
 
 it('refuses mutable config includes and fails closed before any release work', async () => {
   const f = await fixture();

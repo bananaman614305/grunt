@@ -65,7 +65,7 @@ it('keeps MCP and API tool routes eligible and skips plain chat sources for tool
   const plain: Source[] = [new Perch(), new Pollinations()];
   expect(native.every(source => source.supportsFunctionTools)).toBe(true);
   expect(plain.every(source => !source.supportsFunctionTools)).toBe(true);
-  expect(new ConsentSource(native[0]!, '/nonexistent').supportsFunctionTools).toBe(true);
-  expect(new ConsentSource(plain[0]!, '/nonexistent').supportsFunctionTools).toBe(false);
+  expect(new ConsentSource(native[0]!).supportsFunctionTools).toBe(true);
+  expect(new ConsentSource(plain[0]!).supportsFunctionTools).toBe(false);
   await Promise.all([...native, ...plain].map(source => source.close?.()));
 });

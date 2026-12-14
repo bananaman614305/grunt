@@ -64,7 +64,6 @@ def safe_uuid(value):
 
 def private_directory(path):
     path = Path(os.path.abspath(path))
-    # Reject symlink ancestors as well as a symlink at the output boundary.
     if path.resolve() != path:
         raise ValueError('private_state_required')
     try:
@@ -102,19 +101,26 @@ LEGACY_HOURLY_SQL = '''
 '''
 
 
-def merge_hourly(g, old):
-    merged = [
-        g[0] + old[0], g[1] + old[1], g[2] + old[2],
-        [x + y for x, y in zip(g[3], json.loads(old[3]))],
-        g[4] + old[4], g[5] + old[5], g[6] + old[6], g[7] + old[7],
-        max(g[8], old[8]) if g[8] is not None and old[8] is not None else (g[8] if g[8] is not None else old[8]),
-    ]
+def upsert_hourly(con, hour, dims, g):
+    old = con.execute(
+        'SELECT events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max FROM hourly WHERE hour=? AND dimensions=?',
+        (hour, dims),
+    ).fetchone()
+    if old:
+        g = [
+            g[0] + old[0], g[1] + old[1], g[2] + old[2],
+            [x + y for x, y in zip(g[3], json.loads(old[3]))],
+            g[4] + old[4], g[5] + old[5], g[6] + old[6], g[7] + old[7],
+            max(g[8], old[8]) if g[8] is not None and old[8] is not None else (g[8] if g[8] is not None else old[8]),
+        ]
     saturated = False
     for index in (2, 5, 7):
-        if merged[index] > MAX_SAFE:
-            merged[index] = MAX_SAFE
+        if g[index] > MAX_SAFE:
+            g[index] = MAX_SAFE
             saturated = True
-    return merged, saturated
+    con.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                (hour, dims, g[0], g[1], g[2], json.dumps(g[3]), *g[4:]))
+    return saturated
 
 
 def migrate_legacy_hourly(con):
@@ -133,20 +139,9 @@ def migrate_legacy_hourly(con):
                 continue
             dims10 = json.dumps(parsed[:10], separators=(',', ':'))
             vals = [row[2], row[3], row[4], json.loads(row[5]), row[6], row[7], row[8], row[9], row[10]]
-            existing = con.execute(
-                'SELECT events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max FROM hourly WHERE hour=? AND dimensions=?',
-                (hour, dims10),
-            ).fetchone()
-            if existing:
-                vals, sat = merge_hourly(vals, existing)
-                saturated = saturated or sat
-            else:
-                for index in (2, 5, 7):
-                    if vals[index] > MAX_SAFE:
-                        vals[index] = MAX_SAFE
-                        saturated = True
+            if upsert_hourly(con, hour, dims10, vals):
+                saturated = True
             con.execute('DELETE FROM hourly WHERE hour=? AND dimensions=?', (hour, dims))
-            con.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)', (hour, dims10, vals[0], vals[1], vals[2], json.dumps(vals[3]), *vals[4:]))
         if saturated:
             gap(con, int(time.time() * 1000), 'metric_total_saturated')
         con.commit()
@@ -214,11 +209,11 @@ def cursor_fingerprint(event_id):
 
 
 def finite_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= 9007199254740991
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= MAX_SAFE
 
 
 def token_count(value):
-    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_SAFE
 
 
 def project_event(raw, row_id, row_at, version, version_since, now):
@@ -232,7 +227,6 @@ def project_event(raw, row_id, row_at, version, version_since, now):
         return None
     if not in_enum(v.get('type'), TYPES) or not in_enum(v.get('kind'), KINDS) or not token_count(row_at) or row_at > now + 300000:
         return None
-    # A package observed now cannot establish the version of already-retained events.
     attributed = safe_version(v.get('runtimeVersion')) or (version if version_since is not None and row_at >= version_since else None) or 'unknown'
     dims = (attributed, v['kind'], v.get('actor') if in_enum(v.get('actor'), ACTORS) else 'unknown',
             v.get('source') if in_enum(v.get('source'), PROVIDERS) else 'other', v['type'],
@@ -337,16 +331,8 @@ def collect(database, directory, runtime_package=None, max_events=10000, retenti
             processed += 1
         saturated = False
         for (hour, dims), g in groups.items():
-            old = state.execute('SELECT events,duration_count,duration_sum,histogram,input_known,input_sum,output_known,output_sum,duration_max FROM hourly WHERE hour=? AND dimensions=?', (hour, dims)).fetchone()
-            if old:
-                g, sat = merge_hourly(g, old)
-                saturated = saturated or sat
-            else:
-                for index in (2, 5, 7):
-                    if g[index] > MAX_SAFE:
-                        g[index] = MAX_SAFE
-                        saturated = True
-            state.execute('INSERT OR REPLACE INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)', (hour, dims, g[0], g[1], g[2], json.dumps(g[3]), *g[4:]))
+            if upsert_hourly(state, hour, dims, g):
+                saturated = True
         if saturated:
             gap(state, now, 'metric_total_saturated')
         if invalid:

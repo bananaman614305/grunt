@@ -137,7 +137,7 @@ it.each(['budget', 'client'] as const)('records %s cancellation without counting
       expect(events.some(event => event.type === 'attempt.failure')).toBe(false);
     });
     expect(failed).not.toHaveBeenCalled();
-    expect(pool.status(false).sources.find(source => source.id === primary.id)).not.toHaveProperty('retryAt');
+    expect(pool.status().sources.find(source => source.id === primary.id)).not.toHaveProperty('retryAt');
   } finally {
     await pool.close();
     await diagnostics.close();
@@ -361,7 +361,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(400);
     expect(firstAborted).toBe(true);
     expect(neverCalled.complete).not.toHaveBeenCalled();
-    expect(firstPool.status(false).sources.find(source => source.id === 'beatapi')).not.toHaveProperty('retryAt');
+    expect(firstPool.status().sources.find(source => source.id === 'beatapi')).not.toHaveProperty('retryAt');
   } finally {
     await firstPool.close();
   }
@@ -396,8 +396,8 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(450);
     expect(secondAborted).toBe(true);
     expect(third.complete).not.toHaveBeenCalled();
-    expect(followPool.status(false).sources.find(source => source.id === 'beatapi')?.retryAt).toBeGreaterThan(Date.now());
-    expect(followPool.status(false).sources.find(source => source.id === 'zro')).not.toHaveProperty('retryAt');
+    expect(followPool.status().sources.find(source => source.id === 'beatapi')?.retryAt).toBeGreaterThan(Date.now());
+    expect(followPool.status().sources.find(source => source.id === 'zro')).not.toHaveProperty('retryAt');
   } finally {
     await followPool.close();
   }

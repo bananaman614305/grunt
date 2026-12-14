@@ -237,7 +237,6 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     }
   };
   child.stderr?.on('data', (chunk: Buffer) => {
-    // Count diagnostic bytes and keep a bounded partial line for classification.
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
     if ((options.classifyDiagnostics || hasUsageHandler) && !failure) {

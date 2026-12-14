@@ -15,6 +15,7 @@ import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js'
 import { addUsageCounts, endingOf, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, subtractUsageCounts, withEnding, withUsageCounts } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
+import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
 import { providerLiveness } from './provider-liveness.js';
 import type { Completion, ModelRequest, Source, UsageCounts } from './source-contract.js';
@@ -22,7 +23,7 @@ import type { Completion, ModelRequest, Source, UsageCounts } from './source-con
 export const MISTRAL_VIBE_VERSION = '3.1.2';
 export const MISTRAL_VIBE_MODEL = 'zai-glm-5-3-flash';
 export const MISTRAL_VIBE_WIRE_MODEL = 'zai-glm-5-3-flash-vibe-free';
-export const MISTRAL_VIBE_RECEIPT_MAX_AGE_MS = 30 * 86400000;
+export const MISTRAL_VIBE_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 export interface MistralVibeFreePlanReceipt {
   version: 1;
   plan: 'Free';
@@ -41,24 +42,21 @@ export function mistralVibePaths(directory = configDirectory()) {
 // the live Vibe home, so a native login can write to an attempt-owned staging
 // directory instead.
 export function mistralVibeEnvironment(directory = configDirectory(), home?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^vibe_/i.test(key) && !/^mistral_api_key$/i.test(key))), VIBE_HOME: home ?? mistralVibePaths(directory).home, VIBE_TEST_DISABLE_KEYRING: '1', PYTHON_KEYRING_BACKEND: 'keyring.backends.fail.Keyring' };
-  delete env.MISTRAL_API_KEY;
-  return env;
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^vibe_/i.test(key) && !/^mistral_api_key$/i.test(key))), VIBE_HOME: home ?? mistralVibePaths(directory).home, VIBE_TEST_DISABLE_KEYRING: '1', PYTHON_KEYRING_BACKEND: 'keyring.backends.fail.Keyring' };
 }
 function validateReceipt(value: unknown): MistralVibeFreePlanReceipt {
   const receipt = value as Partial<MistralVibeFreePlanReceipt> | null;
-  const checked = typeof receipt?.checkedAt === 'string' ? Date.parse(receipt.checkedAt) : NaN;
-  if (!receipt || receipt.version !== 1 || receipt.plan !== 'Free' || receipt.payAsYouGo !== false || receipt.paymentMethodPresent !== false || receipt.purchasedCredits !== 0
-      || !Number.isFinite(checked) || checked > Date.now() + 60000 || Date.now() - checked > MISTRAL_VIBE_RECEIPT_MAX_AGE_MS) {
-    throw new SourceError('logged_out', 'Mistral Vibe Free plan verification is missing or expired; rerun usegrunt setup');
+  const expired = () => new SourceError('logged_out', 'Mistral Vibe Free plan verification is missing or expired; rerun usegrunt setup');
+  if (!receipt || receipt.version !== 1 || receipt.plan !== 'Free' || receipt.payAsYouGo !== false || receipt.paymentMethodPresent !== false || receipt.purchasedCredits !== 0) {
+    throw expired();
   }
+  assertFreshReceipt(receipt.checkedAt, MISTRAL_VIBE_RECEIPT_MAX_AGE_MS, expired);
   return receipt as MistralVibeFreePlanReceipt;
 }
 // This receipt records the browser's Free/billing check, not a new entitlement.
 // Recheck it at least every 30 days; never enable overage billing during setup.
 export async function readMistralVibeFreePlanReceipt(directory = configDirectory()) {
   let value: unknown;
-  // A missing receipt keeps its ENOENT error; an unsafe or corrupt one reads as logged out.
   try { value = await readPrivateJson(mistralVibePaths(directory).receipt, { maxBytes: 4096, rawOpenErrors: true }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code) throw error;

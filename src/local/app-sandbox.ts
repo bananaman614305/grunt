@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -13,6 +13,7 @@ import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source-contract.js';
@@ -464,7 +465,6 @@ async function resolveNpmPackageDir(realNode: string): Promise<{ npmPkgDir: stri
   for (const candidate of candidates) {
     try {
       const realNpm = await realpath(candidate);
-      // Standard npm layout: <npmPkgDir>/bin/npm-cli.js
       if (basename(realNpm) !== 'npm-cli.js' || basename(dirname(realNpm)) !== 'bin') continue;
       const npmPkgDir = dirname(dirname(realNpm));
       const pkgJson = JSON.parse(await readFile(join(npmPkgDir, 'package.json'), 'utf8')) as { name?: unknown };
@@ -609,11 +609,9 @@ export async function buildBwrapInvocation(
     bwrapArgs.push('--bind', resolve(spec.openerPipePath), SANDBOX_OPENER_PIPE);
   }
 
-  // Package directory: RW only during install, RO forever at runtime.
   bwrapArgs.push(spec.mode === 'install' ? '--bind' : '--ro-bind', resolve(spec.pkgDir), SANDBOX_PKG);
   pathEntries.push(join(SANDBOX_PKG, 'node_modules', '.bin'), join(SANDBOX_PKG, 'bin'));
 
-  // Auth/state home: RW during auth/run, completely absent during install.
   if (spec.homeDir && spec.mode !== 'install') {
     bwrapArgs.push('--bind', resolve(spec.homeDir), SANDBOX_HOME);
   } else {
@@ -623,7 +621,6 @@ export async function buildBwrapInvocation(
   // Only the staged files are mounted, even when the path names a host checkout.
   bwrapArgs.push('--bind', resolve(spec.workDir), work);
 
-  // Exact runtime files/packages bound RO at neutral paths.
   if (spec.extraRuntimeMounts?.length) {
     bwrapArgs.push('--tmpfs', '/opt');
     for (const rt of spec.extraRuntimeMounts) {
@@ -647,10 +644,7 @@ export async function buildBwrapInvocation(
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
-// Exported for signup-attempt.ts (outside this thread's scope).
-export function openCodeApiKeyVersion(key: string): string {
-  return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
-}
+export { openCodeApiKeyVersion } from './opencode-catalog.js';
 
 export async function sandboxInvocation(
   program: string,
@@ -968,27 +962,11 @@ async function fetchPublicHttpsBytes(urlString: string, signal: AbortSignal, fet
       continue;
     }
     if (!response.ok || !response.body) throw new SourceError('upstream', `Archive download returned HTTP ${response.status}`);
-    const contentLength = Number(response.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > MAX_ARCHIVE_BYTES) {
-      await response.body.cancel();
-      throw new SourceError('upstream', 'Archive exceeds maximum supported size');
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
     try {
-      for (;;) {
-        signal.throwIfAborted();
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        total += chunk.value.byteLength;
-        if (total > MAX_ARCHIVE_BYTES) throw new SourceError('upstream', 'Archive exceeds maximum supported size');
-        chunks.push(chunk.value);
-      }
-      return Buffer.concat(chunks);
-    } finally {
-      await reader.cancel().catch(() => {});
-      try { reader.releaseLock(); } catch { /* already released */ }
+      return await readBoundedBytes(response, signal, MAX_ARCHIVE_BYTES);
+    } catch (error) {
+      if (error instanceof ResponseTooLarge) throw new SourceError('upstream', 'Archive exceeds maximum supported size');
+      throw error;
     }
   }
   throw new SourceError('upstream', 'Archive download failed');
@@ -1010,11 +988,9 @@ export async function validateTarGzArchive(archivePath: string, signal: AbortSig
   let totalBytes = 0;
   for (const line of lines) {
     const typeChar = line[0];
-    // Allow only regular files (-) and directories (d). Reject symlinks (l), hardlinks (h), devices (b/c), FIFOs (p).
     if (typeChar !== '-' && typeChar !== 'd') {
       throw new SourceError('refused', 'Archive contains disallowed link or special file');
     }
-    // Parse standard `tar -tv` columns: perms owner size date time name...
     const match = line.match(/^\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/);
     if (!match) throw new SourceError('refused', 'Could not parse archive entry metadata');
     const size = Number(match[1]);

@@ -31,7 +31,7 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
         outcomes: Array.from({ length: 100 }, () => ({ route: 'zro', ok: id === 'c', tools: true })) }) }));
     }
     expect((await (await collector.fetch(new Request(url))).json()).routes.zro).toMatchObject({
-      fleetMultiplier: 1, toolMultiplier: 1, prior: { beta: 1, toolBeta: 1 }
+      fleetMultiplier: 1, toolMultiplier: 1, prior: { beta: 1, toolBeta: 1, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS }
     });
     expect(alarm).toBeGreaterThan(Date.now());
     await collector.alarm();
@@ -75,7 +75,7 @@ it('rotates the daily hash, drains failed batches, and leaves opt-out silent', a
   expect(batches[0]!.outcomes).toEqual([{ route: 'kilo', ok: true, tools: true, ttft: 100, tps: 20 }]);
 });
 
-it('replaces failure-only worker fallback speeds with conservative defaults while preserving reliability evidence', async () => {
+it('uses conservative worker defaults for missing speeds while preserving reliability evidence', async () => {
   const rows = new Map();
   let alarm: number | null = null;
   let initialized: Promise<void>;
@@ -91,7 +91,6 @@ it('replaces failure-only worker fallback speeds with conservative defaults whil
   const send = (request: Request) => worker.fetch(request, env, { waitUntil: () => {} });
   try {
     for (const id of ['a', 'b', 'c']) {
-      // Failure-only pings for runcrate (zero wins -> worker emits fallback 1000ms / 20 tok/s).
       await send(new Request(new URL('/v4/ping', url), { method: 'POST', body: JSON.stringify({
         installHash: id.repeat(64), outcomes: [{ route: 'runcrate', ok: false, tools: true }, { route: 'runcrate', ok: false, tools: true }]
       }) }));
@@ -101,7 +100,7 @@ it('replaces failure-only worker fallback speeds with conservative defaults whil
       }) }));
     }
     const rawSnapshot = await (await send(new Request(url))).json();
-    expect(rawSnapshot.routes.runcrate.prior).toMatchObject({ alpha: 1, toolAlpha: 1, ttftP50Ms: 1000, tpsP50: 20 });
+    expect(rawSnapshot.routes.runcrate.prior).toMatchObject({ alpha: 1, toolAlpha: 1, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS });
     expect(rawSnapshot.routes.runcrate.prior.beta).toBeGreaterThan(6);
 
     const signals = new FleetSignals(url, async () => send(new Request(url)));

@@ -1,3 +1,5 @@
+import { httpsUrl } from './model-gate.js';
+
 const refills = ['rolling', 'account-window', 'daily', 'utc-daily', 'monday', 'monthly', 'utc-monthly', 'earned', 'provider-reported', 'unpublished', 'disabled'] as const;
 const units = ['requests', 'tokens', 'credits', 'PT'] as const;
 const periods = ['minute', 'hour', 'day', 'month'] as const;
@@ -27,10 +29,7 @@ export function isQuotaPolicy(value: unknown): value is QuotaPolicy {
     || !policy.detail.trim() || policy.detail.length > 1500 || /[\x00-\x1f\x7f]/u.test(policy.detail)
     || typeof policy.documentation !== 'string' || policy.documentation.length > 300
     || !/^https:\/\/[^\s]+$/u.test(policy.documentation)) return false;
-  try {
-    const url = new URL(policy.documentation);
-    if (url.protocol !== 'https:' || url.username || url.password) return false;
-  } catch { return false; }
+  if (!httpsUrl(policy.documentation)) return false;
   return policy.limits === undefined || Array.isArray(policy.limits) && policy.limits.length <= 16 && policy.limits.every(value => {
     const limit = record(value);
     return limit && Object.keys(limit).every(key => ['amount', 'unit', 'period', 'scope', 'tokenScope'].includes(key))

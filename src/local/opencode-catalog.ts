@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readBoundedJson } from './http-transport.js';
@@ -37,5 +38,9 @@ export async function readOpenCodeCatalog(signal: AbortSignal, fetcher = fetch, 
   if (purpose === 'coding') noteLiveOffers('opencode', Object.keys(models));
   if (!Object.keys(models).length) throw new SourceError('upstream', 'OpenCode currently offers no free models');
   return { ...provider, models };
+}
+
+export function openCodeApiKeyVersion(key: string): string {
+  return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
 }
 export type OpenCodeCatalog = Awaited<ReturnType<typeof readOpenCodeCatalog>>;

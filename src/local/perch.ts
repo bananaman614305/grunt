@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { PromptPolicyRefusal } from './provider-error.js';
+import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
 import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
@@ -32,7 +33,7 @@ export const PERCH_CORE_SHA256 = {
   'dist/perch.mjs': '7802f39dd70cf1eace49a1bf0b44e632ed055be368f55dbde11c0866dffd1180',
   'package.json': 'a905a496431cd9c589b1c83a79a7fe00145e3e41466c84e73c15d3e863d02e34'
 } as const;
-export const PERCH_RECEIPT_MAX_AGE_MS = 30 * 86400000;
+export const PERCH_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 export const PERCH_TIMEOUT_MS = 175000;
 // These public vendor prompts are inline rC in the pinned, hashed CLI bundle.
 // They are NOT user SKILL.md files. Preflight guarantees gre(cwd).meta is null:
@@ -78,12 +79,12 @@ export interface PerchInstallReceipt {
 const perchBusy = () => new SourceError('quota', 'Perch is serving another Grunt request (local busy, not provider quota); use another free source', 1, undefined, { failureReason: 'local_busy' });
 const eligibilityError = () => new SourceError('logged_out', 'Perch Starter verification is missing or expired; rerun usegrunt setup');
 function receipt(value: unknown): PerchFreePlanReceipt {
-  const r = object(value), checked = typeof r.checkedAt === 'string' ? Date.parse(r.checkedAt) : NaN;
+  const r = object(value);
   if (r.version !== 1 || r.plan !== 'Starter' || r.monthlyAllowancePT !== 20000
     || typeof r.dataProgramEnabled !== 'boolean' || typeof r.memoryUseEnabled !== 'boolean' || typeof r.memoryLearningEnabled !== 'boolean'
-    || typeof r.email !== 'string' || r.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email)
-    || !Number.isFinite(checked) || checked > Date.now() + 60000 || Date.now() - checked > PERCH_RECEIPT_MAX_AGE_MS) throw eligibilityError();
-  return { version: 1, plan: 'Starter', email: r.email.toLowerCase(), monthlyAllowancePT: 20000, dataProgramEnabled: r.dataProgramEnabled, memoryUseEnabled: r.memoryUseEnabled, memoryLearningEnabled: r.memoryLearningEnabled, checkedAt: r.checkedAt as string };
+    || typeof r.email !== 'string' || r.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email)) throw eligibilityError();
+  assertFreshReceipt(r.checkedAt, PERCH_RECEIPT_MAX_AGE_MS, eligibilityError);
+  return { version: 1, plan: 'Starter', email: r.email.toLowerCase(), monthlyAllowancePT: 20000, dataProgramEnabled: r.dataProgramEnabled, memoryUseEnabled: r.memoryUseEnabled, memoryLearningEnabled: r.memoryLearningEnabled, checkedAt: r.checkedAt };
 }
 function installation(value: unknown): PerchInstallReceipt {
   const r = object(value);
@@ -237,7 +238,6 @@ function parseIdentity(result: { stdout: string; code: number | null }): { email
 }
 async function openSession(directory: string, request: Awaited<ReturnType<typeof requestWorkspace>>, signal: AbortSignal, processes: PerchProcesses, modelRequest?: ModelRequest) {
   await verifyPerchStartupIsolation(request.workspace);
-  // Check for external files before staging the request's context.
   const hasProjectInstructions = modelRequest
     ? await stageProjectInstructions(modelRequest, request.workspace, { includeRequestCwd: true }) : false;
   const p = perchPaths(directory), options: PerchProcessOptions = { cwd: request.workspace, env: request.env, signal, maxOutputBytes: 2 * 1024 * 1024, timeoutMs: PERCH_TIMEOUT_MS };

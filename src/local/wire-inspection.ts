@@ -607,8 +607,7 @@ export function hasPromptPolicySignal(value: unknown): boolean {
   return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
     || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
     || /^content_policy$/i.test(text.trim())
-    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text)
-    || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
+    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
 }
 
 export interface StreamOptionsRejectionOptions {
@@ -669,4 +668,131 @@ export function isStreamOptionsRejection(
     if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
   }
   return fields.messages.some(matchesStreamOptionsMessage);
+}
+
+export function injectIncludeUsage(body: Record<string, unknown>): (() => void) | undefined {
+  if (body.stream !== true) return undefined;
+  const raw = body.stream_options;
+  const current = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  if (current.include_usage === true || current.include_usage === false) return undefined;
+  const hadOwn = Object.hasOwn(body, 'stream_options');
+  body.stream_options = { ...current, include_usage: true };
+  return () => {
+    if (hadOwn) body.stream_options = raw;
+    else delete body.stream_options;
+  };
+}
+
+export interface StreamOptionsFallbackOptions {
+  injected: boolean;
+  send: (withIncludeUsage: boolean) => Promise<Response>;
+  maxInspectBytes?: number | undefined;
+  signal?: AbortSignal | undefined;
+  ignoreBOM?: boolean | undefined;
+  rejectionOptions?: StreamOptionsRejectionOptions | undefined;
+}
+
+export async function fetchWithStreamOptionsFallback(
+  options: StreamOptionsFallbackOptions
+): Promise<{ response: Response; inspected?: ResponsePrefix | undefined }> {
+  const response = await options.send(options.injected);
+  if (response.status !== 400 || !options.injected) return { response };
+  const inspected = await peekResponsePrefix(response, options.maxInspectBytes ?? 65536, {
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.ignoreBOM !== undefined ? { ignoreBOM: options.ignoreBOM } : {})
+  }).catch(() => undefined);
+  if (inspected && isStreamOptionsRejection(inspected, options.rejectionOptions)) {
+    void inspected.cancel();
+    return { response: await options.send(false) };
+  }
+  return { response, inspected };
+}
+
+export function isSseResponse(contentType: string, isStreamRequest: boolean): boolean {
+  const normalized = contentType.toLowerCase();
+  return normalized.includes('text/event-stream') || (isStreamRequest && !normalized.includes('application/json'));
+}
+
+export interface WireUsageTapOptions {
+  isSse: boolean;
+  maxLineChars?: number | undefined;
+  onSseEvent: (parsed: unknown) => void;
+  onSseDone: () => void;
+  onJsonResult: (scanned: JsonUsageScannerResult | undefined) => void;
+  onFlush?: (() => void) | undefined;
+}
+
+export interface WireUsageTap {
+  pushBytes(chunk: Uint8Array): void;
+  finish(): void;
+}
+
+export function createWireUsageTap(options: WireUsageTapOptions): WireUsageTap {
+  const maxLineChars = options.maxLineChars ?? 256 * 1024;
+  const decoder = new TextDecoder('utf-8');
+  const jsonScanner = options.isSse ? undefined : createJsonUsageScanner();
+  let lineBuffer = '';
+  let lineOversized = false;
+
+  const parseSseLine = (rawLine: string) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload) return;
+    if (payload === '[DONE]') {
+      options.onSseDone();
+      return;
+    }
+    try {
+      options.onSseEvent(JSON.parse(payload));
+    } catch { /* Ignore malformed or non-JSON SSE frames. */ }
+  };
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    if (!options.isSse) {
+      jsonScanner?.write(text);
+      return;
+    }
+    const parts = text.split('\n');
+    if (parts.length === 1) {
+      if (!lineOversized) {
+        lineBuffer += parts[0]!;
+        if (lineBuffer.length > maxLineChars) {
+          lineBuffer = '';
+          lineOversized = true;
+        }
+      }
+    } else {
+      if (!lineOversized) parseSseLine(lineBuffer + parts[0]!);
+      lineBuffer = '';
+      lineOversized = false;
+      for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]!);
+      const tail = parts.at(-1)!;
+      if (tail.length > maxLineChars) lineOversized = true;
+      else lineBuffer = tail;
+    }
+  };
+
+  return {
+    pushBytes(chunk: Uint8Array) {
+      if (!chunk.byteLength) return;
+      pushText(decoder.decode(chunk, { stream: true }));
+    },
+    finish() {
+      const remaining = decoder.decode();
+      if (options.isSse) {
+        if (!lineOversized) {
+          const full = lineBuffer + remaining;
+          if (full) {
+            for (const part of full.split('\n')) parseSseLine(part);
+          }
+        }
+        options.onFlush?.();
+      } else if (jsonScanner) {
+        if (remaining) jsonScanner.write(remaining);
+        options.onJsonResult(jsonScanner.result());
+      }
+    }
+  };
 }

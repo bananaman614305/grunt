@@ -134,11 +134,6 @@ export interface ValidateReturnedToolCallsOptions {
   onInvalidCalls: () => never;
 }
 
-/**
- * Canonical validator for provider-returned function tool calls: bounds call count,
- * checks non-empty unique IDs that do not collide with prior conversation turns,
- * verifies JSON-object arguments, and checks each call against compiled Ajv tool schemas.
- */
 export function validateReturnedToolCalls(
   rawCalls: unknown,
   validators: ReadonlyMap<string, ValidateFunction>,

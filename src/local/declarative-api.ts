@@ -1,5 +1,4 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
@@ -22,17 +21,18 @@ import {
   safeApiPath,
   safePublicHttpsOrigin
 } from '../registry.js';
-import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
+import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeCompatibleApi, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
+import { isDeepSeekV41Model } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { servedModelCheck } from './deepseek-response.js';
 import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
-import { isPublicResolvedAddress, readBoundedJson } from './http-transport.js';
+import { isPublicResolvedAddress, readBoundedJson, ResponseTooLarge } from './http-transport.js';
+import { removePrivateFile } from './private-file.js';
 import { buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
@@ -261,7 +261,12 @@ export function isCompatibleCatalogOffer(
   return servesEnoughContext(row, noteRoute);
 }
 
-// Verify a single /models catalog entry carries positive zero-price proof and no paid pricing fields.
+export function servedModelCheck(config: DeclarativeCompatibleApi): ((model: unknown) => boolean) | undefined {
+  const aliases = config.servedModelAliases;
+  if (aliases) return model => typeof model === 'string' && aliases.includes(model.toLowerCase());
+  return config.modelAttestation === 'deepseek-v4.1' ? isDeepSeekV41Model : undefined;
+}
+
 export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now(), nestedFreeFlag = false): boolean {
   if (offer.is_free !== undefined && offer.is_free !== true) return false;
   if (offer.free !== undefined && offer.free !== true) return false;
@@ -844,7 +849,7 @@ export class DeclarativeApi implements Source {
       contextLimit: (status, body) => this.isContextLimitError(status, body),
       extraRetryDelay: (_status, body) => {
         const details = object(body.error);
-        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now);
+        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now, adapter.declarative)?.retryAfter;
       }
     });
   }
@@ -978,7 +983,7 @@ export class DeclarativeApi implements Source {
           throw this.metadataTimeout(endpoint);
         }
         requestSignal?.throwIfAborted();
-        if (error instanceof Error && error.message === 'Response body too large') {
+        if (error instanceof ResponseTooLarge) {
           throw new SourceError('refused', `${this.id} ${endpoint} metadata exceeded size limit`);
         }
         throw error;
@@ -1084,7 +1089,7 @@ export class DeclarativeApi implements Source {
       if (timeout.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
         throw this.metadataTimeout('account');
       }
-      if (error instanceof Error && error.message === 'Response body too large') {
+      if (error instanceof ResponseTooLarge) {
         throw new SourceError('refused', `${this.id} account metadata exceeded size limit`);
       }
       throw error;
@@ -1385,7 +1390,7 @@ export class DeclarativeApi implements Source {
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
           ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
-          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now)
+          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now, config)
         },
         clientStream: request.stream === true && this.reportsOutput && !millionSeek,
         finish: checkedReply
@@ -1627,7 +1632,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     if (!grant.storedInVault) {
       await writeVaultEntry(adapter.id, { api_key: grant.token, origin: validateDirectOrigin(adapter.id, grant.base_url), source: 'squire' }, directory);
     }
-    await rm(join(directory, `${adapter.id}.json`), { force: true });
+    await removePrivateFile(join(directory, `${adapter.id}.json`));
     notify(`${adapter.id}: declarative free route connected through local Grunt vault`);
     return;
   }

@@ -4,6 +4,7 @@ import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-too
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { hasFreebuffCliRefusal } from './declarative-app-freebuff.js';
 import { SourceError, preventReplay } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
@@ -25,7 +26,7 @@ export function getByDotPath(root: unknown, path: string, allowArrays = false): 
 
 export function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripTerminalAnsi(combined).slice(0, 16384);
-  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+  if (hasPromptPolicySignal(sample) || hasFreebuffCliRefusal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
