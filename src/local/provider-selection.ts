@@ -1,5 +1,7 @@
 import {
+  bundledRuntimeRegistry,
   disabledAdapters,
+  hasShippedAppMigration,
   isDeclarativeAdapter,
   isDeclarativeAppAdapter,
   isRegistryRetired,
@@ -69,10 +71,10 @@ export function isPublicContextProvider(id: string, registry: Registry): boolean
 
 function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnonymousKilo: boolean): boolean {
   if (isHybridAnonymousProvider(id)) return allowAnonymousKilo;
-  if (id === 'opencode') return true;
   if (isDeclarativeAdapter(adapter) && adapter.declarative.anonymousGateway !== undefined) return true;
-  if (isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.auth.type === 'none') return true;
-  return false;
+  const app = !isDeclarativeAppAdapter(adapter) && hasShippedAppMigration(id)
+    ? bundledRuntimeRegistry.adapters.find(entry => entry.id === id) : adapter;
+  return isDeclarativeAppAdapter(app) && app.declarativeApp.auth.type === 'none';
 }
 
 export function isAnonymousProvider(
@@ -83,10 +85,6 @@ export function isAnonymousProvider(
   return isAnonymousAdapter(id, registry?.adapters.find(entry => entry.id === id), options.allowAnonymousKilo !== false);
 }
 
-/**
- * Order a caller's candidate list anonymous-first while preserving relative order
- * within the anonymous and account-based groups and without dropping any requested ID.
- */
 export function orderProviderCandidates(
   ids: readonly string[],
   registry?: Registry,

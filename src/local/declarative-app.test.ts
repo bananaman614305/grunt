@@ -28,9 +28,10 @@ vi.mock('./freebuff-client.js', async original => ({
   ...await original<typeof FreebuffClient>(),
   prepareFreebuffClient: async () => ({ bundle: '/sandbox/pkg/patched-freebuff.js' })
 }));
-import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, validateRegistry } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
+import { RegistrySync } from './registry.js';
 import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, withAppLock, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
@@ -416,6 +417,41 @@ it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upg
   } finally {
     await source.close();
   }
+});
+
+it.skipIf(!realBwrap).each(['fresh', 'upgraded'])('launches the admitted secondary model through automatic chat (%s registry)', async cache => {
+  const { adapter, directory, source } = await setupTransport({
+    type: 'oneshot-exec', args: ['{{model}}', '{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
+  }, '#!/usr/bin/env node\nconsole.log(process.argv[2])\n', realBwrap!);
+  await source.close();
+  const models = ['qoder-auto', 'deepseek-v4.1-flash-free'];
+  delete adapter.model;
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const feed = validateRegistry({ ...bundledRegistry, published, adapters: [{ ...adapter, models }] });
+  if (cache === 'upgraded') {
+    const old = structuredClone(feed);
+    old.adapters[0]!.model = models[0]!;
+    await writeFile(join(directory, 'registry.json'), JSON.stringify({ registry: old, feed: 10, etag: '"same"' }), { mode: 0o600 });
+  }
+  const sync = new RegistrySync({ directory, fetcher: async (_, init) =>
+    new Headers(init?.headers).has('if-none-match') ? new Response(null, { status: 304 }) : Response.json(feed) });
+  if (cache === 'upgraded') expect(sync.current.adapters[0]?.model).toBe(models[0]);
+  await sync.sync();
+  const registry = () => sync.current;
+  const provider = new DeclarativeApp(adapter.id, { directory, registry, backend: realBwrap! });
+  const pool = new Sources([provider], { registry });
+  try {
+    const app = createLocalApp(pool, { cwd: directory });
+    const status = await (await app.request('http://127.0.0.1:8788/v1/status')).json();
+    expect(status.sources[0].admission.score).toBeGreaterThan(0);
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).choices[0].message.content).toBe(models[1]);
+    expect(new RegistrySync({ directory }).current.adapters[0]).not.toHaveProperty('model');
+  } finally { await pool.close(); await sync.close(); }
 });
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {

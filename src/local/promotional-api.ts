@@ -74,7 +74,7 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
 export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup?(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
+  beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => { retryAfter: number | undefined } | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
   const tagged = (error: unknown, reason: FailureReason, streamCause?: StreamCause) => {
@@ -211,8 +211,9 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
       const errObj = object(chunk.error);
       const busyDelay = upstreamBusyDelay(response.headers, chunk);
-      if (busyDelay !== undefined || isStreamQuotaError(errObj)) {
-        const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
+      const dailyQuota = observe?.quotaDelay?.(errObj);
+      if (busyDelay !== undefined || dailyQuota !== undefined || isStreamQuotaError(errObj)) {
+        const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? dailyQuota?.retryAfter;
         const message = busyDelay === undefined ? 'Provider rate limited the stream' : 'Provider upstream is busy';
         const error = rateLimit(new SourceError('quota', message, retry, undefined,
           { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format', streamCause: 'error_event' }));

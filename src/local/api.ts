@@ -5,7 +5,7 @@ import type { Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { stateRoot } from '../brand.js';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
@@ -83,7 +83,7 @@ function headerSessionId(c: Context): string | undefined {
   return undefined;
 }
 function scratchCwd(seed: string): string {
-  return join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'grunt/scratch', createHash('sha256').update(seed).digest('hex').slice(0, 24));
+  return join(stateRoot(), 'scratch', createHash('sha256').update(seed).digest('hex').slice(0, 24));
 }
 function workingDirectory(context: string) {
   const matches = [...context.matchAll(/(?:<cwd>\s*([^<\n]+)\s*<\/cwd>|(?:Working directory|Current working directory|Primary working directory|cwd):\s*([^\n<]+))/gi)];

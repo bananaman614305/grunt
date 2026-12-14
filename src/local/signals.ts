@@ -43,9 +43,6 @@ export class FleetSignals {
     const p = route.prior;
     if (p && Number.isInteger(p.distinctInstalls) && p.distinctInstalls >= 3 &&
       [p.alpha, p.beta, p.toolAlpha, p.toolBeta, p.ttftP50Ms, p.tpsP50].every(n => Number.isFinite(n) && n > 0 && n < 1e9)) {
-      if (p.alpha <= 1 && p.toolAlpha <= 1) {
-        return { ...p, ttftP50Ms: DEFAULT_TTFT_MS, tpsP50: DEFAULT_TPS };
-      }
       return p;
     }
     if (p) return;

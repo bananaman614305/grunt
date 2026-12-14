@@ -14,9 +14,9 @@ import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, localRequestRefusal, outputTruncation, quotaHintSeconds, withRoutingWorkload } from './routing-history.js';
 import { SourceAvailability } from './source-availability.js';
-import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError } from './provider-error.js';
+import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { StickyRouter, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip } from './routing.js';
+import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip } from './routing.js';
 import type { AcceptanceCap, RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -37,7 +37,6 @@ import {
   lengthLimited,
   localLimitDetail,
   markProviderDeadlineFailure,
-  poolExhausted,
   withSkippedRoutes,
   needsFunctionTools,
   observeRequestInput,
@@ -107,7 +106,7 @@ export class Sources {
     // draws or dispatches; it only tracks retirement, model-gate policy, and back-off over the shared observations.
     if (!this.router) {
       this.chainRouter = this.createRouter({
-        registry,
+        registry, fixedChain: true,
         ...(localOptIns ? { localOptIns } : {})
       });
     }
@@ -186,7 +185,7 @@ export class Sources {
   };
   private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void, cap?: AcceptanceCap): Promise<Completion> {
     caller.throwIfAborted();
-    const timing = this.timing ?? providerTiming(source.id, source.acceptanceTimeoutMs);
+    const timing = this.timing ?? providerTiming(source.acceptanceTimeoutMs);
     const hooks = routingAttemptHooks();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
@@ -362,11 +361,10 @@ export class Sources {
     const router = this.registeredRouter;
     return router !== undefined && !router.supportsInput(id, true);
   }
-  status(piRetry?: boolean | RetryContext, context?: RetryContext): PoolSnapshot {
+  status(piRetry?: RetryContext): PoolSnapshot {
     const router = this.registeredRouter;
     const maintenance = this.maintenance?.();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
-    if (typeof piRetry === 'boolean') piRetry = context;
     const retryRequest: ModelRequest | undefined = piRetry && { ...privateRequest, ...piRetry, piSession: true };
     const textRequest = retryRequest && { ...retryRequest };
     if (textRequest) delete textRequest.imageInput;
@@ -784,7 +782,6 @@ export class Sources {
       signal.throwIfAborted();
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = textRequest !== request && this.usesTextOnlyInput(source.id);
-      const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       const chain = router?.registered(source.id) ? router : undefined;
       if (automatic && request.piSession && !this.admitsPiRoute(source.id)) {
         this.observeRoute(source.id, 'request_refused', true);
@@ -793,33 +790,39 @@ export class Sources {
         continue;
       }
       const now = (this.routing?.now ?? Date.now)();
-      const hasChainCooldown = Boolean(automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > now);
-      const localLimit = automatic && !hasChainCooldown ? source.localLimit?.() : undefined;
-      const blocked = source.accountParked?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
-        : automatic && this.retired(source.id) ? 'retired'
-        : chain && !chain.listed(source.id) ? 'not_listed'
-        : chain && this.disabledModels.has(source.id) ? 'disabled'
-        : this.pending.has(source.id) ? 'pending_setup'
-        : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
-        : hasChainCooldown || localLimit ? 'cooldown' : undefined);
-      const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
       const payload = imageUnsupported && textRequest ? textRequest : request;
-      if (!blocked || (automatic && temporary)) {
-        const inputBlock = checkInput(source, payload);
-        if (inputBlock) {
-          this.observeRoute(source.id, inputBlock, true);
-          requestSkip = inputRefusalError(source.id, inputBlock);
-          if (!automatic) throw requestSkip;
-          skipped.set(source.id, inputBlock === 'request_too_large'
-            ? { detail: 'prompt exceeds route context or size limit', refusedRequest: true }
-            : { detail: 'request context needs approval' });
-          continue;
+      const reason = chain
+        ? chain.evaluateRouteEligibility(source, request, undefined, textRequest, checkInput)
+        : imageUnsupported && !textRequest ? 'input_unsupported'
+        : sourceBlock(source, payload, checkInput, this.pending, router);
+      const blocked = reason === 'registry_retired' ? 'not_listed' : reason;
+      if (blocked === 'request_too_large' || blocked === 'context_not_approved') {
+        this.observeRoute(source.id, blocked, true);
+        requestSkip = inputRefusalError(source.id, blocked);
+        if (!automatic) throw requestSkip;
+        skipped.set(source.id, blocked === 'request_too_large'
+          ? { detail: 'prompt exceeds route context or size limit', refusedRequest: true }
+          : { detail: 'request context needs approval' });
+        continue;
+      }
+      if (blocked === 'request_refused') {
+        const missUntil = chain?.gateMissUntil(source.id) ?? 0;
+        this.observeRoute(source.id, 'request_refused', true);
+        const detail = gateSkip(missUntil);
+        skipped.set(source.id, { detail });
+        if (!attempted && !routedFailure) {
+          last = new SourceError('refused', detail);
+          if (missUntil > 0) temporarySkip = last;
         }
+        continue;
       }
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
-        const hold = blocked === 'cooldown' && !localLimit ? router?.cooldown(source.id) : undefined;
+        const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
+        const cooldown = blocked === 'cooldown' ? chain?.cooldown(source.id) : undefined;
+        const hold = cooldown && cooldown.until > now ? cooldown : undefined;
+        const localLimit = blocked === 'cooldown' && !hold ? source.localLimit?.() : undefined;
         const code = localLimit ? 'quota' : hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
         const detail = localLimit ? localLimitDetail(localLimit.reason) : this.observation.routeSkip(source.id, blocked, code);
         if (localLimit) {
@@ -836,19 +839,6 @@ export class Sources {
         }
         if (detail) skipped.set(source.id, { detail });
         continue;
-      }
-      if (automatic && chain) {
-        const missUntil = chain.gateMissUntil(source.id);
-        if (missUntil > 0 || !chain.gateEligibleForDispatch(source.id)) {
-          this.observeRoute(source.id, 'request_refused', true);
-          const detail = gateSkip(missUntil);
-          skipped.set(source.id, { detail });
-          if (!attempted && !routedFailure) {
-            last = new SourceError('refused', detail);
-            if (missUntil > 0) temporarySkip = last;
-          }
-          continue;
-        }
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
@@ -893,24 +883,7 @@ export class Sources {
       else if (requestSkip) throw requestSkip;
     }
     const finalError = quota ?? last;
-    if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') throw finalError;
-    const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
-    if (finalError.code === 'quota') {
-      const localOnly = !attempted && (finalError.diagnostics?.failureReason === 'local_pacing' || finalError.diagnostics?.failureReason === 'local_busy');
-      const short = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) && finalError.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
-      const reset = !localOnly && finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
-      const message = short || localOnly
-        ? finalError.message
-        : `Grunt pool globally exhausted: ${finalError.message}${reset}. Run usegrunt status or usegrunt setup.`;
-      throw poolExhausted(message, !short, routedRefused, finalError.retryAfter, finalError.diagnostics, finalError);
-    }
-    if (automatic && ['not_installed', 'logged_out', 'refused'].includes(finalError.code)) {
-      const cause = attempted ? ` (${classifySourceError(finalError)})` : '';
-      const summary = `Grunt pool globally exhausted: ${finalError.message}${cause}.`;
-      const message = finalError.message === NO_TOOL_SOURCE ? summary : `${summary} Run usegrunt status or usegrunt setup.`;
-      throw poolExhausted(message, true, routedRefused, undefined, finalError.diagnostics, finalError);
-    }
-    throw finalError;
+    throw chainFailure(finalError, automatic, attempted, routedFailure);
   }
   async close() {
     await Promise.all([this.router?.close(), this.chainRouter?.close()]);

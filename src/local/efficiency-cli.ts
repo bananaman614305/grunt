@@ -1,6 +1,7 @@
 import type { DiagnosticMetrics } from './diagnostic-metrics.js';
 import { gruntEnv } from '../brand.js';
 import { fetchBoundedJson, installedPort, parsePort } from './daemon-client.js';
+import { ResponseTooLarge } from './http-transport.js';
 
 export interface EfficiencyCommandDependencies {
   fetcher?: typeof fetch;
@@ -9,7 +10,12 @@ export interface EfficiencyCommandDependencies {
 }
 /** Aggregate reads only. This command never probes sources or changes scheduling. */
 export async function efficiencyCommand(args: string[], dependencies: EfficiencyCommandDependencies = {}) {
-  if (args[0] !== 'metrics') throw new Error('Usage: usegrunt efficiency metrics [--port <port>] [--since <epoch-ms>] [--until <epoch-ms>]');
+  const usage = 'Usage: usegrunt efficiency metrics [--port <port>] [--since <epoch-ms>] [--until <epoch-ms>]';
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    (dependencies.output ?? console.log)(usage);
+    return;
+  }
+  if (args[0] !== 'metrics') throw new Error(usage);
   let port: number | undefined;
   const times: { since?: number; until?: number } = {};
   const seen = new Set<string>();
@@ -33,10 +39,10 @@ export async function efficiencyCommand(args: string[], dependencies: Efficiency
   try {
     report = await fetchBoundedJson(url.href, dependencies.fetcher ?? fetch, 16 * 1024 * 1024, undefined, { timeoutMs: 5000 }) as DiagnosticMetrics;
   } catch (error) {
-    if (error instanceof Error && error.message === 'Response body too large') {
+    if (error instanceof ResponseTooLarge) {
       throw new Error('Efficiency report exceeds the bounded output size');
     }
-    if (error instanceof SyntaxError) throw error;
+    if (error instanceof SyntaxError) throw new Error('Invalid efficiency report');
     throw new Error('Local efficiency measurements are unavailable');
   }
   if (report.version !== 1 || !Array.isArray(report.buckets) || report.coverage?.available !== true) throw new Error('Invalid efficiency report');

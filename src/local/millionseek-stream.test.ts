@@ -12,7 +12,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
-import { bundledRegistry } from '../registry.js';
+import { bundledRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
 const MILLIONSEEK_MODEL = millionseekAdapter.model;
@@ -142,7 +142,7 @@ it.each([503, 200])('honors the upstream_busy cooldown without an outage sample 
         httpStatus: status,
         cooldown: { until: clock + 20_000, reason: 'quota' }
       });
-      expect(pool.status(false).sources.find(row => row.id === 'millionseek')?.posterior).toBeUndefined();
+      expect(pool.status().sources.find(row => row.id === 'millionseek')?.posterior).toBeUndefined();
       clock += 20_001;
     }
   } finally {
@@ -665,6 +665,43 @@ it('classifies the live-captured MillionSeek upstream_stream_error SSE frame wit
   ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'quota',
     rateLimited: true,
-    retryAfter: undefined
+    retryAfter: (Date.parse(reset) - clock) / 1000
   });
+});
+
+it.each([
+  ['http', 'utc-daily'], ['stream', 'utc-daily'], ['http', 'daily'], ['stream', 'daily']
+] as const)('uses the active daily marker and preserves explicit retry hints over %s (%s)', async (mode, refill) => {
+  const registry = structuredClone(bundledRegistry);
+  const marker = 'changed_daily_marker';
+  const config = registry.declarativeMigrations!.millionseek!;
+  config.dailyQuotaError = marker;
+  config.quotaPolicy = { refill, detail: 'Daily allowance', documentation: 'https://example.com/quota' };
+  const active = resolveRegistryMigrations(validateRegistry(registry));
+  const adapter = active.adapters.find(entry => entry.id === 'millionseek')!;
+  for (const [code, hint, expected] of [
+    [marker, undefined, refill === 'daily' ? 60 : (Date.parse(reset) - clock) / 1000],
+    [marker, 37, 37],
+    ['daily_quota_exceeded', undefined, 60],
+    ['daily_quota_exceeded', 37, 37]
+  ] as const) {
+    const fetcher = transport(() => {
+      const body = { error: { code } };
+      const response = mode === 'stream' ? sse([event(body)]) : Response.json(body, { status: 429 });
+      if (hint) response.headers.set('retry-after', String(hint));
+      return response;
+    });
+    const provider = new DeclarativeApi('millionseek', {
+      adapter: () => ({ ...adapter, model: MILLIONSEEK_MODEL }), directory, fetcher, now: () => clock, loadGrant: async () => grant
+    });
+    const pool = new Sources([provider]);
+    try {
+      const response = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'millionseek', messages: req().messages })
+      });
+      expect(response.status, code).toBe(429);
+      expect(response.headers.get('retry-after'), code).toBe(String(expected));
+    } finally { await pool.close(); }
+  }
 });

@@ -2,6 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { POSTHOG_QUERY_URL } from './posthog-query.mjs';
 
+const quorumSize = 3;
 const fields = { ok: 'ok', okTool: 'ok_tool', toolFault: 'tool_fault', transientFail: 'transient_fail',
   authRefused: 'auth_or_refused', quota: 'quota', signupOk: 'signup_ok', signupFailed: 'signup_failed' };
 function fleetQuery(daily) {
@@ -41,11 +42,11 @@ export function buildSignals(rows, listed, now = new Date()) {
     const rate = (ok, failed) => (ok + 1) / (ok + failed + 1);
     const slow7d = { okRate: rate(n('weekOk'), n('weekFail')), toolOkRate: rate(n('weekToolOk'), n('weekToolFault')),
       ttftP50Ms: n('weekLatency'), distinctInstalls: n('weekInstalls') };
-    const posterior = (ok, fail, prior, quorum) => quorum < 3 || !fail ? 1 : ((ok + 8 * prior) / (ok + fail + 8)) ** 3;
+    const posterior = (ok, fail, prior, quorum) => quorum < quorumSize || !fail ? 1 : ((ok + 8 * prior) / (ok + fail + 8)) ** 3;
     routes[row.route] = { fast, slow7d,
-      fleetMultiplier: posterior(fast.ok, fast.transientFail, slow7d.okRate, n('transientInstalls')),
-      toolMultiplier: posterior(fast.okTool, fast.toolFault, slow7d.toolOkRate, n('toolInstalls')),
-      signupWeight: n('signupInstalls') >= 3 && fast.signupFailed + fast.authRefused > 2 * fast.signupOk ? 0 : 1 };
+      fleetMultiplier: posterior(fast.ok, fast.transientFail, slow7d.okRate, fast.transientInstalls),
+      toolMultiplier: posterior(fast.okTool, fast.toolFault, slow7d.toolOkRate, fast.toolFaultInstalls),
+      signupWeight: fast.signupInstalls >= quorumSize && fast.signupFailed + fast.authRefused > 2 * fast.signupOk ? 0 : 1 };
   }
   return { generatedAt: now.toISOString(), routes };
 }

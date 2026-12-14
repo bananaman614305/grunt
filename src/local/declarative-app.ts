@@ -324,8 +324,11 @@ export class DeclarativeApp implements Source {
     options: { appLockHeld: boolean; requireNonEmptyPrompt: boolean }
   ) {
     const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: options.appLockHeld });
-    if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
-      throw noModelRefusal(`${this.id} has no admitted live model`);
+    const selectFromList = !adapter.model && adapter.models?.length;
+    if (selectFromList || (adapter.model && dispatchGate.getStore())) {
+      const model = admittedModels(adapter, this.options.registry?.())[0];
+      if (!model) throw noModelRefusal(`${this.id} has no admitted live model`);
+      adapter.model = model;
     }
     if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
     const prompt = cliPrompt(request) ?? '';

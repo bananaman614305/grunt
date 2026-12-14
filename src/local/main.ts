@@ -139,7 +139,7 @@ export function start(env = process.env) {
     return result;
   };
   const rawPort = gruntEnv('PORT', env);
-  const port = parsePort(rawPort === undefined ? '8788' : String(Number(rawPort)), {
+  const port = parsePort(rawPort ?? '8788', {
     errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
   });
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
@@ -351,7 +351,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     catch (error) { console.error(error instanceof Error ? error.message : 'Could not observe the local Grunt daemon. Run: usegrunt observe --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'efficiency') {
     try { const { efficiencyCommand } = await import('./efficiency-cli.js'); await efficiencyCommand(process.argv.slice(3)); }
-    catch { console.error('Grunt efficiency command failed; check arguments and local measurement availability. Run: usegrunt efficiency --help'); process.exitCode = 1; }
+    catch (error) { console.error(error instanceof Error ? error.message : 'Could not read efficiency metrics. Run: usegrunt efficiency --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'execution-host') {
     try {
       const { executionHostCommand } = await import('./efficiency-host.js');
