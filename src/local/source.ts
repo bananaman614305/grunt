@@ -13,7 +13,7 @@ import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
-import { MetadataFlights } from './metadata-flight.js';
+import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError, withAvailabilityFailureCapture } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
@@ -70,8 +70,7 @@ export class Sources {
   // Registry-aware retirement and back-off state for a fixed source chain (no routed pool).
   private chainRouter: StickyRouter | undefined;
   private observation: SourceStatus;
-  private metadata = new MetadataFlights();
-  private checking = new Set<string>();
+  private availability: SourceAvailability;
   private activeRequestAttempts = new Map<symbol, number>();
   private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
@@ -96,6 +95,7 @@ export class Sources {
         return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, override);
       },
     });
+    this.availability = new SourceAvailability(this.observation);
     this.observation.observePositiveAvailability(id => {
       const source = this.sources.find(candidate => candidate.id === id);
       if (source && isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
@@ -119,7 +119,7 @@ export class Sources {
   private createRouter(routing: RoutingOptions) {
     const attemptAcceptanceMs = routing.attemptAcceptanceMs ?? this.timing?.acceptanceMs;
     return new StickyRouter(this.sources, { ...routing, ...(attemptAcceptanceMs === undefined ? {} : { attemptAcceptanceMs }),
-      pending: this.pending, disabled: this.disabledModels, observation: this.observation, attempt: this.attempt,
+      pending: this.pending, disabled: this.disabledModels, observation: this.observation, availability: this.availability, attempt: this.attempt,
       scheduleRecovery: (id, at) => this.maintenanceRecovery?.(id, at),
       dropped: id => { if (this.observation.observedAvailable(id) !== false) this.dropped?.(id); },
       observeEligible: (source, at) => {
@@ -302,8 +302,8 @@ export class Sources {
     const adapter = registry && resolveRegistryMigrations(registry).adapters.find(entry => entry.id === id);
     return adapter && qualificationFingerprint(adapter);
   }
-  available(source: Source) {
-    return this.metadata.run(source.id, signal => this.observation.available(source, false, undefined, signal), undefined, source.availabilityTimeoutMs);
+  available(source: Source, signal?: AbortSignal) {
+    return this.availability.probeMetadata(source, signal ? { signal } : undefined);
   }
   openRoute(id: string) { return this.observation.observedAvailable(id) !== false && this.dispatchEligible(id); }
   // True only when a route has positive observed availability (or is actively serving) and is dispatch-eligible.
@@ -531,105 +531,103 @@ export class Sources {
           ...(retryAt !== undefined && retryAt > currentTime ? { retryAt } : {}) };
       }
     };
-    const eligible = (): MaintenanceResult | undefined => {
+    const eligible = (ignoreChecking = false): MaintenanceResult | undefined => {
       if (source.refusalRecorded?.()) return { outcome: 'deferred', code: 'refused' };
       if (this.disabledModels.has(id) || this.router && !this.router.listed(id)) return { outcome: 'deferred', code: 'not_installed' };
       if (this.pending.has(id) || this.verifying.has(id)) return { outcome: 'deferred', code: 'foreground' };
       const snapshot = this.status(), state = snapshot.sources.find(source => source.id === id)!;
-      if (state.active || this.checking.has(id)) return { outcome: 'deferred', code: 'busy' };
+      if (state.active || (!ignoreChecking && this.availability.isChecking(id))) return { outcome: 'deferred', code: 'busy' };
       const evidence = recoveryEvidence(state);
       if (evidence) return evidence;
       if (snapshot.activeRequests) return { outcome: 'deferred', code: 'busy' };
     };
     const previous = eligible();
     if (previous) return previous;
-    this.checking.add(id);
-    let cwd: string | undefined;
-    let guard: ObservationGuard | undefined;
-    let probeTools = false;
-    const newerEvidence = (): MaintenanceResult | undefined => {
-      if (!guard || !this.observation.changed(id, guard)) return;
-      const state = this.status().sources.find(source => source.id === id)!;
-      return recoveryEvidence(state) ?? { outcome: 'deferred', code: state.errorCode ?? 'busy' };
-    };
-    const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
-    try {
-      const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
-      probeTools = !metadataOnly && this.registeredRouter?.needsToolProbe(id) === true;
-      if (metadataOnly && !probeTools) {
+    return (await this.availability.runExclusiveProof(id, async () => {
+      let cwd: string | undefined;
+      let guard: ObservationGuard | undefined;
+      let probeTools = false;
+      const newerEvidence = (): MaintenanceResult | undefined => {
+        if (!guard || !this.observation.changed(id, guard)) return;
+        const state = this.status().sources.find(source => source.id === id)!;
+        return recoveryEvidence(state) ?? { outcome: 'deferred', code: state.errorCode ?? 'busy' };
+      };
+      const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
+      try {
+        const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
+        probeTools = !metadataOnly && this.registeredRouter?.needsToolProbe(id) === true;
+        if (metadataOnly && !probeTools) {
+          guard = this.observation.guard(id);
+          // Routine idle checks use metadata. A quarantined tool route must prove recovery.
+          const { available, problem } = await withAvailabilityFailureCapture(async slot => ({
+            available: await (source.healthCheck?.(signal) ?? source.available(signal)),
+            problem: slot.error
+          }));
+          signal.throwIfAborted();
+          const newer = newerEvidence();
+          if (newer) return newer;
+          if (!available) {
+            const reason = problem?.diagnostics?.failureReason;
+            if (reason === 'local_pacing' || reason === 'local_busy') {
+              const retryAfter = problem?.retryAfter;
+              return { outcome: 'deferred', code: reason === 'local_busy' ? 'busy' : 'quota',
+                ...(retryAfter === undefined ? {} : { retryAt: now() + retryAfter * 1000 }) };
+            }
+            throw problem ?? new SourceError('not_installed', `${id} read-only metadata is unavailable`);
+          }
+          this.observation.metadata(id, guard);
+          if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
+          return { outcome: 'passed', evidence: 'metadata' };
+        }
+        cwd = await mkdtemp(join(tmpdir(), 'grunt-maintenance-'));
+        signal.throwIfAborted();
+        // A request or foreground setup may have started during directory IO.
+        const changed = eligible(true);
+        if (changed) return changed;
+        if (probeTools && !toolCapable(source)) return { outcome: 'deferred', code: 'upstream' };
+        const name = 'check_access';
+        const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];
+        const prompt = probeTools ? 'Call check_access once with an empty object.' : 'Say hello in one short sentence.';
+        const guarded: Source = { id, available: () => source.available(), complete: async (request, signal) => {
+          const reply = await this.watchProvider(source, request, signal);
+          signal.throwIfAborted();
+          if (probeTools) {
+            const checked = guardToolCalls(reply, request);
+            const call = checked.calls?.[0];
+            if (checked.calls?.length !== 1 || !call?.id || call.type !== 'function' || call.function.name !== name
+              || Object.keys(JSON.parse(call.function.arguments)).length) {
+              throw new SourceError('upstream', 'Maintenance received no valid probe call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
+            }
+            return checked;
+          }
+          if (!reply.text.trim()) throw new SourceError('upstream', 'Maintenance received no reply');
+          return reply;
+        } };
         guard = this.observation.guard(id);
-        // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-        const { available, problem } = await withAvailabilityFailureCapture(async slot => ({
-          available: await (source.healthCheck?.(signal) ?? source.available(signal)),
-          problem: slot.error
-        }));
+        // This fixed synthetic probe never contains caller or repository data.
+        await this.observation.complete(guarded, { model: id, cwd, messages: [{ role: 'user', content: prompt }], tools, stream: false, maxTokens: 1024, publicContext: true }, signal, guard);
         signal.throwIfAborted();
         const newer = newerEvidence();
         if (newer) return newer;
-        if (!available) {
-          const reason = problem?.diagnostics?.failureReason;
-          if (reason === 'local_pacing' || reason === 'local_busy') {
-            const retryAfter = problem?.retryAfter;
-            return { outcome: 'deferred', code: reason === 'local_busy' ? 'busy' : 'quota',
-              ...(retryAfter === undefined ? {} : { retryAt: now() + retryAfter * 1000 }) };
-          }
-          throw problem ?? new SourceError('not_installed', `${id} read-only metadata is unavailable`);
-        }
-        this.observation.metadata(id, guard);
-        if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
-        return { outcome: 'passed', evidence: 'metadata' };
+        this.registeredRouter?.verified(id, probeTools);
+        return { outcome: 'passed', evidence: 'reply', lastSuccessAt: now() };
+      } catch (error) {
+        caller.throwIfAborted();
+        const newer = newerEvidence();
+        if (newer) return newer;
+        if (signal.aborted) return { outcome: 'deferred', code: 'cancelled' };
+        const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
+        if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
+        const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
+        // A maintenance check is not a routed request: its failure is shown in status but never benches the
+        // route or extends a bench. The next real request decides.
+        this.observation.failed(id, failure.code, retryAfter, classifySourceError(failure), failure.diagnostics?.httpStatus);
+        const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
+        return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
+      } finally {
+        if (cwd) await rm(cwd, { recursive: true, force: true });
       }
-      cwd = await mkdtemp(join(tmpdir(), 'grunt-maintenance-'));
-      signal.throwIfAborted();
-      // A request or foreground setup may have started during directory IO.
-      this.checking.delete(id);
-      const changed = eligible();
-      this.checking.add(id);
-      if (changed) return changed;
-      if (probeTools && !toolCapable(source)) return { outcome: 'deferred', code: 'upstream' };
-      const name = 'check_access';
-      const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];
-      const prompt = probeTools ? 'Call check_access once with an empty object.' : 'Say hello in one short sentence.';
-      const guarded: Source = { id, available: () => source.available(), complete: async (request, signal) => {
-        const reply = await this.watchProvider(source, request, signal);
-        signal.throwIfAborted();
-        if (probeTools) {
-          const checked = guardToolCalls(reply, request);
-          const call = checked.calls?.[0];
-          if (checked.calls?.length !== 1 || !call?.id || call.type !== 'function' || call.function.name !== name
-            || Object.keys(JSON.parse(call.function.arguments)).length) {
-            throw new SourceError('upstream', 'Maintenance received no valid probe call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
-          }
-          return checked;
-        }
-        if (!reply.text.trim()) throw new SourceError('upstream', 'Maintenance received no reply');
-        return reply;
-      } };
-      guard = this.observation.guard(id);
-      // This fixed synthetic probe never contains caller or repository data.
-      await this.observation.complete(guarded, { model: id, cwd, messages: [{ role: 'user', content: prompt }], tools, stream: false, maxTokens: 1024, publicContext: true }, signal, guard);
-      signal.throwIfAborted();
-      const newer = newerEvidence();
-      if (newer) return newer;
-      this.registeredRouter?.verified(id, probeTools);
-      return { outcome: 'passed', evidence: 'reply', lastSuccessAt: now() };
-    } catch (error) {
-      caller.throwIfAborted();
-      const newer = newerEvidence();
-      if (newer) return newer;
-      if (signal.aborted) return { outcome: 'deferred', code: 'cancelled' };
-      const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
-      if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
-      const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
-      // A maintenance check is not a routed request: its failure is shown in status but never benches the
-      // route or extends a bench. The next real request decides.
-      this.observation.failed(id, failure.code, retryAfter, classifySourceError(failure), failure.diagnostics?.httpStatus);
-      const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
-      return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
-    } finally {
-      this.checking.delete(id);
-      if (cwd) await rm(cwd, { recursive: true, force: true });
-    }
+    })) ?? { outcome: 'deferred', code: 'busy' };
   }
   async models() {
     const available = await Promise.all(this.sources.map(async s => {
@@ -640,8 +638,7 @@ export class Sources {
       });
       if (!available) return null;
       if (this.registeredRouter?.needsHealthCheck(s.id) && s.healthCheck) {
-        await this.metadata.run(`health:${s.id}`, signal => this.observation.available(s, true, () => this.registeredRouter?.healthy(s.id), signal),
-          undefined, s.availabilityTimeoutMs ?? 30000).catch(() => false);
+        await this.availability.probeHealth(s, { onRecovered: () => this.registeredRouter?.healthy(s.id) }).catch(() => false);
       }
       return this.retired(s.id) ? null : s.id;
     }));
@@ -985,7 +982,7 @@ export class Sources {
     throw finalError;
   }
   async close() {
-    this.metadata.close();
+    await this.availability.close();
     await Promise.all([this.router?.close(), this.chainRouter?.close()]);
     await Promise.allSettled(this.sources.map(s => s.close?.()));
     await this.flushRoutingHistory();

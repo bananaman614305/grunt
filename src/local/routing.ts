@@ -69,7 +69,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
-export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -88,10 +88,12 @@ export class StickyRouter {
   private authFailures = new Map<string, { code: ErrorCode; count: number }>();
   private observation: SourceStatus;
   private availability: SourceAvailability;
+  private ownsAvailability: boolean;
   private shutdown = new AbortController();
   constructor(private sources: Source[], private options: RoutingOptions) {
     this.observation = options.observation ?? new SourceStatus(sources.map(source => source.id), options.now);
-    this.availability = new SourceAvailability(this.observation);
+    this.ownsAvailability = !options.availability;
+    this.availability = options.availability ?? new SourceAvailability(this.observation);
     const startedAt = this.now();
     for (const source of sources) if (options.pending?.has(source.id)) this.pendingWorkSince.set(source.id, startedAt);
   }
@@ -1234,6 +1236,6 @@ export class StickyRouter {
   }
   async close() {
     this.shutdown.abort(new SourceError('cancelled', 'Routing stopped'));
-    await this.availability.close();
+    if (this.ownsAvailability) await this.availability.close();
   }
 }

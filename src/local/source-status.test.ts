@@ -618,3 +618,55 @@ it('marks vanilla-blocked routes non-routable in status and readyCount while kee
     expect(status.sources[0]).toMatchObject({ id: 'kenari', routable: true, toolRoutable: true });
   } finally { await scoredPool.close(); }
 });
+
+it('shares stalled availability across routed requests, /v1/models, and reserve counts while keeping maintenance proof checks isolated and completion authorization fresh', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  let releaseProof!: (reply: Completion) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(async () => true).mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'routed reply' })).mockImplementationOnce(() => new Promise<Completion>(resolve => { releaseProof = resolve; }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  try {
+    const routed = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(kilo);
+    const maintenanceFirst = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.complete).toHaveBeenCalledOnce());
+    const maintenanceConcurrent = await sources.check('kilo', new AbortController().signal);
+    expect(maintenanceConcurrent).toEqual({ outcome: 'deferred', code: 'busy' });
+    expect(kilo.available).toHaveBeenCalledOnce();
+    expect(kilo.complete).toHaveBeenCalledOnce();
+
+    releaseProof({ text: 'maintenance proof' });
+    expect(await maintenanceFirst).toMatchObject({ outcome: 'passed', evidence: 'reply' });
+
+    vi.mocked(kilo.complete).mockResolvedValueOnce({ text: 'routed reply' });
+    releaseAvailability(true);
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'kilo']);
+    expect(await reserve).toBe(true);
+    expect((await routed).status).toBe(200);
+    expect(kilo.available).toHaveBeenCalledOnce();
+
+    // Positive metadata still never bypasses fresh completion-time authorization.
+    expect(await sources.available(kilo)).toBe(true);
+    vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('refused', 'consent revoked'));
+    const refused = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'kilo', messages: [{ role: 'user', content: 'hello again' }] })
+    });
+    expect(refused.status).toBe(424);
+    await expect(refused.json()).resolves.toMatchObject({ error: { code: 'refused' } });
+  } finally { await sources.close(); }
+});

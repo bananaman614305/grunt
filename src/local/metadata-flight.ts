@@ -62,6 +62,12 @@ export class MetadataFlights {
     });
   }
 
+  /** True when an aborted or timed-out probe still holds its slot awaiting settlement. */
+  isAbortedPending(key: string): boolean {
+    const flight = this.flights.get(key);
+    return flight !== undefined && flight.controller.signal.aborted;
+  }
+
   close() {
     this.closed = true;
     for (const flight of this.flights.values()) flight.controller.abort(new SourceError('cancelled', 'Metadata checks stopped'));
