@@ -24,13 +24,13 @@ vi.mock('./registry.js', async importOriginal => {
   const actual = await importOriginal<typeof RegistryModule>();
   const { bundledRuntimeRegistry } = await import('../registry.js');
   const { legacyKiloRegistry } = await import('./fixtures/kilo-registry.js');
-  return { ...actual, readEffectiveRegistry: (directory: string) => {
-    const cached = actual.readEffectiveRegistry(directory);
-    return cached === bundledRuntimeRegistry ? legacyKiloRegistry : cached;
-  }, RegistrySync: class {
+  return { ...actual, RegistrySync: class {
+    current: Registry;
     enabled = legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'perch'].includes(adapter.id));
-    constructor(options: { ensure?: unknown; afterEnsure?: unknown; changed?: (registry: Registry) => void }) {
+    constructor(options: { directory: string; ensure?: unknown; afterEnsure?: unknown; changed?: (registry: Registry) => void }) {
       if (options.ensure || options.afterEnsure) throw new Error('Daemon registry sync must not provision providers');
+      const cached = actual.readEffectiveRegistry(options.directory);
+      this.current = cached === bundledRuntimeRegistry ? legacyKiloRegistry : cached;
       daemon.changed = options.changed;
     }
     async load() {}

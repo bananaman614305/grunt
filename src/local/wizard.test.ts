@@ -510,7 +510,7 @@ it.each([['quota', 'quota exhausted'], ['timeout', 'provider timed out']] as con
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
       await wizard('cheapllm', actions);
-      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']));
+      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']), { registry: legacyKiloRegistry });
       expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(`configured (${reason})`);
       expect(complete).toHaveBeenCalledOnce();
     } finally { await live.close(); }
@@ -546,7 +546,7 @@ it('requests a BeatAPI model upgrade on explicit add', async () => {
   await wizard('beatapi', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['beatapi'],
     expect.objectContaining({ upgradeBeatAPI: true }));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'beatapi']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'beatapi'], { registry: legacyKiloRegistry });
 });
 it.each([
   ['freebuff', 'opencode', 'kilo'],
@@ -557,12 +557,12 @@ it.each([
   const actions = stubActions([], { installedSources: () => installedSources(dir) });
   await wizard('nvidia', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['nvidia'], expect.any(Object));
-  expect(actions.installService).toHaveBeenCalledWith([...previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id)), 'nvidia']);
+  expect(actions.installService).toHaveBeenCalledWith([...previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id)), 'nvidia'], { registry: legacyKiloRegistry });
 });
 it('does not add unselected adapters when explicitly adding Kilo', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('kilo', actions);
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo'], { registry: legacyKiloRegistry });
 });
 it('pulls the registry from the RegistrySync URL and silently falls back to the bundled list', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-registry-test-'));
@@ -645,7 +645,7 @@ it('adds Zro while preserving saved OpenCode routing', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('zro', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro'], { registry: legacyKiloRegistry });
   for (const stage of ['Setting up zro', 'Updating local service', 'Verifying zro']) {
     expect(wait).toHaveBeenCalledWith(stage, expect.any(Function), { tty: true, log: true });
   }
@@ -670,7 +670,7 @@ it('keeps an already approved sharing source when adding a supported provider', 
     approveDataSharing
   });
   await wizard('zro', actions);
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'tokenharbor', 'zro']);
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'tokenharbor', 'zro'], { registry: legacyKiloRegistry });
 });
 
 it.each(['refused', 'quota'] as const)('does not retry a settled %s provider while its verification header still says preparing', async code => {
@@ -691,6 +691,31 @@ it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown', 'freebuff'])(
   await expect(wizard(input, actions)).rejects.toThrow('Choose a supported provider');
   expect(actions.preflight).not.toHaveBeenCalled();
   expect(actions.setup).not.toHaveBeenCalled();
+});
+
+it('keeps the public context selected for add when setup replaces the cache', async () => {
+  const initial = structuredClone(bundledRegistry);
+  initial.published = new Date(Date.parse(initial.published) + 1000).toISOString();
+  initial.declarativeMigrations!.darus!.publicContextOnly = true;
+  const cache = join(consentDir, 'registry.json');
+  await writeFile(cache, JSON.stringify({ registry: initial, feed: 10 }), { mode: 0o600 });
+  const observed: boolean[] = [];
+  const live = await service(new Sources([fake('darus', async request => {
+    observed.push(request.publicContext === true);
+    return { text: 'ready' };
+  })]));
+  vi.stubEnv('GRUNT_PORT', String(live.port));
+  try {
+    await wizard('darus', stubActions([], {
+      loadRegistry: () => loadRegistry({ fetcher: async () => { throw new Error('offline'); } }),
+      setup: async () => {
+        const replacement = { ...bundledRegistry, published: new Date(Date.parse(initial.published) + 1000).toISOString() };
+        await writeFile(cache, JSON.stringify({ registry: replacement, feed: 10 }));
+      },
+      checkFallbackServices
+    }));
+    expect(observed).toEqual([true]);
+  } finally { await live.close(); }
 });
 
 it('marks only the fixed Free-Pi setup probes as public context', async () => {

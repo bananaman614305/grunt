@@ -153,13 +153,13 @@ it('derives missing installed-sources.json from the effective registry without f
   // Explicit add with missing installed-sources.json installs only the requested provider.
   const stub = wizardStub(customRegistry);
   await wizard('tokenharbor', stub);
-  expect(stub.installService).toHaveBeenCalledExactlyOnceWith(['tokenharbor']);
+  expect(stub.installService).toHaveBeenCalledExactlyOnceWith(['tokenharbor'], { registry: customRegistry });
 
   // Explicit add with an existing installed-sources.json preserves saved selections without adding unselected providers.
   await writeFile(join(directory, 'installed-sources.json'), JSON.stringify(['zro']), { mode: 0o600 });
   const stubWithSaved = wizardStub(customRegistry);
   await wizard('tokenharbor', stubWithSaved);
-  expect(stubWithSaved.installService).toHaveBeenCalledExactlyOnceWith(['zro', 'tokenharbor']);
+  expect(stubWithSaved.installService).toHaveBeenCalledExactlyOnceWith(['zro', 'tokenharbor'], { registry: customRegistry });
 });
 
 it('runs fresh profile setup anonymous-first even when account providers appear first in the registry', async () => {
@@ -277,7 +277,7 @@ it('handles remote retirement and re-entry consistently across setup, add, fallb
     const reenteredAdd = wizardStub(currentRegistry);
     await wizard('zro', reenteredAdd);
     expect(reenteredAdd.setup).toHaveBeenCalledOnce();
-    expect(reenteredAdd.installService).toHaveBeenCalledExactlyOnceWith(['zro']);
+    expect(reenteredAdd.installService).toHaveBeenCalledExactlyOnceWith(['zro'], { registry: currentRegistry });
 
     recovery.synced();
     await vi.waitFor(() => expect(recoverySignups).toEqual(['zro']));

@@ -1,6 +1,6 @@
 import { rawKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations } from '../registry.js';
@@ -91,6 +91,26 @@ it('retains the last good newer pool, private cache and ETag after a stale respo
   for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({ 'If-None-Match': '"last-good"' });
 });
 
+it.skipIf(process.platform === 'win32').each(['file mode', 'directory mode', 'symlink', 'oversize'])(
+  'ignores an unsafe cache on offline restart (%s)', async reason => {
+    const path = await directory(), cache = join(path, 'registry.json');
+    const saved = JSON.stringify({ registry: published(1000), feed: 10, etag: '"unsafe"' });
+    await writeFile(reason === 'symlink' ? join(path, 'target') : cache,
+      reason === 'oversize' ? saved.padEnd(1024 * 1024 + 1) : saved, { mode: 0o600 });
+    if (reason === 'file mode') await chmod(cache, 0o644);
+    if (reason === 'directory mode') await chmod(path, 0o755);
+    if (reason === 'symlink') await symlink('target', cache);
+    const fetcher = vi.fn<typeof fetch>(async () => { throw new Error('offline'); });
+    const sync = new RegistrySync({ directory: path, fetcher });
+    try {
+      await sync.start();
+      expect(sync.current).toBe(bundledRuntimeRegistry);
+      expect(readEffectiveRegistry(path)).toBe(bundledRuntimeRegistry);
+      expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
+    } finally { await sync.close(); }
+  }
+);
+
 it('keeps a working v8 cache until v10 publishes without reusing its ETag across URLs', async () => {
   const path = await directory(), cache = join(path, 'registry.json');
   const older = published(2000, ['zro', 'tokenharbor', 'runcrate']);
@@ -101,12 +121,14 @@ it('keeps a working v8 cache until v10 publishes without reusing its ETag across
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
     .mockResolvedValueOnce(Response.json(current, { headers: { ETag: '"v9"' } }));
   const sync = new RegistrySync({ directory: path, fetcher });
-  await sync.load();
-  await sync.sync();
+  const initial = sync.current;
+  await sync.start();
+  expect(sync.current).toBe(initial);
   expect(sync.current).toEqual(resolveRegistryMigrations(older));
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v8/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v8"' } })]);
   await sync.sync();
+  await sync.close();
   expect(sync.current).toEqual(resolveRegistryMigrations(current));
   expect(fetcher.mock.calls[2]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v9"', feed: 10 });

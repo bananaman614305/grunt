@@ -15,9 +15,10 @@ vi.mock('./beatapi-setup.js', () => ({ setupBeatAPI: daemon.beatapi }));
 vi.mock('./perch-setup.js', () => ({ setupPerch: daemon.perch }));
 vi.mock('./registry.js', async importOriginal => {
   const actual = await importOriginal<typeof LocalRegistry>();
-  const { bundledRegistry } = await import('../registry.js');
+  const { bundledRuntimeRegistry } = await import('../registry.js');
   return { ...actual, RegistrySync: class {
-    enabled = bundledRegistry.adapters.filter(adapter => ['pollinations', 'beatapi', 'perch'].includes(adapter.id));
+    current = bundledRuntimeRegistry;
+    enabled = bundledRuntimeRegistry.adapters.filter(adapter => ['pollinations', 'beatapi', 'perch'].includes(adapter.id));
     constructor(options: { ensure?: unknown; afterEnsure?: unknown; changed?: (registry: unknown) => void; synced?: () => void }) {
       if (options.ensure || options.afterEnsure) throw new Error('Registry downloads must not provision providers');
       daemon.options = options;

@@ -172,9 +172,9 @@ async function enableLinger(signal?: AbortSignal) {
     console.log(ui.indent('Run: loginctl enable-linger'));
   }
 }
-const isPublicContextSource = (source: string) => {
+const isPublicContextSource = (source: string, registry: Registry) => {
   if (source === 'freepi') return true;
-  const entry = readEffectiveRegistry(configRoot()).adapters.find(adapter => adapter.id === source);
+  const entry = registry.adapters.find(adapter => adapter.id === source);
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 };
 const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
@@ -577,8 +577,10 @@ export async function checkServiceSources(unavailable: string[], notify = consol
 const defaultFallbackWait = { limit: 180000, interval: 2000 };
 export async function checkFallbackServices(unavailable: string[], port = 8788, notify = console.log, adapters = ['opencode'], wait: {
   limit: number; interval: number; signal?: AbortSignal; retryPreparing?: boolean; onDeferred?: (reason: string) => void;
+  registry?: Registry;
   onVerifiedCredential?: (id: string, version: string) => void;
 } = defaultFallbackWait) {
+  const registry = wait.registry ?? readEffectiveRegistry(configRoot());
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-check-'));
   try {
     for (const source of adapters) {
@@ -593,7 +595,7 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': '1', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': '1', ...(isPublicContextSource(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
             body: JSON.stringify({ model: source, cwd: directory, messages: [{ role: 'user', content: `Reply only: grunt is ready (${source}). Do not use tools or change files. Check ${attempt}.` }], stream: false, max_tokens: 256 }),
             signal: AbortSignal.any([AbortSignal.timeout(120000), ...(wait.signal ? [wait.signal] : [])])
           });
@@ -638,11 +640,10 @@ export { configurePi };
 export type RegistryOrigin = 'remote' | 'cache' | 'bundled';
 // Same URL and validation as the daemon's RegistrySync; says where the list came from.
 export async function loadRegistry(options: { url?: string; fetcher?: typeof fetch } = {}) {
-  let offline = false, cached = false;
+  let offline = false;
   const registry = new RegistrySync({ directory: configRoot(), ...options, notify: () => { offline = true; } });
   try {
-    await registry.load();
-    cached = registry.current.published !== bundledRuntimeRegistry.published || JSON.stringify(registry.current) !== JSON.stringify(bundledRuntimeRegistry);
+    const cached = registry.current !== bundledRuntimeRegistry;
     await registry.sync();
     return { registry: registry.current, origin: (offline ? cached ? 'cache' : 'bundled' : 'remote') as RegistryOrigin };
   } finally { await registry.close(); }
@@ -673,9 +674,9 @@ export async function chooseSetupHarness(
 export class OperatorProbeFailure extends Error {}
 // Resolves true when the source answers the tool-call probe itself; throws
 // with the reason otherwise, so setup can say why a source cannot drive.
-export async function probeSetupOperator(port: number, source: string, signal: AbortSignal) {
+export async function probeSetupOperator(port: number, source: string, signal: AbortSignal, registry = readEffectiveRegistry(configRoot())) {
   const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
     signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
     body: JSON.stringify({ model: source, max_tokens: 256, messages: [
       { role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }
@@ -879,8 +880,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }, { tty: true, log: true });
         const nextSources = sources.filter(id => !skipped.has(id));
         const port = await table.wait('Updating local service', async () => {
-          if (nextSources.some(id => !supportedSourceId(id, bundledRuntimeRegistry))) await actions.installService(nextSources, { registry });
-          else await actions.installService(nextSources);
+          await actions.installService(nextSources, { registry });
           const port = await setupPort();
           await actions.resumeBackground?.(port);
           await actions.checkService(port);
@@ -888,11 +888,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }, { tty: true, log: true });
         const unavailable: string[] = [];
         let deferred: string | undefined;
-        await table.wait(`Verifying ${add}`, () => add === 'opencode'
-          ? actions.checkFallbackServices(unavailable, port, notify, [add])
-          : actions.checkFallbackServices(unavailable, port, notify, [add], {
-            ...defaultFallbackWait, onDeferred: reason => { deferred = reason; }
-          }), { tty: true, log: true });
+        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add], {
+          ...defaultFallbackWait, registry, ...(add === 'opencode' ? {} : { onDeferred: (reason: string) => { deferred = reason; } })
+        }), { tty: true, log: true });
         if (add === 'opencode' && unavailable.includes(add)) throw new Error('OpenCode did not answer through the local service. Run: usegrunt add opencode');
         table.set('source', add, deferred ? `configured (${deferred})` : unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
@@ -971,6 +969,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
               limit: 180000,
               interval: 2000,
               signal,
+              registry,
               retryPreparing: false,
               onVerifiedCredential: (verifiedId, version) => { if (verifiedId === id) credentialVersion = version; }
             }

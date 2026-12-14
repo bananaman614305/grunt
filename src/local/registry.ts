@@ -1,5 +1,4 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { bundledRegistry, bundledRuntimeRegistry, isSupportedAdapter, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
@@ -12,23 +11,28 @@ export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
 // V10 carries model-family selectors for routes with live catalogs.
 export const REGISTRY_URL = 'https://grunt.run/v10/registry.json';
 const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v8/registry.json';
-// Synchronous read of the private cached registry when newer than the bundle,
-// so synced adapters are recognized before they ship in a release bundle.
-export function readEffectiveRegistry(directory: string): Registry {
+function readRegistryCache(directory: string) {
   let fd: number | undefined;
   try {
     const parent = lstatSync(directory);
-    if (!parent.isDirectory() || parent.isSymbolicLink() || !hasOwnerMode(parent, 0o700)) return bundledRuntimeRegistry;
+    if (!parent.isDirectory() || parent.isSymbolicLink() || !hasOwnerMode(parent, 0o700)) return undefined;
     const path = join(directory, 'registry.json');
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = fstatSync(fd);
-    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return bundledRuntimeRegistry;
-    const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown };
-    const cached = validateRegistry(saved.registry);
-    return cached.modelScores && Date.parse(cached.published) > Date.parse(bundledRuntimeRegistry.published) ? resolveRegistryMigrations(cached) : bundledRuntimeRegistry;
-  } catch { return bundledRuntimeRegistry; }
+    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return undefined;
+    const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown; feed?: unknown; etag?: unknown };
+    const registry = validateRegistry(saved.registry);
+    return registry.modelScores ? { registry, feed: saved.feed, etag: saved.etag } : undefined;
+  } catch { return undefined; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
+
+export function readEffectiveRegistry(directory: string): Registry {
+  const cached = readRegistryCache(directory)?.registry;
+  return cached && Date.parse(cached.published) > Date.parse(bundledRegistry.published)
+    ? resolveRegistryMigrations(cached) : bundledRuntimeRegistry;
+}
+
 export class RegistrySync {
   // Compare publications before migrations change installer and access fields.
   private feed = bundledRegistry;
@@ -50,7 +54,7 @@ export class RegistrySync {
     synced?: () => void;
     // Runs after every refresh: route feedback out, liveliness scores in.
     exchange?: () => Promise<void>;
-  }) {}
+  }) { this.loadCache(); }
   get enabled() { return this.current.adapters.filter(adapter => isSupportedAdapter(adapter)); }
   private accepts(registry: Registry, allowFeedMigration = false) {
     const incoming = Date.parse(registry.published), current = Date.parse(this.feed.published);
@@ -70,20 +74,21 @@ export class RegistrySync {
       { ...project(registry), published: '' }, { ...this.feed, published: '' }
     );
   }
-  async load() {
-    try {
-      const saved = JSON.parse(await readFile(join(this.options.directory, 'registry.json'), 'utf8'));
-      const registry = validateRegistry(saved.registry);
-      if (registry.modelScores && this.accepts(registry)) {
-        this.current = resolveRegistryMigrations(registry);
-        this.feed = registry;
-        if (this.options.url || saved.feed === 10 || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
-        else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
-        else this.legacyFeed = 1;
-        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
-        this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 10;
-      }
-    } catch { /* A missing or damaged cache uses the packaged registry. */ }
+  private loadCache() {
+    const saved = readRegistryCache(this.options.directory);
+    if (!saved || !this.accepts(saved.registry)) return;
+    const { registry } = saved;
+    if (!isDeepStrictEqual(registry, this.feed)) this.current = resolveRegistryMigrations(registry);
+    this.feed = registry;
+    if (this.options.url || saved.feed === 10 || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
+    else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
+    else this.legacyFeed = 1;
+    this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
+    this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 10;
+  }
+  // Setup can install a newer feed while the daemon is running.
+  load() {
+    this.loadCache();
     this.options.changed?.(this.current);
   }
   sync(): Promise<void> {
@@ -125,7 +130,6 @@ export class RegistrySync {
     if (!this.controller.signal.aborted) this.options.synced?.();
   }
   async start() {
-    await this.load();
     if (this.controller.signal.aborted) return;
     // Refresh the directory every interval, aligned to UTC midnight. The daemon
     // paces provider access checks independently through its daily maintenance queue.
