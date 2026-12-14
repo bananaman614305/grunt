@@ -573,6 +573,22 @@ export async function deleteVaultEntry(
 }
 
 /**
+ * Checks under the vault's cross-process write lock whether the provider's
+ * current vault entry still matches `expectedWritten`.
+ */
+export async function isVaultEntryCurrent(
+  provider: VaultProvider,
+  expectedWritten: VaultEntry | undefined,
+  directory = configRoot()
+): Promise<boolean> {
+  const id = assertVaultProvider(provider);
+  return serializeWrite(directory, async () => {
+    const store = await readVaultStore(directory);
+    return sameVaultEntryValue(store?.providers[id], expectedWritten);
+  });
+}
+
+/**
  * Atomically compares the current vault entry against `expectedWritten` under
  * the vault's write lock and restores `prior` (or deletes the entry when absent)
  * only if the expected write is still current.

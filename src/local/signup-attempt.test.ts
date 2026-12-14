@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -6,14 +8,14 @@ import { serve } from '@hono/node-server';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
-import { BEATAPI_MODEL, BEATAPI_ORIGIN, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
+import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { hasDeadKey, isDeadGrant, recordDeadKey } from './dead-key.js';
+import { clearSupersededDeadKeys, hasDeadKey, isDeadGrant, readDeadKeys, recordDeadKey } from './dead-key.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { FreePi, FREEPI_BASE } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
-import { writePrivateFileAtomic } from './private-file.js';
+import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
@@ -1262,5 +1264,193 @@ describe('SignupAttempt unified lifecycle owner', () => {
       finishFirstClose();
       await squire.close();
     }
+  });
+
+  it('serializes BeatAPI receipt writes and rollback compare-and-restore across processes', async () => {
+    const dir = await tempDir();
+    const originalGrant = {
+      version: 1 as const,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop',
+      token: 'attempt-beatapi-token',
+      upstream_origin: BEATAPI_ORIGIN,
+      model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(),
+      free_account_verified: true as const,
+      lifetime_paid: 0 as const,
+      payment_method_present: false as const,
+      auto_recharge: false as const,
+      credit_provenance: 'signup' as const,
+      baseline_balance: 2
+    };
+    await writeBeatAPIGrant(originalGrant, dir);
+    const grantFile = beatapiGrantPath(dir);
+    const originalHash = hashFileBuffer(await readFile(grantFile));
+
+    const beatapiModule = new URL('./beatapi.ts', import.meta.url).href;
+    const privateFileModule = new URL('./private-file.ts', import.meta.url).href;
+    // Child process writes a newer BeatAPI grant using the exact same cross-process lock
+    // while parent holds the lock during rollback, proving the child waits instead of racing
+    // between compare and delete, and its newer grant survives.
+    const program = `
+      import { BEATAPI_MODEL, BEATAPI_ORIGIN, writeBeatAPIGrant } from ${JSON.stringify(beatapiModule)};
+      await writeBeatAPIGrant({
+        version: 1,
+        base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_zyxwvutsrqponmlk',
+        token: 'second-process-newer-token',
+        upstream_origin: BEATAPI_ORIGIN,
+        model: BEATAPI_MODEL,
+        verified_at: new Date().toISOString(),
+        free_account_verified: true,
+        lifetime_paid: 0,
+        payment_method_present: false,
+        auto_recharge: false,
+        credit_provenance: 'signup',
+        baseline_balance: 2
+      }, process.argv[1]);
+      process.stdout.write('written\\n');
+    `;
+
+    // Case 1: Parent holds cross-process lock, spawns child writer (which must block on the lock),
+    // then parent deletes old file under the lock; child acquires the lock next and saves the newer grant.
+    let child!: ReturnType<typeof spawn>;
+    let childDone!: Promise<string>;
+    await serializePrivateFile(grantFile, async () => {
+      child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program, dir], {
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      childDone = new Promise<string>((resolve, reject) => {
+        let out = '';
+        let err = '';
+        child.stdout!.on('data', chunk => { out += String(chunk); });
+        child.stderr!.on('data', chunk => { err += String(chunk); });
+        child.once('error', reject);
+        child.once('exit', code => code === 0 ? resolve(out) : reject(new Error(`child exit ${code}: ${err}`)));
+      });
+      // Give child time to reach the cross-process lock; it must still be waiting.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(child.exitCode).toBeNull();
+      await rm(grantFile, { force: true });
+    });
+    expect((await childDone).trim()).toBe('written');
+    expect((await readBeatAPIGrant(dir)).token).toBe('second-process-newer-token');
+
+    // Case 2: Child process holds the lock and replaces the grant while parent's rollback waits on the lock;
+    // rollback must observe the newer grant hash and leave it intact.
+    await writeBeatAPIGrant(originalGrant, dir);
+    const holdProgram = `
+      import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath } from ${JSON.stringify(beatapiModule)};
+      import { serializePrivateFile } from ${JSON.stringify(privateFileModule)};
+      import { writeFile, rename } from 'node:fs/promises';
+      const dir = process.argv[1];
+      const file = beatapiGrantPath(dir);
+      await serializePrivateFile(file, async () => {
+        process.stdout.write('locked\\n');
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const tmp = file + '.child.tmp';
+        await writeFile(tmp, JSON.stringify({
+          version: 1,
+          base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_zyxwvutsrqponmlk',
+          token: 'child-locked-newer-token',
+          upstream_origin: BEATAPI_ORIGIN,
+          model: BEATAPI_MODEL,
+          verified_at: new Date().toISOString(),
+          free_account_verified: true,
+          lifetime_paid: 0,
+          payment_method_present: false,
+          auto_recharge: false,
+          credit_provenance: 'signup',
+          baseline_balance: 2
+        }), { mode: 0o600 });
+        await rename(tmp, file);
+      });
+    `;
+    const holder = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', holdProgram, dir], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const holderExited = once(holder, 'exit');
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout!.once('data', chunk => String(chunk).includes('locked') ? resolve() : reject(new Error(String(chunk))));
+        holder.once('error', reject);
+        holder.once('exit', code => reject(new Error(`holder exited early: ${code}`)));
+      });
+      const restored = await restorePrivateFileIfCurrent(grantFile, originalHash, undefined);
+      expect(restored).toBe(false);
+      await holderExited;
+      expect((await readBeatAPIGrant(dir)).token).toBe('child-locked-newer-token');
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+    }
+  }, 20_000);
+
+  it('refuses to report opened and preserves newer BeatAPI rejection records when another writer replaces the grant during commit', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['beatapi']);
+    const oldRejected = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_0000000000000000', token: 'old-rejected-token' };
+    await recordDeadKey(dir, 'beatapi', { grant: oldRejected, httpStatus: 401 });
+
+    const attemptGrant = {
+      version: 1 as const,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_1111111111111111',
+      token: 'attempt-verified-token',
+      upstream_origin: BEATAPI_ORIGIN,
+      model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(),
+      free_account_verified: true as const,
+      lifetime_paid: 0 as const,
+      payment_method_present: false as const,
+      auto_recharge: false as const,
+      credit_provenance: 'signup' as const,
+      baseline_balance: 2
+    };
+    const newerGrant = {
+      ...attemptGrant,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_2222222222222222',
+      token: 'newer-concurrent-token'
+    };
+
+    const baseSession = await beginSetupSession(dir, ['beatapi']);
+    sessions.push(baseSession);
+    // Simulate another writer installing a newer BeatAPI grant and recording its rejection right during commit.
+    const racingSession: SetupSession = {
+      ...baseSession,
+      release: async id => {
+        await writeBeatAPIGrant(newerGrant, dir);
+        await recordDeadKey(dir, 'beatapi', { grant: newerGrant, httpStatus: 401 });
+        await baseSession.release(id);
+      }
+    };
+
+    const result = await runSignupAttempt({
+      id: 'beatapi',
+      directory: dir,
+      session: racingSession,
+      skipPreflight: true,
+      acquire: async () => {
+        await writeBeatAPIGrant(attemptGrant, dir);
+        return { status: 'acquired' };
+      },
+      verify: async () => ({ ok: true })
+    });
+
+    expect(result).toEqual({
+      id: 'beatapi',
+      status: 'failed',
+      reused: false,
+      reason: 'credential changed during verification',
+      stage: 'commit'
+    });
+    // Newer grant and its rejection record must remain intact and the lease must stay held.
+    expect((await readBeatAPIGrant(dir)).token).toBe('newer-concurrent-token');
+    expect(await isDeadGrant(dir, 'beatapi', newerGrant)).toBe(true);
+    expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
+
+    // Also verify clearSupersededDeadKeys clears ONLY the earlier superseded record while preserving newer rejections.
+    const earlierSnapshot = await readDeadKeys(dir, 'beatapi');
+    expect(earlierSnapshot?.fingerprints.length).toBe(2);
+    const onlyOldSnapshot = { ...earlierSnapshot!, fingerprints: [earlierSnapshot!.fingerprints[0]!], references: [] };
+    await clearSupersededDeadKeys(dir, 'beatapi', onlyOldSnapshot);
+    expect(await isDeadGrant(dir, 'beatapi', oldRejected)).toBe(false);
+    expect(await isDeadGrant(dir, 'beatapi', newerGrant)).toBe(true);
   });
 });

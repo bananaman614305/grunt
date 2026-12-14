@@ -59,9 +59,6 @@ export function start(env = process.env) {
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
   sources.setFeedback((id, outcome, elapsed, tool, ttft, tps, toolWorkload, anomaly) => {
     if (accountParkedLocally(directory, id)) return;
-    if (outcome === 'ok' && !sources.pending.has(id) && !sources.verifying.has(id) && !(id === 'kilo' && anonymousKilo)) {
-      recovery.clearOwnerAction(id);
-    }
     telemetry.record(id, outcome, elapsed, tool, ttft);
     if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });

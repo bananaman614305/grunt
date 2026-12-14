@@ -4,14 +4,15 @@ import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
-import { clearDeadKeys, withDeferredDeadKeyClear } from './dead-key.js';
-import { hashFileBuffer, restorePrivateFileIfCurrent, withPrivateFileObserver } from './private-file.js';
+import { clearSupersededDeadKeys, readDeadKeys, withDeferredDeadKeyClear } from './dead-key.js';
+import { hashFileBuffer, readPrivateFileHash, restorePrivateFileIfCurrent, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
+import { installedCredentialFingerprint } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
 import { SourceError } from './source-contract.js';
-import { redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultMutationObserver } from './vault.js';
+import { isVaultEntryCurrent, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
 
 export type SignupAttemptStatus = 'reused' | 'opened' | 'owner_action' | 'failed' | 'cancelled';
@@ -195,6 +196,7 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   recordVaultMutation(change: VaultMutation): void;
   recordFileMutation(change: PrivateFileMutation): void;
   hasWrites(): boolean;
+  writesStillCurrent(): Promise<boolean>;
   runCommitHooks(): Promise<void>;
   rollback(): Promise<void>;
 }
@@ -250,6 +252,21 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
 
   const hasWrites = () => vaultRecords.size > 0 || fileRecords.size > 0 || envRecords.size > 0;
 
+  const writesStillCurrent = async (): Promise<boolean> => {
+    for (const entry of envRecords.values()) {
+      if (process.env[entry.key] !== entry.written) return false;
+    }
+    for (const entry of fileRecords.values()) {
+      const currentHash = await readPrivateFileHash(entry.filePath).catch(() => undefined);
+      if (currentHash !== entry.writtenHash) return false;
+    }
+    for (const entry of vaultRecords.values()) {
+      const stillCurrent = await isVaultEntryCurrent(entry.provider, entry.written, entry.directory).catch(() => false);
+      if (!stillCurrent) return false;
+    }
+    return true;
+  };
+
   const trackEnv: SignupAttemptRollbackTracker['trackEnv'] = (key, value) => {
     const existing = envRecords.get(key);
     if (!existing) {
@@ -303,7 +320,7 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, hasWrites, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
+  return { recordVaultMutation, recordFileMutation, hasWrites, writesStillCurrent, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 /**
@@ -482,6 +499,11 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     }
     if (acquired?.reused) reused = true;
 
+    // Snapshot the credential that is about to be verified and any earlier
+    // rejection record it would supersede once verified and committed.
+    const verifiedFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
+    const supersededDeadKeys = await readDeadKeys(directory, id).catch(() => undefined);
+
     // Stage 3: Verify
     if (canTransitionLease() && session?.verify) {
       try {
@@ -534,6 +556,17 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
     }
+    const credentialStillVerified = async (): Promise<boolean> => {
+      if (!(await tracker.writesStillCurrent())) return false;
+      if (verifiedFingerprint !== undefined) {
+        const currentFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
+        if (currentFingerprint !== verifiedFingerprint) return false;
+      }
+      return true;
+    };
+    if (!(await credentialStillVerified())) {
+      return await cleanupAndFinish('failed', 'commit', 'credential changed during verification');
+    }
     if (session?.release && (!options.claimLease || leaseClaimed)) {
       try {
         if (session.signal.aborted) throw new Error('Provider setup session ended');
@@ -545,9 +578,14 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         return await cleanupAndFinish('failed', 'commit', resolveFailureReason(error), { cancelBrowser: true });
       }
     }
-    // Only clear prior dead-key markers after verification and commit succeed.
+    // Re-check after lease release so a concurrent replacement installed during
+    // commit is neither reported as opened nor has its rejection record cleared.
+    if (!(await credentialStillVerified())) {
+      return await cleanupAndFinish('failed', 'commit', 'credential changed during verification');
+    }
+    // Only clear earlier dead-key records superseded by this verified credential.
     await tracker.runCommitHooks().catch(() => {});
-    if (tracker.hasWrites()) await clearDeadKeys(directory, id).catch(() => {});
+    if (tracker.hasWrites()) await clearSupersededDeadKeys(directory, id, supersededDeadKeys).catch(() => {});
 
     return { id, status: reused ? 'reused' : 'opened', reused, stage: 'commit' };
   } finally {
