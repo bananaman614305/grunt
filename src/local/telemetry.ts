@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, rename, rm } from 'node:fs/promises';
+import { rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import type { ErrorCode } from './source-contract.js';
 import { POSTHOG_KEY } from './telemetry-key.js';
 
@@ -42,7 +42,7 @@ const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
 // stores the file's value.
 export async function anonymousId(directory: string) {
   const path = join(directory, 'registry-install');
-  let install = (await readFile(path, 'utf8').catch(() => '')).trim();
+  let install = ((await readPrivateFile(path, { maxBytes: 256 }).catch(() => undefined))?.toString('utf8') ?? '').trim();
   if (!/^[0-9a-f]{32}$/.test(install)) {
     install = randomBytes(16).toString('hex');
     await writeAtomicPrivateFileUnlocked(path, install);
@@ -198,11 +198,11 @@ async function queuedSetup(directory: string, distinctId: string) {
   // Retry an unacknowledged claimed event first. Otherwise claim the queued
   // file, so a setup that finishes during the send stays queued.
   let saved: unknown;
-  try { saved = JSON.parse(await readFile(sending, 'utf8')); }
+  try { saved = await readPrivateJson(sending, { maxBytes: 4096, rawOpenErrors: true }); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { await rm(sending, { force: true }); return undefined; }
     if (!await rename(path, sending).then(() => true, () => false)) return undefined;
-    try { saved = JSON.parse(await readFile(sending, 'utf8')); } catch { await rm(sending, { force: true }); return undefined; }
+    try { saved = await readPrivateJson(sending, { maxBytes: 4096 }); } catch { await rm(sending, { force: true }); return undefined; }
   }
   const { day, version, sources_configured: count } = (saved ?? {}) as Record<string, unknown>;
   if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day) || typeof version !== 'string' || !/^[0-9A-Za-z.+-]{1,64}$/.test(version)

@@ -1,4 +1,3 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -6,7 +5,7 @@ import {
   isDeclarativeAdapter, isSupportedAdapter, publishedRegistry, resolveRegistryMigrations, validateRegistry
 } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
+import { readPrivateJsonSync, writePrivateFileAtomic } from './private-file.js';
 import { readBoundedJson } from './http-transport.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
@@ -48,22 +47,15 @@ function projectPreviousFeed(value: unknown): unknown {
   return { ...value, adapters };
 }
 function readRegistryCache(directory: string) {
-  let fd: number | undefined;
   try {
-    const parent = lstatSync(directory);
-    if (!parent.isDirectory() || parent.isSymbolicLink() || !hasOwnerMode(parent, 0o700)) return undefined;
-    const path = join(directory, 'registry.json');
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = fstatSync(fd);
-    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return undefined;
-    // O_NOFOLLOW is unavailable on some platforms. Check the path before reading the descriptor.
-    const current = lstatSync(path);
-    if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return undefined;
-    const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown; feed?: unknown; etag?: unknown; appPinsConfirmed?: unknown };
+    const saved = readPrivateJsonSync(join(directory, 'registry.json'), {
+      maxBytes: 1024 * 1024,
+      requirePrivateParent: true
+    }) as { registry?: unknown; feed?: unknown; etag?: unknown; appPinsConfirmed?: unknown } | undefined;
+    if (!saved) return undefined;
     const registry = validateRegistry(saved.registry);
     return registry.modelScores ? { registry, feed: saved.feed, etag: saved.etag, appPinsConfirmed: saved.appPinsConfirmed === true } : undefined;
   } catch { return undefined; }
-  finally { if (fd !== undefined) closeSync(fd); }
 }
 
 export function readEffectiveRegistry(directory: string): Registry {

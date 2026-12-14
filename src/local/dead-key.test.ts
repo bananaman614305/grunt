@@ -208,9 +208,16 @@ it('records the file token of a file-only declarative route as dead even when th
   expect((await readDeadKeys(path, 'groq'))?.fingerprints).toEqual([credentialFingerprint(sent)]);
 });
 
-it('surfaces an unreadable dead-key marker instead of treating it as absent', async () => {
+it('surfaces an unreadable dead-key marker instead of treating it as absent and tolerates malformed JSON', async () => {
   const path = await directory();
-  await mkdir(deadKeyMarkerPath(path, 'kilo'), { recursive: true });
+  const marker = deadKeyMarkerPath(path, 'kilo');
+  await mkdir(marker, { recursive: true });
   await expect(readDeadKeys(path, 'kilo')).rejects.toMatchObject({ code: 'EISDIR' });
-  await expect(readPrivateFileHash(deadKeyMarkerPath(path, 'kilo'))).rejects.toMatchObject({ code: 'EISDIR' });
+  await expect(readPrivateFileHash(marker)).rejects.toMatchObject({ code: 'EISDIR' });
+
+  const corruptDir = await directory();
+  const corruptMarker = deadKeyMarkerPath(corruptDir, 'kilo');
+  await mkdir(join(corruptDir, 'dead-keys'), { recursive: true, mode: 0o700 });
+  await writeFile(corruptMarker, '{corrupt', { mode: 0o600 });
+  await expect(readDeadKeys(corruptDir, 'kilo')).resolves.toBeUndefined();
 });

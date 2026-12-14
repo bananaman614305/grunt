@@ -4,8 +4,8 @@ import { AccountParkingError, withAvailabilityFailureCapture } from './provider-
 import { isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { SetupOwnerAction } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
-import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant, persistResolvedGrant, type ProviderGrant } from './provider-grant.js';
-import type { SquireSetupClient, SquireApiKeyLookup } from './setup-squire.js';
+import { firstWorkingGrant, resolveSquireGrant, persistResolvedGrant, type ProviderGrant } from './provider-grant.js';
+import { listSquireApiKeyCredentials, type SquireSetupClient, type SquireApiKeyLookup } from './setup-squire.js';
 import type { VaultProvider } from './vault.js';
 
 export interface ApiKeySetupOptions {

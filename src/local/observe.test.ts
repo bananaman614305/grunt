@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch, observeAttemptQueue } from './diagnostics.js';
+import { MAX_OBSERVATION_BYTES } from './daemon-client.js';
 import { observeCommand } from './observe-cli.js';
 import type { Observation } from './observe.js';
 import { readPromotionalStream } from './promotional-api.js';
@@ -142,6 +143,13 @@ it('uses the existing journal for recent history and the same local response for
   expect((await app.request(`${host}/v1/observe?limit=-1`)).status).toBe(400);
   expect((await app.request(`${host}/v1/observe`, { headers: { Origin: 'https://external.example' } })).status).toBe(403);
   expect((await app.request('http://external.example/v1/observe')).status).toBe(403);
+  await expect(observeCommand(['--port', '8788'], {
+    output,
+    fetcher: async () => new Response('{}', {
+      status: 200,
+      headers: { 'Content-Length': String(MAX_OBSERVATION_BYTES + 1) }
+    })
+  })).rejects.toThrow('response too large');
 });
 
 it('reports the winning upstream model in response headers and observation history', async () => {

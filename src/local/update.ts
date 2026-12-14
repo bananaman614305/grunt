@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginSetupSession } from './setup-session.js';
@@ -12,7 +12,7 @@ import { bootoutService, serviceEnvironment, serviceEnvironmentTokens as environ
 import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
-import { abortable, readBoundedJson } from './http-transport.js';
+import { ResponseTooLarge, readBoundedBytes, readBoundedJson } from './http-transport.js';
 import { ensurePrivateDirectory } from './private-file.js';
 import { parsePort } from './daemon-client.js';
 import { isSafeServiceFile } from './service-helpers.js';
@@ -51,8 +51,35 @@ function port(value: string | undefined) {
   if (value === undefined) throw failed(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
   return parsePort(value, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}` });
 }
-async function privateDirectory(path: string) {
-  await ensurePrivateDirectory(path, { message: `Grunt update requires a private, owned installation directory. Run: ${privateDirFixCommand(path)} && usegrunt update` });
+const missingRuntimeMessage = 'No safe installed Grunt runtime was found; run npx usegrunt setup first';
+const unsafeInstallPrefix = 'Grunt update requires a private, owned installation directory.';
+async function privateDirectory(path: string, platform: NodeJS.Platform) {
+  await ensurePrivateDirectory(path, { message: `${unsafeInstallPrefix} Run: ${privateDirFixCommand(path, { platform })} && usegrunt update` });
+}
+async function preflightAccessError(targetPath: string, error: unknown, platform: NodeJS.Platform): Promise<Error> {
+  if (error instanceof Error && error.message.startsWith(unsafeInstallPrefix)) return error;
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code === 'ENOENT') return failed(missingRuntimeMessage);
+  let probe = targetPath;
+  let fixHint = privateDirFixCommand(probe, { platform });
+  for (;;) {
+    try {
+      const info = await lstat(probe);
+      fixHint = info.isDirectory()
+        ? privateDirFixCommand(probe, { platform })
+        : privateFileFixCommand(probe, { platform });
+      break;
+    } catch (probeError) {
+      const probeCode = (probeError as NodeJS.ErrnoException)?.code;
+      if (probeCode === 'ENOENT') return failed(missingRuntimeMessage);
+      if (probeCode !== 'EACCES' && probeCode !== 'EPERM') break;
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+      fixHint = privateDirFixCommand(probe, { platform });
+    }
+  }
+  return failed(`Grunt update cannot access ${probe} (${code ?? 'unreadable'}). Run: ${fixHint} && usegrunt update`);
 }
 function unquote(value: string) { return value.replace(/^"(.*)"$/, '$1'); }
 function systemdDecode(value: string) { return value.replace(/\\x([a-fA-F0-9]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16))); }
@@ -134,17 +161,16 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
     start: () => run('launchctl', ['bootstrap', domain, plist], { env }).then(() => {}) };
 }
 async function bytes(response: Response, limit: number, signal: AbortSignal) {
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) { await response.body?.cancel(); throw failed('The Grunt update download is unavailable or too large'); }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0;
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    throw failed('The Grunt update download is unavailable or too large');
+  }
   try {
-    for (;;) {
-      signal.throwIfAborted();
-      const part = await abortable(reader.read(), signal);
-      if (part.done) break;
-      size += part.value.length; if (size > limit) throw failed('The Grunt update download is too large'); chunks.push(part.value);
-    }
-    return Buffer.concat(chunks);
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    return await readBoundedBytes(response, signal, limit);
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) throw failed('The Grunt update download is too large');
+    throw error;
+  }
 }
 async function latest(fetcher: typeof fetch, signal: AbortSignal) {
   let metadata: Record<string, unknown>;
@@ -193,12 +219,29 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
   if (!['linux', 'darwin', 'win32'].includes(platform)) throw failed('Grunt update requires Linux with systemd, macOS with launchd, or Windows with Task Scheduler');
   const directory = resolve(options.directory ?? configRoot(env));
   const runtime = join(directory, 'runtime');
-  try {
-    await privateDirectory(directory);
-    await privateDirectory(runtime);
-    await access(join(runtime, daemonFile), constants.R_OK).catch(() => access(join(runtime, legacyDaemonFile), constants.R_OK));
+  for (const dirPath of [directory, runtime]) {
+    try {
+      await privateDirectory(dirPath, platform);
+    } catch (error) {
+      throw await preflightAccessError(dirPath, error, platform);
+    }
   }
-  catch { throw failed('No safe installed Grunt runtime was found; run npx usegrunt setup first'); }
+  const bundledEntry = join(runtime, daemonFile);
+  const legacyEntry = join(runtime, legacyDaemonFile);
+  try {
+    await access(bundledEntry, constants.R_OK);
+  } catch (firstError) {
+    try {
+      await access(legacyEntry, constants.R_OK);
+    } catch (secondError) {
+      const firstMissing = (firstError as NodeJS.ErrnoException)?.code === 'ENOENT';
+      throw await preflightAccessError(
+        firstMissing ? legacyEntry : bundledEntry,
+        firstMissing ? secondError : firstError,
+        platform
+      );
+    }
+  }
   const lease = await beginSetupSession(directory, []);
   const cancellation = new AbortController(), cancel = () => cancellation.abort(failed('Grunt update cancelled'));
   process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
@@ -224,7 +267,11 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
   try {
     signal.throwIfAborted();
     service = await serviceInfo(directory, platform, run, env, signal);
-    await access(service.entry, constants.R_OK);
+    try {
+      await access(service.entry, constants.R_OK);
+    } catch (error) {
+      throw await preflightAccessError(service.entry, error, platform);
+    }
     notify('Fetching the latest Grunt release from npm');
     const download = await latest(fetcher, AbortSignal.any([signal, AbortSignal.timeout(60000)]));
     signal.throwIfAborted();

@@ -1,17 +1,15 @@
-import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { clearDeadKeys, getCredentialFingerprint, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, recordCurrentKeyDead } from './dead-key.js';
+import { clearDeadKeys, getCredentialFingerprint, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, providerMarkerPath, recordCurrentKeyDead } from './dead-key.js';
 import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
 import { DelegatingSource } from './delegating-source.js';
-import { writePrivateFileAtomic } from './private-file.js';
+import { readBoundedBytes } from './http-transport.js';
+import { modifyPrivateFileAtomic, readPrivateJson, readPrivateJsonSync, removePrivateDirectoryUnlocked, writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { AccountParkingReason, ModelRequest, Source } from './source-contract.js';
 import { AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, NO_CREDIT_REASON, observeAvailabilityFailure, parkedAccountError, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
 import { currentDiagnosticContext } from './diagnostic-types.js';
-import { withNamedLock } from './vault.js';
 
 // Confirmed account bans and billing gates block routing until the user re-adds the provider.
 // Ambiguous routed refusals get a short automatic-routing bench. A success or
@@ -33,11 +31,7 @@ function parkingReason(refusal: Partial<ProviderRefusal> | undefined): AccountPa
   if (refusal?.account_banned === true) return 'banned';
   if (refusal?.account_no_credit === true) return 'no_credit';
 }
-const refusalLock = (provider: string) => `refusal-${provider.replaceAll(/[^a-z0-9-]/g, '-')}`;
-const markerPath = (directory: string, provider: string) => {
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider) || provider.includes('..')) throw new Error('Invalid provider id');
-  return join(directory, DIRECTORY, `${provider}.json`);
-};
+const markerPath = (directory: string, provider: string) => providerMarkerPath(directory, DIRECTORY, provider);
 
 export function isAccountRefusalText(message: string): boolean {
   return /\bbanned\b|\bfree[ -]credit abuse\b|\baccount(?:[_ ](?:has been|was|is))?[_ ](?:suspended|revoked|deactivated|disabled)\b/i.test(message);
@@ -66,21 +60,15 @@ export class ProviderRefusedError extends SetupRefusal {
 }
 
 // Reads at most a few kilobytes of a rejected response. The body stays private.
-export async function classifyRefusalResponse(response: Response): Promise<'account_banned' | 'account_no_credit' | 'prompt_refused' | undefined> {
-  if (response.status < 400 || response.status === 429 || response.status >= 500) return;
-  const reader = response.body?.getReader();
-  if (!reader) return;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
+export async function classifyRefusalResponse(
+  response: Response,
+  signal: AbortSignal = new AbortController().signal
+): Promise<'account_banned' | 'account_no_credit' | 'prompt_refused' | undefined> {
+  if (response.status < 400 || response.status === 429 || response.status >= 500 || !response.body) return;
+  let text: string;
   try {
-    while (size < 8192) {
-      const part = await reader.read();
-      if (part.done) break;
-      chunks.push(part.value.subarray(0, 8192 - size));
-      size += part.value.byteLength;
-    }
-  } catch { return; } finally { void reader.cancel().catch(() => {}); }
-  const text = Buffer.concat(chunks).toString('utf8');
+    text = (await readBoundedBytes(response, signal, 8192, 'prefix')).toString('utf8');
+  } catch { return; }
   if (hasPromptPolicySignal(text)) return 'prompt_refused';
   if (hasAccountBanSignal(text, response.status)) return 'account_banned';
   if (hasAccountNoCreditSignal(text, response.status)) return 'account_no_credit';
@@ -102,33 +90,48 @@ function refusalIdentity(refusal: Partial<ProviderRefusal>): string | undefined 
   return typeof refusal.refused_at === 'string' && Number.isFinite(Date.parse(refusal.refused_at)) ? `at:${refusal.refused_at}` : undefined;
 }
 const DAMAGED: ProviderRefusal = { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
-const isCleared = (directory: string, provider: string, identity: string) => existsSync(clearancePath(directory, provider, identity));
+const isCleared = (directory: string, provider: string, identity: string) => {
+  try {
+    return readPrivateJsonSync(clearancePath(directory, provider, identity), { maxBytes: 64, parse: () => true }) === true;
+  } catch {
+    return false;
+  }
+};
+function activeRefusalFromRaw(directory: string, provider: string, raw: unknown): Partial<ProviderRefusal> | undefined {
+  if (raw === undefined) return undefined;
+  const refusal = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Partial<ProviderRefusal> : undefined;
+  const identity = refusal ? refusalIdentity(refusal) : undefined;
+  if (!refusal || identity === undefined) return DAMAGED;
+  return isCleared(directory, provider, identity) ? undefined : refusal;
+}
+function toProviderRefusal(active: Partial<ProviderRefusal>): ProviderRefusal {
+  if (typeof active.reason === 'string' && typeof active.refused_at === 'string') {
+    return active as ProviderRefusal;
+  }
+  return {
+    ...DAMAGED,
+    ...(active.account_banned === true ? { account_banned: true as const } : {}),
+    ...(active.account_no_credit === true ? { account_no_credit: true as const } : {})
+  };
+}
 // The active refusal record, read synchronously for routing decisions. A damaged record counts as present.
 export function activeProviderRefusal(directory: string, provider: string): Partial<ProviderRefusal> | undefined {
   const path = markerPath(directory, provider);
-  if (!existsSync(path)) return undefined;
-  let refusal: Partial<ProviderRefusal>;
-  try { refusal = JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal>; }
+  let raw: unknown;
+  try { raw = readPrivateJsonSync(path, { maxBytes: 65536 }); }
   catch { return DAMAGED; }
-  const identity = refusal && typeof refusal === 'object' ? refusalIdentity(refusal) : undefined;
-  if (identity === undefined) return DAMAGED;
-  return isCleared(directory, provider, identity) ? undefined : refusal;
+  return activeRefusalFromRaw(directory, provider, raw);
 }
 
 export async function readProviderRefusal(directory: string, provider: string): Promise<ProviderRefusal | undefined> {
   const path = markerPath(directory, provider);
   try {
-    const refusal = JSON.parse(await readFile(path, 'utf8')) as Partial<ProviderRefusal> | null;
-    const identity = refusal && typeof refusal === 'object' ? refusalIdentity(refusal) : undefined;
-    if (refusal && identity !== undefined && typeof refusal.reason === 'string' && typeof refusal.refused_at === 'string') {
-      return isCleared(directory, provider, identity) ? undefined : refusal as ProviderRefusal;
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    const active = activeRefusalFromRaw(directory, provider, await readPrivateJson(path, { maxBytes: 65536 }));
+    return active ? toProviderRefusal(active) : undefined;
+  } catch {
     // An unreadable or damaged marker still blocks signup until the person clears it.
-    return { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
+    return { ...DAMAGED };
   }
-  return { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
 }
 export async function recordProviderRefusal(directory: string, provider: string, error: unknown, routed = false, id: string = randomUUID()): Promise<ProviderRefusedError> {
   if (error instanceof ProviderRefusedError && error.provider === provider) return error;
@@ -145,27 +148,52 @@ export async function recordProviderRefusal(directory: string, provider: string,
     ...(noCredit ? { account_no_credit: true as const } : {}),
     ...(routed ? { routed: true } : {})
   };
-  return withNamedLock(directory, refusalLock(provider), async () => {
-    const current = await readProviderRefusal(directory, provider);
+  return modifyPrivateFileAtomic(markerPath(directory, provider), currentBuf => {
+    let active: Partial<ProviderRefusal> | undefined;
+    if (currentBuf !== undefined) {
+      try {
+        active = activeRefusalFromRaw(directory, provider, JSON.parse(currentBuf.toString('utf8')));
+      } catch {
+        active = DAMAGED;
+      }
+    }
     // A later rejection cannot overwrite a confirmed local parking record.
-    if (current && parkingReason(current)) return new ProviderRefusedError(provider, current);
-    await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
-    return new ProviderRefusedError(provider, refusal);
+    if (active && parkingReason(active)) {
+      return { unchanged: true, result: new ProviderRefusedError(provider, toProviderRefusal(active)) };
+    }
+    return { next: JSON.stringify(refusal), result: new ProviderRefusedError(provider, refusal) };
   });
 }
 export async function clearRefusalById(directory: string, provider: string, id: string) {
-  await mkdir(clearanceDirectory(directory, provider), { recursive: true, mode: 0o700 });
   await writePrivateFileAtomic(clearancePath(directory, provider, id), '');
 }
 export async function clearProviderRefusal(directory: string, provider: string, parkedOnly = false): Promise<boolean> {
   if (parkedOnly && !accountParkedLocally(directory, provider)) return false;
-  return withNamedLock(directory, refusalLock(provider), async () => {
-    if (parkedOnly && !accountParkedLocally(directory, provider)) return false;
-    try { await rm(markerPath(directory, provider)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
-    await rm(clearanceDirectory(directory, provider), { recursive: true, force: true });
-    return true;
-  });
+  const path = markerPath(directory, provider);
+  const clearance = clearanceDirectory(directory, provider);
+  return modifyPrivateFileAtomic<boolean>(path, currentBuf => {
+    if (currentBuf === undefined) {
+      return {
+        unchanged: true,
+        result: false,
+        ...(parkedOnly ? {} : { afterCommit: () => removePrivateDirectoryUnlocked(clearance) })
+      };
+    }
+    if (parkedOnly) {
+      let active: Partial<ProviderRefusal> | undefined;
+      try {
+        active = activeRefusalFromRaw(directory, provider, JSON.parse(currentBuf.toString('utf8')));
+      } catch {
+        active = DAMAGED;
+      }
+      if (!parkingReason(active)) return { unchanged: true, result: false };
+    }
+    return {
+      next: undefined,
+      result: true,
+      afterCommit: () => removePrivateDirectoryUnlocked(clearance)
+    };
+  }, { createDir: false });
 }
 export function accountParkedLocally(directory: string, provider: string): AccountParkingReason | undefined {
   return parkingReason(activeProviderRefusal(directory, provider));

@@ -1,10 +1,8 @@
 import { ID_PATTERN } from '../registry.js';
 import { evidence, update, validEvidence, type Evidence, type Speed } from './bandit.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { ensurePrivateDirectory, ensurePrivateSqliteFile, isSqliteBusy } from './private-file.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { constants } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, Transaction } from '@libsql/client';
@@ -70,8 +68,8 @@ const profiles = new Set<string>(['all', ...routingWorkloads]);
 const backoffCodes = new Set<ErrorCode>(['quota', 'upstream', 'timeout', 'refused']);
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const CONTENTION_RETRY_MS = 2000;
-const unsafe = () => new Error('Routing history requires bounded private local state');
-const contention = (error: unknown) => ['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code));
+const unsafeMessage = 'Routing history requires bounded private local state';
+const unsafe = () => new Error(unsafeMessage);
 // Yields instead of blocking the event loop while a sibling process holds the lock.
 const pause = (attempt: number) => new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
 async function connect(path: string): Promise<Client> {
@@ -326,17 +324,9 @@ export class RoutingHistory {
     this.serial.users++; localQueues.set(path, this.serial);
   }
   static async open(directory: string): Promise<RoutingHistory> {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const dir = await lstat(directory);
-    if (!dir.isDirectory() || dir.isSymbolicLink() || !hasOwnerMode(dir, 0, 0o077)) throw unsafe();
+    await ensurePrivateDirectory(directory, { create: true, mode: 0, mask: 0o077, message: unsafeMessage });
     const path = resolve(directory, 'routing-history.db');
-    try { const file = await openPrivateFile(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); await file.close(); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw unsafe(); }
-    const file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024) throw unsafe();
-    } finally { await file.close(); }
+    await ensurePrivateSqliteFile(path, { maxBytes: 2 * 1024 * 1024, requireSingleLink: true, message: unsafeMessage });
     const history = new RoutingHistory(await connect(path), path);
     try {
       // Only idempotent statements are retried here.
@@ -385,7 +375,7 @@ export class RoutingHistory {
     for (let attempt = 0; ; attempt++) {
       try { return await statement(await this.connection()); }
       catch (error) {
-        if (!contention(error)) throw error;
+        if (!isSqliteBusy(error)) throw error;
         this.client?.close(); this.client = undefined;
         // Report the lock refusal, not a failed reconnect. A store left without a connection
         // reopens one on its next operation.
@@ -418,7 +408,7 @@ export class RoutingHistory {
           await tx.executeMultiple('COMMIT');
           return result;
         } catch (error) {
-          if (performance.now() >= deadline || !contention(error)) throw error;
+          if (performance.now() >= deadline || !isSqliteBusy(error)) throw error;
           // DELETE-journal readers may outlive BEGIN IMMEDIATE and block only
           // the final exclusive lock. Never replay the completed observations.
           await pause(attempt);

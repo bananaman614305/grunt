@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util';
 import { gruntEnv } from '../brand.js';
-import { installedPort, OBSERVATION_PATH, parsePort } from './daemon-client.js';
+import { fetchObservation, installedPort, OBSERVATION_PATH, parsePort } from './daemon-client.js';
+import { ResponseTooLarge } from './http-transport.js';
 import { OBSERVATION_LIMIT, observationLimit } from './observe.js';
 import type { Observation } from './observe.js';
 
@@ -63,17 +64,27 @@ export async function observeCommand(args: string[], dependencies: { env?: NodeJ
   if (values.help) { output(help); return; }
   const limit = observationLimit(values.limit), env = dependencies.env ?? process.env;
   const port = parsePort(values.port ?? gruntEnv('PORT', env) ?? String(await installedPort(env)), { errorMessage: 'Invalid observation port; use --port <1-65535>. Example: usegrunt observe --port 8788' });
-  const url = new URL(`http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=${limit}`);
-  let response: Response;
+  let raw: Record<string, unknown>;
   try {
-    response = await (dependencies.fetcher ?? fetch)(url, { redirect: 'error' });
-  } catch {
+    raw = await fetchObservation({ port, limit, fetcher: dependencies.fetcher });
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) {
+      throw new Error('Local Grunt observation response too large');
+    }
+    if (error && typeof error === 'object' && 'httpStatus' in error) {
+      throw new Error(`Local Grunt observation is unavailable on 127.0.0.1:${port}. Run: usegrunt status`);
+    }
+    if (
+      error instanceof SyntaxError
+      || (error instanceof Error && (error.message === 'Invalid local observation' || error.message === 'Empty response body'))
+    ) {
+      throw new Error('Invalid local Grunt observation. Run: usegrunt update');
+    }
     throw new Error(`Local Grunt observation is unavailable on 127.0.0.1:${port}. Run usegrunt setup if the daemon is stopped.`);
   }
-  if (!response.ok) { await response.body?.cancel(); throw new Error(`Local Grunt observation is unavailable on 127.0.0.1:${port}. Run: usegrunt status`); }
-  const report = await response.json() as Observation;
-  if (report.version !== 1 || !Array.isArray(report.inFlight) || !Array.isArray(report.completed) || !Array.isArray(report.routes)) {
+  if (!Array.isArray(raw.inFlight) || !Array.isArray(raw.completed) || !Array.isArray(raw.routes)) {
     throw new Error('Invalid local Grunt observation. Run: usegrunt update');
   }
+  const report = raw as unknown as Observation;
   output(values.json ? JSON.stringify(report, null, 2) : render(report));
 }

@@ -56,14 +56,12 @@ export async function bootoutService(run: Run, domain: string, label: string) {
 
 export const SERVICE_NAME = 'grunt';
 
-/** The systemd user unit (Linux) or LaunchAgent plist (macOS) for the Grunt service. */
 export function serviceFilePath(linux: boolean, env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   return linux
     ? join(env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd', 'user', `${SERVICE_NAME}.service`)
     : join(home, 'Library', 'LaunchAgents', `ai.${SERVICE_NAME}.service.plist`);
 }
 
-/** A service file this user owns, nobody else can write, and that is small enough to parse. */
 export function isSafeServiceFile(info: Stats): boolean {
   return info.isFile() && info.uid === process.getuid?.() && (info.mode & 0o022) === 0 && info.size <= 262144;
 }
@@ -78,7 +76,6 @@ export function serviceEntryReplacement(contents: string, linux: boolean, previo
   return replacement;
 }
 
-/** Reads one property of the Grunt systemd user unit. */
 export function systemdServiceProperty(read: (binary: string, args: string[]) => Promise<string>, property: string): Promise<string> {
   return read('systemctl', ['--user', 'show', `${SERVICE_NAME}.service`, '-p', property, '--value']);
 }

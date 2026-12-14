@@ -1,7 +1,6 @@
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile } from './private-file.js';
+import { ensurePrivateDirectory, ensurePrivateSqliteFile } from './private-file.js';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { chmod, lstat, realpath } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, InValue, Transaction } from '@libsql/client';
@@ -148,18 +147,9 @@ export class DiagnosticsStore {
     const limits = { maxEvents: Math.min(100000, Math.max(0, Math.floor(options.maxEvents ?? 50000))), maxAgeMs: Math.min(90 * 86400000, Math.max(60000, options.maxAgeMs ?? 30 * 86400000)), now: options.now ?? Date.now, ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}) };
     let db: Client | undefined;
     try {
-      await ensurePrivateDirectory(options.directory, { create: true, message: 'private_storage_required' });
-      const canonical = await realpath(options.directory), configured = resolve(options.directory);
-      if (process.platform === 'win32' ? canonical.toLowerCase() !== configured.toLowerCase() : canonical !== configured) throw new Error('private_storage_required');
-      const path = join(canonical, 'diagnostics.db');
-      try { const file = await openPrivateFile(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); await file.close(); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-      const info = await lstat(path);
-      if (!info.isFile() || info.isSymbolicLink() || !hasOwnerMode(info, 0o600) || info.size > 256 * 1024 * 1024) throw new Error('private_storage_required');
-      for (const suffix of ['-wal', '-shm']) {
-        try { const sidecar = await lstat(path + suffix); if (!sidecar.isFile() || sidecar.isSymbolicLink() || !hasOwnerMode(sidecar, 0o600)) throw new Error('private_storage_required'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      }
+      await ensurePrivateDirectory(options.directory, { create: true, canonical: true, message: 'private_storage_required' });
+      const path = join(resolve(options.directory), 'diagnostics.db');
+      await ensurePrivateSqliteFile(path, { maxBytes: 256 * 1024 * 1024, message: 'private_storage_required' });
       // Passive runtime imports and isolated provider probes do not enable
       // diagnostics storage or need the SQLite driver's runtime dependencies.
       const { createClient } = await import('@libsql/client');
