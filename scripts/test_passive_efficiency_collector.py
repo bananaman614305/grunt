@@ -321,8 +321,68 @@ class PassiveCollectorTests(unittest.TestCase):
         builtin_ids = set(re.findall(r"^\s*(?:'([a-z0-9-]+)'|([a-z0-9-]+))\s*:\s*\{", builtin_match.group(1), re.M))
         shipped_ids = {(a or b) for a, b in builtin_ids} - disabled
 
+        historical_providers = {'codex'}
         active_ids = {entry['id'] for entry in adapters['adapters']} | {entry['id'] for entry in v5_apps['adapters']}
-        self.assertEqual((active_ids | shipped_ids) - collector.PROVIDERS, set())
+        self.assertEqual(collector.PROVIDERS, active_ids | shipped_ids | historical_providers)
+
+    def test_upgrade_merges_legacy_hourly_keys_and_preserves_historical_checkpoint_rows(self):
+        hour = (NOW - 1000) // 3600000 * 3600000
+        bins = len(collector.BINS_MS) + 1
+        hist_legacy = [0] * bins
+        hist_legacy[6] = 2
+        hist_ckpt = [0] * bins
+        hist_ckpt[3] = 1
+        first_id = self.add(1, at=NOW - 2000, durationMs=120)
+        second_id = self.add(2, at=NOW - 1500, durationMs=150)
+
+        con = collector.open_state(self.state)
+        try:
+            with con:
+                legacy_request_dims = json.dumps(
+                    ['unknown', 'user', 'client', 'runcrate', 'request.finish', 'passed', 'none', 'none', 'none', 'none', 'none'],
+                    separators=(',', ':'),
+                )
+                legacy_checkpoint_dims = json.dumps(
+                    ['0.9.5', 'maintenance', 'worker', 'other', 'work.finish', 'passed', 'none', 'none', 'checkpoint', 'fresh', 'checkpoint_write'],
+                    separators=(',', ':'),
+                )
+                con.execute(
+                    'INSERT INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    (hour, legacy_request_dims, 2, 2, 270.0, json.dumps(hist_legacy), 0, 0, 0, 0, 150.0),
+                )
+                con.execute(
+                    'INSERT INTO hourly VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                    (hour, legacy_checkpoint_dims, 1, 1, 20.0, json.dumps(hist_ckpt), 0, 0, 0, 0, 20.0),
+                )
+                con.execute('INSERT INTO seen VALUES(?,?,?)', (self.stream, first_id, NOW - 2000))
+                con.execute('INSERT INTO seen VALUES(?,?,?)', (self.stream, second_id, NOW - 1500))
+                con.execute(
+                    'INSERT INTO streams VALUES(?,?,?,?,?,?,?)',
+                    (self.stream, 2, NOW - 2000, NOW - 1000, '0.9.6', NOW, collector.cursor_fingerprint(second_id)),
+                )
+                con.execute("INSERT INTO meta VALUES('active_stream',?)", (self.stream,))
+        finally:
+            con.close()
+
+        self.add(3, at=NOW - 1000, durationMs=100)
+        tick = self.run_tick()
+        self.assertEqual(tick['processedEvents'], 1)
+
+        rows = self.result()['hourly']
+        request_rows = [r for r in rows if r['type'] == 'request.finish']
+        self.assertEqual(len(request_rows), 1)
+        self.assertEqual(request_rows[0]['events'], 3)
+        self.assertEqual(request_rows[0]['durationCount'], 3)
+        self.assertEqual(request_rows[0]['durationSumMs'], 370.0)
+        self.assertEqual(request_rows[0]['durationMaxMs'], 150.0)
+        self.assertEqual(sum(request_rows[0]['histogram']), 3)
+        self.assertNotIn('workOperation', request_rows[0])
+
+        checkpoint_rows = [r for r in rows if r['stage'] == 'checkpoint']
+        self.assertEqual(len(checkpoint_rows), 1)
+        self.assertEqual(checkpoint_rows[0]['workOperation'], 'checkpoint_write')
+        self.assertEqual(checkpoint_rows[0]['workDisposition'], 'fresh')
+        self.assertEqual(checkpoint_rows[0]['events'], 1)
 
 
 if __name__ == '__main__':

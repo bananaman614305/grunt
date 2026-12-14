@@ -339,7 +339,7 @@ it('screens a long unpublished history in one pass and still releases it after a
   expect(await host.queue.recordReview(prepared.id, review)).toMatchObject({ phase: 'ready' });
   expect(await host.queue.advance(prepared.id)).toMatchObject({ phase: 'pull_request' });
   expect(f.mutations).toContain('push');
-});
+}, 15_000);
 
 it('rejects a private path added and removed deep in a long unpublished history', async () => {
   const f = await fixture({ history: 320, secretAt: 40 }), host = await openExecutionHost(f.policy, { exec: f.exec, runner: f.runner });

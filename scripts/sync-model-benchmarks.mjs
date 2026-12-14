@@ -1,14 +1,16 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import {
+import { tsImport } from 'tsx/esm/api';
+
+const {
   BENCHMARK_BOARDS,
   exactDayValid,
   httpsUrl,
   modelKey,
   modelRecordErrors,
   normalizeBenchmarkScore
-} from '../src/model-gate.ts';
+} = await tsImport('../src/model-gate.ts', import.meta.url);
 
 export { modelKey, normalizeBenchmarkScore, modelRecordErrors as validateCandidateRecords };
 
@@ -318,6 +320,7 @@ export async function syncModelRecords({
   const changes = [];
 
   for (const record of updated) {
+    if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.family !== 'string') continue;
     const key = modelKey(record.family);
     if (!key) continue;
 
