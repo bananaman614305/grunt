@@ -327,7 +327,8 @@ it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool tur
     adapters: { id: string; declarativeApp?: { installer?: { version?: string } } }[];
   };
   const staleOverlay = structuredClone(overlay);
-  staleOverlay.published = '2026-12-06T15:00:00Z';
+  staleOverlay.published = bundledRegistry.published;
+  overlay.published = new Date(Date.parse(staleOverlay.published) + 1000).toISOString();
   const staleFreebuff = staleOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli');
   staleFreebuff!.declarativeApp!.installer!.version = '0.2.38';
 
@@ -357,7 +358,7 @@ it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool tur
 
   // A future feed bumping freebuff-cli to 0.2.40 must not be downgraded to 0.2.39.
   const futureOverlay = structuredClone(overlay);
-  futureOverlay.published = '2026-12-20T00:00:00Z';
+  futureOverlay.published = new Date(Date.parse(overlay.published) + 1000).toISOString();
   futureOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli')!.declarativeApp!.installer!.version = '0.2.40';
   const futureResolved = resolveRegistryMigrations(publishedCatalogRegistry(publishedV5Registry(bundledRegistry, futureOverlay)));
   expect(futureResolved.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: '0.2.40' });
