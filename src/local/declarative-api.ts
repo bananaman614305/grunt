@@ -996,6 +996,7 @@ export class DeclarativeApi implements Source {
       const offers = rows.filter(row => {
         const id = row.id;
         if (typeof id !== 'string' || !id.trim() || counts.get(id) !== 1) return false;
+        if (config.catalogModel && (!adapter.model || id !== config.catalogModel)) return false;
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
@@ -1011,11 +1012,11 @@ export class DeclarativeApi implements Source {
             || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
         }
         if (!freeOk) return false;
-        return servesEnoughContext(row, this.id);
+        return servesEnoughContext(config.catalogModel ? { ...row, id: adapter.model } : row, this.id);
       });
       candidates = offers.map(offer => {
         const limits = extractCatalogTokenLimits(offer);
-        return { model: String(offer.id), ...(limits ? { limits } : {}) };
+        return { model: config.catalogModel ? adapter.model! : String(offer.id), ...(limits ? { limits } : {}) };
       });
       noteLiveOffers(this.id, candidates.map(entry => entry.model));
       if (!candidates.length) throw noModelRefusal(`${this.id} has no admitted live model`);
@@ -1321,6 +1322,7 @@ export class DeclarativeApi implements Source {
       fetcher: this.transport(beforeConnect),
       grant,
       headers: {
+        ...config.requestHeaders,
         Authorization: `Bearer ${grant.token}`,
         'Content-Type': 'application/json',
         'User-Agent': 'grunt',

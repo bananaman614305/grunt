@@ -119,6 +119,65 @@ const sampleRequest = (model = 'promo-free', tools: Tool[] = []): ModelRequest =
   stream: false
 });
 
+it.each(['tools', 'quota', 'fallback', 'cost', 'paid catalog', 'missing catalog', 'duplicate catalog', 'short context'])
+  ('serves BazaarLink tools or fails closed on %s through the local API', async scenario => {
+    forgetServedContexts();
+    const entry = bundledDeclarativeEntry('bazaarlink')!;
+    expect(entry).toBeDefined();
+    const registry = { ...bundledRegistry, adapters: [entry] };
+    await approve(entry);
+    let posts = 0;
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toMatch(/^https:\/\/api\.bazaarlink\.ai\/v1\//);
+      if (String(url).endsWith('/models')) {
+        const row = { id: 'deepseek/deepseek-flash-free:free', context_length: scenario === 'short context' ? 65536 : 1048576,
+          pricing: { prompt: scenario === 'paid catalog' ? '0.1' : '0', completion: '0' } };
+        return Response.json({ data: [
+          { id: 'deepseek-flash-free', aliases: [entry.model], pricing: { prompt: '0.1', completion: '0.2' } },
+          { id: 'z-ai/glm-5.4', pricing: { prompt: '0', completion: '0' } },
+          ...(scenario === 'missing catalog' ? [] : [row]),
+          ...(scenario === 'duplicate catalog' ? [row] : [])
+        ] });
+      }
+      posts++;
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-free-fallback')).toBe('false');
+      expect(headers.get('authorization')).toBe('Bearer synthetic-bazaarlink-key');
+      const body = JSON.parse(String(init?.body));
+      expect(body.model).toBe('deepseek/deepseek-flash-free');
+      expect(body.tools).toEqual([sampleTool]);
+      if (scenario === 'quota') return Response.json({ error: { code: 'rate_limit_exceeded' } }, { status: 429, headers: { 'retry-after': '7' } });
+      return new Response(`data: ${JSON.stringify({ model: entry.model,
+        choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_free', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, cost: scenario === 'cost' ? 0.01 : 0 }
+      })}\n\ndata: [DONE]\n\n`, { headers: {
+        'content-type': 'text/event-stream', ...(scenario === 'fallback' ? { 'x-bl-free-fallback': 'daily' } : {})
+      } });
+    });
+    const source = new DeclarativeApi(entry.id, { directory, adapter: () => entry, registry: () => registry,
+      fetcher, now: () => Date.parse('2026-12-14T20:00:00Z'),
+      loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-bazaarlink-key' }) });
+    const pool = new Sources([source], { registry: () => registry });
+    const app = createLocalApp(pool);
+    try {
+      const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'Read README.md' }], tools: [sampleTool] })
+      });
+      const body = await response.json();
+      if (scenario === 'tools') {
+        expect(response.status).toBe(200);
+        expect(body.choices[0].message.tool_calls[0].function).toEqual({ name: 'read_file', arguments: '{"path":"README.md"}' });
+        expect(response.headers.get('x-grunt-model')).toBe(entry.model);
+      } else {
+        expect(response.status).toBeGreaterThanOrEqual(400);
+        expect(body.choices).toBeUndefined();
+      }
+      if (scenario === 'quota') expect(response.status).toBe(429);
+      expect(posts).toBe(scenario.includes('catalog') || scenario === 'short context' ? 0 : 1);
+    } finally { await pool.close(); forgetServedContexts(); }
+  });
+
 async function approve(adapter: DeclarativeAdapter) {
   await recordDataSharingConsent(directory, [adapter.id], [declarativeDataSharingPolicy(adapter)]);
 }

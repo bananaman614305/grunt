@@ -470,6 +470,37 @@ it('accepts valid declarative OpenAI-compatible adapters and exposes them via Re
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode', 'promo-free']);
 });
 
+it('ships BazaarLink with a pinned free route and paid fallback disabled', () => {
+  const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'bazaarlink')!;
+  expect(entry).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'deepseek/deepseek-flash-free',
+    declarative: {
+      zeroPriceCheck: 'models_catalog',
+      catalogModel: 'deepseek/deepseek-flash-free:free',
+      requestHeaders: { 'x-free-fallback': 'false' },
+      rejectResponseHeaders: ['x-bl-free-fallback']
+    }
+  });
+  expect(adapterErrors(entry)).toEqual([]);
+  expect(adapterErrors({ ...entry, model: undefined })).not.toEqual([]);
+});
+
+it.each([
+  { Authorization: 'Bearer public-config-must-not-replace-auth' },
+  { host: 'another.example' },
+  { 'x-free-fallback': 'false\r\nx-injected: true' },
+  { 'x-free-fallback': false },
+  Array(17).fill('header'),
+  null
+])('rejects unsafe declarative request headers %j', requestHeaders => {
+  expect(adapterErrors({ ...validDeclarative, declarative: {
+    ...validDeclarative.declarative, requestHeaders: { 'x-free-fallback': 'false' }
+  } })).toEqual([]);
+  expect(adapterErrors({ ...validDeclarative, declarative: { ...validDeclarative.declarative, requestHeaders } }))
+    .toContainEqual(expect.objectContaining({ field: 'declarative.requestHeaders' }));
+});
+
 it.each([
   ['http baseUrl', { declarative: { ...validDeclarative.declarative!, baseUrl: 'http://api.promo.example' } }],
   ['loopback IPv4', { declarative: { ...validDeclarative.declarative!, baseUrl: 'https://127.0.0.1' } }],
