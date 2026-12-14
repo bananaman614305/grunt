@@ -14,10 +14,16 @@ const KNOWN_CODES = new Set([
   'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'
 ]);
 
+// Reads a property once; a throwing getter reads as undefined.
+function readOnce(error: Error, key: 'name' | 'code'): unknown {
+  try { return (error as unknown as Record<string, unknown>)[key]; } catch { return undefined; }
+}
+
 function describe(error: unknown): string {
   if (!(error instanceof Error)) return 'non-error value';
-  const name = KNOWN_NAMES.has(error.name) ? error.name : 'Error';
-  const code: unknown = (error as { code?: unknown }).code;
+  const rawName = readOnce(error, 'name');
+  const name = typeof rawName === 'string' && KNOWN_NAMES.has(rawName) ? rawName : 'Error';
+  const code = readOnce(error, 'code');
   if (code === undefined) return name;
   return `${name} code=${typeof code === 'string' && KNOWN_CODES.has(code) ? code : 'other'}`;
 }

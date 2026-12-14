@@ -126,7 +126,24 @@ it('never publishes a failed, interrupted, or throwing runner as success, withou
 it.each([
   { label: 'message', error: () => Object.assign(new Error('runner failed with key synthetic-runner-secret-1234'), { code: 'EPIPE' }), printed: 'Error code=EPIPE' },
   { label: 'code', error: () => Object.assign(new Error('runner failed'), { code: 'synthetic-runner-secret-1234' }), printed: 'Error code=other' },
-  { label: 'name', error: () => Object.assign(new Error('runner failed'), { name: 'SyntheticRunnerSecretKey' }), printed: 'Error' }
+  { label: 'name', error: () => Object.assign(new Error('runner failed'), { name: 'SyntheticRunnerSecretKey' }), printed: 'Error' },
+  { label: 'changing name', error: () => {
+    let reads = 0;
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'name', { get: () => (reads++ % 2 === 0 ? 'TypeError' : 'synthetic-runner-secret-name') });
+    return error;
+  }, printed: 'TypeError' },
+  { label: 'changing code', error: () => {
+    let reads = 0;
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'code', { get: () => (reads++ % 2 === 0 ? 'EPIPE' : 'synthetic-runner-secret-code') });
+    return error;
+  }, printed: 'Error code=EPIPE' },
+  { label: 'throwing name', error: () => {
+    const error = new Error('runner failed');
+    Object.defineProperty(error, 'name', { get: () => { throw new Error('synthetic-runner-secret-getter'); } });
+    return error;
+  }, printed: 'Error' }
 ])('keeps a synthetic secret in the runner error $label out of setup debug output', async ({ error, printed }) => {
   vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
   const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
