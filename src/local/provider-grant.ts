@@ -481,12 +481,10 @@ export async function activeProviderCredential(
     if (config?.accountPath) {
       return await resolveProviderCredential(id, location, { kind: 'account', field: config.accountPath.field, path: config.accountPath }, { env });
     }
-    if (config) return await resolveProviderCredential(id, location, 'declarative', { env });
-    try { name(id as Provider); } catch {
-      if (!ID_PATTERN.test(id)) return undefined;
-      return await vaultThenFile(id, location, env);
-    }
-    return await resolveProviderCredential(id, location, 'private', { env });
+    // Registry-only declarative routes dispatch the grant file unless migrated to the vault.
+    if (config || declarativeRoute(id)) return await resolveProviderCredential(id, location, 'declarative', { env });
+    if (isPrivateProvider(id)) return await resolveProviderCredential(id, location, 'private', { env });
+    return ID_PATTERN.test(id) ? await vaultThenFile(id, location, env) : undefined;
   } catch {
     return undefined;
   }
@@ -500,10 +498,21 @@ export async function activeProviderCredential(
  */
 // Whether a vault or env key takes precedence over a saved grant file for this
 // provider. Receipt and account grants keep an inline file token first.
+// Mirrors the precedence activeProviderCredential uses for each kind of route.
 function vaultOverridesFile(id: string): boolean {
   if (adapterGrantReaders.has(id)) return true;
   const config = compatibleConfig(id);
-  return !config?.receipt && !config?.accountPath;
+  if (config?.receipt || config?.accountPath) return false;
+  if (config || declarativeRoute(id)) return migratedAdapters.has(id) && isVaultProvider(id);
+  return isVaultProvider(id);
+}
+
+function declarativeRoute(id: string): boolean {
+  try { declarativeProviderName(id); return true; } catch { return false; }
+}
+
+function isPrivateProvider(id: string): boolean {
+  try { name(id as Provider); return true; } catch { return false; }
 }
 
 export async function installedCredentialFingerprint(

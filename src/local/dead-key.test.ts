@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, resolveBeatAPIGrant, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
+import { attachCredentialFingerprint, isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
 import { DeclarativeApi, bundledDeclarativeEntry } from './declarative-api.js';
 import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, resolvePollinationsGrant, writePollinationsGrant, writePollinationsVaultReceipt } from './pollinations.js';
-import { accountScopedGrant, activeProviderCredential, installedCredentialFingerprint, registerAdapterGrantReader } from './provider-grant.js';
+import { accountScopedGrant, activeProviderCredential, installedCredentialFingerprint, readDeclarativeProviderGrant, registerAdapterGrantReader, validateProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
@@ -190,4 +190,19 @@ it.each(['beatapi', 'pollinations'] as const)('treats a %s rejection as stale wh
   } finally {
     registerAdapterGrantReader(id, resolve);
   }
+});
+
+it('records the file token of a file-only declarative route as dead even when the vault holds a different key', async () => {
+  const path = await directory();
+  const origin = defaultProviderOrigin('groq');
+  await writeDeclarativeProviderGrant('groq', { base_url: origin, token: 'groq-file-token' }, path);
+  await writeVaultEntry('groq', { api_key: 'groq-vault-key', source: 'local' }, path);
+  // The declarative adapter's own reader: the route is not migrated, so it dispatches the file token.
+  const sent = validateProviderGrant(await readDeclarativeProviderGrant('groq', path));
+  expect(sent.token).toBe('groq-file-token');
+  expect(await readSavedGrantSnapshot(path, 'groq', {})).toEqual(sent);
+  const source = new RefusalSource({ id: 'groq', available: async () => true, complete: async () => { throw attachCredentialFingerprint(rejection(), sent); } }, path);
+  const error = await source.complete(request(path), AbortSignal.timeout(5000)).then(() => undefined, (failure: unknown) => failure);
+  expect(isStaleAuthRejection(error)).toBe(false);
+  expect((await readDeadKeys(path, 'groq'))?.fingerprints).toEqual([credentialFingerprint(sent)]);
 });
