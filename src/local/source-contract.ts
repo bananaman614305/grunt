@@ -102,6 +102,12 @@ export function replayTimeout(message: string, safe: boolean) {
   return error;
 }
 
+export function isTimeoutAbortReason(reason: unknown): boolean {
+  if (reason instanceof SourceError && reason.code === 'timeout') return true;
+  return reason !== null && typeof reason === 'object' && 'name' in reason
+    && (reason as { name?: unknown }).name === 'TimeoutError';
+}
+
 // Keep observation-only timeouts separate from failure signatures used by routing.
 const providerDeadlineFailures = new WeakSet<SourceError>();
 export const markProviderDeadlineFailure = (error: SourceError) => { providerDeadlineFailures.add(error); };
@@ -695,6 +701,8 @@ export interface Source {
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
   metadataOnlyMaintenance?: boolean | undefined;
+  // Terminal/PTY sources inspect their rendered screen during abort teardown to classify provider errors.
+  classifiesAbortError?: boolean | undefined;
   // Adapters may report meaningful output for latency observations.
   reportsOutput?: boolean;
   reportsProgress?: boolean;

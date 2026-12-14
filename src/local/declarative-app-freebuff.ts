@@ -41,7 +41,6 @@ export const freebuffRuntimeHook: ProviderRuntimeHook = {
       isolatedSessionHome: false,
       runMcpTurn: (ctx: ProviderPtyTurnContext) => ctx.startNativeMcpSession(async (endpoint, lifetime) => {
         const client = await prepareFreebuffClient({
-          home: ctx.paths.home,
           pkg: ctx.paths.pkg,
           visiblePkg: ctx.visiblePkg
         }).catch((error: unknown) => {

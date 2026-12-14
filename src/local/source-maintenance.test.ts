@@ -324,3 +324,40 @@ it('preserves an authentication failure reported by a metadata-only health check
   expect(await sources.check(source.id, signal())).toEqual({ outcome: 'failed', code: 'logged_out' });
   expect(sources.status().sources[0]).toMatchObject({ state: 'unavailable', errorCode: 'logged_out', failureCause: 'auth_invalid', httpStatus: 401 });
 });
+
+it('rejects late replies arriving after the provider watchdog fires and preserves explicit cancellation on PTY sources', async () => {
+  const lateReplySource: Source = {
+    id: 'freebuff-cli',
+    classifiesAbortError: true,
+    complete: vi.fn(async (_req, runSignal) => {
+      await new Promise<void>(resolve => runSignal.addEventListener('abort', () => resolve(), { once: true }));
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { text: 'late reply after watchdog' };
+    })
+  };
+  const sources = new Sources([lateReplySource], undefined, new Set(), 80);
+  try {
+    expect(await sources.check(lateReplySource.id, new AbortController().signal)).toEqual({ outcome: 'failed', code: 'timeout' });
+  } finally {
+    await sources.close();
+  }
+
+  const lateQuotaSource: Source = {
+    id: 'freebuff-cli',
+    classifiesAbortError: true,
+    complete: vi.fn(async (_req, runSignal) => {
+      await new Promise<void>(resolve => runSignal.addEventListener('abort', () => resolve(), { once: true }));
+      await new Promise(resolve => setTimeout(resolve, 25));
+      throw new SourceError('quota', 'late quota error');
+    })
+  };
+  const cancel = new AbortController();
+  const cancelReason = new Error('explicit maintenance cancel');
+  const cancelSources = new Sources([lateQuotaSource]);
+  try {
+    setTimeout(() => cancel.abort(cancelReason), 20);
+    await expect(cancelSources.check(lateQuotaSource.id, cancel.signal)).rejects.toBe(cancelReason);
+  } finally {
+    await cancelSources.close();
+  }
+});

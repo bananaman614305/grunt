@@ -9,6 +9,7 @@ import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
+export const FREEBUFF_PINNED_VERSION = '0.2.39';
 export const FUTURE_DECLARATIVE_INSTALL = /^declarative:[a-z][a-z0-9-]{0,31}$/;
 export const DECLARATIVE_ZERO_PRICE_CHECKS = ['none', 'models_catalog'] as const;
 export type DeclarativeZeroPriceCheck = typeof DECLARATIVE_ZERO_PRICE_CHECKS[number];
@@ -1653,9 +1654,34 @@ function sameOpenAiAccess(candidate: Record<string, unknown>, trusted: Declarati
 const loadedRegistry = validateRegistry({ modelScores: bundledModels, ...rawRegistry });
 export const bundledRegistry = packageRegistry || typeof GRUNT_DAEMON_BUNDLE !== 'undefined' ? loadedRegistry : withMcpToolProxies(loadedRegistry);
 
+function compareSimpleSemver(left: string, right: string): number | undefined {
+  const a = /^(\d+)\.(\d+)\.(\d+)$/.exec(left);
+  const b = /^(\d+)\.(\d+)\.(\d+)$/.exec(right);
+  if (!a || !b) return undefined;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(a[i]) - Number(b[i]);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
   const adapters = registry.adapters.map(adapter => {
+    if (adapter.id === 'freebuff-cli' && isDeclarativeAppAdapter(adapter) && !registry.retired?.includes(adapter.id)) {
+      const installer = adapter.declarativeApp.installer;
+      if (installer.type === 'npm' && installer.package === 'freebuff' && installer.version
+        && (compareSimpleSemver(installer.version, FREEBUFF_PINNED_VERSION) ?? 0) < 0) {
+        changed = true;
+        return {
+          ...adapter,
+          declarativeApp: {
+            ...adapter.declarativeApp,
+            installer: { ...installer, version: FREEBUFF_PINNED_VERSION }
+          }
+        };
+      }
+    }
     if (hasShippedAppMigration(adapter.id) && adapter.install === installers[adapter.id] && !registry.retired?.includes(adapter.id)) {
       changed = true;
       return { ...adapter, install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };

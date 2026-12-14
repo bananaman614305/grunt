@@ -5,7 +5,9 @@ import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations } from '../registry.js';
-import { publishedCatalogRegistry } from '../registry-publish.js';
+import { publishedCatalogRegistry, publishedV5Registry } from '../registry-publish.js';
+import { DeclarativeApp } from './declarative-app.js';
+import { FREEBUFF_CLIENT_VERSION } from './freebuff-client.js';
 import type { Registry } from '../registry.js';
 import { REGISTRY_URL, RegistrySync, previousCanonicalRegistry, readEffectiveRegistry } from './registry.js';
 
@@ -316,4 +318,47 @@ it('keeps migration resolution at the local registry boundary', async () => {
     if (!/\.[cm]?[jt]s$/.test(file) || file.endsWith('.test.ts') || file.startsWith('fixtures' + sep) || file === 'registry.ts') continue;
     expect(await readFile(new URL(file, root), 'utf8'), file).not.toContain('resolveRegistryMigrations');
   }
+});
+
+it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool turns enabled and adopts the newer v5 overlay', async () => {
+  const path = await directory();
+  const overlay = JSON.parse(await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8')) as {
+    published: string;
+    adapters: { id: string; declarativeApp?: { installer?: { version?: string } } }[];
+  };
+  const staleOverlay = structuredClone(overlay);
+  staleOverlay.published = '2026-12-06T15:00:00Z';
+  const staleFreebuff = staleOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli');
+  staleFreebuff!.declarativeApp!.installer!.version = '0.2.38';
+
+  const priorPublished = publishedCatalogRegistry(publishedV5Registry(bundledRegistry, staleOverlay));
+  const currentPublished = publishedCatalogRegistry(publishedV5Registry(bundledRegistry, overlay));
+  expect(Date.parse(currentPublished.published)).toBeGreaterThan(Date.parse(priorPublished.published));
+
+  // With the prior cached publication on disk (freebuff-cli at 0.2.38), the upgraded daemon
+  // immediately selects 0.2.39 and keeps the freebuff-client tool bridge enabled.
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: priorPublished, feed: 10, etag: '"prior"', appPinsConfirmed: true }), { mode: 0o600 });
+  const effective = readEffectiveRegistry(path);
+  expect(effective.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: FREEBUFF_CLIENT_VERSION });
+
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(currentPublished, { headers: { ETag: '"current"' } }));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  expect(sync.current.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: FREEBUFF_CLIENT_VERSION });
+  const app = new DeclarativeApp('freebuff-cli', { directory: path, registry: () => sync.current });
+  expect(app.supportsFunctionTools).toBe(true);
+  await app.close();
+
+  // Syncing against the updated v5 overlay advances the cache past the prior publication.
+  await sync.sync();
+  const saved = JSON.parse(await readFile(join(path, 'registry.json'), 'utf8')) as { registry: { published: string; adapters: { id: string; declarativeApp?: { installer?: { version?: string } } }[] }; etag: string };
+  expect(saved.etag).toBe('"current"');
+  expect(saved.registry.published).toBe(currentPublished.published);
+  expect(saved.registry.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: FREEBUFF_CLIENT_VERSION });
+
+  // A future feed bumping freebuff-cli to 0.2.40 must not be downgraded to 0.2.39.
+  const futureOverlay = structuredClone(overlay);
+  futureOverlay.published = '2026-12-20T00:00:00Z';
+  futureOverlay.adapters.find(adapter => adapter.id === 'freebuff-cli')!.declarativeApp!.installer!.version = '0.2.40';
+  const futureResolved = resolveRegistryMigrations(publishedCatalogRegistry(publishedV5Registry(bundledRegistry, futureOverlay)));
+  expect(futureResolved.adapters.find(adapter => adapter.id === 'freebuff-cli')?.declarativeApp?.installer).toMatchObject({ version: '0.2.40' });
 });
