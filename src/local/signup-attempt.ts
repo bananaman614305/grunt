@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -12,7 +13,7 @@ import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
-import { hashFileBuffer, hashPrivateFiles, hasOwnerMode, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
 import type { ProviderCredentialDescriptor } from './provider-grant.js';
@@ -58,12 +59,27 @@ export interface SignupAttemptRollbackTracker {
    * such as a browser capture sink, so its writes are tracked too.
    */
   observe<T>(work: () => Promise<T>): Promise<T>;
+  /**
+   * Stage a declared credential file for a native CLI. The CLI writes the
+   * returned attempt-owned path; `publish()` copies it over the live file only
+   * while the live file still matches the version seen here, and the attempt
+   * then owns that write for rollback. Native writes made straight to a live
+   * file are not attributed to the attempt and are never rolled back.
+   */
+  stageCredentialFile(livePath: string): Promise<StagedCredentialFile>;
   /** Snapshot and track a process environment variable update performed by this attempt. */
   trackEnv(key: string, value: string): void;
   /** Register an additional idempotent cleanup step (executed in LIFO order on rollback). */
   registerRollback(fn: () => Promise<void> | void): void;
   /** Register a hook that runs only when this attempt passes verification and commits. */
   onCommit(fn: () => Promise<void> | void): void;
+}
+
+export interface StagedCredentialFile {
+  /** Attempt-owned path to write instead of the live file. */
+  readonly path: string;
+  /** Publishes the staged file; false when nothing was staged or the live file changed since staging. */
+  publish(): Promise<boolean>;
 }
 
 export interface SignupAttemptContext {
@@ -261,8 +277,7 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   recordVaultMutation(change: VaultMutation): void;
   recordFileMutation(change: PrivateFileMutation): void;
   hasWrites(): boolean;
-  snapshotDeclaredFiles(): Promise<void>;
-  recordDeclaredFileWrites(): Promise<void>;
+  discardStaging(): Promise<void>;
   trackedFilePaths(): string[];
   trackedVaultDirectories(): string[];
   writesStillCurrentUnlocked(): Promise<boolean>;
@@ -315,26 +330,31 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
 
   const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
 
-  // Native CLIs write the active provider's declared files directly, outside
-  // the private-file observer. Snapshot them before acquisition and record any
-  // change afterwards, so rollback restores them only while still current.
-  const declaredSnapshots = new Map<string, Buffer | undefined>();
-  const snapshotDeclaredFiles = async () => {
-    for (const filePath of declared) {
-      try { declaredSnapshots.set(filePath, await readPrivateFileSnapshotUnlocked(filePath)); }
-      catch (error) { logSetupDebug('snapshot declared credential file', error); }
-    }
+  const stagingDirectories: string[] = [];
+  const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async livePath => {
+    const target = resolve(livePath);
+    if (!declared.has(target)) throw new Error('Only a provider-declared credential file can be staged');
+    const expectedHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(target));
+    // A dot-directory under the attempt directory is never tracked as a credential.
+    const stagingRoot = join(attemptDirectory, `.signup-staging-${randomUUID()}`);
+    await ensurePrivateDirectory(stagingRoot, { create: true, message: 'Unsafe signup staging directory' });
+    stagingDirectories.push(stagingRoot);
+    const stagedPath = join(stagingRoot, basename(target));
+    return {
+      path: stagedPath,
+      publish: async () => {
+        const staged = await readPrivateFileSnapshotUnlocked(stagedPath);
+        if (staged === undefined) return false;
+        const published = await publishPrivateFileIfCurrent(target, expectedHash, staged);
+        if (!published) return false;
+        recordFileMutation({ path: target, prior: published.prior, writtenHash: hashFileBuffer(staged) });
+        return true;
+      }
+    };
   };
-  const recordDeclaredFileWrites = async () => {
-    for (const [filePath, prior] of declaredSnapshots) {
-      let current: Buffer | undefined;
-      try { current = await readPrivateFileSnapshotUnlocked(filePath); }
-      catch (error) { logSetupDebug('read declared credential file', error); continue; }
-      // The observer's record holds the hash this attempt actually wrote; a
-      // later independent write must not become the attempt's write.
-      if (fileRecords.has(filePath)) continue;
-      const writtenHash = hashFileBuffer(current);
-      if (writtenHash !== hashFileBuffer(prior)) fileRecords.set(filePath, { filePath, prior, writtenHash });
+  const discardStaging = async () => {
+    for (const directory of stagingDirectories.splice(0)) {
+      await rm(directory, { recursive: true, force: true }).catch(error => logSetupDebug('discard signup staging', error));
     }
   };
 
@@ -410,7 +430,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, hasWrites, snapshotDeclaredFiles, recordDeclaredFileWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
+  return { recordVaultMutation, recordFileMutation, hasWrites, stageCredentialFile, discardStaging, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 function providerCredentialFiles(id: string, directory: string): string[] {
@@ -580,7 +600,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     let reused = false;
     let deferredDeadKeyClearRequested = false;
     let acquired: SignupAttemptAcquireResult | void;
-    await tracker.snapshotDeclaredFiles();
     try {
       acquired = await attemptTrackerStorage.run(tracker, () =>
         tracker.observe(() =>
@@ -596,7 +615,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         )
       );
     } catch (error) {
-      await tracker.recordDeclaredFileWrites();
       if (attemptSignal.aborted || isCancelledError(error)) {
         return await cleanupAndFinish('cancelled', 'acquire', 'cancelled', { cancelBrowser: true });
       }
@@ -612,7 +630,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       });
     }
 
-    await tracker.recordDeclaredFileWrites();
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'verify', 'cancelled', { cancelBrowser: true });
     }
@@ -889,5 +906,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     for (const { signal, handler } of listeners) {
       signal.removeEventListener('abort', handler);
     }
+    await tracker.discardStaging();
   }
 }

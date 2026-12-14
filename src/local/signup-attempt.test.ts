@@ -31,7 +31,7 @@ import type { SetupSession } from './setup-session.js';
 import { BrowserSquire } from './setup.js';
 import type { SetupSquire } from './setup-squire.js';
 import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
-import type { SignupAttemptResult } from './signup-attempt.js';
+import type { SignupAttemptContext, SignupAttemptResult } from './signup-attempt.js';
 import { SourceError, Sources } from './source.js';
 import type { Source } from './source-contract.js';
 import { credentialFingerprint, readVaultGrant, withVaultLock, writeVaultEntry } from './vault.js';
@@ -214,80 +214,81 @@ describe('SignupAttempt unified lifecycle owner', () => {
     ['perch', ['perch', 'auth', 'cli-auth-session.json']],
     ['mistral-vibe', ['mistral-vibe', '.env']]
   ] as const;
-  const writePaths = {
-    'private-file': (file: string, content: string) => writePrivateFileAtomic(file, content),
-    native: async (file: string, content: string) => {
-      await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-      await writeFile(file, content, { mode: 0o600 });
+  // What another process (or a native CLI writing the live file directly) does.
+  const writeDirectly = async (file: string, content: string) => {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file, content, { mode: 0o600 });
+  };
+  const attemptWrites = {
+    'private-file': (_tracker: SignupAttemptContext['tracker'], file: string, content: string) => writePrivateFileAtomic(file, content),
+    staged: async (tracker: SignupAttemptContext['tracker'], file: string, content: string) => {
+      const staged = await tracker.stageCredentialFile(file);
+      await writeFile(staged.path, content, { mode: 0o600 });
+      expect(await staged.publish()).toBe(true);
     }
   };
-  describe.each(Object.keys(writePaths) as (keyof typeof writePaths)[])('through the %s write path', writePath => {
-    const write = writePaths[writePath];
-    it.each(nativeLoginFiles)('rolls back a new %s native login file after a failed attempt', async (id, parts) => {
+  describe.each(Object.keys(attemptWrites) as (keyof typeof attemptWrites)[])('through the %s write path', writePath => {
+    const write = attemptWrites[writePath];
+    it.each(nativeLoginFiles)('rolls back a new %s login file after a failed attempt', async (id, parts) => {
       const dir = await tempDir();
       await recordDataSharingConsent(dir, [id]);
       const file = join(dir, ...parts);
       const result = await runSignupAttempt({
         id,
         directory: dir,
-        acquire: async () => { await write(file, 'attempt-login'); },
+        acquire: async ({ tracker }) => { await write(tracker, file, 'attempt-login'); },
         verify: async () => ({ ok: false, reason: 'key test failed' })
       });
       expect(result.status).toBe('failed');
       await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
-    it.each(nativeLoginFiles)('restores the prior %s native login file after a failed attempt', async (id, parts) => {
+    it.each(nativeLoginFiles)('restores the prior %s login file after a failed attempt', async (id, parts) => {
       const dir = await tempDir();
       await recordDataSharingConsent(dir, [id]);
       const file = join(dir, ...parts);
-      await writePaths.native(file, 'prior-login');
+      await writeDirectly(file, 'prior-login');
       const result = await runSignupAttempt({
         id,
         directory: dir,
-        acquire: async () => { await write(file, 'attempt-login'); },
+        acquire: async ({ tracker }) => { await write(tracker, file, 'attempt-login'); },
         verify: async () => ({ ok: false, reason: 'key test failed' })
       });
       expect(result.status).toBe('failed');
       expect(await readFile(file, 'utf8')).toBe('prior-login');
     });
 
-    it.each(nativeLoginFiles)('keeps a %s native login file that changed again after the attempt wrote it', async (id, parts) => {
+    it.each(nativeLoginFiles)('keeps a newer %s login written independently before acquisition returns', async (id, parts) => {
       const dir = await tempDir();
       await recordDataSharingConsent(dir, [id]);
       const file = join(dir, ...parts);
-      await writePaths.native(file, 'prior-login');
+      await writeDirectly(file, 'prior-login');
       const result = await runSignupAttempt({
         id,
         directory: dir,
-        acquire: async () => { await write(file, 'attempt-login'); },
-        verify: async () => {
-          await writePaths.native(file, 'newer-login');
-          return { ok: false, reason: 'key test failed' };
-        }
+        acquire: async ({ tracker }) => {
+          await write(tracker, file, 'attempt-login');
+          await writeDirectly(file, 'newer-login');
+        },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
       });
       expect(result.status).toBe('failed');
       expect(await readFile(file, 'utf8')).toBe('newer-login');
     });
 
-    it.each(nativeLoginFiles)('keeps a newer %s login written independently before acquisition returns', async (id, parts) => {
+    it.each(nativeLoginFiles)('keeps a %s login file that changed again during verification', async (id, parts) => {
       const dir = await tempDir();
       await recordDataSharingConsent(dir, [id]);
       const file = join(dir, ...parts);
-      await writePaths.native(file, 'prior-login');
-      // Created outside the attempt's async context, like a concurrent setup.
-      let startIndependent!: () => void;
-      const independent = new Promise<void>(resolve => { startIndependent = resolve; })
-        .then(() => write(file, 'newer-login'));
+      await writeDirectly(file, 'prior-login');
       const result = await runSignupAttempt({
         id,
         directory: dir,
-        acquire: async () => {
-          await writePrivateFileAtomic(file, 'attempt-login');
-          startIndependent();
-          await independent;
-        },
-        verify: async () => ({ ok: false, reason: 'key test failed' })
+        acquire: async ({ tracker }) => { await write(tracker, file, 'attempt-login'); },
+        verify: async () => {
+          await writeDirectly(file, 'newer-login');
+          return { ok: false, reason: 'key test failed' };
+        }
       });
       expect(result.status).toBe('failed');
       expect(await readFile(file, 'utf8')).toBe('newer-login');
@@ -303,12 +304,82 @@ describe('SignupAttempt unified lifecycle owner', () => {
         id,
         directory: dir,
         skipPreflight: true,
-        acquire: async () => { await write(file, 'TOKEN=attempt'); },
+        acquire: async ({ tracker }) => { await write(tracker, file, 'TOKEN=attempt'); },
         verify: async () => ({ ok: false, reason: 'key test failed' })
       });
       expect(result.status).toBe('failed');
       await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
     });
+  });
+
+  it.each(nativeLoginFiles)('never rolls back a %s login file the attempt did not write through a tracked path', async (id, parts) => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, [id]);
+    const file = join(dir, ...parts);
+    await writeDirectly(file, 'prior-login');
+    const result = await runSignupAttempt({
+      id,
+      directory: dir,
+      acquire: async () => { await writeDirectly(file, 'unowned-login'); },
+      verify: async () => ({ ok: false, reason: 'key test failed' })
+    });
+    expect(result.status).toBe('failed');
+    expect(await readFile(file, 'utf8')).toBe('unowned-login');
+  });
+
+  it.each(nativeLoginFiles)('does not publish a staged %s login over a live file that changed after staging', async (id, parts) => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, [id]);
+    const file = join(dir, ...parts);
+    await writeDirectly(file, 'prior-login');
+    let stagingPath = '';
+    const result = await runSignupAttempt({
+      id,
+      directory: dir,
+      acquire: async ({ tracker }) => {
+        const staged = await tracker.stageCredentialFile(file);
+        stagingPath = staged.path;
+        await writeFile(staged.path, 'attempt-login', { mode: 0o600 });
+        await writeDirectly(file, 'newer-login');
+        expect(await staged.publish()).toBe(false);
+      },
+      verify: async () => ({ ok: false, reason: 'key test failed' })
+    });
+    expect(result.status).toBe('failed');
+    expect(await readFile(file, 'utf8')).toBe('newer-login');
+    await expect(access(dirname(stagingPath))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a published staged credential after a verified attempt and removes the staging directory', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['perch']);
+    const file = join(dir, 'perch', 'auth', 'cli-auth-session.json');
+    let stagingPath = '';
+    const result = await runSignupAttempt({
+      id: 'perch',
+      directory: dir,
+      acquire: async ({ tracker }) => {
+        const staged = await tracker.stageCredentialFile(file);
+        stagingPath = staged.path;
+        await writeFile(staged.path, 'attempt-login', { mode: 0o600 });
+        expect(await staged.publish()).toBe(true);
+      },
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('perch', dir) })
+    });
+    expect(result.status).toBe('opened');
+    expect(await readFile(file, 'utf8')).toBe('attempt-login');
+    await expect(access(dirname(stagingPath))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses to stage a file the active provider does not declare', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['perch']);
+    const result = await runSignupAttempt({
+      id: 'perch',
+      directory: dir,
+      acquire: async ({ tracker }) => { await tracker.stageCredentialFile(join(dir, 'mistral-vibe', '.env')); }
+    });
+    expect(result.status).toBe('failed');
   });
 
   it('rejects a gemini free-account receipt that changes during verification', async () => {

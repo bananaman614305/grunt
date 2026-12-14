@@ -459,6 +459,24 @@ export async function readPrivateFileHash(path: string): Promise<string | undefi
  * the same cross-process per-path lock and restores `prior` (or deletes the
  * file when absent) only while the expected write is still current.
  */
+/**
+ * Compare-and-swap publish: replaces `path` with `content` only while its
+ * current contents still hash to `expectedHash` (undefined means absent).
+ * Returns the prior contents when published, or false when the file changed.
+ */
+export async function publishPrivateFileIfCurrent(
+  path: string,
+  expectedHash: string | undefined,
+  content: Buffer
+): Promise<{ prior: Buffer | undefined } | false> {
+  return serializePrivateFile(path, async () => {
+    const prior = await readPrivateFileSnapshotUnlocked(path);
+    if (hashFileBuffer(prior) !== expectedHash) return false;
+    await writeAtomicPrivateFileUnlocked(path, content, { mode: 0o600 });
+    return { prior };
+  }, { createDir: true });
+}
+
 export async function restorePrivateFileIfCurrent(
   path: string,
   expectedWrittenHash: string | undefined,
