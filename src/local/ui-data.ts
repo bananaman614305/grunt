@@ -268,7 +268,7 @@ export async function collectUiSnapshot(options: {
     const actionCmd = actionCommandFor(source);
 
     const retired = obs?.retired ?? false;
-    const routable = isStatusRouteRoutable(source, now, obs);
+    const routable = isStatusRouteRoutable(source, parsedStatus.updatedAt, obs);
     const checkedAgo = source.checkedAgoSeconds ?? null;
     const probeFresh = source.probeFresh !== undefined
       ? source.probeFresh
@@ -323,7 +323,7 @@ export async function collectUiSnapshot(options: {
 
   const inFlight = (observation?.inFlight ?? []).map(req => mapObservedRequest(req, true));
   const completed = (observation?.completed ?? []).map(req => mapObservedRequest(req, false));
-  const pool = resolvePoolState(parsedStatus, observation, now);
+  const pool = resolvePoolState(parsedStatus, observation);
 
   const waiting = routes
     .filter(r => r.retryAt !== null && r.retryAt > now)

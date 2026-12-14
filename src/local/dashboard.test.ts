@@ -113,6 +113,26 @@ it('prints one structured snapshot, honors explicit ports, and never starts watc
   await expect(statusCommand(['--port', '123abc'], { input, output, fetcher: stub })).rejects.toThrow('Invalid Grunt port');
   await expect(statusCommand(['--watch', '--json'], { input, output, fetcher: stub })).rejects.toThrow('one snapshot');
 });
+it('keeps a legacy cooldown transient when observation arrives after it expires', async () => {
+  const output = new Output();
+  output.isTTY = false;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  const retryAt = now + 500;
+  await statusCommand(['--watch', '--port', '8792'], {
+    env: {}, output, fetcher: async url => {
+      if (String(url).includes('/v1/observe')) {
+        clock.mockReturnValue(retryAt + 1);
+        return Response.json({ version: 1, inFlight: [], routes: [] });
+      }
+      return Response.json({
+        version: 1, updatedAt: now, activeRequests: 0,
+        sources: [{ id: 'fixture', state: 'limited', active: 0, retryAt }]
+      });
+    }
+  });
+  expect(clock()).toBeGreaterThan(retryAt);
+  expect(output.write.mock.calls[0]?.[0]).toContain('transient error');
+});
 it('cleans up raw mode, screen, handlers and paused stdin when the user quits', async () => {
   const output = new Output(), input = new Input();
   const stub: typeof fetch = async url => Response.json(String(url).includes('/v1/observe')

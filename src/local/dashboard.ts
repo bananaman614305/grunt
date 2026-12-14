@@ -191,7 +191,7 @@ export interface DashboardHandle { stop(): Promise<void>; done: Promise<void>; p
 async function resolveWatchSnapshot(snapshot: PoolSnapshot, port: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<PoolSnapshot> {
   if (snapshot.pool || snapshot.poolState || isSnapshotStale(snapshot)) return snapshot;
   const observation = await fetchStatusObservation(port, fetcher, signal);
-  const pool = resolvePoolState(snapshot, observation, Date.now());
+  const pool = resolvePoolState(snapshot, observation);
   return { ...snapshot, pool, poolState: pool.state };
 }
 

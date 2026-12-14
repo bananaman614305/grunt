@@ -323,8 +323,11 @@ export function isStatusRouteRoutable(source: SourceSnapshot, now: number, obser
 }
 
 /** Legacy status has no switch metadata. Use live retry evidence when observation is available. */
-export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observation | null, now = snapshot.updatedAt): PoolStateInfo {
+export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observation | null): PoolStateInfo {
   if (snapshot.pool) return snapshot.pool;
+
+  // Observation can arrive later than the status snapshot. Classify cooldowns at snapshot time.
+  const { updatedAt } = snapshot;
 
   const enabled = snapshot.sources.filter(source => source.state !== 'disabled');
   const observedRoutes = new Map(observation?.routes?.filter(route => route && typeof route.id === 'string')
@@ -334,7 +337,7 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
   let earliestResetAt: number | undefined;
   for (const source of enabled) {
     const observed = observedRoutes.get(source.id);
-    if (isStatusRouteRoutable(source, now, observed)) readyCount++;
+    if (isStatusRouteRoutable(source, updatedAt, observed)) readyCount++;
     else if (source.state === 'connecting' || source.state === 'verifying' || source.state === 'unknown') pending = true;
     else if (source.state === 'limited') exhaustedCount++;
     else if (source.state === 'error') errorCount++;
@@ -344,7 +347,7 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
     }
     if (source.state === 'limited' || source.state === 'error') {
       const retryAt = source.retryAt ?? observed?.cooldown?.until;
-      if (typeof retryAt === 'number' && retryAt > now) {
+      if (typeof retryAt === 'number' && retryAt > updatedAt) {
         earliestResetAt = Math.min(earliestResetAt ?? retryAt, retryAt);
       }
     }
@@ -355,8 +358,8 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
   };
   if (snapshot.poolState) return { ...counts, state: snapshot.poolState, detail: snapshot.poolState.replaceAll('_', ' ') };
   if (!readyCount && !pending) {
-    if (earliestResetAt !== undefined && earliestResetAt - now <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
-      const wait = formatResetCountdown((earliestResetAt - now) / 1000);
+    if (earliestResetAt !== undefined && earliestResetAt - updatedAt <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
+      const wait = formatResetCountdown((earliestResetAt - updatedAt) / 1000);
       return { ...counts, state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.` };
     }
     return {

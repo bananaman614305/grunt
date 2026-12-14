@@ -99,7 +99,7 @@ export async function statusReport(snapshot: PoolSnapshot, port: number, fetcher
   ]);
   const cooldowns = new Map(observation?.routes.filter(route => route && typeof route.id === 'string').map(route => [route.id, route.cooldown]));
   const metrics = aggregateDiagnosticMetrics(parseDiagnosticMetrics(rawMetrics, now));
-  const { state } = resolvePoolState(snapshot, observation, now);
+  const { state } = resolvePoolState(snapshot, observation);
   const last = snapshot.sources.reduce<SourceSnapshot | undefined>((latest, source) =>
     (source.lastSuccessAt ?? -1) > (latest?.lastSuccessAt ?? -1) ? source : latest, undefined);
 
