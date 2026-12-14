@@ -976,7 +976,7 @@ export function classifyPoolState(sources: SourceSnapshot[], activeRequests: num
     const detail = `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}${mixedSummary ? `; ${mixedSummary}` : ''}.`;
     return { state: 'working', detail, ...base };
   }
-  if (mixedSummary) {
+  if (mixedSummary && !context.legacy) {
     return { state: 'idle', detail: `${mixedSummary}.`, ...base };
   }
   return { state: 'idle', detail: readyCount ? `${readyBreakdown(readyCount)}.` : 'Idle; routes ready for requests.', ...base };

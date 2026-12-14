@@ -532,13 +532,13 @@ export class DiagnosticsStore {
   }
   private async rows(sql: string, args: InValue[]): Promise<StoredDiagnosticEvent[]> {
     await this.flush();
-    if (!this.db || this.closed) return [];
+    if (!this.db || this.closed) throw new Error('Diagnostics unavailable');
     try {
       return (await this.db.execute({ sql, args })).rows.flatMap(row => {
         try { const event = sanitizeDiagnosticEvent(JSON.parse(String(row.data))); const seq = Number(row.seq); return event && integer(seq) && seq > 0 ? [{ ...event, seq }] : []; }
         catch { return []; }
       });
-    } catch { this.error = 'write_failed'; return []; }
+    } catch (error) { this.error = 'storage_unavailable'; throw error; }
   }
   async list(options: DiagnosticListOptions = {}): Promise<DiagnosticList> {
     const after = options.after === undefined ? 0 : /^\d{1,16}$/.test(options.after) ? Number(options.after) : NaN;

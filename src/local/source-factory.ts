@@ -57,10 +57,15 @@ export function configure(
   const directory = configDir(env);
   const built = new Map<string, Source>();
   const liveCatalogs = new Set<string>();
+  // Some clients fetch live offers even when their registry entry pins a model.
+  const liveCatalog = (source: Source) => {
+    liveCatalogs.add(source.id);
+    return source;
+  };
   const factories = new Map<string, () => Source>([
     ['codex', () => new Codex(codexModel ? { model: codexModel } : {})],
-    ['kilo', () => new Kilo({ directory, anonymous: anonymousKilo, registry })],
-    ['nvidia', () => new Nvidia({ directory })],
+    ['kilo', () => liveCatalog(new Kilo({ directory, anonymous: anonymousKilo, registry }))],
+    ['nvidia', () => liveCatalog(new Nvidia({ directory }))],
     ['mistral-vibe', () => new MistralVibe({ directory })],
     ['livekit', () => new LiveKit({ directory })],
     ['pollinations', () => new Pollinations({ directory })],
@@ -69,13 +74,13 @@ export function configure(
     ['nous', () => new Nous({ directory, env, registry })],
     ['numes', () => new Numes({ directory, deepSeekFlash, registry })],
     ['crowllm', () => new CrowLLM({ directory })],
-    ['ifm', () => new Ifm({ directory })],
+    ['ifm', () => liveCatalog(new Ifm({ directory }))],
     ['gemini', () => new GeminiApi(directory)],
     ['freepi', () => new FreePi({ directory, registry })],
     ['opencode', () => openCodeApp(directory, opencodeModels, registry)],
     ['antseed-vikey', () => {
       const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
-      return new AntseedVikey(port ? { port } : {});
+      return liveCatalog(new AntseedVikey(port ? { port } : {}));
     }]
   ]);
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
@@ -113,21 +118,14 @@ export function configure(
   updateOptIns(selection, registry());
   const routingRegistry = () => {
     const current = registry();
-    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id));
+    const unpublished = localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)
+      && !current.adapters.some(entry => entry.id === adapter.id));
+    if (!unpublished.length) return current;
     return {
       ...current,
-      adapters: [
-        ...adapters,
-        ...localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)).map(adapter => {
-          const published = current.adapters.find(item => item.id === adapter.id);
-          return {
-            ...adapter,
-            ...(current.retired?.includes(adapter.id) || !published && publishedOptIns.has(adapter.id) ? { status: 'inactive' as const }
-              : published?.status !== undefined ? { status: published.status } : {}),
-            ...(published?.expires !== undefined ? { expires: published.expires } : {})
-          };
-        })
-      ]
+      adapters: [...current.adapters, ...unpublished.map(adapter =>
+        current.retired?.includes(adapter.id) || publishedOptIns.has(adapter.id)
+          ? { ...adapter, status: 'inactive' as const } : adapter)]
     };
   };
   // A manual GRUNT_SOURCES list containing an unregistered source like Codex
@@ -151,15 +149,13 @@ export function configure(
     let source = factories.get(id)?.();
     const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
     if (!source && isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway === 'kilo') {
-      source = new Kilo({ directory, registry, pinned: entry });
+      source = liveCatalog(new Kilo({ directory, registry, pinned: entry }));
     }
     const declarative = isDeclarative(id, current) || retiredMigration(id, current);
     const declarativeApp = isDeclarativeApp(id, current);
     if (!source && declarative) source = new DeclarativeApi(id, { directory, registry: routingRegistry });
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory, registry: routingRegistry });
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    // These clients fetch a live catalog even with a fixed model in older registries.
-    if (source instanceof Kilo || source instanceof Nvidia || source instanceof Ifm) liveCatalogs.add(id);
     const synced = !knownAdapters.has(id) && (declarative || declarativeApp);
     const consent = (synced || !declarative && requiresDataSharing(id)) && !['nous', 'crowllm'].includes(id)
       ? new ConsentSource(source, registry) : source;

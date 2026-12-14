@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { runtimeBeamRegistry } from './fixtures/declarative-transport.js';
+import { RegistrySource } from './registry-source.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
 import { MAX_OPEN_ROUTES, SourceRecovery } from './recovery.js';
@@ -200,7 +201,6 @@ it('excludes a benched route from usable capacity even when its catalog stays av
 });
 
 it.each(['inactive', 'expiring', 'expired'] as const)('blocks %s scout routes in fixed chains and setup probes', async state => {
-  const { RegistrySource } = await import('./registry-source.js');
   const adapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
   const listed: Registry = { ...legacyKiloRegistry, adapters: [{ ...adapter,
     ...(state === 'expired' ? { expires: '2000-01-01' } : { status: state }) }] };
@@ -214,6 +214,24 @@ it.each(['inactive', 'expiring', 'expired'] as const)('blocks %s scout routes in
       expect(a.complete).not.toHaveBeenCalled();
     } finally { await sources.close(); }
   }
+});
+
+it('uses an unpublished opt-in until its published model fails the context gate', async () => {
+  const id = 'antseed-vikey', model = 'test/short-context';
+  const current: Registry = { ...legacyKiloRegistry, adapters: [] };
+  const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_OPT_IN_SOURCES: id }, () => current);
+  const wrapped = sources.sources.find(source => source.id === id) as RegistrySource;
+  const complete = vi.spyOn(wrapped.source, 'complete').mockResolvedValue({ text: 'opted in' });
+  const request = { ...ask('opt-in'), model: id };
+  try {
+    await expect(sources.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'opted in' });
+    current.adapters.push({ ...localOptInAdapters.find(adapter => adapter.id === id)!, model });
+    current.modelScores = [{ family: 'Short', score: 0, aliases: [model],
+      context: { tokens: 1024, url: 'https://example.com/context', checkedAt: '2026-12-01' } }];
+    sources.adopt(current);
+    await expect(sources.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+    expect(complete).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
 });
 
 it('preserves published scout retirement for a local opt-in', async () => {
@@ -370,7 +388,6 @@ it('shares a bench from main failures across mixed-pool request paths; a named r
 });
 
 it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed route after %s enrollment', async enrollment => {
-  const { RegistrySource } = await import('./registry-source.js');
   for (const mixed of [false, true]) for (const descriptor of localOptInAdapters) {
     const adapter = { ...descriptor, model: descriptor.model ?? 'deepseek/deepseek-v4.1-flash-free' };
     const dir = await directory();

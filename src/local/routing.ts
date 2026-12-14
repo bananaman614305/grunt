@@ -19,7 +19,7 @@ import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, routingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
@@ -238,9 +238,6 @@ export class StickyRouter {
       if (left > 0) this.reservations.set(id, left); else this.reservations.delete(id);
     };
   }
-  private applicableTool(id: string) {
-    return activeRoutingWorkload()?.endsWith('-text') ? undefined : toolHold(this.observation.routingBackoff(id));
-  }
   retired(id: string) {
     return this.sources.find(source => source.id === id)?.accountRefused?.() === true;
   }
@@ -290,11 +287,12 @@ export class StickyRouter {
     this.observation.clearRoutingBackoff(id, provedTools);
     this.scheduleRecovery(id);
   }
-  cooldown(id: string) {
+  cooldown(id: string, workload = activeRoutingWorkload()) {
     const bar = this.barFailures.get(id);
     if (bar) return { until: Infinity, code: bar };
-    const general = generalHold(this.observation.routingBackoff(id));
-    const tool = this.applicableTool(id);
+    const hold = this.observation.routingBackoff(id);
+    const general = generalHold(hold);
+    const tool = workload?.endsWith('-text') ? undefined : toolHold(hold);
     const until = Math.max(general?.until ?? 0, tool?.until ?? 0);
     if (general?.code === 'quota' && general.until >= until) return { until: general.until, code: 'quota' as const };
     if (general && general.until >= (tool?.until ?? 0)) return { until: general.until, code: general.code };
@@ -407,7 +405,7 @@ export class StickyRouter {
     const adapter = registry.adapters.find(entry => entry.id === id);
     if (this.options.disabled?.has(id)) return 'disabled';
     if (!adapter || !this.registered(id, registry)) return 'not_listed';
-    if (scoutRetired(adapter, this.now())) return 'retired';
+    if (scoutRetired(adapter, this.now())) return 'registry_retired';
     const vision = adapter.modalities.includes('image');
     if (!adapter.modalities.includes('text') || request && !textRequest && !vision) return 'input_unsupported';
     if (source.accountParked?.()) return 'unavailable';
@@ -422,7 +420,8 @@ export class StickyRouter {
     if (!explicit) {
       if (this.retired(id)) return 'retired';
       if (this.trialBusy(id)) return 'trial_in_progress';
-      if ((this.cooldown(id)?.until ?? 0) > this.now() || source.localLimit?.()) return 'cooldown';
+      const workload = request ? routingWorkload(request) : activeRoutingWorkload();
+      if ((this.cooldown(id, workload)?.until ?? 0) > this.now() || source.localLimit?.()) return 'cooldown';
       if (this.gateMissUntil(id) || !this.gateEligible(adapter, registry)) return 'request_refused';
     }
   }
@@ -796,7 +795,8 @@ export class StickyRouter {
     const capWait = (left: number) => Math.min(left, recoveryLeft());
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
-    const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
+    const skip = (source: string, block: NonNullable<DiagnosticEvent['reason']> | 'registry_retired') => {
+      const reason = block === 'registry_retired' ? 'retired' : block;
       this.options.observe?.(source, reason, true);
       const liveLocal = !explicit && (reason === 'cooldown' || reason === 'unavailable')
         ? this.sources.find(candidate => candidate.id === source)?.localLimit?.()?.reason

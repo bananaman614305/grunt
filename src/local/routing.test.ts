@@ -1440,6 +1440,8 @@ it('fails over when a tool-capable route reports invalid tool calls and records 
     // The refusal recorded a brief tool-scoped cooldown (30s) rather than a general outage:
     // a subsequent tool request skips kilo, while a text-only request still draws it.
     expect(sources.status().sources.find(row => row.id === 'kilo')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000, toolRoutable: false });
+    expect(sources.dispatchEligible('kilo', { ...request, tools: piTools })).toBe(false);
+    expect(sources.dispatchEligible('kilo', request)).toBe(true);
     const nextTool = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Another tool task' }], tools: piTools }, AbortSignal.timeout(1000));
     expect(nextTool.calls?.[0]?.function.name).toBe('read');
     expect(refusingRoute.complete).toHaveBeenCalledOnce();

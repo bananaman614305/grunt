@@ -444,7 +444,7 @@ it('records safe network classification without raw cause payloads', async () =>
 });
 
 it('exposes cached diagnostics through protected loopback routes without new provider calls', async () => {
-  const value = await store(), provider = source('good'), sources = new Sources([provider]); sources.setDiagnostics(value);
+  const directoryPath = await directory(), value = await store(directoryPath), provider = source('good'), sources = new Sources([provider]); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   for (const path of ['/v1/diagnostics/events', '/v1/diagnostics/summary']) {
     const response = await app.request('http://127.0.0.1:8788' + path); expect(response.status).toBe(200); expect(response.headers.get('cache-control')).toBe('no-store');
@@ -453,8 +453,6 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   }
   expect(provider.available).not.toHaveBeenCalled(); expect(provider.complete).not.toHaveBeenCalled();
   expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=99999')).status).toBe(400);
-  vi.spyOn(value, 'list').mockRejectedValueOnce(new Error('storage failure'));
-  expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events')).status).toBe(503);
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'good', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }], stream: false }) });
   expect(response.status).toBe(200); const id = response.headers.get('x-grunt-request-id'); expect(id).toMatch(/^[a-f0-9-]{36}$/);
   const trace = await app.request('http://127.0.0.1:8788/v1/diagnostics/traces/' + id); expect((await trace.json()).events).toHaveLength(6);
@@ -463,6 +461,14 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   const detailed = await app.request('http://127.0.0.1:8788/v1/diagnostics/events?details=1');
   expect((await detailed.json()).events.map((e: DiagnosticEvent) => e.type)).toContain('request.output');
   expect((await value.summary()).requests).toMatchObject({ total: 1, succeeded: 1 });
+  const db = createClient({ url: pathToFileURL(join(directoryPath, 'diagnostics.db')).href });
+  try { await db.execute('DROP TABLE diagnostic_events'); } finally { db.close(); }
+  for (const path of ['events', 'summary', 'traces/' + id]) {
+    const failure = await app.request('http://127.0.0.1:8788/v1/diagnostics/' + path);
+    expect.soft(failure.status, path).toBe(503);
+    expect.soft(await failure.json()).toEqual({ error: 'Diagnostics unavailable' });
+  }
+  expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=99999')).status).toBe(400);
 });
 
 it('retains attempts and counts the UTF-8 payload of a streamed tool-only reply at the journal cap', async () => {
@@ -634,15 +640,22 @@ it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose 
 });
 
 it.each([
-  ['local_pacing', false, 7], ['local_busy', false, 7], ['local_pacing', true, 7], ['local_busy', true, 7], ['local_pacing', true, 90]
-] as const)('answers a sole route held by Grunt %s (function tools required: %s, wait %ss) with its own wait, not quota or missing setup', async (failureReason, tools, wait) => {
+  ['local_pacing', false, 7, false], ['local_busy', false, 7, false], ['local_pacing', true, 7, false],
+  ['local_busy', true, 7, false], ['local_pacing', true, 90, false], ['local_busy', false, 7, true]
+] as const)('answers a route held by Grunt %s (function tools required: %s, wait %ss, retired neighbor: %s) with its own wait, not quota or missing setup', async (failureReason, tools, wait, withRetired) => {
   const value = await store();
   const paced: Source = { id: 'kilo', supportsFunctionTools: true, available: vi.fn(async () => {
     observeAvailabilityFailure(new SourceError('quota', 'local wait', wait, undefined, { failureReason }));
     return false;
   }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
   const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
-  const sources = new Sources([paced], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
+  const routes = [paced];
+  if (withRetired) {
+    const retired = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+    registry.adapters.push({ ...retired, status: 'inactive' });
+    routes.push(source(retired.id));
+  }
+  const sources = new Sources(routes, { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
   const app = createLocalApp(sources);
   try {
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'grunt', cwd: await directory(), messages: [{ role: 'user', content: 'hello' }],
