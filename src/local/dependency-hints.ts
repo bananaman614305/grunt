@@ -11,7 +11,7 @@ export interface DependencyEnv {
 }
 
 export const SQUIRE_CONNECT_COMMAND = [
-  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.8 node --input-type=module -e \'',
+  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.9 node --input-type=module -e \'',
   'import { existsSync } from "node:fs";',
   'import { delimiter, join } from "node:path";',
   'import { pathToFileURL } from "node:url";',
@@ -31,7 +31,7 @@ export const SQUIRE_CONNECT_COMMAND = [
 ].join(' ');
 
 export const SQUIRE_UPDATE_COMMAND = [
-  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.8 node --input-type=module -e \'',
+  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.9 node --input-type=module -e \'',
   'import { existsSync } from "node:fs";',
   'import { createConnection } from "node:net";',
   'import { homedir } from "node:os";',

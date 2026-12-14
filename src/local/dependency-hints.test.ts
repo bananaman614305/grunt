@@ -232,11 +232,11 @@ describe('dependency-hints', () => {
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
     expect(squireConnectCommand()).toBe(SQUIRE_CONNECT_COMMAND);
-    expect(squireConnectCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+    expect(squireConnectCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.9');
     expect(squireConnectCommand()).toContain('--profile-name=grunt');
     expect(squireConnectCommand()).toContain('AGENTS');
     expect(squireUpdateCommand()).toBe(SQUIRE_UPDATE_COMMAND);
-    expect(squireUpdateCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+    expect(squireUpdateCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.9');
     expect(squireUpdateCommand()).toContain('installBrokerService');
     expect(squireUpdateCommand()).toContain('isRelayProfileAck');
 
@@ -316,7 +316,7 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
       expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
-      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
       expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
       expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
       expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');

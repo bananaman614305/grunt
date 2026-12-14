@@ -515,7 +515,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     await writeFile(join(preProfileHintDir, 'dist', 'bin.js'), 'export default {};\n');
     await writeFile(join(configDir, 'squire-client-path'), join(preProfileHintDir, 'dist', 'bin.js'), { mode: 0o600 });
 
-    // With implicit packaged 1.4.1-rc.8 available, bundled mode skips the pre-profile 1.4.0 hint and selects packaged.
+    // With implicit packaged 1.4.1-rc.9 available, bundled mode skips the pre-profile 1.4.0 hint and selects packaged.
     const candidates = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
     expect(candidates[0]?.source).toBe('packaged');
     const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
@@ -526,7 +526,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
       bundled: true,
       packagedDir: null,
       autoUpdate: false
-    })).rejects.toThrow(/package=@trusty-squire\/mcp@1\.4\.1-rc\.8.*installBrokerService.*--profile-name=grunt/);
+    })).rejects.toThrow(/package=@trusty-squire\/mcp@1\.4\.1-rc\.9.*installBrokerService.*--profile-name=grunt/);
   });
 
   it('stops after an SDK import aborts the caller signal', async () => {

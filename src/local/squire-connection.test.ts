@@ -64,7 +64,7 @@ beforeEach(async () => {
   packageDir = join(directory, 'package');
   await mkdir(join(packageDir, 'dist'), { recursive: true });
   await chmod(directory, 0o700);
-  await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.1-rc.8', type: 'module' }));
+  await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.1-rc.9', type: 'module' }));
   await writeFile(join(packageDir, 'dist', 'client.js'), 'export function openSession(opts) { return opts; }\n');
   await writeFile(
     join(packageDir, 'dist', 'profile-env.js'),
@@ -776,7 +776,7 @@ it('surfaces a broker upgrade error before reporting connected when the running 
       expect(err?.message).toContain('does not support TRUSTY_SQUIRE_PROFILE=grunt');
       expect(err?.message).toContain(SQUIRE_UPDATE_COMMAND);
       expect(err?.message).not.toContain('[redacted]');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.8');
+      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
     } finally {
       await squire.close();
     }
