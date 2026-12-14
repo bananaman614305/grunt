@@ -21,8 +21,8 @@ importers:
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
       '@trusty-squire/mcp':
-        specifier: 1.4.1-rc.4
-        version: 1.4.1-rc.4
+        specifier: 1.4.1-rc.9
+        version: 1.4.1-rc.9
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -705,8 +705,8 @@ packages:
     resolution: {integrity: sha512-tlqY9xq5ukxTUZBmoOp+m61cqwQD5pHJtFY3Mn8CA8ps6yghLH/Hw8UPdqg4OLmFW3IFlcXnQNmo/dh8HzXYIQ==}
     engines: {node: '>=18'}
 
-  '@trusty-squire/mcp@1.4.1-rc.4':
-    resolution: {integrity: sha512-xyRtKAmcxB1krI9Gg8vMwC33N1lQkfC1YfjQAJqviaV4kqPluk0ptxeKwJ6z9xodhat/mgDQ85X5Uo2ZLEZEKw==}
+  '@trusty-squire/mcp@1.4.1-rc.9':
+    resolution: {integrity: sha512-RCXJlDk9ulcxU1hWtBhGzLOhQuMX6Jbdx9l+SwaQDngf9iv9o4O7mN9cjSkX90KH1RjTzogkQSwJUVWlVW5tBA==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -2620,7 +2620,7 @@ snapshots:
 
   '@sindresorhus/merge-streams@4.0.0': {}
 
-  '@trusty-squire/mcp@1.4.1-rc.4':
+  '@trusty-squire/mcp@1.4.1-rc.9':
     dependencies:
       '@clack/prompts': 0.11.0
       '@hpke/core': 1.10.1

@@ -52,7 +52,7 @@ import type { InMemoryCapturedGrant } from './signup-mcp.js';
 import { driveSignupBrowser, readSignupEmail, signupEmailAddress } from './signup-browser.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
-import { connectSignupBrowser } from './squire-connect.js';
+import { buildGruntSquireEnv, connectSignupBrowser, isSquireUpgradeOrProfileError } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
@@ -448,10 +448,10 @@ export const PROVIDER_HINTS = 'Provider hints for a new signup. Skip steps alrea
 export function squireEnvironment() {
   const home = gruntEnv('SQUIRE_HOME'), xdg = gruntEnv('SQUIRE_XDG_CONFIG_HOME');
   return {
-      ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+      ...buildGruntSquireEnv(process.env),
       ...(home ? { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } : {}),
       ...(xdg ? { XDG_CONFIG_HOME: xdg } : {}),
-      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup'
+      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup',
   };
 }
 export class BrowserSquire implements SetupSquire {
@@ -569,8 +569,9 @@ export class BrowserSquire implements SetupSquire {
         ? summaries.filter(item => filter.includes(item.service.toLowerCase()))
         : summaries;
       if (!this.openVault) return { credentials };
-      const remote = await this.callRemoteVault(name, args).catch(() => {
+      const remote = await this.callRemoteVault(name, args).catch(error => {
         this.signal.throwIfAborted();
+        if (isSquireUpgradeOrProfileError(error)) throw error;
         return undefined;
       });
       return { credentials: [...credentials, ...(Array.isArray(remote?.credentials) ? remote.credentials : [])] };
@@ -680,7 +681,11 @@ export class BrowserSquire implements SetupSquire {
       const raw = error instanceof Error ? error.message : String(error);
       if (/needs human verification/i.test(raw)) throw error;
       const reason = connectionReason(redactVaultSecrets(raw));
-      throw new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
+      const wrapped = new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
+      if (error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+        (wrapped as Error & { code?: string }).code = (error as { code: string }).code;
+      }
+      throw wrapped;
     }
   }
   credentials = {
