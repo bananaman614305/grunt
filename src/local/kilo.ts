@@ -15,7 +15,7 @@ import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
+import { AccountBanError, AccountParkingError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, ProviderConsentRequiredError } from './provider-error.js';
 import { currentDiagnosticContext, diagnosticFetch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
@@ -563,13 +563,14 @@ export class Kilo implements Source {
       if (error instanceof PromptPolicyRefusal) throw policyRefusal();
       if (error instanceof SourceError) {
         if (error.diagnostics?.failureReason === 'completion_model') throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
+        if (error instanceof AccountParkingError || error instanceof ProviderConsentRequiredError || error.failureCause !== undefined) throw error;
         if (error.diagnostics?.failureReason) {
           if (error.diagnostics.httpStatus === undefined || error.diagnostics.httpMethod !== undefined && error.code !== 'quota') {
             return Promise.reject(fail(error.code === 'refused' ? 'refused' : 'upstream', error.message, error.diagnostics.failureReason));
           }
           throw error;
         }
-        if (error.code === 'refused') throw fail('refused', 'Kilo refused the request', 'refusal');
+        if (error.code === 'refused') throw error.diagnostics?.httpStatus !== undefined ? error : fail('refused', 'Kilo refused the request', 'refusal');
         throw error;
       }
       throw fail('upstream', 'Kilo request failed', 'response_body');
