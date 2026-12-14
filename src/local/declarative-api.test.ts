@@ -135,6 +135,121 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
+const naraAccountScenarios = ['ready', 'available', 'held', 'spendable', 'usd_equivalent', 'plan', 'models', 'missing-credit', 'null-credit'] as const;
+function naraAccount(scenario: string) {
+  const credit: Record<string, unknown> = {
+    available: '0.000000000', held: '0.000000000', spendable: '0.000000000', usd_equivalent: '0.00'
+  };
+  if (Object.hasOwn(credit, scenario)) credit[scenario] = '0.01';
+  if (scenario === 'missing-credit') delete credit.spendable;
+  if (scenario === 'null-credit') credit.spendable = null;
+  return { account: { plan: scenario === 'plan' ? 'paid' : 'free' }, credit,
+    models: scenario === 'models' ? ['glm-5.4'] : ['glm-5.3-flash-free'] };
+}
+
+it.each([...naraAccountScenarios, 'quota', 'payment', 'nonzero-usage', 'paid-request'] as const)(
+  'dispatches only the fixed NaraRouter free model without opening the PAYG catalog (%s)', async scenario => {
+    const adapter = bundledDeclarativeEntry('nararouter')!;
+    expect(adapter).toBeDefined();
+    await approve(adapter);
+    const calls: string[] = [];
+    const account = naraAccount(scenario);
+    let accountReads = 0;
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      expect(new URL(url).origin).toBe('https://router.bynara.id');
+      if (url.endsWith('/v1/me')) {
+        accountReads++;
+        expect(init?.method).toBe('GET');
+        return Response.json(account);
+      }
+      expect(url).toBe('https://router.bynara.id/v1/chat/completions');
+      const body = JSON.parse(String(init?.body));
+      calls.push(body.model);
+      expect(body.model).toBe('glm-5.3-flash-free');
+      expect(body.tools).toEqual([sampleTool]);
+      if (scenario === 'quota' || scenario === 'payment') return Response.json({
+        error: { type: scenario === 'quota' ? 'rate_limited' : 'insufficient_balance' }
+      }, { status: scenario === 'quota' ? 429 : 402 });
+      return new Response([
+        { model: body.model, choices: [{ index: 0, delta: { content: 'READY.' }, finish_reason: 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 4, completion_tokens: 2, total_cost: scenario === 'nonzero-usage' ? 0.01 : 0 } }
+      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    });
+    const source = new DeclarativeApi(adapter.id, {
+      directory, adapter: () => adapter, fetcher, now: () => Date.parse('2026-12-14T12:00:00Z'),
+      loadGrant: async () => ({ base_url: adapter.declarative.baseUrl, token: 'synthetic-nararouter-key' })
+    });
+    try {
+      const completion = dispatchGate.run({ automatic: true }, () => source.complete(
+        sampleRequest(scenario === 'paid-request' ? 'glm-5.4' : 'grunt', [sampleTool]), AbortSignal.timeout(2000)
+      ));
+      if (scenario === 'ready') await expect(completion).resolves.toMatchObject({ text: 'READY.' });
+      else await expect(completion).rejects.toMatchObject({
+        code: scenario === 'quota' || scenario === 'payment' ? 'quota' : 'refused'
+      });
+      expect(calls).toEqual(['ready', 'quota', 'payment', 'nonzero-usage'].includes(scenario) ? ['glm-5.3-flash-free'] : []);
+      expect(accountReads).toBe(scenario === 'paid-request' ? 0 : 1);
+      if (scenario === 'ready') {
+        account.credit.available = '1';
+        await expect(source.complete(sampleRequest('grunt', [sampleTool]), AbortSignal.timeout(2000)))
+          .rejects.toMatchObject({ code: 'refused' });
+        expect(accountReads).toBe(2);
+        expect(calls).toEqual(['glm-5.3-flash-free']);
+      }
+    } finally { await source.close(); }
+  }
+);
+
+it.each([
+  ...['captured', 'installed'].flatMap(mode => naraAccountScenarios.map(scenario => ({ mode, scenario }))),
+  ...['captured', 'vaulted', 'installed'].flatMap(mode => ['payment-required', 'rate-limited', 'timeout'].map(scenario => ({ mode, scenario })))
+])(
+  'verifies NaraRouter zero credit before accepting a $mode key ($scenario)', async ({ mode, scenario }) => {
+    const adapter = bundledDeclarativeEntry('nararouter')!;
+    await approve(adapter);
+    const grant = { base_url: adapter.declarative.baseUrl, token: 'synthetic-nara-setup-key' };
+    if (mode === 'installed') await writeDeclarativeProviderGrant(adapter.id, grant, directory);
+    let captured = false;
+    const squire = {
+      signup: vi.fn(async () => { captured = true; }),
+      call: vi.fn(async () => ({ credentials: captured || mode === 'vaulted' || mode === 'installed' && scenario !== 'timeout' ? [{
+        service: adapter.id, label: DECLARATIVE_STORE_LABEL, reference: 'vault://nara-synthetic',
+        allowed_hosts: ['router.bynara.id'], field_names: ['api_key'], auth_strategy: 'api_key'
+      }] : [] })),
+      credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => grant) },
+      runs: { start: vi.fn(), get: vi.fn() }
+    };
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe('https://router.bynara.id/v1/me');
+      expect(init?.method).toBe('GET');
+      if (scenario === 'timeout') throw new SourceError('timeout', 'Synthetic account timeout');
+      if (scenario === 'payment-required' || scenario === 'rate-limited') return Response.json({
+        error: { type: scenario === 'payment-required' ? 'payment_required' : 'rate_limited' }
+      }, { status: scenario === 'payment-required' ? 402 : 429 });
+      return Response.json(naraAccount(scenario));
+    });
+    const notify = vi.fn();
+    const setup = setupDeclarativeApi(adapter, {
+      directory, squire, fetcher, notify, background: mode === 'vaulted',
+      now: () => Date.parse('2026-12-14T12:00:00Z')
+    });
+    if (scenario === 'ready') {
+      await expect(setup).resolves.toBe(mode === 'installed' ? 'reused' : undefined);
+      expect(await readDeclarativeProviderGrant(adapter.id, directory)).toEqual(grant);
+    } else {
+      await expect(setup).rejects.toBeInstanceOf(Error);
+      if (mode !== 'installed') await expect(readDeclarativeProviderGrant(adapter.id, directory)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(notify).not.toHaveBeenCalledWith(expect.stringMatching(/connected|reused/));
+    }
+    expect(fetcher).toHaveBeenCalled();
+    expect(fetcher.mock.calls.every(([url, init]) => String(url) === 'https://router.bynara.id/v1/me' && init?.method === 'GET')).toBe(true);
+    expect(squire.signup).toHaveBeenCalledTimes(mode === 'captured' ? 1 : 0);
+  }
+);
+
 it.each(['consent_required', 'data_consent_required', 'free_consent_required'])('keeps setup available after a provider returns %s', async code => {
   const adapter = promoAdapter({ declarative: withoutCatalog() });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({
