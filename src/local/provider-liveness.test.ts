@@ -11,7 +11,7 @@ import { Sources, SourceError, emitStreamReasoning, emitStreamText } from './sou
 import type { Completion, ModelRequest, Source } from './source.js';
 import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
 import { diagnosticFetch } from './diagnostic-types.js';
-import { readPromotionalStream } from './promotional-api.js';
+import { readOpenAiStream } from './openai-stream.js';
 import { ATTEMPT_ACCEPTANCE_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
 import { createLocalApp } from './api.js';
 import { openAcpClient } from './acp-client.js';
@@ -556,7 +556,7 @@ it('keeps bare HTTP 200 SSE headers in awaitingAcceptance and aborts at acceptan
         }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
       }, 'kilo', 'chat.completions', true);
       const response = await fetcher('https://provider.example/v1/chat/completions', { method: 'POST', signal });
-      return readPromotionalStream(response, undefined, signal);
+      return readOpenAiStream(response, undefined, signal);
     }
   };
   const backup = next();

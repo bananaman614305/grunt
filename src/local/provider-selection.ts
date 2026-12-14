@@ -71,8 +71,8 @@ export function isPublicContextProvider(id: string, registry: Registry): boolean
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 }
 
-function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnonymousKilo: boolean): boolean {
-  if (isHybridAnonymousProvider(id)) return allowAnonymousKilo;
+function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnonymousHybrid: boolean): boolean {
+  if (isHybridAnonymousProvider(id)) return allowAnonymousHybrid;
   if (isDeclarativeAdapter(adapter) && adapter.declarative.anonymousGateway !== undefined) return true;
   const app = !isDeclarativeAppAdapter(adapter) && hasShippedAppMigration(id)
     ? bundledRuntimeRegistry.adapters.find(entry => entry.id === id) : adapter;
@@ -93,12 +93,12 @@ export function orderProviderCandidates(
   options: CandidateOrderOptions = {}
 ): string[] {
   const unique = [...new Set(ids)];
-  const allowAnonymousKilo = options.allowAnonymousKilo !== false;
+  const allowAnonymousHybrid = options.allowAnonymousKilo !== false;
   const byId = registry ? new Map(registry.adapters.map(adapter => [adapter.id, adapter])) : undefined;
   const anonymous: string[] = [];
   const account: string[] = [];
   for (const id of unique) {
-    if (isAnonymousAdapter(id, byId?.get(id), allowAnonymousKilo)) anonymous.push(id);
+    if (isAnonymousAdapter(id, byId?.get(id), allowAnonymousHybrid)) anonymous.push(id);
     else account.push(id);
   }
   if (!options.preferredOrder?.length) return [...anonymous, ...account];

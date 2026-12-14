@@ -1,13 +1,15 @@
 import { providerLiveness } from './provider-liveness.js';
 import { observeServedModel } from './diagnostic-types.js';
-import { classifyCompletionQuotaNotice, completionQuotaError, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { classifyCompletionQuotaNotice, completionQuotaError, PromptPolicyRefusal } from './provider-error.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { claimsToolCallFinish, completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
 import { httpRetryDelay, quotaBodyDelay, upstreamBusyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
+import { asRecord, isRecord } from './plain-object.js';
+import { MAX_OPENAI_TOOL_CALLS, validToolCalls } from './tool-calls.js';
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const object = (value: unknown): Record<string, unknown> => isPlainObject(value) ? value : {};
+const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
@@ -26,7 +28,7 @@ const POST_DONE_METADATA_KEYS = new Set([
 
 function hasStreamError(value: unknown): boolean {
   if (value === undefined || value === null || value === false || value === '') return false;
-  if (isPlainObject(value)) return Object.keys(value).length > 0;
+  if (isRecord(value)) return Object.keys(value).length > 0;
   return true;
 }
 
@@ -39,7 +41,7 @@ function isStreamQuotaError(err: Record<string, unknown>): boolean {
 }
 
 function isRecognizedPostDoneMetadata(chunk: Record<string, unknown>): chunk is Record<string, unknown> & { usage: Record<string, unknown> } {
-  if (!isPlainObject(chunk.usage) || Object.keys(chunk.usage).length === 0) return false;
+  if (!isRecord(chunk.usage) || Object.keys(chunk.usage).length === 0) return false;
   if (chunk.choices !== undefined && chunk.choices !== null && !(Array.isArray(chunk.choices) && chunk.choices.length === 0)) return false;
   return Object.keys(chunk).every(key => POST_DONE_METADATA_KEYS.has(key));
 }
@@ -51,13 +53,6 @@ function extractDataLines(raw: string): string[] {
     .map(line => line.slice(5).trimStart());
 }
 
-function validCalls(value: unknown): value is ToolCall[] {
-  return Array.isArray(value) && value.every(call => call && typeof call.id === 'string' && call.id.length > 0 && call.type === 'function'
-    && typeof call.function?.name === 'string' && call.function.name.length > 0 && typeof call.function.arguments === 'string' && validArguments(call.function.arguments));
-}
-function validArguments(value: string): boolean {
-  try { const parsed: unknown = JSON.parse(value); return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed); } catch { return false; }
-}
 function completion(text: string, reasoning: string, calls: ToolCall[], usage: Record<string, unknown>, finish?: unknown): Completion {
   const inputTokens = count(usage.prompt_tokens), outputTokens = count(usage.completion_tokens);
   const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
@@ -73,7 +68,7 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // SSE is transport even when the harness requests a non-streamed completion.
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
-export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup?(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
+export async function readOpenAiStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup?(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
   beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => { retryAfter: number | undefined } | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
@@ -200,7 +195,7 @@ export async function readPromotionalStream(response: Response, model: string | 
       try { parsed = JSON.parse(data); } catch {
         throw invalid('stream_format', 'Event after DONE', 'post_done_event');
       }
-      if (!isPlainObject(parsed)) {
+      if (!isRecord(parsed)) {
         throw invalid('stream_format', 'Event after DONE', 'post_done_event');
       }
     } else {
@@ -299,7 +294,7 @@ export async function readPromotionalStream(response: Response, model: string | 
         if (!Array.isArray(delta.tool_calls) || (finished && delta.tool_calls.length > 0)) throw invalid('response_tools', 'Invalid tool fragments');
         for (const fragment of delta.tool_calls) {
           const part = object(fragment), fn = object(part.function), index = count(part.index);
-          if (index === undefined || index > 127 || part.type != null && part.type !== 'function') throw invalid('response_tools', 'Invalid tool index/type');
+          if (index === undefined || index >= MAX_OPENAI_TOOL_CALLS || part.type != null && part.type !== 'function') throw invalid('response_tools', 'Invalid tool index/type');
           const call = calls.get(index) ?? { id: '', type: 'function' as const, function: { name: '', arguments: '' } };
           for (const field of ['id'] as const) if (part[field] != null) { if (typeof part[field] !== 'string') throw invalid('response_tools', 'Invalid tool id'); call[field] += part[field]; }
           for (const field of ['name', 'arguments'] as const) if (fn[field] != null) { if (typeof fn[field] !== 'string') throw invalid('response_tools', 'Invalid tool function'); call.function[field] += fn[field]; }
@@ -385,7 +380,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     }
     const result = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
     if (!done || !finished || (requireModel && !seenModel)) throw invalid('stream_incomplete', 'Incomplete stream');
-    if (!truncated && observe?.strictToolArgs !== false && !validCalls(result)) throw invalid('response_tools', 'Incomplete stream');
+    if (!truncated && !validToolCalls(result, observe?.strictToolArgs === false ? 'shape' : 'strict')) throw invalid('response_tools', 'Incomplete stream');
     if (!truncated && !text && !result.length && !claimsToolCallFinish(finishReason)) throw invalid('stream_incomplete', 'Incomplete stream');
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
