@@ -42,7 +42,7 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
   const countLoad = () => { if (++loaded === expectedLoads) allLoaded(); };
   try {
     await recordDataSharingConsent(directory, [provider]);
-    const fetcher: typeof fetch = async (url, init) => {
+    const fetcher: typeof fetch = async url => {
       const path = String(url); if (path.endsWith('/completions')) completionRequests++; else metadataRequests++;
       await loadedGate;
       await new Promise<void>(done => setTimeout(done, 3));
@@ -52,8 +52,7 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
         allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
       if (!path.endsWith('/completions')) throw new Error('Unexpected synthetic endpoint.');
       const usage = { prompt_tokens: 10, completion_tokens: 2 };
-      // Match the requested transport so the same fixture can run against older checkouts.
-      if (provider === 'beatapi' && typeof init?.body === 'string' && JSON.parse(init.body).stream === true) {
+      if (provider === 'beatapi') {
         const frames = [
           { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'verified fixture' }, finish_reason: 'stop' }] },
           { choices: [], usage }
@@ -93,8 +92,7 @@ export async function runMetadataBenchmark(args: string[]) {
   for (let i = 0; i < args.length; i++) {
     const flag = args[i], value = args[++i];
     if (!value) throw new Error('Usage: metadata-benchmark.ts [--iterations 1–20] [--callers 2–32]');
-    if (flag === '--baseline') throw new Error('The --baseline option is no longer supported; the previous Darus implementation has been removed.');
-    else if (flag === '--iterations') iterations = Number(value);
+    if (flag === '--iterations') iterations = Number(value);
     else if (flag === '--callers') callers = Number(value);
     else throw new Error('Unknown metadata benchmark option.');
   }
@@ -104,18 +102,17 @@ export async function runMetadataBenchmark(args: string[]) {
     [file, createHash('sha256').update(await readFile(join(root, 'src/local', file))).digest('hex')])));
   const sourceIdentity = { current: currentIdentity };
   const measurements: Array<MetadataMeasurement & { implementation: string; iteration: number }> = [];
-  const implementations = [{ name: 'current', runtime: current }];
-  for (let iteration = 0; iteration < iterations; iteration++) for (const impl of iteration % 2 ? [...implementations].reverse() : implementations) {
+  for (let iteration = 0; iteration < iterations; iteration++) {
     for (const provider of ['beatapi', 'darus'] as const) for (const dispatch of [false, true]) {
-      measurements.push({ implementation: impl.name, iteration, ...await measureMetadata(impl.runtime, provider, callers, dispatch) });
+      measurements.push({ implementation: 'current', iteration, ...await measureCurrentMetadata(provider, callers, dispatch) });
     }
   }
   const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
-  const summaries = implementations.flatMap(impl => (['beatapi', 'darus'] as const).flatMap(provider => (['availability-burst', 'availability-with-dispatch'] as const).map(scenario => {
-    const rows = measurements.filter(row => row.implementation === impl.name && row.provider === provider && row.scenario === scenario);
-    return { implementation: impl.name, provider, scenario, completedRuns: rows.length, medianElapsedMs: median(rows.map(row => row.elapsedMs)),
+  const summaries = (['beatapi', 'darus'] as const).flatMap(provider => (['availability-burst', 'availability-with-dispatch'] as const).map(scenario => {
+    const rows = measurements.filter(row => row.provider === provider && row.scenario === scenario);
+    return { implementation: 'current', provider, scenario, completedRuns: rows.length, medianElapsedMs: median(rows.map(row => row.elapsedMs)),
       metadataRequestsPerRun: rows.map(row => row.metadataRequests), completionRequestsPerRun: rows.map(row => row.completionRequests), verifiedResultsPerRun: rows.map(row => row.verifiedResults) };
-  })));
+  }));
   return { version: 1, kind: 'offline-metadata-benchmark', iterations, callers, sourceIdentity, summaries, measurements,
     limitations: 'Synthetic fixed-delay transports; verified identical availability/completion results. Metadata request counts are exact; elapsed times include host load and filesystem consent reads. No network, live provider, game, account, or quota operations; no general coding-speed claim.' };
 }

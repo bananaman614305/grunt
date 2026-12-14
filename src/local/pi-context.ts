@@ -315,8 +315,8 @@ function observations(messages: Message[], cwd: string) {
 
 function gitDiffStat(cwd: string) {
   return new Promise<string>(resolveStat => execFile('git', [
-    '--no-pager', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', '--stat=76', '--stat-count=6'
-  ], { cwd, timeout: 800, maxBuffer: 4096 }, (error, stdout) => resolveStat(error ? '' : stdout.trim())));
+    '--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', '--stat=76', '--stat-count=6'
+  ], { cwd, timeout: 800, maxBuffer: 4096, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (error, stdout) => resolveStat(error ? '' : stdout.trim())));
 }
 
 function workingSet(cwd: string, diff: string, reads: ReadWindow[]) {
@@ -564,7 +564,6 @@ export function createPiContext() {
 
       const nextFirst = messages.length ? messageKey(messages[0]!) : undefined;
       const rebased = !lastMessage || nextFirst !== firstMessage || !messages.some(message => messageKey(message) === lastMessage);
-      // Count the visible text this pass can replace, including existing stubs.
       let toolBytes = results.reduce((sum, { index }) => sum + toolResultTextBytes(messages[index]!), 0);
       if (toolBytes > TOOL_RESULT_HIGH_WATER_BYTES) {
         for (const result of results) {
@@ -615,7 +614,6 @@ export function createPiContext() {
           recentBatches.set(batchTurn, (recentBatches.get(batchTurn) ?? 0) + Buffer.byteLength(message.content));
         }
       }
-      // Let a large read borrow unused space while reserving room for each later batch.
       const borrowed = [...recentBatches.values()].reduce((total, bytes) => total + Math.max(0, bytes - RESERVED_BATCH_BYTES), 0);
       const spare = RECENT_PREVIEW_BYTES - RECENT_TOOL_TURNS * RESERVED_BATCH_BYTES;
       nextBatchBytes = Math.min(RANGED_READ_BYTES, RESERVED_BATCH_BYTES + Math.max(0, spare - borrowed));

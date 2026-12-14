@@ -48,7 +48,6 @@ export function parseReviewRecord(value: unknown): ReviewRecordInput {
   return { id: v.id, head: v.head, gitTree: v.gitTree, verdict: v.verdict, summary: v.summary };
 }
 
-/** Binds a recorded verdict to the release candidate; throws unless it names the exact verified commit and tree. */
 export function bindReview(release: { snapshot: ReviewCandidateSnapshot }, input: ReviewRecordInput, recordedAt: number): PublicationReview {
   const snapshot = release.snapshot;
   if (input.head !== snapshot.head || input.gitTree !== snapshot.gitTree) throw new Error('Review does not name the exact release candidate commit and tree.');
@@ -257,7 +256,6 @@ export class PublicationQueue {
       if (!equal(current, expected)) { value.phase = 'blocked'; value.reason = 'stale_evidence'; await this.save(value); return publicationView(value); }
       if (!await this.verified(value)) { value.phase = 'blocked'; value.reason = 'verification_required'; await this.save(value); return publicationView(value); }
       if (value.phase === 'reviewing') { value.phase = 'blocked'; value.reason = 'operation_interrupted'; await this.save(value); return publicationView(value); }
-      // Nothing runs here: the builder records its review with `recordReview`, then the release is ready or blocked.
       if (value.phase === 'awaiting_review') return publicationView(value);
       if (value.review?.verdict !== 'approve') { value.phase = 'blocked'; value.reason = 'review_required'; await this.save(value); return publicationView(value); }
       if (value.phase === 'ready' || value.phase === 'publishing') {
