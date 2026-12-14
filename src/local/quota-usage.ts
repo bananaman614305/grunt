@@ -1,7 +1,7 @@
 import { DIAGNOSTIC_METRIC_HOUR_MS } from './diagnostic-metrics.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import type { ObservedQuota } from './quota-policy.js';
-import type { DiagnosticMetrics } from './diagnostics.js';
+import type { DiagnosticMetricsReadModel } from './diagnostic-metrics.js';
 import type { SourceSnapshot } from './source-status.js';
 
 export interface RemainingUsage {
@@ -62,7 +62,7 @@ export function requiredPolicyWindowStart(source: SourceSnapshot, rawObserved: O
   return null;
 }
 
-function hasCompletePolicyCoverage(metrics: DiagnosticMetrics | null, windowStart: number, alignedStart: number, now: number): boolean {
+function hasCompletePolicyCoverage(metrics: DiagnosticMetricsReadModel['quotaCoverage'], windowStart: number, alignedStart: number, now: number): boolean {
   if (!metrics || !metrics.coverage.available) return false;
   if (metrics.window.alignedSince > alignedStart) return false;
   const { startedAt, deduplicationFloor, droppedEvents, droppedLateEvents, overflowEvents } = metrics.coverage;
@@ -77,7 +77,7 @@ function hasCompletePolicyCoverage(metrics: DiagnosticMetrics | null, windowStar
 export function buildRemainingUsage(
   source: SourceSnapshot,
   rawObserved: ObservedQuota | undefined,
-  quotaMetrics: DiagnosticMetrics | null,
+  quota: DiagnosticMetricsReadModel,
   now: number
 ): RemainingUsage {
   const policy = source.quotaPolicy ?? providerQuotaPolicy(source.id);
@@ -100,7 +100,7 @@ export function buildRemainingUsage(
   if (preferredLimit) {
     const start = Math.max(0, windowStartForPeriod(preferredLimit.period, now, source.quotaWindow));
     const alignedStart = Math.floor(start / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNOSTIC_METRIC_HOUR_MS;
-    if (!hasCompletePolicyCoverage(quotaMetrics, start, alignedStart, now)) {
+    if (!hasCompletePolicyCoverage(quota.quotaCoverage, start, alignedStart, now)) {
       return {
         tier: 'unknown',
         note: `Local diagnostics do not cover the full ${preferredLimit.period} policy window; remaining quota is not estimated.`
@@ -108,19 +108,18 @@ export function buildRemainingUsage(
     }
     let spent = 0;
     let unknownTokenCount = 0;
-    for (const bucket of quotaMetrics!.buckets) {
-      if (bucket.dimensions.type !== 'attempt.finish' || bucket.dimensions.source !== source.id) continue;
-      if (bucket.hour < alignedStart) continue;
+    for (const [hour, usage] of quota.routeHours.get(source.id) ?? []) {
+      if (hour < alignedStart) continue;
       if (preferredLimit.unit === 'tokens') {
         if (preferredLimit.tokenScope === 'input') {
-          spent += bucket.inputTokens;
-          unknownTokenCount += bucket.unknownInput;
+          spent += usage.input;
+          unknownTokenCount += usage.unknownInput;
         } else {
-          spent += bucket.inputTokens + bucket.outputTokens;
-          unknownTokenCount += bucket.unknownInput + bucket.unknownOutput;
+          spent += usage.input + usage.output;
+          unknownTokenCount += usage.unknownInput + usage.unknownOutput;
         }
       } else {
-        spent += bucket.count;
+        spent += usage.attempts;
       }
     }
     if (preferredLimit.unit === 'tokens' && unknownTokenCount > 0) {
@@ -148,17 +147,15 @@ export function buildRemainingUsage(
     const cap = seller.perAddress ?? seller.perIp!;
     const start = Math.max(0, now - seller.windowSeconds * 1000);
     const alignedStart = Math.floor(start / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNOSTIC_METRIC_HOUR_MS;
-    if (!hasCompletePolicyCoverage(quotaMetrics, start, alignedStart, now)) {
+    if (!hasCompletePolicyCoverage(quota.quotaCoverage, start, alignedStart, now)) {
       return {
         tier: 'unknown',
         note: `Local diagnostics do not cover the full ${Math.round(seller.windowSeconds / 3600)}h seller window; remaining quota is not estimated.`
       };
     }
     let spent = 0;
-    for (const bucket of quotaMetrics!.buckets) {
-      if (bucket.dimensions.type === 'attempt.finish' && bucket.dimensions.source === source.id && bucket.hour >= alignedStart) {
-        spent += bucket.count;
-      }
+    for (const [hour, usage] of quota.routeHours.get(source.id) ?? []) {
+      if (hour >= alignedStart) spent += usage.attempts;
     }
     return {
       tier: 'estimate',

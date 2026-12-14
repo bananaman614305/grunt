@@ -76,6 +76,21 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
 }
 export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
 export interface DiagnosticHealth { enabled: true; available: boolean; queued: number; droppedEvents: number; lastWriteAt?: number; error?: 'storage_unavailable' | 'write_failed' | 'queue_full' }
+
+export interface DiagnosticAttemptSummary {
+  total: number; succeeded: number; failed: number; cancelled: number;
+  inputTokens: number; cachedInputTokens: number; uncachedInputTokens: number;
+  outputTokens: number; reasoningTokens: number;
+  unknownInput: number; unknownCachedInput: number; unknownOutput: number; unknownReasoning: number;
+}
+export interface DiagnosticSummary {
+  streamId: string | null;
+  window: { since: number; until: number };
+  requests: { total: number; succeeded: number; failed: number; cancelled: number };
+  attempts: DiagnosticAttemptSummary;
+  providers: (DiagnosticAttemptSummary & { source: string })[];
+  health: DiagnosticHealth;
+}
 export interface AttemptUsageCounts {
   inputTokens: number;
   outputTokens: number;
