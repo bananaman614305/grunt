@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { appendFile, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { installedPort, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { fetchObservation, installedPort, MAX_OBSERVATION_BYTES, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { runningRuntimeVersion } from './runtime-version.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { start } from './main.js';
 import { SourceError } from './source-contract.js';
@@ -109,6 +110,21 @@ it('falls back to 8788 only when installed-port.json is absent, rejects file con
   await expect(installedPort({ GRUNT_CONFIG_DIR: dir })).rejects.toThrow('Invalid saved Grunt port');
 });
 
+it('bounds daemon observation payloads in fetchObservation and runningRuntimeVersion', async () => {
+  const oversized = `{"version":1,"daemon":{"version":"1.2.3"},"pad":"${'x'.repeat(1024)}"}`;
+  await expect(fetchObservation({
+    port: 8788,
+    maxBytes: 256,
+    fetcher: async () => new Response(oversized, { status: 200, headers: { 'Content-Type': 'application/json' } })
+  })).rejects.toThrow('Response body too large');
+
+  const hugeHeader = async () => new Response('{}', {
+    status: 200,
+    headers: { 'Content-Length': String(MAX_OBSERVATION_BYTES + 1) }
+  });
+  await expect(runningRuntimeVersion(8788, undefined, hugeHeader)).resolves.toBeUndefined();
+});
+
 it('accepts only decimal digits in GRUNT_PORT at startup', async () => {
   const dir = await directory();
   for (const invalid of ['   ', '18801.5', '  18801\n', '18801.0', '0x4971']) {
@@ -126,8 +142,10 @@ it('accepts only decimal digits in GRUNT_PORT at startup', async () => {
   const port = (probe.address() as { port: number }).port;
   await new Promise<void>(resolve => probe.close(() => resolve()));
 
+  const startupParent = await directory();
+  const subDir = process.platform === 'win32' ? startupParent : join(startupParent, 'dir\\name');
   const running = start({
-    GRUNT_CONFIG_DIR: dir,
+    GRUNT_CONFIG_DIR: subDir,
     GRUNT_PORT: String(port),
     GRUNT_SOURCES: '',
     GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
@@ -143,6 +161,9 @@ it('accepts only decimal digits in GRUNT_PORT at startup', async () => {
     expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
   } finally {
     await running.close();
+  }
+  if (process.platform !== 'win32') {
+    expect(await readdir(startupParent)).toEqual(['dir\\name']);
   }
 });
 

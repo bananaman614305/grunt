@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -49,7 +49,6 @@ export async function hashPrivateFiles(paths: readonly string[]): Promise<string
   return createHash('sha256').update(hashes.map(hash => hash ?? '').join(':')).digest('hex');
 }
 
-/** True for SQLite lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`). */
 export function isSqliteBusy(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const code = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
@@ -57,16 +56,58 @@ export function isSqliteBusy(error: unknown): boolean {
   return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
 }
 
-async function ensurePrivateLockFile(lockPath: string, unsafeMessage: string): Promise<void> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+export async function ensurePrivateSqliteFile(
+  path: string,
+  options: {
+    message?: string | undefined;
+    maxBytes?: number | undefined;
+    requireSingleLink?: boolean | undefined;
+    checkSidecars?: boolean | undefined;
+  } = {}
+): Promise<void> {
+  const message = options.message ?? 'Unsafe private SQLite file';
   try {
-    handle = await openPrivateFile(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-    const stat = await handle.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw new Error(unsafeMessage);
-  } catch {
-    throw new Error(unsafeMessage);
+    const created = await openPrivateFile(
+      path,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600
+    );
+    await created.close();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw new Error(message, { cause: error });
+  }
+  let file;
+  try {
+    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    throw new Error(message, { cause: error });
+  }
+  try {
+    const stat = await file.stat();
+    if (
+      !stat.isFile()
+      || !hasOwnerMode(stat, 0o600)
+      || (options.requireSingleLink && stat.nlink !== 1)
+      || (options.maxBytes !== undefined && stat.size > options.maxBytes)
+    ) {
+      throw new Error(message);
+    }
   } finally {
-    await handle?.close();
+    await file.close();
+  }
+  if (options.checkSidecars !== false) {
+    for (const suffix of ['-wal', '-shm']) {
+      let sidecar;
+      try {
+        sidecar = await lstat(path + suffix);
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw new Error(message, { cause: error });
+      }
+      if (!sidecar.isFile() || sidecar.isSymbolicLink() || !hasOwnerMode(sidecar, 0o600)) {
+        throw new Error(message);
+      }
+    }
   }
 }
 
@@ -144,7 +185,7 @@ async function acquireSqliteLock<T>(
   options: SqliteLockOptions = {}
 ): Promise<T> {
   options.signal?.throwIfAborted();
-  await ensurePrivateLockFile(lockPath, options.unsafeMessage ?? 'Unsafe private file lock');
+  await ensurePrivateSqliteFile(lockPath, { message: options.unsafeMessage ?? 'Unsafe private file lock' });
 
   const { createClient } = await import('@libsql/client');
   const db = createClient({ url: pathToFileURL(lockPath).href, concurrency: 1 });
@@ -297,7 +338,9 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
   const before = await lstat(path).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   });
-  if (before && !before.isFile()) throw unsafe();
+  if (before && !before.isFile()) {
+    throw before.isDirectory() ? Object.assign(unsafe(), { code: 'EISDIR' }) : unsafe();
+  }
   const file = await open(path, flags, mode);
   try {
     const [info, current] = await Promise.all([file.stat(), lstat(path)]);
@@ -309,6 +352,9 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
   }
 }
 
+const sameCanonicalPath = (actual: string, expected: string): boolean =>
+  process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected;
+
 /**
  * Creates `directory` (mode 0700) when asked and fails with `message` unless it
  * is a real directory, not a symlink, owned by this user with mode 0700. Pass
@@ -316,13 +362,173 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
  */
 export async function ensurePrivateDirectory(
   directory: string,
-  options: { create?: boolean | undefined; message?: string | undefined; mode?: number | undefined; mask?: number | undefined } = {}
+  options: {
+    create?: boolean | undefined;
+    message?: string | undefined;
+    mode?: number | undefined;
+    mask?: number | undefined;
+    canonical?: boolean | undefined;
+  } = {}
 ): Promise<void> {
-  if (options.create) await mkdir(directory, { recursive: true, mode: 0o700 });
-  const stat = await lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, options.mode ?? 0o700, options.mask)) {
-    throw new Error(options.message ?? 'Unsafe private directory');
+  const message = options.message ?? 'Unsafe private directory';
+  const configured = resolve(directory);
+  if (options.canonical) {
+    const parsedRoot = isAbsolute(directory) ? parse(directory).root : undefined;
+    let cursor = parsedRoot ?? process.cwd();
+    const cursorHeadStat = await lstat(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!cursorHeadStat.isDirectory() || cursorHeadStat.isSymbolicLink()) {
+      throw new Error(message);
+    }
+    const actualStart = await realpath(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actualStart, cursor)) {
+      throw new Error(message);
+    }
+    const remainder = parsedRoot !== undefined ? directory.slice(parsedRoot.length) : directory;
+    const separator = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+    const segments = remainder.split(separator).filter(part => part.length > 0 && part !== '.');
+    const missing: string[] = [];
+    for (const part of segments) {
+      if (part === '..') {
+        if (missing.length > 0) throw new Error(message);
+        cursor = dirname(cursor);
+        continue;
+      }
+      if (missing.length > 0) {
+        missing.push(part);
+        continue;
+      }
+      const next = join(cursor, part);
+      let nextStat: Stats;
+      try {
+        nextStat = await lstat(next);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (!options.create) throw error;
+          missing.push(part);
+          continue;
+        }
+        throw new Error(message, { cause: error });
+      }
+      if (!nextStat.isDirectory() || nextStat.isSymbolicLink()) {
+        throw new Error(message);
+      }
+      cursor = next;
+    }
+    const actualAncestor = await realpath(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actualAncestor, cursor)) {
+      throw new Error(message);
+    }
+    let step = cursor;
+    for (const segment of missing) {
+      step = join(step, segment);
+      try {
+        await mkdir(step, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      const stepStat = await lstat(step);
+      if (!stepStat.isDirectory() || stepStat.isSymbolicLink()) {
+        throw new Error(message);
+      }
+    }
+  } else if (options.create) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
   }
+  const target = options.canonical ? configured : directory;
+  const stat = await lstat(target);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, options.mode ?? 0o700, options.mask)) {
+    throw new Error(message);
+  }
+  if (options.canonical) {
+    const actual = await realpath(configured).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actual, configured)) {
+      throw new Error(message);
+    }
+  }
+}
+
+export interface ReadPrivateFileOptions {
+  maxBytes?: number | undefined;
+  mode?: number | undefined;
+  mask?: number | undefined;
+  message?: string | undefined;
+  rawOpenErrors?: boolean | undefined;
+  requireSingleLink?: boolean | undefined;
+  verifyUnchanged?: boolean | undefined;
+  afterOpen?: (() => Promise<void>) | undefined;
+}
+
+export async function readPrivateFile(path: string, options: ReadPrivateFileOptions = {}): Promise<Buffer | undefined> {
+  const message = options.message ?? 'Unsafe private file';
+  const maxBytes = options.maxBytes ?? 1024 * 1024;
+  let file;
+  try {
+    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (options.rawOpenErrors) throw error;
+    if (isMissing(error)) return undefined;
+    throw new Error(message, { cause: error });
+  }
+  try {
+    await options.afterOpen?.();
+    const stat = await file.stat();
+    if (!stat.isFile()) {
+      throw stat.isDirectory() ? Object.assign(new Error(message), { code: 'EISDIR' }) : new Error(message);
+    }
+    if (
+      (options.requireSingleLink && stat.nlink !== 1)
+      || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask)
+      || stat.size > maxBytes
+    ) {
+      throw new Error(message);
+    }
+    let content: Buffer;
+    if (Number.isFinite(maxBytes)) {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const limit = maxBytes + 1;
+      while (total < limit) {
+        const chunkSize = Math.min(65536, limit - total, Math.max(stat.size + 1 - total, 4096));
+        const buf = Buffer.allocUnsafe(Math.max(1, chunkSize));
+        const { bytesRead } = await file.read(buf, 0, buf.length, total);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > maxBytes) throw new Error(message);
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+      }
+      content = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+    } else {
+      content = await file.readFile();
+    }
+    if (options.verifyUnchanged) {
+      let after: Stats;
+      let current: Stats;
+      try {
+        [after, current] = await Promise.all([file.stat(), lstat(path)]);
+      } catch (error) {
+        throw new Error(message, { cause: error });
+      }
+      if (
+        content.byteLength !== stat.size
+        || !current.isFile()
+        || current.isSymbolicLink()
+        || (options.requireSingleLink && (after.nlink !== 1 || current.nlink !== 1))
+        || after.dev !== stat.dev || after.ino !== stat.ino
+        || current.dev !== stat.dev || current.ino !== stat.ino
+        || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs
+        || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs
+      ) {
+        throw new Error(message);
+      }
+    }
+    return content;
+  } finally {
+    await file.close();
+  }
+}
+
+export interface ReadPrivateJsonOptions<T = unknown> extends ReadPrivateFileOptions {
+  parse?: ((text: string) => T) | undefined;
 }
 
 /**
@@ -335,48 +541,49 @@ export async function ensurePrivateDirectory(
  * mode. `afterOpen` runs once the file is open and before it is checked or
  * parsed.
  */
-export async function readPrivateJson(path: string, options: ReadPrivateJsonOptions = {}): Promise<unknown> {
+export async function readPrivateJson<T = unknown>(path: string, options: ReadPrivateJsonOptions<T> = {}): Promise<T | undefined> {
   return (await readPrivateJsonVersion(path, options))?.value;
 }
 
-type ReadPrivateJsonOptions = { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined; rawOpenErrors?: boolean | undefined; afterOpen?: (() => Promise<void>) | undefined };
-
-/**
- * `readPrivateJson` that also returns the SHA-256 hash of the exact bytes it
- * parsed, for a later compare-and-swap against that version.
- */
-export async function readPrivateJsonVersion(path: string, options: ReadPrivateJsonOptions = {}): Promise<{ value: unknown; hash: string } | undefined> {
-  const message = options.message ?? 'Unsafe private file';
-  let file;
-  try {
-    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (options.rawOpenErrors) throw error;
-    if (isMissing(error)) return undefined;
-    throw new Error(message, { cause: error });
-  }
-  try {
-    await options.afterOpen?.();
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > (options.maxBytes ?? 1024 * 1024)) {
-      throw new Error(message);
-    }
-    const content = await file.readFile();
-    return { value: JSON.parse(content.toString('utf8')) as unknown, hash: hashFileBuffer(content)! };
-  } finally {
-    await file.close();
-  }
+export async function readPrivateJsonVersion<T = unknown>(
+  path: string,
+  options: ReadPrivateJsonOptions<T> = {}
+): Promise<{ value: T; hash: string } | undefined> {
+  const content = await readPrivateFile(path, options);
+  if (!content) return undefined;
+  const parse = options.parse ?? ((text: string) => JSON.parse(text) as T);
+  return { value: parse(content.toString('utf8')), hash: hashFileBuffer(content)! };
 }
 
 /**
  * Synchronous `readPrivateJson` for callers that cannot await. A missing file
  * reads as undefined; any other unsafe or unreadable file throws `message`.
  */
-export function readPrivateJsonSync(
+export function readPrivateJsonSync<T = unknown>(
   path: string,
-  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined } = {}
-): unknown {
+  options: {
+    maxBytes?: number | undefined;
+    mode?: number | undefined;
+    mask?: number | undefined;
+    message?: string | undefined;
+    requirePrivateParent?: boolean | undefined;
+    parse?: ((text: string) => T) | undefined;
+  } = {}
+): T | undefined {
   const message = options.message ?? 'Unsafe private file';
+  const maxBytes = options.maxBytes ?? 1024 * 1024;
+  if (options.requirePrivateParent) {
+    let parent: Stats;
+    try {
+      parent = lstatSync(dirname(path));
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      throw new Error(message, { cause: error });
+    }
+    if (!parent.isDirectory() || parent.isSymbolicLink() || !hasOwnerMode(parent, 0o700)) {
+      throw new Error(message);
+    }
+  }
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -386,21 +593,24 @@ export function readPrivateJsonSync(
   }
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > (options.maxBytes ?? 1024 * 1024)) {
+    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > maxBytes) {
       throw new Error(message);
     }
     // Windows has no O_NOFOLLOW; confirm the opened file is still the path's file.
-    if (process.platform === 'win32') {
-      const current = lstatSync(path);
-      if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error(message);
+    const current = lstatSync(path);
+    if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino) {
+      throw new Error(message);
     }
-    return JSON.parse(readFileSync(fd, 'utf8')) as unknown;
+    const text = readFileSync(fd, 'utf8');
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(message);
+    const parse = options.parse ?? ((raw: string) => JSON.parse(raw) as T);
+    return parse(text);
   } finally {
     closeSync(fd);
   }
 }
 
-async function syncDirectory(path: string): Promise<void> {
+export async function syncDirectory(path: string): Promise<void> {
   // Windows cannot open a directory for fsync through Node's file API.
   if (process.platform === 'win32') return;
   const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -485,14 +695,46 @@ export async function removePrivateFile(path: string, options: { trackAttempt?: 
   }, { createDir: false });
 }
 
-export type PrivateFileModifyOutcome<T> =
-  | { unchanged: true; result: T }
-  | { unchanged?: false; next: string | Uint8Array | undefined; result: T };
+async function removeEntryNoFollow(target: string): Promise<void> {
+  let stat: Stats;
+  try {
+    stat = await lstat(target);
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    await unlink(target).catch(error => {
+      if (!isMissing(error)) throw error;
+    });
+    return;
+  }
+  for (const entry of await readdir(target)) {
+    await removeEntryNoFollow(join(target, entry));
+  }
+  await rmdir(target).catch(error => {
+    if (!isMissing(error)) throw error;
+  });
+}
 
-/**
- * Atomically reads, transforms, and writes or removes a private file under the
- * same cross-process per-file lock used by `writePrivateFileAtomic`.
- */
+export async function removePrivateDirectoryUnlocked(path: string): Promise<void> {
+  let parentStat: Stats;
+  try {
+    parentStat = await lstat(dirname(resolve(path)));
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+  if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+    throw new Error('Unsafe private directory');
+  }
+  await removeEntryNoFollow(path);
+}
+
+export type PrivateFileModifyOutcome<T> =
+  | { unchanged: true; result: T; afterCommit?: (() => Promise<void> | void) | undefined }
+  | { unchanged?: false; next: string | Uint8Array | undefined; result: T; afterCommit?: (() => Promise<void> | void) | undefined };
+
 export async function modifyPrivateFileAtomic<T>(
   path: string,
   modify: (current: Buffer | undefined) => Promise<PrivateFileModifyOutcome<T>> | PrivateFileModifyOutcome<T>,
@@ -502,12 +744,16 @@ export async function modifyPrivateFileAtomic<T>(
   return serializePrivateFile(path, async () => {
     const current = await readPrivateFileSnapshotUnlocked(path);
     const outcome = await modify(current);
-    if (outcome.unchanged) return outcome.result;
+    if (outcome.unchanged) {
+      await outcome.afterCommit?.();
+      return outcome.result;
+    }
     if (outcome.next === undefined) {
       await rm(path, { force: true });
       if (observer && current !== undefined) {
         observer({ path: resolve(path), prior: current, writtenHash: undefined });
       }
+      await outcome.afterCommit?.();
       return outcome.result;
     }
     await writeAtomicPrivateFileUnlocked(path, outcome.next, options);
@@ -515,14 +761,11 @@ export async function modifyPrivateFileAtomic<T>(
       const buf = typeof outcome.next === 'string' ? Buffer.from(outcome.next, 'utf8') : Buffer.from(outcome.next);
       observer({ path: resolve(path), prior: current, writtenHash: hashFileBuffer(buf) });
     }
+    await outcome.afterCommit?.();
     return outcome.result;
   }, { createDir: options.createDir ?? true, signal: options.signal });
 }
 
-/**
- * Reads the SHA-256 content hash of a private file under the same cross-process
- * lock used by writers and rollback.
- */
 export async function readPrivateFileHash(path: string): Promise<string | undefined> {
   return serializePrivateFile(path, async () => hashFileBuffer(await readPrivateFileSnapshotUnlocked(path)), { createDir: false });
 }

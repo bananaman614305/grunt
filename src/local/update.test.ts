@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -479,4 +479,43 @@ it('emits missing-binary install guidance only on ENOENT and reports non-zero co
   const expectedBinary = basename(process.execPath).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   await expect(runCommand(process.execPath, ['-e', 'process.exit(2)']))
     .rejects.toThrow(new RegExp(`^${expectedBinary} failed while updating Grunt$`));
+});
+
+it('surfaces the directory permission fix command instead of reporting no installed runtime when permissions are loose or a parent blocks access', async () => {
+  const f = await fixture();
+  await expect(updateRuntime({ ...f.options, directory: join(f.directory, 'missing-install') }))
+    .rejects.toThrow('No safe installed Grunt runtime was found; run npx usegrunt setup first');
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    await chmod(f.directory, 0o755);
+    await expect(updateRuntime(f.options))
+      .rejects.toThrow(/Grunt update requires a private, owned installation directory\. Run: chmod 700 .* && usegrunt update/);
+    await chmod(f.directory, 0o700);
+
+    const parent = join(f.directory, '..', 'blocked-parent');
+    const nestedInstall = join(parent, 'grunt');
+    await mkdir(join(nestedInstall, 'runtime'), { recursive: true, mode: 0o700 });
+    await chmod(parent, 0o000);
+    try {
+      await expect(updateRuntime({ ...f.options, directory: nestedInstall }))
+        .rejects.toThrow(/Grunt update cannot access .*blocked-parent \(EACCES\)\. Run: chmod 700 .*blocked-parent && usegrunt update/);
+    } finally {
+      await chmod(parent, 0o700);
+    }
+
+    const strayBundled = join(f.runtime, 'daemon.mjs');
+    await writeFile(strayBundled, 'unreadable stray bundle', { mode: 0o000 });
+    await chmod(strayBundled, 0o000);
+    expect((await updateRuntime(f.options)).version).toBe('1.2.3');
+
+    const bundledInstall = await fixture({ bundled: true });
+    await writeFile(join(bundledInstall.runtime, 'dist/local/main.js'), 'readable legacy fallback', { mode: 0o600 });
+    const bundledEntry = join(bundledInstall.runtime, 'daemon.mjs');
+    await chmod(bundledEntry, 0o000);
+    try {
+      await expect(updateRuntime(bundledInstall.options))
+        .rejects.toThrow(/Grunt update cannot access .*daemon\.mjs \(EACCES\)\. Run: chmod 600 .*daemon\.mjs && usegrunt update/);
+    } finally {
+      await chmod(bundledEntry, 0o600);
+    }
+  }
 });

@@ -1,6 +1,5 @@
 import { diagnosticErrors } from './diagnostic-types.js';
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
-import { constants } from 'node:fs';
+import { ensurePrivateDirectory, ensurePrivateSqliteFile, isSqliteBusy, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client } from '@libsql/client';
@@ -170,17 +169,7 @@ export class DailyMaintenance {
   }
   private async openCoordination() {
     const path = join(this.options.directory, 'maintenance-lock.db');
-    try {
-      const file = await openPrivateFile(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      await file.close();
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw unsafeState(); }
-    try {
-      const file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw unsafeState();
-      } finally { await file.close(); }
-    } catch { throw unsafeState(); }
+    await ensurePrivateSqliteFile(path, { message: unsafeStateMessage });
     const { createClient } = await import('@libsql/client');
     this.coordination = createClient({ url: pathToFileURL(path).href });
     await this.coordination.execute('PRAGMA busy_timeout=0');
@@ -191,7 +180,7 @@ export class DailyMaintenance {
     catch (error) {
       // Contention is expected, not a maintenance/storage failure. A later
       // timer reads the latest schedule after the current owner releases it.
-      if (['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) {
+      if (isSqliteBusy(error)) {
         this.contentionUntil = this.now() + MAINTENANCE_GAP;
         return;
       }

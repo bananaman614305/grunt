@@ -1,6 +1,6 @@
 import { diagnosticRuntimeVersion } from './diagnostic-types.js';
 import { readFileSync } from 'node:fs';
-import { OBSERVATION_PATH } from './daemon-client.js';
+import { fetchObservation } from './daemon-client.js';
 
 const versionString = (value: unknown) => typeof value === 'string' && diagnosticRuntimeVersion.test(value) ? value : undefined;
 
@@ -15,13 +15,8 @@ export function installedRuntimeVersion(): string | undefined {
 }
 
 export async function runningRuntimeVersion(port: number, signal?: AbortSignal, fetcher = fetch) {
-  const timeout = AbortSignal.timeout(3000);
   try {
-    const response = await fetcher(`http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=0`, {
-      redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-    });
-    if (!response.ok) { await response.body?.cancel(); return; }
-    const report = await response.json() as { version?: unknown; daemon?: { version?: unknown } };
-    if (report?.version === 1) return versionString(report.daemon?.version);
+    const report = await fetchObservation({ port, limit: 0, fetcher, signal, timeoutMs: 3000 }) as { daemon?: { version?: unknown } };
+    return versionString(report.daemon?.version);
   } catch { signal?.throwIfAborted(); }
 }
