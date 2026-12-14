@@ -266,9 +266,15 @@ export const DEFAULT_PROVIDER_RUNTIME_HOOKS: readonly ProviderRuntimeHook[] = [
   freebuffRuntimeHook
 ];
 
-export interface PreparedPtyWorkspace {
+export interface ResolvedPtyTurnTarget {
   adapter: DeclarativeAppAdapter;
   transport: PtyTransportConfig;
+  prompt: string;
+  timeoutMs: number;
+  terminalTimeoutMs?: number | undefined;
+}
+
+export interface PreparedPtyWorkspace extends ResolvedPtyTurnTarget {
   paths: AppSandboxPaths;
   reqDir: string;
   visibleWork: string;
@@ -276,9 +282,6 @@ export interface PreparedPtyWorkspace {
   backend: SandboxBackend;
   spec: SandboxMountSpec;
   program: string;
-  prompt: string;
-  timeoutMs: number;
-  terminalTimeoutMs?: number | undefined;
 }
 
 export interface PtyTransportStartOptions {
@@ -287,19 +290,37 @@ export interface PtyTransportStartOptions {
   request: ModelRequest;
   signal: AbortSignal;
   dispatch(): void;
-  prepareWorkspace(options: {
+  onLockAcquired?(signal: AbortSignal): Promise<Completion> | undefined;
+  resolveTarget?(options: {
     appLockHeld: boolean;
-    includeRequestCwd: boolean;
     signal: AbortSignal;
-  }): Promise<PreparedPtyWorkspace>;
+  }): Promise<ResolvedPtyTurnTarget>;
+  prepareWorkspace(
+    options: {
+      appLockHeld: boolean;
+      includeRequestCwd: boolean;
+      signal: AbortSignal;
+      target?: ResolvedPtyTurnTarget | undefined;
+    }
+  ): Promise<PreparedPtyWorkspace>;
+}
+
+interface CancelEpoch {
+  readonly controller: AbortController;
+  readonly operations: Set<Promise<void>>;
+}
+
+export function isPtyNativeToolRequest(adapter: DeclarativeAppAdapter, request: ModelRequest): boolean {
+  return typeof adapter.declarativeApp.mcpToolProxy === 'object'
+    && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
 }
 
 export class PtyMcpAppTransport {
   private readonly shutdown = new AbortController();
-  private cancelController = new AbortController();
+  private epoch: CancelEpoch = { controller: new AbortController(), operations: new Set() };
+  private readonly activeCancelDrains = new Set<Promise<void>>();
   private readonly proxy: McpToolProxy;
   private readonly hooks: readonly ProviderRuntimeHook[];
-  private readonly activeOperations = new Set<Promise<void>>();
 
   constructor(
     private readonly id: string,
@@ -340,22 +361,25 @@ export class PtyMcpAppTransport {
     request: ModelRequest;
     signal: AbortSignal;
   }): Promise<Completion> | undefined {
-    const activeSignal = AbortSignal.any([options.signal, this.shutdown.signal, this.cancelController.signal]);
+    const activeSignal = AbortSignal.any([options.signal, this.shutdown.signal, this.epoch.controller.signal]);
     return this.proxy.resume(options.request, activeSignal, {
       replayHistory: this.replaysHistory(options.adapter)
     });
   }
 
   async start(options: PtyTransportStartOptions): Promise<Completion> {
-    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, this.cancelController.signal]);
+    const epoch = this.epoch;
+    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     turnSignal.throwIfAborted();
 
-    const initialPlan = this.prepareTurn({ adapter: options.initialAdapter, request: options.request });
-    const needsLock = initialPlan.isolatedSessionHome !== true;
-    const includeRequestCwd = initialPlan.includeRequestCwd ?? (options.initialAdapter.declarativeApp.execution === 'inference');
+    // Plain PTY turns queue on the app lock before retiring any paused session.
+    // Tool-bearing turns defer locking until the prepared adapter plan is known.
+    const nativeToolRequest = isPtyNativeToolRequest(options.initialAdapter, options.request);
 
-    return this.trackOperation(async () => {
-      const releaseLock = needsLock ? await acquireHeldAppLock(options.lockKey, turnSignal) : undefined;
+    return this.trackOperation(epoch, async () => {
+      let releaseLock = !nativeToolRequest
+        ? await acquireHeldAppLock(options.lockKey, turnSignal)
+        : undefined;
       let prepared: PreparedPtyWorkspace | undefined;
       let sessionTookOwnership = false;
       let cleanupPromise: Promise<void> | undefined;
@@ -371,12 +395,52 @@ export class PtyMcpAppTransport {
 
       try {
         turnSignal.throwIfAborted();
+        if (releaseLock) {
+          const resumed = options.onLockAcquired?.(turnSignal);
+          if (resumed) return await resumed;
+        }
+
+        const target = options.resolveTarget
+          ? await options.resolveTarget({ appLockHeld: releaseLock !== undefined, signal: turnSignal })
+          : undefined;
+        let plan = this.prepareTurn(target
+          ? { adapter: target.adapter, request: options.request, prompt: target.prompt }
+          : { adapter: options.initialAdapter, request: options.request });
+
+        if (target && options.request.messages.at(-1)?.role === 'tool' && !plan.replayHistory) {
+          const resumed = this.proxy.resume(options.request, turnSignal, { replayHistory: false });
+          if (resumed) return await resumed;
+        }
+
+        let needsLock = plan.isolatedSessionHome !== true;
+        if (needsLock && !releaseLock) {
+          releaseLock = await acquireHeldAppLock(options.lockKey, turnSignal);
+        }
+
+        const planAdapter = target?.adapter ?? options.initialAdapter;
+        const includeRequestCwd = plan.includeRequestCwd
+          ?? (planAdapter.declarativeApp.execution === 'inference');
+        turnSignal.throwIfAborted();
         prepared = await options.prepareWorkspace({
-          appLockHeld: needsLock,
+          appLockHeld: releaseLock !== undefined,
           includeRequestCwd,
-          signal: turnSignal
+          signal: turnSignal,
+          target
         });
         const ws = prepared;
+        if (!target || ws.adapter !== target.adapter || ws.prompt !== target.prompt) {
+          plan = this.prepareTurn({ adapter: ws.adapter, request: options.request, prompt: ws.prompt });
+          needsLock = plan.isolatedSessionHome !== true;
+          if (needsLock && !releaseLock) {
+            releaseLock = await acquireHeldAppLock(options.lockKey, turnSignal);
+          }
+        }
+        if (!needsLock && releaseLock) {
+          const releaseEarly = releaseLock;
+          releaseLock = undefined;
+          await releaseEarly();
+        }
+
         const fallbackTimeoutMs = ws.adapter.declarativeApp.timeoutMs === undefined
           ? (ws.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
           : undefined;
@@ -395,16 +459,15 @@ export class PtyMcpAppTransport {
         );
 
         const startHttpMcpSession = (launch: (endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>
-          this.runManagedHttpSession(options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
+          this.runManagedHttpSession(epoch, options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
             sessionTookOwnership = true;
           });
 
         const startNativeMcpSession = (launch: (endpoint: NativeToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>
-          this.runManagedNativeSession(options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
+          this.runManagedNativeSession(epoch, options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
             sessionTookOwnership = true;
           });
 
-        const plan = this.prepareTurn({ adapter: ws.adapter, request: options.request, prompt: ws.prompt });
         const context: ProviderPtyTurnContext = {
           appId: this.id,
           adapter: ws.adapter,
@@ -467,7 +530,8 @@ export class PtyMcpAppTransport {
     run(extraArgs: string[], signal: AbortSignal): Promise<string>;
     onEnded?: (() => void) | undefined;
   }): Promise<Completion> {
-    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, this.cancelController.signal]);
+    const epoch = this.epoch;
+    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     let cleanupPromise: Promise<void> | undefined;
     const cleanupOnce = () => cleanupPromise ??= (async () => {
       options.onEnded?.();
@@ -481,7 +545,7 @@ export class PtyMcpAppTransport {
       ...(options.adapter.model ? { servedModel: options.adapter.model } : {})
     });
 
-    return this.runManagedHttpSession(options.request, turnSignal, options.timeoutMs, async (endpoint, lifetime) => {
+    return this.runManagedHttpSession(epoch, options.request, turnSignal, options.timeoutMs, async (endpoint, lifetime) => {
       if (mcp === 'copilot-http') {
         return reply(await withCopilotMcpConfig(options.reqDir, options.visibleWork, endpoint, lifetime, options.run));
       }
@@ -502,11 +566,13 @@ export class PtyMcpAppTransport {
     reqDir: string;
     run(signal: AbortSignal, endpoint: McpToolEndpoint): Promise<Completion>;
   }): Promise<Completion> {
-    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, this.cancelController.signal]);
+    const epoch = this.epoch;
+    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     let cleanupPromise: Promise<void> | undefined;
     const cleanupOnce = () => cleanupPromise ??= rm(options.reqDir, { recursive: true, force: true }).catch(() => {});
 
     return this.runManagedHttpSession(
+      epoch,
       options.request,
       turnSignal,
       options.timeoutMs,
@@ -516,28 +582,47 @@ export class PtyMcpAppTransport {
   }
 
   async cancel(reason: unknown = new SourceError('cancelled', `${this.id} transport cancelled`)): Promise<void> {
-    const previousCancel = this.cancelController;
-    this.cancelController = new AbortController();
-    previousCancel.abort(reason);
-    await this.proxy.close();
-    await Promise.allSettled([...this.activeOperations]);
+    const cancelledEpoch = this.epoch;
+    this.epoch = { controller: new AbortController(), operations: new Set() };
+    cancelledEpoch.controller.abort(reason);
+    const proxyClosing = this.proxy.close();
+    const drain = (async () => {
+      await Promise.allSettled([proxyClosing]);
+      while (cancelledEpoch.operations.size > 0) {
+        await Promise.allSettled([...cancelledEpoch.operations]);
+      }
+    })();
+    this.activeCancelDrains.add(drain);
+    try {
+      await drain;
+    } finally {
+      this.activeCancelDrains.delete(drain);
+    }
   }
 
   async close(): Promise<void> {
     const reason = new SourceError('cancelled', `${this.id} stopped during shutdown`);
     this.shutdown.abort(reason);
     await this.cancel(reason);
+    if (this.activeCancelDrains.size > 0) {
+      await Promise.allSettled([...this.activeCancelDrains]);
+    }
   }
 
-  private trackOperation<T>(work: () => Promise<T>): Promise<T> {
+  private registerOperation(epoch: CancelEpoch, operation: Promise<void>): void {
+    epoch.operations.add(operation);
+    void operation.finally(() => { epoch.operations.delete(operation); });
+  }
+
+  private trackOperation<T>(epoch: CancelEpoch, work: () => Promise<T>): Promise<T> {
     const task = work();
     const settled = task.then(() => {}, () => {});
-    this.activeOperations.add(settled);
-    settled.finally(() => { this.activeOperations.delete(settled); });
+    this.registerOperation(epoch, settled);
     return task;
   }
 
   private runManagedHttpSession(
+    epoch: CancelEpoch,
     request: ModelRequest,
     signal: AbortSignal,
     timeoutMs: number,
@@ -545,15 +630,15 @@ export class PtyMcpAppTransport {
     cleanupOnce: () => Promise<void>,
     onSessionRegistered?: () => void
   ): Promise<Completion> {
+    signal.throwIfAborted();
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
     const sessionCleanup = new Promise<void>(resolve => { resolveSessionCleanup = resolve; });
-    this.activeOperations.add(sessionCleanup);
+    this.registerOperation(epoch, sessionCleanup);
     const finishCleanup = async () => {
       try {
         await cleanupOnce();
       } finally {
-        this.activeOperations.delete(sessionCleanup);
         resolveSessionCleanup();
       }
     };
@@ -561,7 +646,7 @@ export class PtyMcpAppTransport {
     try {
       const waitPromise = this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
         launchEntered = true;
-        const activeLifetime = AbortSignal.any([lifetime, this.shutdown.signal, this.cancelController.signal]);
+        const activeLifetime = AbortSignal.any([lifetime, this.shutdown.signal, epoch.controller.signal]);
         try {
           return await launch(endpoint, activeLifetime);
         } finally {
@@ -580,6 +665,7 @@ export class PtyMcpAppTransport {
   }
 
   private runManagedNativeSession(
+    epoch: CancelEpoch,
     request: ModelRequest,
     signal: AbortSignal,
     timeoutMs: number,
@@ -587,15 +673,15 @@ export class PtyMcpAppTransport {
     cleanupOnce: () => Promise<void>,
     onSessionRegistered?: () => void
   ): Promise<Completion> {
+    signal.throwIfAborted();
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
     const sessionCleanup = new Promise<void>(resolve => { resolveSessionCleanup = resolve; });
-    this.activeOperations.add(sessionCleanup);
+    this.registerOperation(epoch, sessionCleanup);
     const finishCleanup = async () => {
       try {
         await cleanupOnce();
       } finally {
-        this.activeOperations.delete(sessionCleanup);
         resolveSessionCleanup();
       }
     };
@@ -603,7 +689,7 @@ export class PtyMcpAppTransport {
     try {
       const waitPromise = this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
         launchEntered = true;
-        const activeLifetime = AbortSignal.any([lifetime, this.shutdown.signal, this.cancelController.signal]);
+        const activeLifetime = AbortSignal.any([lifetime, this.shutdown.signal, epoch.controller.signal]);
         try {
           return await launch(endpoint, activeLifetime);
         } finally {

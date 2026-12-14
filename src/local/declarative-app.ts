@@ -42,7 +42,13 @@ import {
 import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
-import { PtyMcpAppTransport, classifyCliError, getByDotPath, stripTerminalAnsi } from './declarative-app-pty.js';
+import {
+  PtyMcpAppTransport,
+  classifyCliError,
+  getByDotPath,
+  isPtyNativeToolRequest,
+  stripTerminalAnsi
+} from './declarative-app-pty.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
@@ -267,7 +273,11 @@ export class DeclarativeApp implements Source {
       }
     };
     if (!state) await requireInstallOnDemand();
-    const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
+    let prepared = adapter;
+    if (this.options.prepare) {
+      prepared = structuredClone(await this.options.prepare(adapter, signal));
+      this.pty.augmentAdapter(prepared);
+    }
     if (needsInstall) {
       if (probing) {
         if (state && adapter.declarativeApp.auth.type !== 'none' && !await this.hasConfiguredAccess()) {
@@ -309,10 +319,10 @@ export class DeclarativeApp implements Source {
     finally { this.pending.delete(task); }
   }
 
-  private async prepareExecutionWorkspace(
+  private async resolveReadyAdapter(
     request: ModelRequest,
     signal: AbortSignal,
-    options: { appLockHeld: boolean; includeRequestCwd: boolean; requireNonEmptyPrompt: boolean }
+    options: { appLockHeld: boolean; requireNonEmptyPrompt: boolean }
   ) {
     const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: options.appLockHeld });
     if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
@@ -321,6 +331,15 @@ export class DeclarativeApp implements Source {
     if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
     const prompt = cliPrompt(request) ?? '';
     if (options.requireNonEmptyPrompt && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    return { adapter, binaryRelPath, prompt };
+  }
+
+  private async buildExecutionWorkspace(
+    request: ModelRequest,
+    resolved: { adapter: DeclarativeAppAdapter; binaryRelPath: string; prompt: string },
+    options: { includeRequestCwd: boolean }
+  ) {
+    const { adapter, binaryRelPath, prompt } = resolved;
     const paths = await prepareAppDirectories(this.id, this.directory);
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
@@ -362,6 +381,15 @@ export class DeclarativeApp implements Source {
     }
   }
 
+  private async prepareExecutionWorkspace(
+    request: ModelRequest,
+    signal: AbortSignal,
+    options: { appLockHeld: boolean; includeRequestCwd: boolean; requireNonEmptyPrompt: boolean }
+  ) {
+    const resolved = await this.resolveReadyAdapter(request, signal, options);
+    return this.buildExecutionWorkspace(request, resolved, options);
+  }
+
   private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void): Promise<Completion> {
     const initial = this.entry();
     if (!initial || declarativeAppRetired(initial, this.now)) {
@@ -400,8 +428,14 @@ export class DeclarativeApp implements Source {
     };
     throwIfTimedOut();
 
-    if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
-      const resumed = this.pty.resume({ adapter: initial, request, signal });
+    const tryResume = (activeSignal: AbortSignal) => {
+      if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
+        return this.pty.resume({ adapter: initial, request, signal: activeSignal });
+      }
+      return undefined;
+    };
+    if (transportType !== 'pty-tui' || isPtyNativeToolRequest(initial, request)) {
+      const resumed = tryResume(signal);
       if (resumed) return resumed;
     }
 
@@ -413,26 +447,44 @@ export class DeclarativeApp implements Source {
 
     try {
       if (transportType === 'pty-tui') {
+        let resolvedReady: { adapter: DeclarativeAppAdapter; binaryRelPath: string; prompt: string } | undefined;
         return await this.pty.start({
           lockKey: this.lockKey,
           initialAdapter: initial,
           request,
           signal,
           dispatch,
-          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal }) => {
+          onLockAcquired: activeSignal => tryResume(activeSignal),
+          resolveTarget: async ({ appLockHeld, signal: activeSignal }) => {
             throwIfTimedOut();
-            const ws = await this.prepareExecutionWorkspace(request, activeSignal, {
+            resolvedReady = await this.resolveReadyAdapter(request, activeSignal, {
               appLockHeld,
-              includeRequestCwd,
               requireNonEmptyPrompt: true
             });
-            if (ws.adapter.declarativeApp.transport.type !== 'pty-tui') {
-              await rm(ws.reqDir, { recursive: true, force: true }).catch(() => {});
+            if (resolvedReady.adapter.declarativeApp.transport.type !== 'pty-tui') {
               throw new SourceError('upstream', `${this.id} transport changed during preparation`);
             }
             return {
+              adapter: resolvedReady.adapter,
+              transport: resolvedReady.adapter.declarativeApp.transport,
+              prompt: resolvedReady.prompt,
+              timeoutMs,
+              terminalTimeoutMs: this.options.terminalTimeoutMs
+            };
+          },
+          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal }) => {
+            throwIfTimedOut();
+            const ready = resolvedReady ?? await this.resolveReadyAdapter(request, activeSignal, {
+              appLockHeld,
+              requireNonEmptyPrompt: true
+            });
+            if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
+              throw new SourceError('upstream', `${this.id} transport changed during preparation`);
+            }
+            const ws = await this.buildExecutionWorkspace(request, ready, { includeRequestCwd });
+            return {
               adapter: ws.adapter,
-              transport: ws.adapter.declarativeApp.transport,
+              transport: ready.adapter.declarativeApp.transport,
               paths: ws.paths,
               reqDir: ws.reqDir,
               visibleWork: ws.visible.work,

@@ -1,5 +1,5 @@
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { access, chmod, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +13,7 @@ import * as sandbox from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { DiagnosticsStore } from './diagnostics.js';
+import { executable } from './multiplexer.js';
 import { openCodeApp, openCodeRuntimePlugin } from './opencode-app.js';
 import createOpenCodeRuntimePlugin, {
   ACP_NATIVE_TOOL_NAMES as PLUGIN_NATIVE_TOOL_NAMES,
@@ -23,7 +24,7 @@ import createOpenCodeRuntimePlugin, {
   formatAcpUsageLine,
   isStreamOptionsRejection,
   reportUsage
-} from './opencode-runtime-plugin.mjs';
+} from './opencode-runtime-helpers.js';
 import { Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -1104,6 +1105,17 @@ it('copies and bundles the extracted OpenCode runtime plugin reliably in built d
   const srcPlugin = await readFile(join(repoRoot, 'src/local/opencode-runtime-plugin.mjs'), 'utf8');
   expect(openCodeRuntimePlugin).toBe(srcPlugin);
 
+  const existingDir = await makeTemp('grunt-opencode-existing-out-');
+  const canaryFile = join(existingDir, 'keep.txt');
+  await writeFile(canaryFile, 'preserve-existing-dir', 'utf8');
+  const rejectedBuild = spawnSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--out-dir', existingDir], {
+    cwd: repoRoot,
+    encoding: 'utf8'
+  });
+  expect(rejectedBuild.status).not.toBe(0);
+  expect(rejectedBuild.stderr).toMatch(/EEXIST/);
+  expect(await readFile(canaryFile, 'utf8')).toBe('preserve-existing-dir');
+
   const tempPkg = await makeTemp('grunt-opencode-dist-build-');
   await Promise.all(['package.json', 'node_modules', 'registry'].map(entry =>
     symlink(join(repoRoot, entry), join(tempPkg, entry))
@@ -1113,10 +1125,102 @@ it('copies and bundles the extracted OpenCode runtime plugin reliably in built d
   const distPluginPath = join(builtOutDir, 'local/opencode-runtime-plugin.mjs');
   expect(await readFile(distPluginPath, 'utf8')).toBe(srcPlugin);
 
+  // OpenCode's loader iterates every module export as a plugin factory, so the staged entry point must export only default.
+  const stagedMod = await import(pathToFileURL(distPluginPath).href) as Record<string, unknown>;
+  expect(Object.keys(stagedMod)).toEqual(['default']);
+  expect(typeof stagedMod.default).toBe('function');
+
   const builtApp = await import(pathToFileURL(join(builtOutDir, 'local/opencode-app.js')).href) as {
     openCodeRuntimePlugin: string;
   };
   expect(builtApp.openCodeRuntimePlugin).toBe(srcPlugin);
+
+  const opencodeBin = await executable('opencode').catch(() => undefined);
+  if (opencodeBin) {
+    const ocWorkspace = await makeTemp('grunt-opencode-real-loader-');
+    const stagedPluginFile = join(ocWorkspace, 'grunt-opencode-runtime.mjs');
+    await writeFile(stagedPluginFile, builtApp.openCodeRuntimePlugin, { mode: 0o600 });
+    const child = spawn(opencodeBin, ['acp'], {
+      cwd: ocWorkspace,
+      env: {
+        ...process.env,
+        HOME: ocWorkspace,
+        XDG_CONFIG_HOME: join(ocWorkspace, 'config'),
+        XDG_DATA_HOME: join(ocWorkspace, 'data'),
+        XDG_STATE_HOME: join(ocWorkspace, 'state'),
+        npm_config_offline: 'true',
+        OPENCODE_DB: ':memory:',
+        OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+        OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
+        OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+        OPENCODE_DISABLE_CLAUDE_CODE: '1',
+        OPENCODE_DISABLE_AUTOCOMPACT: '1',
+        OPENCODE_AUTH_CONTENT: '{}',
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          model: 'opencode/big-pickle',
+          small_model: 'opencode/big-pickle',
+          enabled_providers: ['opencode'],
+          provider: { opencode: { whitelist: ['big-pickle'] } },
+          plugin: [stagedPluginFile],
+          permission: { '*': { '*': 'deny', './**': 'deny' }, 'grunt_*': 'allow' },
+          agent: { title: { disable: true } },
+          snapshot: false,
+          share: 'disabled'
+        })
+      },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const timeout = setTimeout(() => rejectReady(new Error('Timed out waiting for OpenCode ACP session/new')), 15000);
+        let stdout = '';
+        let sentSessionNew = false;
+        child.on('error', err => {
+          clearTimeout(timeout);
+          rejectReady(err);
+        });
+        child.stdout.on('data', chunk => {
+          stdout += String(chunk);
+          for (const line of stdout.split('\n')) {
+            if (!line.trim()) continue;
+            try {
+              const msg = JSON.parse(line) as { id?: number; error?: unknown };
+              if (msg.id === 1 && !sentSessionNew) {
+                sentSessionNew = true;
+                child.stdin.write(JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 2,
+                  method: 'session/new',
+                  params: { cwd: ocWorkspace, mcpServers: [] }
+                }) + '\n');
+              } else if (msg.id === 2) {
+                clearTimeout(timeout);
+                if (msg.error) rejectReady(new Error(JSON.stringify(msg.error)));
+                else resolveReady();
+                return;
+              }
+            } catch { /* wait for complete JSON-RPC line */ }
+          }
+        });
+        child.stdin.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: 1, clientCapabilities: {} }
+        }) + '\n');
+      });
+      await expect(access(join(ocWorkspace, OPENCODE_RUNTIME_READY_FILE))).resolves.toBeUndefined();
+      const logDir = join(ocWorkspace, 'data/opencode/log');
+      const logFiles = await readdir(logDir).catch(() => []);
+      for (const file of logFiles) {
+        const logText = await readFile(join(logDir, file), 'utf8');
+        expect(logText).not.toContain('Plugin export is not a function');
+        expect(logText).not.toMatch(/level=ERROR.*plugin/i);
+      }
+    } finally {
+      child.kill();
+    }
+  }
 
   // Verify standalone daemon.mjs copied to an isolated folder with no sibling plugin file still embeds the plugin source.
   const isolated = await makeTemp('grunt-opencode-daemon-isolated-');

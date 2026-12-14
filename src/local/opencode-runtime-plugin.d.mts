@@ -1,25 +1,11 @@
 import type { UsageCounts } from './source-contract.js';
 
-export declare const ACP_NATIVE_TOOL_NAMES: string[];
-export declare const OPENCODE_RUNTIME_READY_FILE: string;
-
-export declare function nonNegInt(value: unknown): number | undefined;
-export declare function formatAcpUsageLine(usage: Partial<UsageCounts> | undefined, reqId?: unknown): string | undefined;
-export declare function reportUsage(
-  usage: Partial<UsageCounts> | undefined,
-  reqId?: unknown,
-  report?: (line: string) => void
-): boolean;
-
 export interface OpenCodeWireUsageState {
   anthropicInput?: number;
   anthropicCached?: number;
   anthropicOutput?: number;
   usage?: UsageCounts;
 }
-
-export declare function extractWireUsage(obj: unknown, state: OpenCodeWireUsageState): void;
-export declare function extractEventTokens(tokens: unknown): UsageCounts | undefined;
 
 export interface OpenCodeJsonScannerResult {
   type?: string;
@@ -31,11 +17,6 @@ export interface OpenCodeJsonScannerResult {
   };
 }
 
-export declare function createJsonScanner(): {
-  write(chunk: string): void;
-  result(): OpenCodeJsonScannerResult | undefined;
-};
-
 export interface OpenCodeResponsePrefix {
   text: string;
   json: Record<string, unknown> | undefined;
@@ -44,8 +25,6 @@ export interface OpenCodeResponsePrefix {
   cancel(): Promise<void>;
   toStream(): ReadableStream<Uint8Array> | null;
 }
-
-export declare function peekPrefix(response: Response, maxBytes: number): Promise<OpenCodeResponsePrefix>;
 
 export interface OpenCodeErrorDetail {
   loc: string[];
@@ -61,10 +40,6 @@ export interface OpenCodeErrorFields {
   details: OpenCodeErrorDetail[];
   types: string[];
 }
-
-export declare function extractJsonErrorFieldsFromObject(obj: Record<string, unknown>): OpenCodeErrorFields;
-export declare function extractJsonErrorFields(text: string): OpenCodeErrorFields;
-export declare function isStreamOptionsRejection(prefix: Pick<OpenCodeResponsePrefix, 'text' | 'json' | 'complete' | 'isJsonContentType'>): boolean;
 
 export interface OpenCodePluginConfig {
   provider: {
@@ -91,7 +66,31 @@ export interface OpenCodeRuntimePluginOptions {
   writeReady?: boolean | undefined;
 }
 
-export declare function createOpenCodeRuntimePlugin(
+export interface OpenCodeRuntimeHelpers {
+  readonly ACP_NATIVE_TOOL_NAMES: string[];
+  readonly OPENCODE_RUNTIME_READY_FILE: string;
+  nonNegInt(value: unknown): number | undefined;
+  formatAcpUsageLine(usage: Partial<UsageCounts> | undefined, reqId?: unknown): string | undefined;
+  reportUsage(
+    usage: Partial<UsageCounts> | undefined,
+    reqId?: unknown,
+    report?: (line: string) => void
+  ): boolean;
+  extractWireUsage(obj: unknown, state: OpenCodeWireUsageState): void;
+  extractEventTokens(tokens: unknown): UsageCounts | undefined;
+  createJsonScanner(): {
+    write(chunk: string): void;
+    result(): OpenCodeJsonScannerResult | undefined;
+  };
+  peekPrefix(response: Response, maxBytes: number): Promise<OpenCodeResponsePrefix>;
+  extractJsonErrorFieldsFromObject(obj: Record<string, unknown>): OpenCodeErrorFields;
+  extractJsonErrorFields(text: string): OpenCodeErrorFields;
+  isStreamOptionsRejection(
+    prefix: Pick<OpenCodeResponsePrefix, 'text' | 'json' | 'complete' | 'isJsonContentType'>
+  ): boolean;
+}
+
+declare function createOpenCodeRuntimePlugin(
   options?: OpenCodeRuntimePluginOptions
 ): Promise<OpenCodeRuntimePluginInstance>;
 

@@ -41,13 +41,19 @@ if (process.argv[2] === '--daemon-only') {
   process.exit(0);
 }
 
-const outDir = process.argv[2] === '--out-dir' ? process.argv[3] : 'dist';
-if (!outDir || (process.argv[2] !== undefined && process.argv[2] !== '--out-dir')) {
+const customOutDir = process.argv[2] === '--out-dir' ? process.argv[3] : undefined;
+if (process.argv[2] !== undefined && (process.argv[2] !== '--out-dir' || !customOutDir)) {
   throw new Error('Usage: node scripts/build.mjs [--out-dir <dir> | --daemon-only <outfile>]');
 }
+const outDir = customOutDir ?? 'dist';
 const distImport = rel => import(pathToFileURL(resolve(outDir, rel)).href);
 
-await rm(outDir, { recursive: true, force: true });
+if (customOutDir === undefined) {
+  await rm('dist', { recursive: true, force: true });
+} else {
+  // Custom output directories must be freshly created; never delete caller-supplied paths.
+  await mkdir(customOutDir);
+}
 execFileSync(process.execPath, [
   fileURLToPath(import.meta.resolve('typescript/bin/tsc')),
   ...(outDir === 'dist' ? [] : ['--outDir', outDir])

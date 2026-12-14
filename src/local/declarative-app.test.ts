@@ -92,7 +92,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   const complete = (content: string) => source.complete({
     model: id, messages: [{ role: 'user', content }], cwd: directory, tools: [], stream: false
   }, AbortSignal.timeout(10000));
-  return { source, chat, complete, directory, paths, adapter };
+  return { source, app, chat, complete, directory, paths, adapter };
 }
 
 it.skipIf(!realBwrap || !hasTmux).each([
@@ -2279,7 +2279,7 @@ process.stdin.on('data', part => {
 
 it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP turns, rejects aborted concurrent waiters without corrupting the paused session, and releases the lock on completion', async () => {
   const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
-  const { source, complete, paths } = await setupTransport(
+  const { source, app, complete, paths, directory } = await setupTransport(
     { type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
     fixture,
     realBwrap!,
@@ -2340,10 +2340,145 @@ it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP 
 
     expect((await complete('after lock release')).text).toBe('after lock release');
     await expect.poll(() => readdir(paths.tmp), { timeout: 5000 }).toEqual([]);
+
+    // 5. Over HTTP, a plain PTY request sharing the same x-grunt-session-id must queue behind the paused tool turn
+    // rather than retiring the paused session and breaking the continuation with HTTP 424.
+    const httpHeaders = { 'Content-Type': 'application/json', 'x-grunt-session-id': 'http-same-sess' };
+    const httpTurn1Res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({ model: 'phase-two-fixture', messages: [{ role: 'user', content: 'MCP' }], tools })
+    });
+    expect(httpTurn1Res.status).toBe(200);
+    const httpTurn1 = await httpTurn1Res.json() as {
+      choices: [{ message: { tool_calls: [{ id: string; type: 'function'; function: { name: string; arguments: string } }] } }];
+    };
+    const [httpCall] = httpTurn1.choices[0].message.tool_calls;
+
+    const overlappingSameSessionPlain = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({ model: 'phase-two-fixture', messages: [{ role: 'user', content: 'same-session-plain' }] })
+    });
+    expect(await settledWithin(overlappingSameSessionPlain, 250)).toBe(false);
+
+    const httpTurn2Res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: httpHeaders,
+      body: JSON.stringify({
+        model: 'phase-two-fixture',
+        tools,
+        messages: [
+          { role: 'user', content: 'MCP' },
+          { role: 'assistant', content: '', tool_calls: [httpCall] },
+          { role: 'tool', tool_call_id: httpCall.id, content: 'http-continued-200' }
+        ]
+      })
+    });
+    expect(httpTurn2Res.status).toBe(200);
+    const httpTurn2 = await httpTurn2Res.json() as { choices: [{ message: { content: string } }] };
+    expect(httpTurn2.choices[0].message.content).toBe('tool said http-continued-200');
+
+    const sameSessionPlainRes = await overlappingSameSessionPlain;
+    expect(sameSessionPlainRes.status).toBe(200);
+    const sameSessionPlainBody = await sameSessionPlainRes.json() as { choices: [{ message: { content: string } }] };
+    expect(sameSessionPlainBody.choices[0].message.content).toBe('same-session-plain');
+
+    // 6. An adapter refresh during prepare() from an isolated Hermes profile to shared config-file MCP must acquire
+    // and hold the PTY lock so an overlapping plain request serializes instead of breaking the continuation.
+    const refreshInstaller = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+    const initialHermesEntry: DeclarativeAppAdapter = {
+      id: 'hermes',
+      kind: 'model',
+      weight: 0.5,
+      modalities: ['text'],
+      model: HERMES_FREE_MODEL,
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: refreshInstaller,
+        auth: { type: 'none' },
+        transport: {
+          type: 'pty-tui',
+          args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', HERMES_FREE_MODEL, '--toolsets', 'none'],
+          readyPattern: 'READY',
+          promptPattern: '^>',
+          settleMs: 100,
+          submit: 'bracketed-paste',
+          output: freebuffOutput
+        },
+        disclosure: 'Adapter refresh lock test.',
+        policyUrl: 'https://portal.nousresearch.com/privacy',
+        policyVersion: '2026-12-03',
+        timeoutMs: 10000
+      }
+    };
+    await recordDataSharingConsent(directory, ['hermes'], [declarativeAppDataSharingPolicy(initialHermesEntry)]);
+    const hermesPaths = await prepareAppDirectories('hermes', directory);
+    await mkdir(hermesPaths.pkg, { recursive: true, mode: 0o700 });
+    await writeFile(join(hermesPaths.pkg, 'hermes'), fixture, { mode: 0o755 });
+    await writeAppState('hermes', {
+      version: 1,
+      installedAt: new Date().toISOString(),
+      binaryRelPath: 'hermes',
+      installerFingerprint: installerFingerprint(refreshInstaller)
+    }, directory);
+
+    const refreshingSource = new DeclarativeApp('hermes', {
+      directory,
+      backend: realBwrap!,
+      adapter: () => initialHermesEntry,
+      prepare: async current => ({
+        ...current,
+        declarativeApp: {
+          ...current.declarativeApp,
+          transport: { type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+          mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' }
+        }
+      })
+    });
+    try {
+      const refreshedPaused = await refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        messages: [{ role: 'user', content: 'MCP' }],
+        tools
+      }, AbortSignal.timeout(10000));
+      expect(refreshedPaused.calls).toHaveLength(1);
+
+      const overlappingRefreshedPlain = refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        messages: [{ role: 'user', content: 'plain-after-refresh' }],
+        tools: []
+      }, AbortSignal.timeout(10000));
+      expect(await settledWithin(overlappingRefreshedPlain, 250)).toBe(false);
+
+      const refreshedResumed = await refreshingSource.complete({
+        model: 'hermes',
+        cwd: '/',
+        stream: false,
+        sessionId: 'refresh-sess',
+        tools,
+        messages: [
+          { role: 'user', content: 'MCP' },
+          { role: 'assistant', content: '', tool_calls: refreshedPaused.calls! },
+          { role: 'tool', tool_call_id: refreshedPaused.calls![0]!.id, content: 'refreshed-ok' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(refreshedResumed.text).toBe('tool said refreshed-ok');
+      expect((await overlappingRefreshedPlain).text).toBe('plain-after-refresh');
+    } finally {
+      await refreshingSource.close();
+    }
   } finally {
     await source.close();
   }
-}, 25000);
+}, 40000);
 
 it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/resume/cancel/close directly and cleans up Hermes temp profiles on cancel', async () => {
   const directory = await makeTemp('grunt-pty-transport-direct-');
@@ -2536,6 +2671,70 @@ process.stdin.on('data', part => {
     expect(await readdir(profilesDir)).toEqual([]);
     expect(await readdir(paths.tmp)).toEqual([]);
     await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
+
+    // 3. cancel() scopes its wait to operations active when cancellation begins, rather than waiting for a new request started during cleanup.
+    const pausedBeforeCancel = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: makeRequest('paused-before-cancel'),
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(pausedBeforeCancel.calls).toHaveLength(1);
+
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    const slowCleanupOp = transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: makeRequest('slow-cleanup-sess'),
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      resolveTarget: async ({ signal: activeSignal }) => {
+        markEntered();
+        await new Promise<void>(resolve => {
+          if (activeSignal.aborted) { resolve(); return; }
+          activeSignal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        await new Promise(resolve => setTimeout(resolve, 150));
+        throw activeSignal.reason;
+      },
+      prepareWorkspace
+    });
+    await entered;
+    const slowCleanupRejection = expect(slowCleanupOp).rejects.toThrow('hermes transport cancelled');
+
+    const cancelling = transport.cancel();
+    // Start a fresh paused session immediately while pausedBeforeCancel's pane teardown and slowCleanupOp's 150ms cleanup are still pending.
+    const reqDuringCleanup = makeRequest('started-during-cleanup');
+    const pausedDuringCleanup = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: reqDuringCleanup,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(pausedDuringCleanup.calls).toHaveLength(1);
+    await slowCleanupRejection;
+
+    // cancelling must resolve once the pre-cancel session and operation settle, even while reqDuringCleanup remains paused.
+    expect(await settledWithin(cancelling, 2000)).toBe(true);
+
+    const resumedAfterCancel = await transport.resume({
+      adapter: augmentedHermes,
+      request: {
+        ...reqDuringCleanup,
+        messages: [
+          ...reqDuringCleanup.messages,
+          { role: 'assistant', content: '', tool_calls: pausedDuringCleanup.calls! },
+          { role: 'tool', tool_call_id: pausedDuringCleanup.calls![0]!.id, content: 'independent-epoch' }
+        ]
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    expect(resumedAfterCancel?.text).toBe('done=independent-epoch');
   } finally {
     for (const s of activeSockets) s.destroy();
     probe.close();

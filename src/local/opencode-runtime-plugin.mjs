@@ -1,7 +1,7 @@
 import { writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const ACP_NATIVE_TOOL_NAMES = [
+const ACP_NATIVE_TOOL_NAMES = [
   'bash',
   'edit',
   'glob',
@@ -15,17 +15,17 @@ export const ACP_NATIVE_TOOL_NAMES = [
   'write'
 ];
 
-export const OPENCODE_RUNTIME_READY_FILE = '.grunt-opencode-ready';
+const OPENCODE_RUNTIME_READY_FILE = '.grunt-opencode-ready';
 
 const defaultReport = line => writeSync(2, line + '\n');
 const defaultNativeToolNames = new Set(ACP_NATIVE_TOOL_NAMES);
 const maxUsageLineChars = 256 * 1024;
 const maxErrorInspectBytes = 65536;
 
-export const nonNegInt = value =>
+const nonNegInt = value =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
-export const formatAcpUsageLine = (usage, reqId) => {
+const formatAcpUsageLine = (usage, reqId) => {
   if (!usage) return undefined;
   const inputTokens = nonNegInt(usage.inputTokens);
   const outputTokens = nonNegInt(usage.outputTokens);
@@ -43,7 +43,7 @@ export const formatAcpUsageLine = (usage, reqId) => {
   return line.length <= 4096 ? line : undefined;
 };
 
-export const reportUsage = (usage, reqId, report = defaultReport) => {
+const reportUsage = (usage, reqId, report = defaultReport) => {
   const line = formatAcpUsageLine(usage, reqId);
   if (line !== undefined) {
     report(line);
@@ -52,7 +52,7 @@ export const reportUsage = (usage, reqId, report = defaultReport) => {
   return false;
 };
 
-export const extractWireUsage = (obj, state) => {
+const extractWireUsage = (obj, state) => {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
   if (obj.type === 'message_start' && obj.message?.usage) {
     const u = obj.message.usage;
@@ -133,7 +133,7 @@ export const extractWireUsage = (obj, state) => {
   }
 };
 
-export const extractEventTokens = tokens => {
+const extractEventTokens = tokens => {
   if (!tokens || typeof tokens !== 'object' || Array.isArray(tokens)) return undefined;
   const rawIn = nonNegInt(tokens.input);
   const rawOut = nonNegInt(tokens.output);
@@ -152,7 +152,7 @@ export const extractEventTokens = tokens => {
   };
 };
 
-export const createJsonScanner = () => {
+const createJsonScanner = () => {
   const maxKeyChars = 32;
   const maxFieldChars = 16384;
   let rootState = 'init', depth = 0, inString = false, escaped = false;
@@ -284,7 +284,7 @@ export const createJsonScanner = () => {
   };
 };
 
-export const peekPrefix = async (response, maxBytes) => {
+const peekPrefix = async (response, maxBytes) => {
   const isJsonContentType = (response.headers.get('content-type') || '').toLowerCase().includes('json');
   if (!response.body) return { text: '', json: undefined, complete: true, isJsonContentType, toStream: () => null, cancel: async () => {} };
   const reader = response.body.getReader();
@@ -343,7 +343,7 @@ export const peekPrefix = async (response, maxBytes) => {
   };
 };
 
-export const extractJsonErrorFieldsFromObject = obj => {
+const extractJsonErrorFieldsFromObject = obj => {
   let param;
   const messages = [], details = [], types = [];
   const readDetails = raw => {
@@ -377,7 +377,7 @@ export const extractJsonErrorFieldsFromObject = obj => {
   return { isJsonObject: true, param, messages, details, types };
 };
 
-export const extractJsonErrorFields = text => {
+const extractJsonErrorFields = text => {
   let i = 0;
   const n = text.length;
   let malformed = false;
@@ -562,7 +562,7 @@ const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|viol
 const policySignalRe = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy|prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt/i;
 const isPolicyCode = value => structuredPolicyCodeRe.test(value.trim()) || policySignalRe.test(value);
 
-export const isStreamOptionsRejection = prefix => {
+const isStreamOptionsRejection = prefix => {
   const trimmed = prefix.text.trimStart();
   const looksLikeJson = prefix.isJsonContentType || trimmed.startsWith('{') || trimmed.startsWith('[');
   let fields;
@@ -599,7 +599,7 @@ export const isStreamOptionsRejection = prefix => {
 
 // This plugin runs inside OpenCode. Native tool schemas remain available to the
 // model, while the execution hook denies everything except Grunt's MCP tools.
-export async function createOpenCodeRuntimePlugin({
+async function createOpenCodeRuntimePlugin({
   directory,
   report = defaultReport,
   fetcher,
@@ -877,5 +877,22 @@ export async function createOpenCodeRuntimePlugin({
     },
   };
 }
+
+Object.defineProperty(createOpenCodeRuntimePlugin, Symbol.for('grunt.opencodeRuntimeHelpers'), {
+  value: Object.freeze({
+    ACP_NATIVE_TOOL_NAMES,
+    OPENCODE_RUNTIME_READY_FILE,
+    nonNegInt,
+    formatAcpUsageLine,
+    reportUsage,
+    extractWireUsage,
+    extractEventTokens,
+    createJsonScanner,
+    peekPrefix,
+    extractJsonErrorFieldsFromObject,
+    extractJsonErrorFields,
+    isStreamOptionsRejection
+  })
+});
 
 export default createOpenCodeRuntimePlugin;

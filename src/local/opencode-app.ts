@@ -10,7 +10,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
-import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.mjs';
+import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
 import { hasOwnerMode } from './private-file.js';
 import { noModelRefusal, SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';

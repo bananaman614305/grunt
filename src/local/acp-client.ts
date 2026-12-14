@@ -10,7 +10,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError, extractUsageCounts } from './source-contract.js';
 import type { UsageCounts } from './source-contract.js';
 
-import { ACP_NATIVE_TOOL_NAMES } from './opencode-runtime-plugin.mjs';
+import { ACP_NATIVE_TOOL_NAMES } from './opencode-runtime-helpers.js';
 
 export { ACP_NATIVE_TOOL_NAMES };
 export type AcpJson = Record<string, unknown>;
