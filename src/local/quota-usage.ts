@@ -95,7 +95,6 @@ export function buildRemainingUsage(
     };
   }
 
-  // Policy-estimated remaining usage from local Grunt spend across the full policy window.
   const preferredLimit = selectEstimablePolicyLimit(source);
   if (preferredLimit) {
     const start = Math.max(0, windowStartForPeriod(preferredLimit.period, now, source.quotaWindow));

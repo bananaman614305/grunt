@@ -3,13 +3,13 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { PROVIDER_TIMING } from './provider-liveness.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-import { formatResetCountdown } from './provider-error.js';
+import { classifySourceError, formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelEvaluations, scoutRetired } from '../registry.js';
 import { eligibleRegistryAdapters } from './provider-selection.js';
@@ -28,8 +28,6 @@ const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
 // sent an explicit quota hint, and any success clears the bench (docs/router.md).
 export { RETIRE_AFTER_FAILURES, MAX_BENCH_SECONDS } from './routing-history.js';
 export { scoutRetired } from '../registry.js';
-// Recommend active routes ordered by observed fleet reliability prior when available,
-// falling back to registry order (never static weights).
 export function recommendedAdapters(registry: Registry, now = Date.now(), fleetPrior?: (id: string) => Prior | undefined) {
   const active = eligibleRegistryAdapters(registry, now);
   if (!fleetPrior) return active;
@@ -114,6 +112,53 @@ export function requestLimitCheck(observation: SourceStatus, explicit: boolean) 
     if (source.acceptsRequest && !source.acceptsRequest(input)) return 'context_not_approved';
     if (exceedsSizeLimit(source, input)) return 'request_too_large';
   };
+}
+
+export function sourceBlock(source: Source, request: ModelRequest | undefined, checkInput: ReturnType<typeof requestLimitCheck>,
+  pending?: ReadonlySet<string>, router?: StickyRouter, sizeRefused = false, cooling?: () => boolean) {
+  if (source.accountParked?.()) return 'unavailable';
+  if (request) {
+    const toolBlock = request.model !== source.id && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
+    if (toolBlock) return toolBlock;
+    const inputBlock = checkInput(source, request);
+    if (inputBlock) return inputBlock;
+    if (sizeRefused) return 'request_too_large';
+  }
+  if (pending?.has(source.id)) return 'pending_setup';
+  if (request?.model !== source.id) {
+    if (router?.retired(source.id)) return 'retired';
+    if (router?.trialBusy(source.id)) return 'trial_in_progress';
+    if (cooling?.() || source.localLimit?.()) return 'cooldown';
+  }
+}
+
+function shortRetryWindow(seconds?: number) {
+  return seconds !== undefined && Number.isFinite(seconds) && seconds <= TRANSIENT_RETRY_WINDOW_SECONDS;
+}
+
+function resetDetail(seconds?: number) {
+  return seconds !== undefined && Number.isFinite(seconds) ? ` (earliest reset in ${formatResetCountdown(seconds)})` : '';
+}
+
+function globalExhaustion(detail: string, toolsRequired = false) {
+  return `Grunt pool globally exhausted: ${detail}.${toolsRequired ? '' : ' Run usegrunt status or usegrunt setup.'}`;
+}
+
+export function chainFailure(finalError: SourceError, automatic: boolean, attempted: boolean, routedFailure?: SourceError) {
+  if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') return finalError;
+  const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
+  if (finalError.code === 'quota') {
+    const localOnly = !attempted && (finalError.diagnostics?.failureReason === 'local_pacing' || finalError.diagnostics?.failureReason === 'local_busy');
+    const short = shortRetryWindow(finalError.retryAfter);
+    const message = short || localOnly ? finalError.message : globalExhaustion(finalError.message + resetDetail(finalError.retryAfter));
+    return poolExhausted(message, !short, routedRefused, finalError.retryAfter, finalError.diagnostics, finalError);
+  }
+  if (automatic && ['not_installed', 'logged_out', 'refused'].includes(finalError.code)) {
+    const cause = attempted ? ` (${classifySourceError(finalError)})` : '';
+    const message = globalExhaustion(finalError.message + cause, finalError.message === NO_TOOL_SOURCE);
+    return poolExhausted(message, true, routedRefused, undefined, finalError.diagnostics, finalError);
+  }
+  return finalError;
 }
 
 export function dispatchRoute(router: StickyRouter | undefined, id: string, dispatch: () => Promise<Completion>) {
@@ -408,22 +453,13 @@ export class StickyRouter {
     if (scoutRetired(adapter, this.now())) return 'registry_retired';
     const vision = adapter.modalities.includes('image');
     if (!adapter.modalities.includes('text') || request && !textRequest && !vision) return 'input_unsupported';
-    if (source.accountParked?.()) return 'unavailable';
-    if (request) {
-      const toolBlock = !explicit && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
-      if (toolBlock) return toolBlock;
-      const inputBlock = checkInput(source, routeInput(adapter, request, textRequest));
-      if (inputBlock) return inputBlock;
-      if (sizeRefused) return 'request_too_large';
-    }
-    if (this.options.pending?.has(id)) return 'pending_setup';
-    if (!explicit) {
-      if (this.retired(id)) return 'retired';
-      if (this.trialBusy(id)) return 'trial_in_progress';
-      const workload = request ? routingWorkload(request) : activeRoutingWorkload();
-      if ((this.cooldown(id, workload)?.until ?? 0) > this.now() || source.localLimit?.()) return 'cooldown';
-      if (this.gateMissUntil(id) || !this.gateEligible(adapter, registry)) return 'request_refused';
-    }
+    const blocked = sourceBlock(source, request && routeInput(adapter, request, textRequest), checkInput,
+      this.options.pending, this, sizeRefused, () => {
+        const workload = request ? routingWorkload(request) : activeRoutingWorkload();
+        return (this.cooldown(id, workload)?.until ?? 0) > this.now();
+      });
+    if (blocked) return blocked;
+    if (!explicit && (this.gateMissUntil(id) || !this.gateEligible(adapter, registry))) return 'request_refused';
   }
   isCandidate(id: string) { return this.options.registry().candidates?.some(candidate => candidate.id === id) === true; }
   offerRetired(id: string) { return isRegistryRetired(this.options.registry(), id, this.now()); }
@@ -453,7 +489,7 @@ export class StickyRouter {
     const next = Math.min(...retryTimes);
     const immediate = Number.isFinite(next) && next <= now;
     const seconds = Number.isFinite(next) && next > now ? Math.ceil((next - now) / 1000) : undefined;
-    const shortRetry = immediate || (seconds !== undefined && seconds <= TRANSIENT_RETRY_WINDOW_SECONDS);
+    const shortRetry = immediate || shortRetryWindow(seconds);
     const shortPending = pendingWait !== undefined && pendingWait > 0;
     const shortTransient = shortRetry || shortPending;
     const transientRetryAfter = shortRetry
@@ -485,15 +521,13 @@ export class StickyRouter {
     }
     if (!shortTransient) {
       const reasons: string[] = [];
-      if (counts.limited) reasons.push(`${counts.limited} quota-limited${seconds !== undefined ? ` (earliest reset in ${formatResetCountdown(seconds)})` : ''}`);
+      if (counts.limited) reasons.push(`${counts.limited} quota-limited${resetDetail(seconds)}`);
       if (counts.errored) reasons.push(`${counts.errored} errored or barred`);
       if (counts.unconfigured) reasons.push(`${counts.unconfigured} unconfigured`);
       if (counts.local) reasons.push(`${counts.local} paced or busy locally in Grunt`);
       const summary = reasons.length ? ` (${reasons.join(', ')})` : '';
       const message = localOnly ? `${localMessage}${summary}.`
-        : toolsRequired
-        ? `Grunt pool globally exhausted: ${toolMessage}${summary}.`
-        : `Grunt pool globally exhausted: No eligible adapter can serve right now${summary}. Run usegrunt status or usegrunt setup.`;
+        : globalExhaustion((toolsRequired ? toolMessage : 'No eligible adapter can serve right now') + summary, toolsRequired);
       return exhausted(message, localDiagnostics);
     }
     return exhausted(localOnly ? localMessage : toolsRequired ? toolMessage

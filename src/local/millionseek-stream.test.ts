@@ -142,7 +142,7 @@ it.each([503, 200])('honors the upstream_busy cooldown without an outage sample 
         httpStatus: status,
         cooldown: { until: clock + 20_000, reason: 'quota' }
       });
-      expect(pool.status(false).sources.find(row => row.id === 'millionseek')?.posterior).toBeUndefined();
+      expect(pool.status().sources.find(row => row.id === 'millionseek')?.posterior).toBeUndefined();
       clock += 20_001;
     }
   } finally {
@@ -665,6 +665,6 @@ it('classifies the live-captured MillionSeek upstream_stream_error SSE frame wit
   ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'quota',
     rateLimited: true,
-    retryAfter: undefined
+    retryAfter: (Date.parse(reset) - clock) / 1000
   });
 });

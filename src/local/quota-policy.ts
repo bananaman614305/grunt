@@ -1,4 +1,4 @@
-import { findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
 import type { QuotaPolicy } from '../quota-policy-schema.js';
 
@@ -134,13 +134,11 @@ export function calendarQuotaDelay(id: string, now = Date.now()): number | undef
   return reset === undefined ? undefined : Math.ceil((reset - now) / 1000);
 }
 
-const dailyExhaustionCodes = new Map([
-  ['anyapi', 'free_daily_limit'],
-  ['aperture-ai', 'daily_quota_exceeded']
-]);
-
 export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number) {
-  const marker = dailyExhaustionCodes.get(id);
+  const adapter = bundledRuntimeRegistry.adapters.find(entry => entry.id === id);
+  const config = isDeclarativeAdapter(adapter) ? adapter.declarative
+    : bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
+  const marker = config?.dailyQuotaError ?? (id === 'anyapi' ? 'free_daily_limit' : undefined);
   if (marker && (code === marker || type === marker)) return calendarQuotaDelay(id, now);
 }
 

@@ -548,6 +548,9 @@ const validDeclarativeApp: Adapter = {
 it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-compatible future declarative types', async () => {
   expect(adapterErrors(validDeclarativeApp)).toEqual([]);
   expect(isDeclarativeAppAdapter(validDeclarativeApp)).toBe(true);
+  const models = ['first', 'second'];
+  const registry = validateRegistry({ ...bundledRegistry, adapters: [{ ...validDeclarativeApp, models }] });
+  expect(catalogModelOrder(validDeclarativeApp.id, models, registry)).toEqual(models);
 
   const delegatedAcp: Adapter = {
     ...validDeclarativeApp,

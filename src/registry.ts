@@ -288,18 +288,19 @@ export type DeclarativeAppTransport =
       errors?: DeclarativeAppErrorPatterns;
     };
 
+// The file a oneshot-exec app with file input reads its prompt from, in the work directory.
+// Config paths compare against it case-insensitively for case-insensitive volumes.
+export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
+
 // Native client-tool delivery over MCP. `copilot-http` passes the server through
 // Copilot CLI flags. `config-file` writes a standard `mcpServers` JSON file with one
 // HTTP server at `path` inside the request's work directory (the CLI's project
 // folder), for CLIs that read project-level MCP config.
-// The file a oneshot-exec app with file input reads its prompt from, in the work directory.
-// Config paths compare against it case-insensitively for case-insensitive volumes.
-export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
-// `freebuff-client` is never read from a registry; the runtime supplies it for the pinned Freebuff app.
-export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string } | { type: 'hermes-profile' } | { type: 'freebuff-client' };
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string } | { type: 'hermes-profile' };
 
 export interface DeclarativeAppConfig {
-  mcpToolProxy?: DeclarativeAppMcpToolProxy;
+  // Only the pinned Freebuff runtime hook supplies the client marker.
+  mcpToolProxy?: DeclarativeAppMcpToolProxy | { type: 'freebuff-client' };
   execution: DeclarativeAppExecution;
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
@@ -394,14 +395,12 @@ export function qualificationFingerprint(adapter: Adapter): string {
   return createHash('sha256').update(serialized).digest('hex');
 }
 export function adapterModels(adapter: Adapter | undefined): string[] {
+  // Validation fills model from the first entry. A different app pin is explicit.
+  if (isDeclarativeAppAdapter(adapter) && adapter.model && adapter.model !== adapter.models?.[0]) return [adapter.model];
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
 // Configured fixed models for no-catalog routes; catalog-backed routes return [].
-export function selectableModels(adapter: Adapter | undefined): string[] {
-  if (!adapter) return [];
-  if (isDeclarativeAppAdapter(adapter)) return adapter.model ? [adapter.model] : (adapter.models ?? []);
-  return adapterModels(adapter);
-}
+export const selectableModels = adapterModels;
 // Every model the adapter can dispatch, evaluated with the context its provider
 // serves when that is known, else the registry's value.
 // Catalog-backed routes evaluate only their verified live offers so status never
