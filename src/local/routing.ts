@@ -66,7 +66,6 @@ const METADATA_DENIED_PENALTY = 0.1;
 // read, a refused or failed metadata call). Missing setup or sign-in still keeps the route out.
 const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefined) =>
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
-const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
@@ -481,7 +480,7 @@ export class StickyRouter {
           { failureReason: 'deadline' }
         );
         budgetError.replay = 'safe';
-        recoveryBudgetFailures.add(budgetError);
+        budgetError.retryReason = 'recovery_timeout';
         // This is the request's deadline. An interrupted route never got
         // its own full attempt and supplies no provider failure evidence.
         if (!failedBeforeSettlement && !controller.signal.aborted) controller.abort(budgetError);
@@ -721,6 +720,7 @@ export class StickyRouter {
     let recoveryStart: { wall: number; clock: number } | undefined;
     const recoveryLeft = () => recoveryStart === undefined ? Infinity
       : failedAttemptBudgetMs - Math.max(0, Date.now() - recoveryStart.wall, this.now() - recoveryStart.clock);
+    const refusedRoutes = () => [...new Set([...refused, ...sizeRefused])];
     const recoveryError = (output?: string, replay: SourceError['replay'] = 'safe') => {
       const budgetError = new SourceError(
         'timeout',
@@ -729,8 +729,9 @@ export class StickyRouter {
         output,
         { failureReason: 'deadline' }
       );
+      budgetError.requestRefusedRoutes = refusedRoutes();
       budgetError.replay = replay;
-      recoveryBudgetFailures.add(budgetError);
+      budgetError.retryReason = 'recovery_timeout';
       return budgetError;
     };
     const recoveryExpired = () => recoveryBudgeted && recoveryLeft() <= 0;
@@ -1028,7 +1029,7 @@ export class StickyRouter {
             && (!toolsRequired || !toolRouteBlockReason(source))
             && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
-          const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
+          const requestRefusedRoutes = refusedRoutes();
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
             : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes);
@@ -1205,7 +1206,10 @@ export class StickyRouter {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
           signal.throwIfAborted();
           if (!explicit) delete task.source;
-          if (recoveryBudgetFailures.has(failure)) throw failure;
+          if (failure.retryReason === 'recovery_timeout') {
+            failure.requestRefusedRoutes = refusedRoutes();
+            throw failure;
+          }
           if (!canReplay(failure)) throw failure;
           // A named source has no other route to try: report its own failure, not an empty pool. That includes
           // a reply cut at the output budget, which is not a context refusal.

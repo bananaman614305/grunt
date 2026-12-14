@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { randomInt } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { constants, readFileSync } from 'node:fs';
-import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
@@ -179,13 +179,6 @@ function managedPiModelInput(input: unknown) {
     || (input.length === 2 && input[0] === 'text' && input[1] === 'image')
   );
 }
-function hasCurrentPiModelInput(input: unknown) {
-  return Array.isArray(input) && input.length === 1 && input[0] === 'text';
-}
-function hasCurrentPiCompat(compat: unknown) {
-  return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat)
-    && 'sendSessionAffinityHeaders' in compat && 'supportsDeveloperRole' in compat);
-}
 function mergeManagedPiCompat(compat: unknown): Record<string, unknown> {
   const existing = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat as Record<string, unknown> : {};
   return { ...PI_MODEL_COMPAT, ...existing };
@@ -215,17 +208,21 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
   const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
   const temporary = `${current.path}.${suffix}.tmp`;
   try {
-    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
+    await writeFile(temporary, text, { mode: 0o600, flag: 'wx', flush: true });
     const latest = await readPiExtensionFile(directory, name);
     if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
     await rename(temporary, current.path);
+    await syncDirectory(current.extensionsDir);
     return { changed: true, backup: undefined };
   } finally { await rm(temporary, { force: true }); }
 }
-let developmentPiAuditBundle: Promise<string> | undefined;
-let developmentPiContextBundle: Promise<string> | undefined;
-let developmentPiReceiptsBundle: Promise<string> | undefined;
-let developmentPiToolsBundle: Promise<string> | undefined;
+const piManagedHeader = '// Managed by Grunt:';
+const piBundles = new Map([
+  [PI_RECEIPTS_MODULE_FILE, bundlePiReceipts], [PI_AUDIT_MODULE_FILE, bundlePiAudit],
+  [PI_CONTEXT_MODULE_FILE, bundlePiContext], [PI_TOOLS_MODULE_FILE, bundlePiTools]
+]);
+const developmentBundles = new Map<string, Promise<string>>();
+const piGrammarFiles = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
 async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
   let file;
   try {
@@ -242,66 +239,125 @@ async function readPiBinaryFile(path: string, label: string): Promise<Buffer | u
     throw piFailure(`Pi ${label} is unreadable`);
   } finally { await file?.close(); }
 }
-async function writePiGrammarFiles(directory: string): Promise<Change> {
-  const grammarsDir = join(directory, 'extensions', PI_GRAMMARS_DIR);
-  await piDirectory(grammarsDir, true);
-  let changed = false;
-  const files = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
-  for (const fileName of files) {
-    const targetPath = join(grammarsDir, fileName);
-    const existing = await readPiBinaryFile(targetPath, `${PI_GRAMMARS_DIR}/${fileName}`);
-    const source = await readFile(new URL(`./${PI_GRAMMARS_DIR}/${fileName}`, import.meta.url)).catch(async error => {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      if (fileName === PI_GRAMMARS_LICENSE_FILE) return Buffer.from(await buildPiGrammarsLicenseNotice(), 'utf8');
-      return readFile(resolvePiGrammarSource(fileName));
+async function piRuntimeFiles() {
+  const files = new Map<string, Buffer>();
+  for (const [name, bundle] of piBundles) {
+    const source = await readFile(new URL(`./${name}`, import.meta.url)).catch(async error => {
+      if (error.code !== 'ENOENT') throw error;
+      if (!developmentBundles.has(name)) developmentBundles.set(name, bundle());
+      return Buffer.from(await developmentBundles.get(name)!);
     });
-    if (existing && existing.equals(source)) continue;
-    const temporary = `${targetPath}.${process.pid}-${randomInt(100000, 1000000)}.tmp`;
-    try {
-      await writeFile(temporary, source, { mode: 0o600, flag: 'wx' });
-      await rename(temporary, targetPath);
-      changed = true;
-    } finally { await rm(temporary, { force: true }); }
+    files.set(name, source);
   }
-  return changed ? { changed: true, backup: undefined } : { changed: false };
+  for (const name of piGrammarFiles) {
+    const path = `${PI_GRAMMARS_DIR}/${name}`;
+    const source = await readFile(new URL(`./${path}`, import.meta.url)).catch(async error => {
+      if (error.code !== 'ENOENT') throw error;
+      if (name === PI_GRAMMARS_LICENSE_FILE) return Buffer.from(await buildPiGrammarsLicenseNotice());
+      return readFile(resolvePiGrammarSource(name));
+    });
+    files.set(path, source);
+  }
+  return files;
 }
+
+function generationId(files: Map<string, Buffer>) {
+  const hash = createHash('sha256');
+  for (const [name, data] of files) hash.update(`${name}:${data.length}:`).update(data);
+  return hash.digest('hex');
+}
+
+async function syncDirectory(path: string) {
+  // Windows cannot open a directory for fsync through Node's file API.
+  if (process.platform === 'win32') return;
+  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await directory.sync(); } finally { await directory.close(); }
+}
+
+async function validGeneration(path: string, id: string, names: Iterable<string>) {
+  if (!await piDirectory(join(path, PI_GRAMMARS_DIR), false)) return false;
+  const files = new Map<string, Buffer>();
+  for (const name of names) {
+    const data = await readPiBinaryFile(join(path, name), name);
+    if (!data) return false;
+    if (piBundles.has(name) && !data.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader)) return false;
+    files.set(name, data);
+  }
+  return generationId(files) === id;
+}
+
+async function stageGeneration(root: string, id: string, files: Map<string, Buffer>) {
+  const target = join(root, id);
+  if (await piDirectory(target, false)) {
+    if (!await validGeneration(target, id, files.keys())) throw piFailure('Pi runtime generation is incomplete or modified');
+    return false;
+  }
+  const temporary = join(root, `${id}.${process.pid}-${randomInt(100000, 1000000)}.tmp`);
+  await mkdir(temporary, { mode: 0o700 });
+  try {
+    const grammars = join(temporary, PI_GRAMMARS_DIR);
+    await mkdir(grammars, { mode: 0o700 });
+    for (const [name, data] of files) {
+      await writeFile(join(temporary, name), data, { mode: 0o600, flag: 'wx', flush: true });
+    }
+    await syncDirectory(grammars);
+    await syncDirectory(temporary);
+    await rename(temporary, target);
+    await syncDirectory(root);
+    return true;
+  } finally { await rm(temporary, { recursive: true, force: true }); }
+}
+
+async function removeEmptyDirectory(path: string) {
+  await rmdir(path).catch(error => {
+    if (error.code !== 'ENOTEMPTY' && error.code !== 'ENOENT') throw error;
+  });
+}
+
 async function writePiSessionExtension(directory: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
-  // A custom Pi extension with the same name owns its stop hook.
-  if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
-  const receipts = await readPiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE);
-  if (receipts.text !== undefined && !receipts.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_RECEIPTS_MODULE_FILE} is not managed by Grunt`);
-  const receiptsSource = await readFile(new URL(`./${PI_RECEIPTS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    // Source checkout setup and tests can run before building the npm package.
-    return developmentPiReceiptsBundle ??= bundlePiReceipts();
-  });
-  const audit = await readPiExtensionFile(directory, PI_AUDIT_MODULE_FILE);
-  if (audit.text !== undefined && !audit.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_AUDIT_MODULE_FILE} is not managed by Grunt`);
-  const context = await readPiExtensionFile(directory, PI_CONTEXT_MODULE_FILE);
-  if (context.text !== undefined && !context.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_CONTEXT_MODULE_FILE} is not managed by Grunt`);
-  const auditSource = await readFile(new URL(`./${PI_AUDIT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    // Source checkout setup and tests can run before building the npm package.
-    return developmentPiAuditBundle ??= bundlePiAudit();
-  });
-  const contextSource = await readFile(new URL(`./${PI_CONTEXT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return developmentPiContextBundle ??= bundlePiContext();
-  });
-  const tools = await readPiExtensionFile(directory, PI_TOOLS_MODULE_FILE);
-  if (tools.text !== undefined && !tools.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
-  const toolsSource = await readFile(new URL(`./${PI_TOOLS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return developmentPiToolsBundle ??= bundlePiTools();
-  });
-  const receiptsChange = await writePiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE, receipts, receiptsSource);
-  const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
-  const contextChange = await writePiExtensionFile(directory, PI_CONTEXT_MODULE_FILE, context, contextSource);
-  const toolsChange = await writePiExtensionFile(directory, PI_TOOLS_MODULE_FILE, tools, toolsSource);
-  const grammarsChange = await writePiGrammarFiles(directory);
-  const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
-  return combine(receiptsChange, auditChange, contextChange, toolsChange, grammarsChange, extensionChange);
+  if (current.text !== undefined && !current.text.startsWith(piManagedHeader)) return { changed: false };
+  const files = await piRuntimeFiles();
+  const id = generationId(files);
+  const root = join(current.extensionsDir, 'grunt-pi-runtime');
+  const script = PI_SESSION_EXTENSION_SOURCE.replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';`);
+  if (script === PI_SESSION_EXTENSION_SOURCE || Buffer.byteLength(script) > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure('Invalid Pi session extension');
+  await piDirectory(current.extensionsDir, true);
+  await piDirectory(root, true);
+  const obsolete = (await readdir(root)).filter(name => name !== id && /^[a-f0-9]{64}$/.test(name));
+  const legacy = new Map<string, Buffer>();
+  const oldGrammars = join(current.extensionsDir, PI_GRAMMARS_DIR);
+  const hasGrammars = await piDirectory(oldGrammars, false);
+  for (const [name, data] of files) {
+    if (!piBundles.has(name) && !hasGrammars) continue;
+    const old = await readPiBinaryFile(join(current.extensionsDir, name), name);
+    if (!old) continue;
+    if (piBundles.has(name) && !old.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader)) throw piFailure(`Pi ${name} is not managed by Grunt`);
+    if (piBundles.has(name) || old.equals(data)) legacy.set(name, old);
+  }
+
+  const staged = await stageGeneration(root, id, files);
+  const activated = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, script);
+  // Only remove recognized files. Preserve edits, unknown files and other installers' staging directories.
+  let cleaned = false;
+  for (const name of obsolete) {
+    const path = join(root, name);
+    if (!await piDirectory(path, false) || !await validGeneration(path, name, files.keys())) continue;
+    if ((await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE)).text !== script) break;
+    for (const file of files.keys()) await rm(join(path, file));
+    await removeEmptyDirectory(join(path, PI_GRAMMARS_DIR));
+    await removeEmptyDirectory(path);
+    cleaned = true;
+  }
+  for (const [name, old] of legacy) {
+    const path = join(current.extensionsDir, name);
+    if ((await readPiBinaryFile(path, name))?.equals(old)) {
+      await rm(path);
+      cleaned = true;
+    }
+  }
+  if (hasGrammars) await removeEmptyDirectory(oldGrammars);
+  return staged || cleaned ? { changed: true, backup: undefined } : activated;
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
@@ -360,43 +416,41 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   if (previous !== undefined && (primary.length !== 1 || primary[0]!.name !== 'grunt')) {
     throw new SetupRefusal('Pi has an unmanaged grunt model', 'An unmanaged Grunt Pi model already exists; preserve it under another provider name before running Grunt setup');
   }
-  const explicit = options.workingContextTokens !== undefined || env.GRUNT_WORKING_CONTEXT_TOKENS !== undefined;
+  return updatePiProfile(current, provider, models, port, env, options, false);
+}
+
+async function updatePiProfile(current: Awaited<ReturnType<typeof readPiConfig>>, provider: Record<string, unknown>,
+  models: Record<string, unknown>[], port: number, env: NodeJS.ProcessEnv, options: PiContextOptions, migrating: boolean) {
+  const providers = objectOrEmpty(current.saved.providers, 'Pi models config');
+  const primary = models.find(model => model.id === 'grunt');
+  const explicit = !migrating && (options.workingContextTokens !== undefined || env.GRUNT_WORKING_CONTEXT_TOKENS !== undefined);
   const from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
   const contextWindow = piContext(env, options.workingContextTokens), generated = piProvider(port, contextWindow);
+  const defaults = generated.models[0]!;
   const currentSettings = await readPiSettings(current.directory);
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
-    return { ...model, ...(managed ? { reasoning: true, input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
+    return { ...model, ...(managed ? { reasoning: defaults.reasoning, input: defaults.input, maxTokens: defaults.maxTokens, compat: mergeManagedPiCompat(model.compat) } : {}),
       ...(explicit || managed && typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? { contextWindow } : {}) };
   });
-  if (!primary.length) merged.push(generated.models[0]!);
-  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
-  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow);
+  if (!primary) merged.push(defaults);
+  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...(migrating ? {} : generated), models: merged } } });
+  const window = merged.find(model => model.id === 'grunt')?.contextWindow;
+  const settingsChange = await writePiSettings(currentSettings, window);
   const extensionChange = await writePiSessionExtension(current.directory);
-  return combine(configChange, settingsChange, extensionChange);
+  const combined = combine(configChange, settingsChange, extensionChange);
+  return migrating && combined.changed ? { ...combined, contextChanged: window !== primary?.contextWindow } : combined;
 }
 /** Update the output budget, input modalities, reasoning capability, compaction/retry defaults, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
-  const target = piContext(env, options.workingContextTokens), current = await readPiConfig(env);
+  const current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };
-  const providers = objectOrEmpty(current.saved.providers, 'Pi models config'), provider = providers.grunt;
+  const provider = objectOrEmpty(current.saved.providers, 'Pi models config').grunt;
   if (!localPiProvider(provider, port)) return { changed: false };
   const selected = provider as Record<string, unknown>, models = piModels(selected), primary = models.filter(model => model.id === 'grunt');
-  if (primary.length !== 1) return { changed: false };
-  const model = primary[0]!, from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
-  if (!managedPiModel(model)) return { changed: false };
-  const currentSettings = await readPiSettings(current.directory);
-  const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
-  const configNeedsUpdate = model.reasoning !== true || model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
-  const configChange: Change = configNeedsUpdate
-    ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
-      models: models.map(item => item === model ? { ...item, reasoning: true, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
-    : { changed: false };
-  const settingsChange = await writePiSettings(currentSettings, contextWindow);
-  const extensionChange = await writePiSessionExtension(current.directory);
-  const combined = combine(configChange, settingsChange, extensionChange);
-  return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
+  if (primary.length !== 1 || !managedPiModel(primary[0]!)) return { changed: false };
+  return updatePiProfile(current, selected, models, port, env, options, true);
 }
 // Codex layers $CODEX_HOME/<name>.config.toml over config.toml for `codex --profile <name>`,
 // so grunt gets its own file and the user's config.toml is never edited. Native subagents

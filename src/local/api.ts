@@ -10,7 +10,7 @@ import { housekeeping, taskTurns } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
-import type { InferenceEndpoint } from './api-codecs.js';
+import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
@@ -202,6 +202,35 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     c.header('Cache-Control', 'no-store');
     return c.json(sources.status());
   });
+  // SDKs may discard the envelope. Retain only retry constraints, never prompt text or provider messages.
+  const failures = new Map<string, { at: number; retry: ReturnType<typeof retryDisposition> }>();
+  app.post('/v1/retry-status', async c => {
+    c.header('Cache-Control', 'no-store');
+    const input = await c.req.json().then(object, () => null);
+    if (!input) return c.json({ error: 'Invalid retry query' }, 400);
+    const now = Date.now();
+    const session = cleanSessionId(input.sessionId);
+    const entry = session ? failures.get(session) : undefined;
+    const lastFailure = entry && now - entry.at < 15 * 60_000 ? entry.retry : undefined;
+    if (session && !lastFailure) failures.delete(session);
+    const refused = new Set(Array.isArray(input.refusedRoutes) ? input.refusedRoutes : []);
+    for (const id of lastFailure?.request_refused_routes ?? []) refused.add(id);
+    const bytes = Math.max(typeof input.minPromptBytes === 'number' ? input.minPromptBytes : 0, lastFailure?.request_bytes ?? 0);
+    const tokens = typeof input.minPromptTokens === 'number' ? input.minPromptTokens : 0;
+    const tools = input.toolsRequired !== false;
+    let retryAt = Infinity;
+    const ready = sources.status().sources.some(row => {
+      if (refused.has(row.id) || row.acceptsPrivateContext === false || (row.admission && row.admission.score <= 0)
+        || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < tokens
+        || row.maxRequestBytes !== undefined && row.maxRequestBytes < bytes) return false;
+      if (tools ? row.toolRoutable : row.routable) return true;
+      for (const time of [row.retryAt, tools ? row.toolRetryAt : undefined]) {
+        if (time !== undefined && time > now) retryAt = Math.min(retryAt, time);
+      }
+      return false;
+    });
+    return c.json({ ready, lastFailure, ...(!ready && Number.isFinite(retryAt) ? { retryAt, retryAfterMs: retryAt - now } : {}) });
+  });
   app.get(OBSERVATION_PATH, async c => {
     c.header('Cache-Control', 'no-store');
     let limit: number;
@@ -335,6 +364,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           }
         });
       };
+      const session = cleanSessionId(c.req.header('x-grunt-session-id'));
       const failure = (e: unknown) => {
         const err = e instanceof SourceError ? e : new SourceError('upstream', 'grunt source failed');
         if (context) context.errorCode = signal.aborted ? 'cancelled' : err.code;
@@ -347,6 +377,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (context) context.responseBytes = completionResponseBytes(completion);
         replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const { value, responseId } = codec.encode(completion, request.model, request.responseNamespaces);
+        if (session) failures.delete(session);
         if (responseId) rememberResponseSession(responseId, request);
         if (!request.stream) return c.json(value);
         return sendStream(async stream => {
@@ -434,6 +465,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               await stream.writeSSE(live.fail(failure(completionError)));
               return;
             }
+            if (session) failures.delete(session);
             if (context) context.responseBytes = completionResponseBytes(completionResult, live.includesFinalText ? undefined : context.responseBytes);
             for (const event of live.finish(completionResult)) await stream.writeSSE(event);
           });
@@ -446,6 +478,11 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const err = failure(e);
         const exhausted = err instanceof PoolExhaustedError && err.terminal;
         const body = codec.errorBody(err, request);
+        if (session && !signal.aborted) {
+          failures.delete(session);
+          failures.set(session, { at: Date.now(), retry: body.error.retry });
+          if (failures.size > 1024) failures.delete(failures.keys().next().value!);
+        }
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
         const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
         c.header('X-Grunt-Pool-State', poolState);

@@ -4,6 +4,7 @@ import { lstat, open, readdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join, resolve } from 'node:path';
 
+const runtimeBase = './';
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
@@ -392,34 +393,22 @@ function resolveGruntBaseUrl(ctx) {
 }
 
 function gruntRouteError(message) {
-  // Pi can report the structured error or flatten it to the message alone.
-  // The local status endpoint still has the route deadlines.
-  const text = message ?? '';
-  const detail = text.replace(/^Server requested \d+s retry delay \(max: \d+s\)\. /, '');
-  const prefix = /^(402|429|504)(?:: *| +)/.exec(detail);
-  if (!prefix) return null;
-  const status = prefix[1];
-  const bodyText = detail.slice(prefix[0].length);
-  const recoveryTimeout = /^Failed-attempt recovery budget \(\d+s\) exhausted after \d+ routes?$/;
+  if (typeof message !== 'string') return null;
+  // SDK retry wrappers can prepend a delay before the HTTP status.
+  const prefix = /^(?:.*?\)\. )?(402|429|504)(?:: *| +)/.exec(message);
+  const status = prefix?.[1];
   try {
-    const body = JSON.parse(bodyText);
+    const body = JSON.parse(message.slice(prefix?.[0].length ?? 0));
     const error = body?.error ?? body;
-    const unavailable = status === '504'
-      ? error?.type === 'server_error' && error.code === 'timeout' && recoveryTimeout.test(error.message)
-      : error?.type === 'pool_exhausted'
-        || status === '429' && error?.type === 'server_error' && error.code === 'quota';
-    return unavailable ? error : null;
-  } catch {
-    if (status === '504' && recoveryTimeout.test(bodyText)) return {};
-    if (status !== '429') return null;
-    const unavailable = detail !== text
-      || bodyText.startsWith('Grunt pool globally exhausted:')
-      || bodyText.startsWith("No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets")
-      || bodyText.startsWith('No eligible adapter is available; finish setup or retry after quota resets')
-      || /^Every eligible (?:tool-capable )?adapter is paced or busy in Grunt /.test(bodyText)
-      || /; the other (?:eligible|tool-capable) adapters are cooling down or limited; retry after the reset/.test(bodyText);
-    return unavailable ? {} : null;
-  }
+    if (error?.retry) return error.retry.retryable === true ? { ...error, ...error.retry } : null;
+    // Older daemons only identify pool exhaustion and quota structurally.
+    if (error?.type || error?.code) {
+      return error.type === 'pool_exhausted' || status === '429' && error.type === 'server_error' && error.code === 'quota'
+        ? error : null;
+    }
+  } catch { /* The SDK can leave only the status and plain text. */ }
+  // A message-only JSON object has lost the same metadata as plain text.
+  return status === '429' || status === '504' ? { flattened: status } : null;
 }
 
 function activeToolDefinitions(pi) {
@@ -478,52 +467,53 @@ function estimatePromptBounds(messages, tools = []) {
   return { minTokens: Math.floor(chars / 6), minBytes: bytes };
 }
 
-function isSizeIncompatible(source, minPromptTokens, minPromptBytes) {
-  if (Number.isFinite(source?.maxInputTokens) && Number.isFinite(minPromptTokens) && source.maxInputTokens < minPromptTokens) {
-    return true;
-  }
-  if (Number.isFinite(source?.maxRequestBytes) && Number.isFinite(minPromptBytes) && source.maxRequestBytes < minPromptBytes) {
-    return true;
-  }
-  return false;
+// Only used during upgrades when the daemon lacks retry-status.
+async function legacyRetryStatus(baseUrl, options, query) {
+  const response = await fetch(baseUrl + '/status', options);
+  if (!response.ok) { await response.body?.cancel(); return; }
+  const { sources } = await response.json();
+  let retryAt = Infinity;
+  const ready = sources.some(source => {
+    if (query.refusedRoutes.includes(source.id)
+      || (source.admission?.score !== undefined ? source.admission.score <= 0 : source.admission?.grade === 'experimental')
+      || source.maxInputTokens < query.minPromptTokens || source.maxRequestBytes < query.minPromptBytes) return false;
+    for (const time of [source.retryAt, source.toolRetryAt]) {
+      if (time > Date.now()) retryAt = Math.min(retryAt, time);
+    }
+    return source.toolRoutable ?? (source.routable && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false);
+  });
+  return { ready, retryAt };
 }
 
-function isToolRoutableSource(source, minPromptTokens, minPromptBytes) {
-  if (!source || typeof source !== 'object' || isSizeIncompatible(source, minPromptTokens, minPromptBytes)) return false;
-  if (source.toolRoutable !== undefined) return source.toolRoutable === true;
-  return source.routable === true && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false;
-}
-
-async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromptTokens, minPromptBytes, minResumeAt = 0) {
-  const refused = new Set(Array.isArray(requestRefusedRoutes) ? requestRefusedRoutes : []);
+async function waitForGruntRoute(baseUrl, signal, query, flattened, minResumeAt) {
   while (!signal.aborted) {
-    let sources = [];
+    let status;
     try {
-      const response = await fetch(baseUrl + '/status', {
-        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      const options = { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) };
+      const response = await fetch(baseUrl + '/retry-status', {
+        ...options, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(query)
       });
-      if (response.ok) {
-        const status = await response.json();
-        if (Array.isArray(status?.sources)) {
-          sources = status.sources.filter(source => !refused.has(source?.id)
-            && (source?.admission?.score !== undefined ? source.admission.score > 0 : source?.admission?.grade !== 'experimental'));
-        }
-      } else await response.body?.cancel();
+      if (response.ok) status = await response.json();
+      else {
+        await response.body?.cancel();
+        if (response.status === 404) status = await legacyRetryStatus(baseUrl, options, query);
+      }
     } catch { /* The daemon may be restarting while the pool recovers. */ }
 
+    if (status && flattened) {
+      const failure = status.lastFailure;
+      if (failure ? !failure.retryable : flattened !== '429') return false;
+      // Retain the original constraints if the daemon restarts during a wait.
+      query.refusedRoutes = failure?.request_refused_routes ?? [];
+      query.minPromptBytes = Math.max(query.minPromptBytes, failure?.request_bytes ?? 0);
+      delete query.sessionId;
+      flattened = undefined;
+    }
     const now = Date.now();
-    const ready = sources.some(source => isToolRoutableSource(source, minPromptTokens, minPromptBytes));
-    if (ready && now >= minResumeAt) return true;
-    const retryAt = Math.min(...sources
-      .filter(source => !isSizeIncompatible(source, minPromptTokens, minPromptBytes))
-      .flatMap(source => [source?.retryAt, source?.toolRetryAt])
-      .filter(time => Number.isFinite(time) && time > now));
-    // A cooldown only predicts when that route can recover. Another route can
-    // become ready without publishing a deadline, including after a daemon restart.
-    const nextCheck = ready
-      ? minResumeAt
-      : Math.max(Math.min(retryAt, now + ROUTE_RECHECK_MS), minResumeAt);
-    await sleepMs(nextCheck - now, signal);
+    if (status?.ready === true && now >= minResumeAt) return true;
+    const delay = status?.retryAt > now ? status.retryAt - now : status?.retryAfterMs;
+    const recheck = delay > 0 ? Math.min(delay, ROUTE_RECHECK_MS) : ROUTE_RECHECK_MS;
+    await sleepMs(Math.max(minResumeAt - now, status?.ready ? 0 : recheck), signal);
   }
   return false;
 }
@@ -615,7 +605,7 @@ export default function gruntSessionExtension(pi) {
   let managedRead = false;
   let piContext;
   function loadPiContext() {
-    if (contextPruner) return piContext ??= import('./grunt-pi-context.mjs')
+    if (contextPruner) return piContext ??= import(runtimeBase + 'grunt-pi-context.mjs')
       .then(({ createPiContext }) => createPiContext())
       .catch(() => undefined);
   }
@@ -623,7 +613,7 @@ export default function gruntSessionExtension(pi) {
   let compactedState;
   function receiptHooks(ctx) {
     if (!recordReceipts || ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
-    return receipts ??= import('./grunt-pi-receipts.mjs').then(module => ({
+    return receipts ??= import(runtimeBase + 'grunt-pi-receipts.mjs').then(module => ({
       state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
       gate: module.evaluatePiCompletionGate
     })).catch(() => undefined);
@@ -794,7 +784,7 @@ export default function gruntSessionExtension(pi) {
           }
         }
         if (veritaserum) {
-          const { auditPiTurn } = await import('./grunt-pi-audit.mjs');
+          const { auditPiTurn } = await import(runtimeBase + 'grunt-pi-audit.mjs');
           const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
           if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
         }
@@ -806,7 +796,8 @@ export default function gruntSessionExtension(pi) {
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
     const minResumeAt = Date.now() + resumeBackoffMs;
-    const bounds = estimatePromptBounds(event.messages, activeToolDefinitions(pi));
+    const tools = activeToolDefinitions(pi);
+    const bounds = estimatePromptBounds(event.messages, tools);
     const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
     const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
       ? contextTokens : bounds.minTokens;
@@ -815,7 +806,12 @@ export default function gruntSessionExtension(pi) {
     const minPromptBytes = Math.max(bounds.minBytes, reportedBytes);
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
-    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens, minPromptBytes, minResumeAt)
+    const query = {
+      sessionId: error.flattened ? ctx.sessionManager?.getSessionId?.() : undefined,
+      refusedRoutes: error.request_refused_routes ?? [], minPromptTokens, minPromptBytes,
+      toolsRequired: typeof pi.getAllTools !== 'function' || tools.length > 0
+    };
+    if (!await waitForGruntRoute(baseUrl, signal, query, error.flattened, minResumeAt)
       || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()) return;
     resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
     // Deliver the follow-up before the next request, including when Pi retries
@@ -1039,7 +1035,7 @@ export default function gruntSessionExtension(pi) {
 
   if (!outlineHashline) return;
   return Promise.all([
-    import('./grunt-pi-tools.mjs'),
+    import(runtimeBase + 'grunt-pi-tools.mjs'),
     import('@earendil-works/pi-coding-agent').catch(() => undefined)
   ])
     .then(([mod, nativePi]) => {

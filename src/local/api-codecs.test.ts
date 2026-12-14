@@ -1,5 +1,9 @@
-import { expect, it } from 'vitest';
-import { decode, encode, events } from './api.js';
+import { expect, it, vi } from 'vitest';
+import { createLocalApp, decode, encode, events } from './api.js';
+import { Sources } from './source.js';
+import { PoolExhaustedError, SourceError } from './source-contract.js';
+import { admitListed } from './fixtures/admitted-models.js';
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { wireCodec } from './api-codecs.js';
 
 const call = { id: 'lookup', type: 'function', function: { name: 'read', arguments: '{ "x": 1 }' } } as const;
@@ -68,4 +72,66 @@ it('keeps inherited reasoning settings when rewriting image content', () => {
 it('rejects a relative working directory before converting the model to a string', () => {
   const body = { cwd: 'relative', model: { toString: null }, messages: [question] };
   expect(() => decode(body, 'chat')).toThrow('Working directory must be an absolute path');
+});
+
+it('matches session retry metadata to a live, admitted alternate and clears it on success', async () => {
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async () => ({ text: 'done' }) }]);
+  const app = createLocalApp(pool);
+  const post = async (path: string, body: unknown, session = 'pi-test') => {
+    const response = await app.request('http://127.0.0.1:8788/v1/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': session },
+      body: JSON.stringify(body)
+    });
+    return response.json();
+  };
+  try {
+    vi.spyOn(pool, 'complete')
+      .mockRejectedValueOnce(new PoolExhaustedError('renamed', { terminal: true, requestRefusedRoutes: ['refused'], retryAfter: 2 }))
+      .mockResolvedValueOnce({ text: 'done' });
+    const request = { model: 'grunt', messages: [question] };
+    const { error } = await post('chat/completions', request);
+    expect(error.retry).toEqual({ retryable: true, reason: 'pool_exhausted', retry_after_ms: 2000,
+      request_refused_routes: ['refused'], request_bytes: expect.any(Number) });
+    expect(error.request_bytes).toBe(error.retry.request_bytes);
+    const snapshot = pool.status();
+    const retryAt = Date.now() + 60_000;
+    const route = { id: 'alternate', active: 0, state: 'available' as const, routable: true, toolRoutable: true };
+    snapshot.sources = [
+      { ...route, id: 'refused' }, { ...route, id: 'small', maxRequestBytes: error.request_bytes - 1 },
+      { ...route, id: 'learned', inputCeiling: { tokens: 99, source: 'learned' } },
+      { ...route, id: 'unscored', admission: { score: 0, reason: 'unscored' } },
+      { ...route, id: 'held', toolRoutable: false, toolRetryAt: retryAt }
+    ];
+    vi.spyOn(pool, 'status').mockReturnValue(snapshot);
+    const query = { sessionId: 'pi-test', minPromptTokens: 100, toolsRequired: true };
+    expect(await post('retry-status', query)).toMatchObject({ ready: false, retryAt, lastFailure: error.retry });
+    expect(await post('retry-status', { ...query, toolsRequired: false })).toMatchObject({ ready: true });
+    expect(await post('retry-status', { ...query, sessionId: 'other' })).not.toHaveProperty('lastFailure');
+    snapshot.sources.push({ ...route, maxInputTokens: 100, maxRequestBytes: error.request_bytes });
+    expect(await post('retry-status', query)).toMatchObject({ ready: true });
+    expect(await post('retry-status', { ...query, refusedRoutes: ['alternate'] })).toMatchObject({ ready: false });
+    await post('chat/completions', request);
+    expect(await post('retry-status', query)).not.toHaveProperty('lastFailure');
+  } finally { await pool.close(); }
+});
+
+it('carries size refusals through the recovery deadline into the HTTP timeout', async () => {
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => ['kilo', 'zro'].includes(a.id)) });
+  const pool = new Sources([
+    { id: 'kilo', available: async () => true, maxRequestBytes: 1, complete: async () => ({ text: 'too small' }) },
+    { id: 'zro', available: async () => true, complete: async () => {
+      await new Promise(resolve => setTimeout(resolve, 40));
+      throw new SourceError('upstream', 'fixture');
+    } }
+  ], { registry: () => registry, failedAttemptBudgetMs: 20 });
+  try {
+    const response = await createLocalApp(pool).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [question] })
+    });
+    expect(response.status).toBe(504);
+    expect(await response.json()).toMatchObject({ error: { code: 'timeout', retry: {
+      retryable: true, reason: 'recovery_timeout', request_refused_routes: ['kilo'], request_bytes: expect.any(Number)
+    } } });
+  } finally { await pool.close(); }
 });
