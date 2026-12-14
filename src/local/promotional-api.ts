@@ -211,8 +211,9 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
       const errObj = object(chunk.error);
       const busyDelay = upstreamBusyDelay(response.headers, chunk);
-      if (busyDelay !== undefined || isStreamQuotaError(errObj)) {
-        const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
+      const dailyDelay = observe?.quotaDelay?.(errObj);
+      if (busyDelay !== undefined || dailyDelay !== undefined || isStreamQuotaError(errObj)) {
+        const retry = busyDelay ?? httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? dailyDelay;
         const message = busyDelay === undefined ? 'Provider rate limited the stream' : 'Provider upstream is busy';
         const error = rateLimit(new SourceError('quota', message, retry, undefined,
           { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format', streamCause: 'error_event' }));

@@ -551,6 +551,8 @@ it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-com
   const models = ['first', 'second'];
   const registry = validateRegistry({ ...bundledRegistry, adapters: [{ ...validDeclarativeApp, models }] });
   expect(catalogModelOrder(validDeclarativeApp.id, models, registry)).toEqual(models);
+  const pinned = validateRegistry({ ...bundledRegistry, adapters: [{ ...validDeclarativeApp, model: models[0], models }] });
+  expect(catalogModelOrder(validDeclarativeApp.id, models, pinned)).toEqual([models[0]]);
 
   const delegatedAcp: Adapter = {
     ...validDeclarativeApp,

@@ -1,5 +1,5 @@
-import { bundledRegistry, bundledRuntimeRegistry, findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
-import type { Adapter, Registry } from '../registry.js';
+import { findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import type { Adapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 import type { QuotaPolicy } from '../quota-policy-schema.js';
 
 // Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
@@ -129,17 +129,14 @@ export function scheduledQuotaRefill(id: string, now = Date.now(), policy = prov
 }
 
 // Call only after the adapter identifies exhaustion of the named allowance.
-export function calendarQuotaDelay(id: string, now = Date.now()): number | undefined {
-  const reset = scheduledQuotaRefill(id, now);
+export function calendarQuotaDelay(id: string, now = Date.now(), policy?: QuotaPolicy): number | undefined {
+  const reset = scheduledQuotaRefill(id, now, policy);
   return reset === undefined ? undefined : Math.ceil((reset - now) / 1000);
 }
 
-export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number) {
-  const adapter = bundledRuntimeRegistry.adapters.find(entry => entry.id === id);
-  const config = isDeclarativeAdapter(adapter) ? adapter.declarative
-    : bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
+export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number, config?: DeclarativeOpenAiConfig) {
   const marker = config?.dailyQuotaError ?? (id === 'anyapi' ? 'free_daily_limit' : undefined);
-  if (marker && (code === marker || type === marker)) return calendarQuotaDelay(id, now);
+  if (marker && (code === marker || type === marker)) return calendarQuotaDelay(id, now, config?.quotaPolicy);
 }
 
 export interface SellerQuota {

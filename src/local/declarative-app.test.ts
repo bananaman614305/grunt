@@ -28,7 +28,7 @@ vi.mock('./freebuff-client.js', async original => ({
   ...await original<typeof FreebuffClient>(),
   prepareFreebuffClient: async () => ({ bundle: '/sandbox/pkg/patched-freebuff.js' })
 }));
-import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, validateRegistry } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, withAppLock, writeAppState } from './app-sandbox.js';
@@ -416,6 +416,31 @@ it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upg
   } finally {
     await source.close();
   }
+});
+
+it.skipIf(!realBwrap)('launches the admitted secondary model of a list-only app through automatic chat', async () => {
+  const { adapter, directory, source } = await setupTransport({
+    type: 'oneshot-exec', args: ['{{model}}', '{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
+  }, '#!/usr/bin/env node\nconsole.log(process.argv[2])\n', realBwrap!);
+  await source.close();
+  const models = ['qoder-auto', 'deepseek-v4.1-flash-free'];
+  delete adapter.model;
+  const validated = validateRegistry({ ...bundledRegistry, adapters: [{ ...adapter, models }] });
+  const registry = () => validated;
+  const provider = new DeclarativeApp(adapter.id, { directory, registry, backend: realBwrap! });
+  const pool = new Sources([provider], { registry });
+  try {
+    const app = createLocalApp(pool, { cwd: directory });
+    const status = await (await app.request('http://127.0.0.1:8788/v1/status')).json();
+    expect(status.sources[0].admission.score).toBeGreaterThan(0);
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).choices[0].message.content).toBe(models[1]);
+    expect(validated.adapters[0]).not.toHaveProperty('model');
+  } finally { await pool.close(); }
 });
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {

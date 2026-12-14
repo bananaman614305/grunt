@@ -117,18 +117,23 @@ export function requestLimitCheck(observation: SourceStatus, explicit: boolean) 
 export function sourceBlock(source: Source, request: ModelRequest | undefined, checkInput: ReturnType<typeof requestLimitCheck>,
   pending?: ReadonlySet<string>, router?: StickyRouter, sizeRefused = false, cooling?: () => boolean) {
   if (source.accountParked?.()) return 'unavailable';
-  if (request) {
-    const toolBlock = request.model !== source.id && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
+  const automatic = request?.model !== source.id;
+  if (automatic) {
+    const toolBlock = request && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
     if (toolBlock) return toolBlock;
+    if (router?.retired(source.id)) return 'retired';
+  }
+  if (request) {
     const inputBlock = checkInput(source, request);
     if (inputBlock) return inputBlock;
     if (sizeRefused) return 'request_too_large';
   }
   if (pending?.has(source.id)) return 'pending_setup';
-  if (request?.model !== source.id) {
-    if (router?.retired(source.id)) return 'retired';
+  if (automatic) {
+    const held = cooling?.();
+    if (!held && source.localLimit?.()) return 'cooldown';
     if (router?.trialBusy(source.id)) return 'trial_in_progress';
-    if (cooling?.() || source.localLimit?.()) return 'cooldown';
+    if (held) return 'cooldown';
   }
 }
 

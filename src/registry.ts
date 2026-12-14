@@ -395,8 +395,7 @@ export function qualificationFingerprint(adapter: Adapter): string {
   return createHash('sha256').update(serialized).digest('hex');
 }
 export function adapterModels(adapter: Adapter | undefined): string[] {
-  // Validation fills model from the first entry. A different app pin is explicit.
-  if (isDeclarativeAppAdapter(adapter) && adapter.model && adapter.model !== adapter.models?.[0]) return [adapter.model];
+  if (isDeclarativeAppAdapter(adapter) && adapter.model) return [adapter.model];
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
 // Configured fixed models for no-catalog routes; catalog-backed routes return [].
@@ -1478,7 +1477,7 @@ export function validateRegistry(value: unknown): Registry {
     delete (adapter as unknown as Record<string, unknown>).weight;
     delete (adapter as unknown as Record<string, unknown>).modelFamilies;
     delete (adapter as unknown as Record<string, unknown>).toolQualified;
-    if (!adapter.model && adapter.models?.[0] && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))) adapter.model = adapter.models[0];
+    if (!adapter.model && adapter.models?.[0] && isDeclarativeAdapter(adapter)) adapter.model = adapter.models[0];
   }
   if (!skipped.size) return result;
   const projected = projectPublishedRegistry(result, adapter => !skipped.has(adapter.id));
@@ -1649,9 +1648,8 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
   const adapters = registry.adapters.map(adapter => {
     if (hasShippedAppMigration(adapter.id) && adapter.install === installers[adapter.id] && !registry.retired?.includes(adapter.id)) {
-      const model = adapter.model ?? adapter.models?.[0];
       changed = true;
-      return { ...adapter, ...(model ? { model } : {}), install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };
+      return { ...adapter, install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };
     }
     if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
     if (registry.retired?.includes(adapter.id)) return adapter;

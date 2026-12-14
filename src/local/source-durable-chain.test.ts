@@ -242,3 +242,42 @@ it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds 
   const deferred = await pool.check('zro', AbortSignal.timeout(2000));
   expect(deferred).toMatchObject({ outcome: 'deferred', code: 'quota', retryAt: now + 120_000 });
 });
+
+function fixedRoute(source: Source) {
+  const pool = new Sources([source]);
+  pools.push(pool);
+  pool.setChainRegistry(() => legacyKiloRegistry);
+  const app = createLocalApp(pool);
+  return () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: request.messages })
+  });
+}
+
+it('reports fixed-chain exhaustion before applying a size cap of a retired route', async () => {
+  const source = { ...fake('zro'), accountRefused: () => true, maxRequestBytes: 1 };
+  const response = await fixedRoute(source)();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('X-Grunt-Pool-State')).toBe('globally_exhausted');
+  expect(source.complete).not.toHaveBeenCalled();
+});
+
+it('keeps the local pacing delay while a fixed-chain recovery trial is running', async () => {
+  const release = Promise.withResolvers<void>();
+  const source: Source = { ...fake('zro'), refusalDeadline: () => Date.now() - 1 };
+  vi.mocked(source.complete).mockImplementation(async () => { await release.promise; return { text: 'ok' }; });
+  const post = fixedRoute(source);
+  const trial = post();
+  try {
+    await vi.waitFor(() => expect(source.complete).toHaveBeenCalledOnce());
+    const retryAt = Date.now() + 15_000;
+    source.localLimit = () => ({ reason: 'local_pacing', retryAt });
+    const response = await post();
+    expect(response.status).toBe(429);
+    expect(response.headers.get('retry-after')).toBe('15');
+    expect(source.complete).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    await trial;
+  }
+});

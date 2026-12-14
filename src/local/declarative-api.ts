@@ -844,7 +844,7 @@ export class DeclarativeApi implements Source {
       contextLimit: (status, body) => this.isContextLimitError(status, body),
       extraRetryDelay: (_status, body) => {
         const details = object(body.error);
-        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now);
+        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now, adapter.declarative);
       }
     });
   }
@@ -1385,7 +1385,7 @@ export class DeclarativeApi implements Source {
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
           ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
-          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now)
+          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now, config)
         },
         clientStream: request.stream === true && this.reportsOutput && !millionSeek,
         finish: checkedReply
