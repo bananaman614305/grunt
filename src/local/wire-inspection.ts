@@ -607,8 +607,7 @@ export function hasPromptPolicySignal(value: unknown): boolean {
   return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
     || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
     || /^content_policy$/i.test(text.trim())
-    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text)
-    || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
+    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
 }
 
 export interface StreamOptionsRejectionOptions {

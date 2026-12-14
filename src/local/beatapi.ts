@@ -304,9 +304,7 @@ export class BeatAPI implements Source {
               max_tokens: maxTokens
             }),
             dispatch: { model: selected, account: 'vaulted', maxOutputTokens: maxTokens },
-            credentialVersion: false,
             stream: true,
-            timeoutMs: this.options.timeout ?? 180000,
             closedMessage: 'BeatAPI request cancelled during shutdown',
             errors: 'route',
             beforeDispatch: () => { awaitingInferenceResponse = true; },
@@ -347,7 +345,7 @@ export class BeatAPI implements Source {
                 throw new SourceError('upstream', message, undefined, undefined, { httpStatus: responseStatus, failureReason: 'response_body' });
               }
             }
-          }, caller, this.shutdown.signal);
+          }, caller, this.shutdown.signal, undefined, { signal, touch() {}, clear() {} });
           break;
         } catch (error) {
           if (error instanceof SourceError && (error.diagnostics?.httpStatus === 404 || error.diagnostics?.httpStatus === 410)) {

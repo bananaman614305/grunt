@@ -8,10 +8,10 @@ import { attachCredentialFingerprint } from './dead-key.js';
 import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { abortable, createActivityTimeout, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
+import { abortable, createActivityTimeout, readBoundedBytes, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, upstreamBusyDelay } from './quota-timing.js';
 import {
   claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText,
   lengthLimited, rateLimit, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
@@ -77,6 +77,7 @@ export interface HttpCompletionDecode {
   onStreamText?: ((delta: string) => void) | undefined;
   onStreamReasoning?: ((delta: string) => void) | undefined;
   json?: ((body: Record<string, unknown>, response: Response) => Completion) | undefined;
+  beforeValidate?: ((body: Record<string, unknown>, response: Response) => Promise<void> | void) | undefined;
   // Not applied to truncated JSON replies.
   finish?: (reply: Completion) => Completion;
 }
@@ -141,16 +142,40 @@ export async function openAiHttpFailure(
   const now = options.now ?? Date.now();
   let retry = httpRetryDelay(response.headers, response.status, now);
   let accountBanned = false, accountNoCredit = false, consentRequired = false;
+  const cancelUnconsumedBody = async () => {
+    if (!response.bodyUsed) await response.body?.cancel().catch(() => {});
+  };
+  const shouldReadBody = options.body !== undefined
+    || (options.readErrorBody !== false && (
+      options.readErrorBody
+      || (response.status >= 400 && response.status < 500)
+      || (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503)
+    ));
   if (response.status === 429 && options.parseQuotaDelay) {
     retry = await options.parseQuotaDelay(response, retry);
-  } else if (
-    options.body !== undefined
-    || options.readErrorBody
-    || (response.status >= 400 && response.status < 500)
-    || (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503)
-  ) {
-    const body = options.body ?? await readQuotaError(response);
-    if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
+    await cancelUnconsumedBody();
+  } else if (shouldReadBody) {
+    let body: Record<string, unknown>;
+    let rawText: string | undefined;
+    if (options.body !== undefined) {
+      body = options.body;
+    } else {
+      const prefix = response.body
+        ? await readBoundedBytes(response, AbortSignal.timeout(1000), 8192, 'prefix').catch(() => Buffer.alloc(0))
+        : Buffer.alloc(0);
+      rawText = prefix.toString('utf8');
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        body = response.status === 402 && typeof parsed === 'string'
+          ? { message: parsed }
+          : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : {};
+      } catch {
+        body = response.status === 402 ? { message: rawText } : {};
+      }
+    }
+    if (endpoint === 'chat.completions' && (hasPromptPolicySignal(body) || (rawText !== undefined && hasPromptPolicySignal(rawText)))) {
       return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...requestLabels, failureReason: 'refusal' });
     }
     const missingModel = options.onModelNotFound?.(response.status, body);
@@ -177,7 +202,7 @@ export async function openAiHttpFailure(
       retry ??= quotaBodyDelay(body, now) ?? options.extraRetryDelay?.(response.status, body);
     }
   } else {
-    await response.body?.cancel();
+    await cancelUnconsumedBody();
   }
   const failure = classifyHttpFailure({
     source,
@@ -357,6 +382,8 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         return finishStream(reply, decode);
       }
       const body = await readBoundedJson(response, signal, decode.jsonLimit ?? COMPLETION_MAX_BYTES);
+      signal.throwIfAborted();
+      await decode.beforeValidate?.(body, response);
       signal.throwIfAborted();
       return decode.json ? decode.json(body, response) : decodeJson(body, response, source, decode);
     } catch (error) {

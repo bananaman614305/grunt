@@ -162,6 +162,23 @@ it.each(['refusal', 'cancellation'])('bounds and sanitizes browser pairing after
   await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 }, 15000);
 
+it('propagates AbortError when cancelled while both native pairing child and browser pairing are pending', async () => {
+  const f = await fixture();
+  const controller = new AbortController();
+  let pairingStarted = false;
+  const signup = vi.fn(async (_service: string, url: string) => {
+    if (!url.includes('/cli/confirm-auth')) return;
+    pairingStarted = true;
+    await new Promise<void>(() => {});
+  });
+  const pending = setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } });
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  await vi.waitFor(() => expect(pairingStarted).toBe(true));
+  controller.abort();
+  await rejected;
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+}, 15000);
+
 it('cancels an initial browser account check without waiting for its pending Squire promise', async () => {
   const f = await fixture();
   const controller = new AbortController();

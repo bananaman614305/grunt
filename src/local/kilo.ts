@@ -38,15 +38,6 @@ function responseFailure(status: number, endpointLabel: 'models' | 'chat.complet
   message: string, failureReason: NonNullable<SafeDiagnosticMetadata['failureReason']>) {
   return new SourceError(code, message, undefined, undefined, { transport: 'http', endpointLabel, httpStatus: status, failureReason });
 }
-async function readKiloJson(response: Response, signal: AbortSignal, limit: number, endpointLabel: 'models' | 'chat.completions') {
-  try { return await readBoundedJson(response, signal, limit, 'reject'); }
-  catch (error) {
-    signal.throwIfAborted();
-    if (error instanceof ResponseTooLarge) throw responseFailure(response.status, endpointLabel, 'upstream', 'Kilo response exceeded the supported size', 'response_body');
-    const message = endpointLabel === 'models' ? 'Kilo free model metadata is unavailable' : 'Kilo request failed';
-    throw responseFailure(response.status, endpointLabel, 'upstream', message, error instanceof SyntaxError ? 'response_json' : 'response_body');
-  }
-}
 async function kiloHttpFailure(response: Response, endpoint: 'models' | 'chat.completions', grant?: { base_url: string; token: string }): Promise<Error> {
   if (response.status === 403) {
     const text = await readBoundedBytes(response, AbortSignal.timeout(1000), 4096, 'prefix').then(buf => buf.toString('utf8'), () => '');
@@ -90,11 +81,16 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
   const name = pinned?.id ?? 'kilo';
   const url = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.modelsEndpoint}` : `${KILO_ORIGIN}/models`;
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
+  let catalogResponse: Response | undefined;
+  let catalogParsed = false;
   try {
     signal.throwIfAborted();
     const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, name, 'models')(url, { redirect: 'error', signal }), signal);
     if (!response.ok) throw await kiloHttpFailure(response, 'models');
-    const body = await readKiloJson(response, signal, 4 * 1024 * 1024, 'models'), rows = Array.isArray(body.data) ? body.data.map(object) : [];
+    catalogResponse = response;
+    const body = await readBoundedJson(response, signal, 4 * 1024 * 1024, 'reject');
+    catalogParsed = true;
+    const rows = Array.isArray(body.data) ? body.data.map(object) : [];
     const zero = (pricing: Record<string, unknown>, key: string) => (typeof pricing[key] === 'string' || typeof pricing[key] === 'number') && String(pricing[key]).trim() !== '' && Number(pricing[key]) === 0;
     const costs = ['request', 'image', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
     const isFreeEntry = (model: Record<string, unknown>) => {
@@ -142,6 +138,10 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     if (options.signal?.aborted) throw new SourceError('cancelled', 'Kilo access check cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'Kilo access check timed out');
     if (error instanceof SourceError) throw error;
+    if (catalogResponse && !catalogParsed) {
+      if (error instanceof ResponseTooLarge) throw responseFailure(catalogResponse.status, 'models', 'upstream', 'Kilo response exceeded the supported size', 'response_body');
+      throw responseFailure(catalogResponse.status, 'models', 'upstream', 'Kilo free model metadata is unavailable', error instanceof SyntaxError ? 'response_json' : 'response_body');
+    }
     throw new SourceError('upstream', 'Kilo free model metadata is unavailable');
   }
 }
@@ -162,6 +162,8 @@ export async function verifyKiloGrant(
 ): Promise<void> {
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(10000)]);
   const url = `${grant.base_url.replace(/\/$/, '')}/api/profile`;
+  let grantResponse: Response | undefined;
+  let grantParsed = false;
   try {
     signal.throwIfAborted();
     const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, 'kilo', 'models')(url, {
@@ -171,7 +173,9 @@ export async function verifyKiloGrant(
       headers: { Authorization: `Bearer ${grant.token}`, Accept: 'application/json' }
     }), signal);
     if (!response.ok) throw await kiloHttpFailure(response, 'models');
-    const body = await readKiloJson(response, signal, 512 * 1024, 'models');
+    grantResponse = response;
+    const body = await readBoundedJson(response, signal, 512 * 1024, 'reject');
+    grantParsed = true;
     if (body.success === false) {
       throw new SourceError('logged_out', 'Kilo rejected the API key', undefined, undefined, { httpStatus: 401, transport: 'http' });
     }
@@ -179,6 +183,10 @@ export async function verifyKiloGrant(
     if (options.signal?.aborted) throw new SourceError('cancelled', 'Kilo key verification cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'Kilo key verification timed out');
     if (error instanceof SourceError) throw error;
+    if (grantResponse && !grantParsed) {
+      if (error instanceof ResponseTooLarge) throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo response exceeded the supported size', 'response_body');
+      throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo free model metadata is unavailable', error instanceof SyntaxError ? 'response_json' : 'response_body');
+    }
     throw new SourceError('upstream', 'Kilo key verification failed');
   }
 }

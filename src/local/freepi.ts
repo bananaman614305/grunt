@@ -1,7 +1,7 @@
 import { readPrivateJson } from './private-file.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { readBoundedJson } from './http-transport.js';
+import { abortable, readBoundedJson } from './http-transport.js';
 import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { configRoot } from '../brand.js';
 import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
@@ -15,7 +15,7 @@ import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-import { clampMaxTokens, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal } from './source-contract.js';
+import { claimsToolCallFinish, clampMaxTokens, endingOf, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -106,9 +106,9 @@ export class FreePi implements Source {
   }
   private async read(path: string, signal: AbortSignal, token?: string) {
     const endpoint = path === '/me/stats' ? 'account' : 'models';
-    const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${FREEPI_BASE}${path}`, {
+    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${FREEPI_BASE}${path}`, {
       method: 'GET', redirect: 'error', signal, headers: this.headers(token)
-    });
+    }), signal);
     if (!response.ok) {
       throw await openAiHttpFailure(response, 'Free-Pi', { endpoint });
     }
@@ -186,6 +186,15 @@ export class FreePi implements Source {
           if (!response.body) throw new Error('Missing Free-Pi response');
         },
         decode: {
+          beforeValidate: async () => {
+            try {
+              assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
+            } catch (error) {
+              signal.throwIfAborted();
+              if (error instanceof SourceError) throw error;
+              throw new SourceError('upstream', 'Free-Pi response or free-account guard could not be verified');
+            }
+          },
           // Free-Pi writes v4.1 as v41 in its completion identity.
           verifyModel: value => typeof value === 'string' && modelKey(value.replace(/\bdeepseek-v41-/i, 'deepseek-v4.1-')) === modelKey(model),
           strictJsonFinish: true,
@@ -193,13 +202,14 @@ export class FreePi implements Source {
           requireStringContent: true,
           rejectEmptyToolFinish: true,
           finish: completion => {
+            if (claimsToolCallFinish(endingOf(completion)?.finish) && !completion.calls?.length) {
+              throw new Error('Free-Pi tool finish returned no calls');
+            }
             if (completion.calls?.length) validatedCalls(completion.calls, prepared.validators, request);
             return completion;
           }
         }
-      }, caller, this.shutdown.signal);
-      // Preserve provider-sponsored text exactly; never hide or rewrite ads.
-      assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
+      }, caller, this.shutdown.signal, undefined, { signal, touch() {}, clear() {} });
       return reply;
     } catch (error) {
       caller.throwIfAborted();

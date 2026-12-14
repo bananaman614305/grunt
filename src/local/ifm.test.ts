@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent, DATA_SHARING_POLICIES } from './data-sharing.js';
-import { Ifm, ifmDuration, ifmRetryAfter, IFM_MODEL } from './ifm.js';
+import { Ifm, ifmDuration, ifmRetryAfter, IFM_MODEL, IFM_TOTAL_MS } from './ifm.js';
+import { withVerifiedCredentialCapture } from './attempt-context.js';
+import { credentialFingerprint } from './vault.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { providerQuotaPolicy } from './quota-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -622,4 +624,41 @@ it('reports a catalog connection failure without blaming the account', async () 
   await approved();
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new TypeError('fetch failed'));
   await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+});
+
+it('enforces the fixed total deadline on active streams, skips stalled 401 bodies, cancels 429 bodies, and records credential version', async () => {
+  await approved();
+  const recorded: Array<{ id: string; version: string }> = [];
+  const ok = api(() => Response.json(reply({ content: 'hello' })));
+  await withVerifiedCredentialCapture((id, version) => recorded.push({ id, version }), () =>
+    source(ok).complete(ask(), AbortSignal.timeout(1000)));
+  expect(recorded).toContainEqual({ id: 'ifm', version: credentialFingerprint(grant) });
+
+  const stalledBody = new ReadableStream<Uint8Array>({ start() {} });
+  const started = Date.now();
+  await expect(source(api(() => new Response(stalledBody, { status: 401 }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'logged_out' });
+  expect(Date.now() - started).toBeLessThan(400);
+
+  let cancelled429 = false;
+  const throttleBody = new ReadableStream<Uint8Array>({ cancel() { cancelled429 = true; } });
+  await expect(source(api(() => new Response(throttleBody, { status: 429, headers: { 'retry-after': '12' } }))).complete(ask(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 12 });
+  expect(cancelled429).toBe(true);
+
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => realTimeout(ms === IFM_TOTAL_MS ? 40 : ms));
+  const encoder = new TextEncoder();
+  const activeFetcher = api(() => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const tick = setInterval(() => {
+          try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: { content: 'x' } }] })}\n\n`)); }
+          catch { clearInterval(tick); }
+        }, 10);
+      }
+    });
+    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  try {
+    await expect(source(activeFetcher).complete(ask(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  } finally { timeoutSpy.mockRestore(); }
 });

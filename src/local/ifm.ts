@@ -1,5 +1,3 @@
-import { attachCredentialFingerprint } from './dead-key.js';
-import { classifyHttpFailure } from './provider-error.js';
 import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
@@ -153,10 +151,7 @@ export class Ifm implements Source {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000), ...(caller ? [caller] : [])]);
     const catalog = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}/v1/models`, { redirect: 'error', signal, headers: { Authorization: `Bearer ${grant.token}` } });
     if (!catalog.ok) {
-      await catalog.body?.cancel();
-      throw attachCredentialFingerprint(classifyHttpFailure({
-        source: 'IFM', status: catalog.status, endpointLabel: 'models', httpMethod: 'GET', paymentAsRefusal: true
-      }), grant);
+      throw await openAiHttpFailure(catalog, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
     }
     const body = await readBoundedJson(catalog, signal, 1024 * 1024);
     const offers = Array.isArray(body.data) ? body.data.map(object).filter(row => row.id === IFM_MODEL) : [];
@@ -250,9 +245,7 @@ export class Ifm implements Source {
         headers: { Authorization: 'Bearer ' + grant.token, 'Content-Type': 'application/json' },
         body: payload,
         dispatch: { model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
-        credentialVersion: false,
         stream: true,
-        timeoutMs: IFM_TOTAL_MS,
         closedMessage: 'IFM source closed',
         errors: 'route',
         onHttpFailure: status => { if (status === 404) this.verified = undefined; },
@@ -306,7 +299,7 @@ export class Ifm implements Source {
             if (!usable(usage)) throw new Error('Invalid completion');
           }
         }
-      }, caller, this.shutdown.signal, progress);
+      }, caller, this.shutdown.signal, progress, { signal, touch() {}, clear() {} });
       const reasoning = streamed ? thinking : reply.reasoning;
       // A reply cut off by its token budget keeps its visible text; an unfinished tool call is dropped. The template's
       // newline before the answer is not part of it.

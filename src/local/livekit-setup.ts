@@ -150,7 +150,8 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   if (signal.aborted) abort();
   try {
     const code = await new Promise<number | null>((resolve, reject) => { child.once('error', () => reject(new Error('LiveKit native login requires the standard script PTY utility'))); child.once('close', resolve); });
-    if (signal.aborted) throw new Error('LiveKit native login was cancelled or timed out; rerun usegrunt setup');
+    if (options.signal?.aborted) throw new DOMException('LiveKit setup was cancelled', 'AbortError');
+    if (signal.aborted) throw failure ?? new Error('LiveKit native login was cancelled or timed out; rerun usegrunt setup');
     if (failure || code !== 0 || !paired) throw failure ?? new Error('LiveKit native login did not complete');
     await pairing;
   } finally {
