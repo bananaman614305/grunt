@@ -38,7 +38,8 @@ const BOX_TOP_RE = /^ {0,2}[┌╭╔┏]([^┐╮╗┓\n]*)[┐╮╗┓]\s*$/
 const BOX_BOTTOM_RE = /^ {0,2}[└╰╚┗][^┘╯╝┛\n]*[┘╯╝┛]\s*$/;
 const BOX_BODY_RE = /^ {0,2}[│║┃](.*)[│║┃]\s*$/;
 const BOX_STATUS_HEADER_RE = /^(?:⚠\s*)?(?:error|warning|status|auth(?:entication)?|login|sign[- ]?in|quota|limit|refused|blocked)(?:\b|:)/i;
-const CHROME_OR_PROMPT_LINE_RE = /^(?:[>❯$%•]+|[┌┐└┘╭╮╰╯╔╗╚╝┏┓┗┛─━═│║┃█▀▄▌▐░▒▓\s]+|freebuff|codebuff)$/i;
+const ACTIVE_COMPOSER_LINE_RE = /^[ \t]*(?:[>❯│║┃]\s*)?(?:enter a coding task(?: or \/ for commands)?|add to the current task(?: \(\/ for commands\))?|ctrl-c to cancel queued messages)(?:\s*[│║┃])?\s*$/im;
+const CHROME_OR_PROMPT_LINE_RE = /^(?:[>❯$%•]+|[┌┐└┘╭╮╰╯╔╗╚╝┏┓┗┛─━═│║┃█▀▄▌▐░▒▓\s]+|freebuff|codebuff|(?:[>❯│║┃]\s*)?(?:enter a coding task(?: or \/ for commands)?|add to the current task(?: \(\/ for commands\))?|ctrl-c to cancel queued messages)(?:\s*[│║┃])?)$/i;
 
 // Provider modal/status patterns used only inside verified provider status regions
 // (boxed error/status panels, full-screen modal takeovers, or unmixed explicit status
@@ -184,7 +185,7 @@ export function classifyLivePersistedJsonScreen(options: {
     .filter(line => line.length > 0 && !baselineLines.has(line) && !CHROME_OR_PROMPT_LINE_RE.test(line));
   if (panels.length === 0 && outsideLines.length === 0) return undefined;
   const outsideText = outsideLines.join('\n');
-  const modalTakeover = !dispatched || (ready !== undefined && baselineHadReady && !ready.test(sample));
+  const modalTakeover = !dispatched || (ready !== undefined && baselineHadReady && !ready.test(sample) && !ACTIVE_COMPOSER_LINE_RE.test(sample));
   const hasInvalidKeyBanner = LIVE_INVALID_KEY_BANNER_PATTERN.test(outsideText)
     || panels.some(panel => LIVE_INVALID_KEY_BANNER_PATTERN.test(panel));
   const allowModalCta = modalTakeover || hasInvalidKeyBanner;

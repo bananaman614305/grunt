@@ -3456,6 +3456,12 @@ process.stdin.on('data', chunk => {
     }, 80);
     return;
   }
+  if (prompt === 'LIVE_POLICY_REFUSAL_BOX_WITH_COMPOSER') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\nAdd to the current task (/ for commands)\\n');
+    }, 80);
+    return;
+  }
   if (prompt === 'LIVE_POLICY_REFUSAL_STATUS') {
     setTimeout(() => {
       process.stdout.write('\\nError: Request blocked by usage policy\\n');
@@ -3524,8 +3530,9 @@ process.stdin.on('data', chunk => {
       expect(explained.text, prompt).toContain(expected);
     }
 
-    // 1b) Paired provider status/error panels and banners fast-fail as refused (unsafe replay).
-    for (const prompt of ['LIVE_POLICY_REFUSAL_BOX', 'LIVE_POLICY_REFUSAL_STATUS', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
+    // 1b) Paired provider status/error panels and banners fast-fail as refused (unsafe replay),
+    // including when Freebuff's active composer placeholder is visible beside the Error box.
+    for (const prompt of ['LIVE_POLICY_REFUSAL_BOX', 'LIVE_POLICY_REFUSAL_BOX_WITH_COMPOSER', 'LIVE_POLICY_REFUSAL_STATUS', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
       const refusalStarted = performance.now();
       await expect(source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
