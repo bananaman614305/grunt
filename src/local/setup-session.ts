@@ -1,6 +1,5 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { constants } from 'node:fs';
-import { mkdir, lstat, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { hasOwnerMode, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { mkdir, lstat, readdir, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { knownAdapters } from '../registry.js';
@@ -63,13 +62,9 @@ async function claims(directory: string) {
   return result;
 }
 async function readState(claim: Claim, allowExpired = false): Promise<State | undefined> {
-  let file;
   try {
-    file = await openPrivateFile(join(claim.path, 'state.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32768) return;
-    const state = JSON.parse(await file.readFile('utf8')) as Partial<State>;
-    if (state.version !== 1 || state.id !== claim.id || state.pid !== claim.pid || typeof state.expires !== 'number'
+    const state = await readPrivateJson(join(claim.path, 'state.json'), { maxBytes: 32768 }) as Partial<State> | undefined;
+    if (!state || state.version !== 1 || state.id !== claim.id || state.pid !== claim.pid || typeof state.expires !== 'number'
       || !Number.isFinite(state.expires) || (!allowExpired && state.expires <= Date.now()) || state.expires > Date.now() + ttl + 60000
       || !Array.isArray(state.owned) || state.owned.length > 100 || state.owned.some(id => typeof id !== 'string' || !sourceId.test(id))
       || new Set(state.owned).size !== state.owned.length || !Array.isArray(state.pending)
@@ -78,7 +73,6 @@ async function readState(claim: Claim, allowExpired = false): Promise<State | un
       || new Set(state.verifying).size !== state.verifying.length) return;
     return state as State;
   } catch { return; }
-  finally { await file?.close(); }
 }
 async function blockingClaim(claim: Claim) {
   const state = await readState(claim, true);
@@ -93,46 +87,44 @@ async function blockingClaim(claim: Claim) {
 // so routing keeps using the verified anonymous route instead of an older grant.
 const kiloRouteFile = (directory: string) => join(directory, 'kilo-route.json');
 export async function readKiloRoute(directory: string): Promise<'anonymous' | 'account'> {
-  let file;
   try {
-    file = await openPrivateFile(kiloRouteFile(directory), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0, 0) || stat.size > 1024) return 'account';
-    return (JSON.parse(await file.readFile('utf8')) as { route?: unknown }).route === 'anonymous' ? 'anonymous' : 'account';
+    const saved = await readPrivateJson(kiloRouteFile(directory), { maxBytes: 1024, mode: 0, mask: 0 }) as { route?: unknown } | undefined;
+    return saved?.route === 'anonymous' ? 'anonymous' : 'account';
   } catch { return 'account'; }
-  finally { await file?.close(); }
 }
 async function writeKiloRoute(directory: string, anonymous: boolean) {
   if (!anonymous) { await rm(kiloRouteFile(directory), { force: true }); return; }
-  const temporary = join(directory, `.kilo-route.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify({ route: 'anonymous' }), { flag: 'wx', mode: 0o600 });
-    await rename(temporary, kiloRouteFile(directory));
-  } finally { await rm(temporary, { force: true }); }
+  await writeAtomicPrivateFileUnlocked(kiloRouteFile(directory), JSON.stringify({ route: 'anonymous' }));
 }
 
-/** No credentials are stored here. Dead or expired owners never block routing. */
+/**
+ * No credentials are stored here. Dead or expired owners never block routing.
+ * A missing directory means no session; an unsafe one throws.
+ */
 export async function readSetupSession(directory: string): Promise<SetupSessionState | undefined> {
-  try {
-    const active = await claims(directory);
-    const states = await Promise.all(active.map(claim => readState(claim, true)));
-    // An active initializing/corrupt claim has no trustworthy provider subset.
-    // Hold provisioning and dispatch conservatively until its owner repairs or
-    // aborts, rather than treating unsafe IO as permission to duplicate signup.
-    for (let i = 0; i < active.length; i++) if (!states[i] && await blockingClaim(active[i]!)) {
-      const all = new Set(knownAdapters);
-      return { owned: all, pending: all, verifying: new Set() };
-    }
-    const valid = states.filter((state): state is State => state !== undefined && state.expires > Date.now());
-    if (!valid.length) return;
-    return {
-      owned: new Set(valid.flatMap(state => state.owned)), pending: new Set(valid.flatMap(state => state.pending)),
-      verifying: new Set(valid.flatMap(state => state.verifying)),
-      ...(valid.some(state => state.anonymousKilo === true && state.owned.includes('kilo')) ? { anonymousKilo: true as const } : {}),
-      ...(valid.every(state => state.background === true) ? { background: true as const } : {}),
-      ...(valid.some(state => state.kiloAccount === true && state.owned.includes('kilo')) ? { kiloAccount: true as const } : {})
-    };
-  } catch { return; }
+  let active: Claim[];
+  try { active = await claims(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  const states = await Promise.all(active.map(claim => readState(claim, true)));
+  // An active initializing/corrupt claim has no trustworthy provider subset.
+  // Hold provisioning and dispatch conservatively until its owner repairs or
+  // aborts, rather than treating unsafe IO as permission to duplicate signup.
+  for (let i = 0; i < active.length; i++) if (!states[i] && await blockingClaim(active[i]!)) {
+    const all = new Set(knownAdapters);
+    return { owned: all, pending: all, verifying: new Set() };
+  }
+  const valid = states.filter((state): state is State => state !== undefined && state.expires > Date.now());
+  if (!valid.length) return;
+  return {
+    owned: new Set(valid.flatMap(state => state.owned)), pending: new Set(valid.flatMap(state => state.pending)),
+    verifying: new Set(valid.flatMap(state => state.verifying)),
+    ...(valid.some(state => state.anonymousKilo === true && state.owned.includes('kilo')) ? { anonymousKilo: true as const } : {}),
+    ...(valid.every(state => state.background === true) ? { background: true as const } : {}),
+    ...(valid.some(state => state.kiloAccount === true && state.owned.includes('kilo')) ? { kiloAccount: true as const } : {})
+  };
 }
 
 /** Claim before starting the daemon. Keep this owner alive while later signups run. */
@@ -202,37 +194,41 @@ export async function beginSetupSession(directory: string, ids: readonly string[
       const targetVerifying = transition?.verifying ?? verifying;
       const targetAnonymousKilo = transition?.anonymousKilo ?? anonymousKilo;
       const targetKiloRouteExplicit = transition?.kiloRouteExplicit ?? kiloRouteExplicit;
-      const temporary = join(path, `state.${randomUUID()}.tmp`), nextExpiry = Date.now() + ttl;
-      try {
-        const state: State = { version: 1, id, pid, expires: nextExpiry, owned: [...targetOwned],
-          pending: [...targetPending], verifying: [...targetVerifying],
-          ...(targetAnonymousKilo ? { anonymousKilo: true } : {}),
-          ...(background ? { background: true } : {}),
-          ...(background && targetKiloRouteExplicit && !targetAnonymousKilo ? { kiloAccount: true } : {}) };
-        await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
-        const publish = async (): Promise<boolean> => {
-          if (options?.signal?.aborted) return false;
-          // Slow IO must not resurrect a lease after its TTL or watchdog abort.
-          await assertOwner();
-          if (options?.signal?.aborted) return false;
-          await rename(temporary, join(path, 'state.json'));
-          // Publication occurred at rename. Notify the caller immediately so a
+      const nextExpiry = Date.now() + ttl;
+      const state: State = { version: 1, id, pid, expires: nextExpiry, owned: [...targetOwned],
+        pending: [...targetPending], verifying: [...targetVerifying],
+        ...(targetAnonymousKilo ? { anonymousKilo: true } : {}),
+        ...(background ? { background: true } : {}),
+        ...(background && targetKiloRouteExplicit && !targetAnonymousKilo ? { kiloAccount: true } : {}) };
+      const publish = async (): Promise<boolean> => {
+        if (options?.signal?.aborted) return false;
+        const published = await writeAtomicPrivateFileUnlocked(join(path, 'state.json'), JSON.stringify(state), {
+          createDirectory: false,
+          // Stage first, then recheck right before rename: slow IO must not
+          // resurrect a lease after its TTL, watchdog abort, or caller cancel.
+          beforeRename: async () => {
+            if (options?.signal?.aborted) return false;
+            await assertOwner();
+            return !options?.signal?.aborted;
+          },
+          // Publication occurs at rename. Notify the caller immediately so a
           // concurrent session.close() or abort cannot roll back a committed release.
-          options?.onPublished?.();
-          expires = nextExpiry; initialized = true;
-          transition?.apply();
-          if (!closed && !controller.signal.aborted) armExpiry();
-          if (controller.signal.aborted || expires <= Date.now()) {
-            if (options?.onPublished) return true;
-            throw unavailable();
-          }
-          return true;
-        };
-        if (options?.commit) {
-          return await options.commit(publish);
+          onRenamed: options?.onPublished
+        });
+        if (!published) return false;
+        expires = nextExpiry; initialized = true;
+        transition?.apply();
+        if (!closed && !controller.signal.aborted) armExpiry();
+        if (controller.signal.aborted || expires <= Date.now()) {
+          if (options?.onPublished) return true;
+          throw unavailable();
         }
-        return await publish();
-      } finally { await rm(temporary, { force: true }); }
+        return true;
+      };
+      if (options?.commit) {
+        return await options.commit(publish);
+      }
+      return await publish();
     }).catch(error => {
       if (error === invalidCall) throw unavailable();
       fail();

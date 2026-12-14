@@ -20,7 +20,6 @@ export function visibleLength(text: string): number {
   return [...stripVTControlCharacters(text)].length;
 }
 
-// Truncate to at most `width` visible columns while keeping ANSI style codes balanced.
 export function fitAnsi(text: string, width: number): string {
   if (width <= 0) return '';
   if (visibleLength(text) <= width) return text;

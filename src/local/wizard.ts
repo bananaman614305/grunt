@@ -1,4 +1,4 @@
-import { hasOwnerMode } from './private-file.js';
+import { hasOwnerMode, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
@@ -26,14 +26,14 @@ import { beginSetupSession, readKiloRoute } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult, SignupAttemptVerifyResult } from './signup-attempt.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, serviceEnvironmentTokens, systemdEnvironment, systemdQuote, xml } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, launchAgent, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceEnvironmentTokens, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
 import { validSetupCall } from './tool-validation.js';
 import { SetupRefusal, setupFailureReason } from './setup-failure.js';
 import { accountParkedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
-import { fetchStatus } from './daemon-client.js';
+import { fetchStatus, installedPort, parsePort } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
 import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-version.js';
 import { registerWindowsService, removeWindowsService, startWindowsService, stopWindowsService, taskScheduler, windowsService, writeWindowsLauncher } from './windows-service.js';
@@ -193,23 +193,15 @@ async function readVerifiedServiceSources(directory: string): Promise<string[] |
     }
     if (!['linux', 'darwin'].includes(process.platform)) return;
     const linux = process.platform === 'linux';
-    const name = 'grunt';
-    const file = linux
-      ? join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', `${name}.service`)
-      : join(homedir(), 'Library', 'LaunchAgents', `ai.${name}.service.plist`);
-    const info = await lstat(file);
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) return;
+    const file = serviceFilePath(linux);
+    if (!isSafeServiceFile(await lstat(file))) return;
     const contents = await readFile(file, 'utf8');
     const entry = join(normalizedDir, 'runtime', daemonFile);
-    const previousEntry = join(dirname(entry), legacyDaemonFile);
-    const replacement = replaceServiceEntry(contents, linux, previousEntry, entry);
-    if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) return;
+    if (serviceEntryReplacement(contents, linux, join(dirname(entry), legacyDaemonFile), entry) === undefined) return;
     let effective: NodeJS.ProcessEnv;
     if (linux) {
       const [loadState, envValue, files, unset] = await Promise.all(
-        ['LoadState', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment'].map(property =>
-          run('systemctl', ['--user', 'show', `${name}.service`, '-p', property, '--value'])
-        )
+        ['LoadState', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment'].map(property => systemdServiceProperty(run, property))
       ) as [string, string, string, string];
       if (loadState.trim() !== 'loaded') return;
       const removedSettings = serviceEnvironmentTokens(unset).map(value => value.split('=', 1)[0]!);
@@ -275,7 +267,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   // npx cache entries can disappear. Keep a backend runtime outside that cache.
   const dist = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../dist/' : '../', import.meta.url));
   const port = gruntEnv('PORT') || '8788';
-  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid grunt service port. Set GRUNT_PORT to 1-65535 (or unset it), then run: npx usegrunt setup');
+  parsePort(port, { errorMessage: 'Invalid grunt service port. Set GRUNT_PORT to 1-65535 (or unset it), then run: npx usegrunt setup' });
   const entry = join(runtime, daemonFile);
   const env: Record<string, string> = { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: port, GRUNT_SOURCES: selected.join(',') };
   if (process.platform !== 'win32') env.PATH = process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
@@ -321,8 +313,8 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     const existing = await stage(() => windowsService(directory, run));
     if (existing?.state === 1) throw new Error(withRunHint('Enable the installed Grunt task in Task Scheduler, then rerun setup.', windowsTaskEnableCommand(existing.identity), 'npx usegrunt setup'));
     const effective = existing?.environment ?? env;
-    const port = effective.GRUNT_PORT;
-    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
+    const port = effective.GRUNT_PORT ?? '';
+    parsePort(port, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}` });
     const sources = effective.GRUNT_SOURCES;
     const anchorSources = sources === undefined ? undefined : [...new Set(sources.split(',').map(id => id.trim()).filter(Boolean))];
     const writePool = anchorSources !== undefined && (
@@ -390,19 +382,15 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     if (windows) { process.off('SIGINT', cancel); process.off('SIGTERM', cancel); }
     if (!keepBackup) await rm(temporary, { recursive: true, force: true });
   }
-  await stage(() => writeFile(join(directory, 'installed-sources.json'), JSON.stringify(selected), { mode: 0o600 }));
-  const portStage = join(directory, `.installed-port-${randomUUID()}`);
-  try {
-    await stage(() => writeFile(portStage, JSON.stringify(Number(effectivePort)), { flag: 'wx', mode: 0o600 }));
-    await stage(() => rename(portStage, join(directory, 'installed-port.json')));
-  } finally { await rm(portStage, { force: true }); }
+  await stage(() => writeAtomicPrivateFileUnlocked(join(directory, 'installed-sources.json'), JSON.stringify(selected)));
+  await stage(() => writeAtomicPrivateFileUnlocked(join(directory, 'installed-port.json'), JSON.stringify(Number(effectivePort))));
 }
 export async function installBackgroundService(entry: string, env: Record<string, string>, options: {
   signal?: AbortSignal; selectedSources?: readonly string[]; registry?: Registry;
   allowEmptyAutomaticPool?: boolean;
   installRuntime?: () => Promise<void>; restoreRuntime?: () => Promise<void>;
 } = {}) {
-  const name = 'grunt';
+  const name = SERVICE_NAME;
   const stage = async <T>(operation: () => Promise<T>) => {
     options.signal?.throwIfAborted();
     const result = await operation();
@@ -413,31 +401,28 @@ export async function installBackgroundService(entry: string, env: Record<string
   options.signal?.throwIfAborted();
   const linux = process.platform === 'linux';
   const domain = `gui/${process.getuid!()}`;
-  const file = linux
-    ? join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', `${name}.service`)
-    : join(homedir(), 'Library', 'LaunchAgents', `ai.${name}.service.plist`);
+  const file = serviceFilePath(linux);
   let existingContents: string | undefined;
   const read = async (binary: string, args: string[]) =>
     (await stage(() => promisify(execFile)(binary, args, { timeout: 10000, ...(options.signal ? { signal: options.signal } : {}) }))).stdout.trimEnd();
   try {
     const info = await stage(() => lstat(file));
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) throw new Error(withRunHint('The existing Grunt service file is unsafe.', privateFileFixCommand(file), 'npx usegrunt setup'));
+    if (!isSafeServiceFile(info)) throw new Error(withRunHint('The existing Grunt service file is unsafe.', privateFileFixCommand(file), 'npx usegrunt setup'));
     existingContents = await stage(() => readFile(file, 'utf8'));
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   if (existingContents !== undefined) {
     const contents = existingContents;
-    const previousEntry = join(dirname(entry), legacyDaemonFile);
-    const replacement = replaceServiceEntry(contents, linux, previousEntry, entry);
-    if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
-    const property = (prop: string) => read('systemctl', ['--user', 'show', `${name}.service`, '-p', prop, '--value']);
+    const replacement = serviceEntryReplacement(contents, linux, join(dirname(entry), legacyDaemonFile), entry);
+    if (replacement === undefined) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
+    const property = (prop: string) => systemdServiceProperty(read, prop);
     const plist = (key: string, format: string) => read('plutil', ['-extract', key, format, '-o', '-', file]);
     const effective: NodeJS.ProcessEnv = linux ? serviceEnvironment(await property('Environment'))
       : { GRUNT_CONFIG_DIR: await plist('EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw'),
         GRUNT_PORT: await plist('EnvironmentVariables.GRUNT_PORT', 'raw'),
         GRUNT_SOURCES: await plist('EnvironmentVariables.GRUNT_SOURCES', 'raw').catch(() => undefined) };
     if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error(`The existing Grunt service uses a different configuration directory; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
-    const port = effective.GRUNT_PORT;
-    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
+    const port = effective.GRUNT_PORT ?? '';
+    parsePort(port, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}` });
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
     const uniqueServiceSources = serviceSources === undefined ? undefined : [...new Set(serviceSources)];
     const canWritePool = uniqueServiceSources !== undefined && (
@@ -456,11 +441,7 @@ export async function installBackgroundService(entry: string, env: Record<string
     await options.installRuntime?.();
     const recoveryRun = async (binary: string, args: string[]) =>
       (await promisify(execFile)(binary, args, { timeout: 30000 })).stdout;
-    const replace = async (value: string) => {
-      const temporary = file + '-' + randomUUID();
-      try { await writeFile(temporary, value, { mode: 0o600, flag: 'wx' }); await rename(temporary, file); }
-      finally { await rm(temporary, { force: true }); }
-    };
+    const replace = (value: string) => writeAtomicPrivateFileUnlocked(file, value, { createDirectory: false });
     let replaced = false, activating = false;
     try {
       if (replacement !== contents) {
@@ -559,11 +540,10 @@ export async function serviceSources(run: Systemctl = systemctl): Promise<{ sour
   return { sources: value.split(',').map(id => id.trim()), origin, variable };
 }
 async function setupPort() {
-  try {
-    const saved: unknown = JSON.parse(await readFile(join(configRoot(), 'installed-port.json'), 'utf8'));
-    if (typeof saved === 'number' && Number.isInteger(saved) && saved >= 1 && saved <= 65535) return saved;
-  } catch { /* A new installation uses its requested port until service admission. */ }
-  return Number(gruntEnv('PORT') || '8788');
+  // A new installation uses its requested port until service admission.
+  const requested = Number(gruntEnv('PORT') || '8788');
+  if (!await access(join(configRoot(), 'installed-port.json')).then(() => true, () => false)) return requested;
+  return installedPort(process.env).catch(() => requested);
 }
 export async function checkServiceSources(unavailable: string[], notify = console.log, adapters = ['opencode'], read = serviceSources) {
   const unit = await read();
@@ -617,7 +597,10 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
             failure = undefined;
             if (headerVersion) verifiedVersion = headerVersion;
           }
-        } catch { failure = 'grunt did not answer'; }
+        } catch {
+          wait.signal?.throwIfAborted();
+          failure = 'grunt did not answer';
+        }
         // Retry only while grunt still runs this adapter's background setup. Each attempt
         // is a new prompt, so the router does not keep a fallback source from an earlier try.
         if (!failure || wait.retryPreparing === false || !preparing || Date.now() + wait.interval > deadline) break;
@@ -804,7 +787,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         ? chooseSetupHarness(table, { onStatus: status => { harnessStatus = status; } })
         : actions.chooseHarness!(table))
       : undefined;
-    // Keys pressed from here on are ignored rather than echoed into the output.
     table.captureKeys();
     if (revised) {
       if (harnessStatus === 'installed') console.log(ui.success('Installed Pi signup helper'));
@@ -1128,7 +1110,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       tableStarted = true;
       table.start();
     }
-    // Finish the table and restore terminal mode before configuring harnesses or connecting Squire.
     table.finish();
     if (revised && !tableStarted && firstReadyId) {
       console.log(ui.success(`First free provider ready (${firstReadyId})`));

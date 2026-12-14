@@ -1,6 +1,5 @@
 import { configRoot } from '../brand.js';
 import { isCancel, password } from '@clack/prompts';
-import { BrowserSquire } from './setup.js';
 import {
   PROVIDER_DIRECT_ORIGINS,
   defaultProviderOrigin,
@@ -131,7 +130,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
       }
     }
     const pinned = validateDirectOrigin(provider, origin ?? defaultProviderOrigin(provider));
-    const owned = io.squire ? undefined : new BrowserSquire(io.signal ? { signal: io.signal } : {});
+    const owned = io.squire ? undefined : new (await import('./setup.js')).BrowserSquire(io.signal ? { signal: io.signal } : {});
     const squire = io.squire ?? owned!;
     try {
       await owned?.connect();

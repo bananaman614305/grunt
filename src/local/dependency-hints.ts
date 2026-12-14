@@ -190,19 +190,20 @@ interface LinuxPackageNames {
   generic: string;
 }
 
-function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
-  if (platform !== 'win32') return env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
-  const entry = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH');
-  return entry?.[1] ?? '';
+/** The PATH value from `env`, matching the key case-insensitively on Windows. */
+export function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'win32') return env.PATH;
+  return Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1];
 }
 
-function defaultHasCommand(binary: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
+/** True when `binary` resolves on PATH (or, for `nvm`, through NVM_DIR) for the given environment and platform. */
+export function defaultHasCommand(binary: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
   if (platform !== 'win32' && binary === 'nvm') {
     const nvmDir = env.NVM_DIR || join(homedir(), '.nvm');
     if (existsSync(join(nvmDir, 'nvm.sh'))) return true;
   }
   const delimiter = platform === 'win32' ? ';' : ':';
-  const rawPath = envPathValue(env, platform);
+  const rawPath = envPathValue(env, platform) ?? (platform === 'win32' ? '' : '/usr/local/bin:/usr/bin:/bin');
   const extensions = platform === 'win32'
     ? ['', '.exe', '.cmd', '.bat', '.com']
     : [''];
@@ -214,9 +215,7 @@ function defaultHasCommand(binary: string, env: NodeJS.ProcessEnv, platform: Nod
       try {
         accessSync(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK);
         return true;
-      } catch {
-        // Try next candidate.
-      }
+      } catch { /* next candidate */ }
     }
   }
   return false;

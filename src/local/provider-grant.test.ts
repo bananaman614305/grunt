@@ -2,7 +2,8 @@ import { expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { firstWorkingGrant, resolveProviderCredential } from './provider-grant.js';
+import { firstWorkingGrant, resolveProviderCredential, resolveSquireGrant } from './provider-grant.js';
+import { SetupOwnerAction } from './setup-failure.js';
 import { SourceError } from './source.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
 
@@ -34,6 +35,18 @@ it('stops selecting keys when an availability check is cancelled', async () => {
     throw reason;
   }, controller.signal)).rejects.toBe(reason);
   expect(grant).toHaveBeenCalledTimes(1);
+});
+
+it('stops at a pending owner approval instead of falling back to a Squire egress grant', async () => {
+  const approval = new SetupOwnerAction('approval required', 'Squire passkey approval required to export beatapi key.');
+  const grant = vi.fn(async () => valid);
+  const squire = {
+    credentials: { list: vi.fn(async () => []), grant },
+    materializeDirectVaultGrant: vi.fn(async () => { throw approval; })
+  };
+  await expect(resolveSquireGrant('beatapi', 'vault://beatapi', squire, { background: true, exportToVault: true })).rejects.toBe(approval);
+  expect(squire.materializeDirectVaultGrant).toHaveBeenCalledTimes(1);
+  expect(grant).not.toHaveBeenCalled();
 });
 
 it('resolves an interrupted staged rotation to the vault key with the receipt bound to it', async () => {

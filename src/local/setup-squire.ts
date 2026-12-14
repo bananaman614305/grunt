@@ -71,8 +71,8 @@ export type SquireCredentialExportResult =
   | { status: 'approval_pending'; approval_id: string; approval_url: string; expires_at?: string }
   | { status: 'refused'; reason: string };
 
-// The browser adapter implements this narrow setup contract. It does not use
-// the SDK's legacy runs API. Grunt drives its own browser session.
+// The setup contract the browser adapter implements. Grunt drives its own
+// browser session.
 export interface SetupSquire extends SquireGrantSource {
   credentials: {
     list(): Promise<SquireCredential[]>;
@@ -124,7 +124,8 @@ export async function listSquireApiKeyCredentials(
     && (item.auth_strategy == null || item.auth_strategy === 'api_key')
     && Array.isArray(item.field_names)
     && item.field_names.length === 1
-    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!);
+    && typeof item.field_names[0] === 'string'
+    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]);
   const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
     item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
   );

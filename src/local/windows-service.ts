@@ -73,10 +73,12 @@ export async function stopWindowsService(directory: string, run: Run) {
   const idle = (task: Task | undefined) => task !== undefined && (task.state === 1 || task.state === 3);
   if (idle(await query(directory, run))) return;
   await run(taskScheduler, ['/end', '/tn', taskName(directory)]);
-  for (let attempt = 0; attempt < 20; attempt++) {
+  const deadline = Date.now() + 5000;
+  for (let wait = 100; Date.now() < deadline; wait = Math.min(wait * 2, 1000)) {
     if (idle(await query(directory, run))) return;
-    await delay(250);
+    await delay(Math.min(wait, Math.max(0, deadline - Date.now())));
   }
+  if (idle(await query(directory, run))) return;
   throw new Error(`Could not confirm the Grunt Windows task is stopped. Run: schtasks.exe /end /tn ${taskName(directory)}`);
 }
 

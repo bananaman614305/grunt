@@ -1,32 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { captureVerificationState } from './verification.js';
+import { open, readdir, realpath, rm } from 'node:fs/promises';
+import { isAbsolute, join, relative, sep } from 'node:path';
+import { captureVerificationState, ensureVerificationDirectory, readVerificationJson, writeVerificationJson } from './verification.js';
 import { parseVerificationBrokerRequest } from './verification-broker.js';
+import { logSetupDebug } from './setup-debug.js';
 import type { VerificationBroker, VerificationBrokerStatus } from './verification-broker.js';
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const name = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/;
 const object = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const within = (a: string, b: string) => a === b || relative(a, b) !== '..' && !relative(a, b).startsWith('..' + sep) && !isAbsolute(relative(a, b));
-async function privateDirectory(path: string) {
-  if (!isAbsolute(path) || path !== resolve(path)) throw new Error('Broker channels require canonical absolute private directories.');
-  await mkdir(path, { recursive: true, mode: 0o700 }); const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) || await realpath(path) !== path) throw new Error('Unsafe verification broker channel.');
-}
-async function read(path: string, limit: number) {
-  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { const st = await f.stat(); if (!st.isFile() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) || st.size > limit) throw new Error('Unsafe verification broker message.'); const bytes = Buffer.alloc(limit + 1); const read = await f.read(bytes, 0, bytes.length, 0); const after = await f.stat();
-    if (read.bytesRead > limit || read.bytesRead !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) throw new Error('Verification broker message changed while reading.');
-    return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8')) as unknown; }
-  finally { await f.close(); }
-}
-async function atomic(path: string, value: unknown) {
-  const temporary = join(dirname(path), `.verification-message-${randomUUID()}.tmp`);
-  try { await writeFile(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
-}
+const privateDirectory = (path: string) => ensureVerificationDirectory(path, {
+  notCanonical: () => new Error('Broker channels require canonical absolute private directories.'),
+  unsafe: () => new Error('Unsafe verification broker channel.')
+});
+const read = (path: string, limit: number) => readVerificationJson(path, limit, {
+  unsafe: () => new Error('Unsafe verification broker message.'),
+  changed: () => new Error('Verification broker message changed while reading.')
+});
+const atomic = writeVerificationJson;
 const parseId = (v: unknown) => {
   const o = object(v);
   if (Object.keys(o).length !== 1 || typeof o.id !== 'string' || !uuid.test(o.id)) throw new Error('Provide the verification id returned by the host broker.');
@@ -92,7 +85,8 @@ export async function tickVerificationBroker(options: VerificationBrokerChannels
       if (entry.isSymbolicLink() || !entry.isFile()) throw new Error('Unsafe queued request.');
       value = parseVerificationBrokerRequest(await read(path, 8192));
       if (object(value).id !== id) throw new Error('Verification request id mismatch.');
-    } catch {
+    } catch (error) {
+      logSetupDebug(`verification request ${id}`, error);
       // Invalid transport is rejected without removing or following attacker-chosen paths.
       await atomic(join(resultPath, id + '.json'), { version: 1, id, state: 'failed', code: 'invalid_request' });
       await rm(path, { force: true });
@@ -101,7 +95,10 @@ export async function tickVerificationBroker(options: VerificationBrokerChannels
     const request = parseVerificationBrokerRequest(value);
     let response: VerificationBrokerStatus;
     try { response = await options.broker.run(request, options.signal); }
-    catch { response = { version: 1, id, planId: request.planId, checkId: request.checkId, state: 'failed', code: 'execution_failed' }; }
+    catch (error) {
+      logSetupDebug(`verification ${id}`, error);
+      response = { version: 1, id, planId: request.planId, checkId: request.checkId, state: 'failed', code: 'execution_failed' };
+    }
     results.push(response); await atomic(join(resultPath, id + '.json'), response);
     if (response.state === 'completed' || response.state === 'failed') await rm(path, { force: true });
   }

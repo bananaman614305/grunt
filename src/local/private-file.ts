@@ -30,11 +30,16 @@ export function hashFileBuffer(content: Buffer | undefined): string | undefined 
   return content ? createHash('sha256').update(content).digest('hex') : undefined;
 }
 
+const isMissing = (error: unknown) => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+};
+
 export async function readPrivateFileSnapshotUnlocked(path: string): Promise<Buffer | undefined> {
   try { return await readFile(path); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    return undefined;
+    if (isMissing(error)) return undefined;
+    throw error;
   }
 }
 
@@ -51,17 +56,14 @@ function isSqliteBusy(error: unknown): boolean {
   return code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED' || /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
 }
 
-async function ensurePrivateLockFile(lockPath: string): Promise<void> {
+async function ensurePrivateLockFile(lockPath: string, unsafeMessage: string): Promise<void> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await openPrivateFile(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    handle = await openPrivateFile(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
     const stat = await handle.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) {
-      throw new Error('Unsafe private file lock');
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Unsafe private file lock') throw error;
-    throw new Error('Unsafe private file lock');
+    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw new Error(unsafeMessage);
+  } catch {
+    throw new Error(unsafeMessage);
   } finally {
     await handle?.close();
   }
@@ -93,9 +95,7 @@ async function ensureLockDirectory(): Promise<string> {
       if (info.isDirectory() && !info.isSymbolicLink() && hasOwnerMode(info, 0o700)) {
         return await realpath(dir).catch(() => dir);
       }
-    } catch {
-      // Try next candidate lock root.
-    }
+    } catch { /* next candidate */ }
   }
   throw new Error('Could not prepare private file lock directory');
 }
@@ -123,13 +123,22 @@ async function lockPathForTarget(targetPath: string, lockRoot: string): Promise<
   return join(lockRoot, `${stripe}.lock.db`);
 }
 
+export interface SqliteLockOptions {
+  signal?: AbortSignal | undefined;
+  timeoutMs?: number | undefined;
+  /** Error message when the wait passes `timeoutMs`. */
+  timeoutMessage?: string | undefined;
+  /** Error message when the lock database is not a private regular file. */
+  unsafeMessage?: string | undefined;
+}
+
 async function acquireSqliteLock<T>(
   lockPath: string,
   work: () => Promise<T>,
-  options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
+  options: SqliteLockOptions = {}
 ): Promise<T> {
   options.signal?.throwIfAborted();
-  await ensurePrivateLockFile(lockPath);
+  await ensurePrivateLockFile(lockPath, options.unsafeMessage ?? 'Unsafe private file lock');
 
   const { createClient } = await import('@libsql/client');
   const db = createClient({ url: pathToFileURL(lockPath).href, concurrency: 1 });
@@ -149,7 +158,7 @@ async function acquireSqliteLock<T>(
       } catch (error) {
         if (!isSqliteBusy(error)) throw error;
         if (Date.now() >= deadline) {
-          throw new Error('Timed out waiting for private file lock');
+          throw new Error(options.timeoutMessage ?? 'Timed out waiting for private file lock');
         }
         await delay(10 + Math.floor(Math.random() * 15), undefined, options.signal ? { signal: options.signal } : undefined);
       }
@@ -188,7 +197,7 @@ async function waitForChain(previous: Promise<void>, signal?: AbortSignal): Prom
 async function serializeLockKey<T>(
   lockPath: string,
   work: () => Promise<T>,
-  options: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined } = {}
+  options: SqliteLockOptions = {}
 ): Promise<T> {
   options.signal?.throwIfAborted();
   const previous = lockChains.get(lockPath) ?? Promise.resolve();
@@ -201,7 +210,7 @@ async function serializeLockKey<T>(
     await waitForChain(previous, options.signal);
     acquired = true;
     options.signal?.throwIfAborted();
-    return await acquireSqliteLock(lockPath, work, options);
+    return await work();
   } finally {
     if (acquired) {
       release();
@@ -213,6 +222,23 @@ async function serializeLockKey<T>(
       });
     }
   }
+}
+
+/**
+ * Holds an OS-released cross-process lock on the SQLite database at `lockPath`
+ * (a write transaction that the OS drops on exit or SIGKILL), serialized first
+ * within this process. Callers own the location and privacy of `lockPath`'s
+ * directory.
+ */
+export async function withSqliteLockFile<T>(
+  lockPath: string,
+  work: () => Promise<T>,
+  options: SqliteLockOptions = {}
+): Promise<T> {
+  // Canonicalize only the directory so a symlinked lock database is opened (and
+  // rejected) as itself rather than through its target.
+  const queueKey = join(await canonicalizeLockTarget(dirname(resolve(lockPath))), basename(lockPath));
+  return serializeLockKey(queueKey, () => acquireSqliteLock(lockPath, work, options), options);
 }
 
 /**
@@ -236,7 +262,8 @@ export async function withLockedPrivateFiles<T>(
   const lockPaths = [...new Set(await Promise.all(paths.map(filePath => lockPathForTarget(filePath, lockRoot))))].sort();
   const runAt = (index: number): Promise<T> => {
     if (index >= lockPaths.length) return work();
-    return serializeLockKey(lockPaths[index]!, () => runAt(index + 1), options);
+    const lockPath = lockPaths[index]!;
+    return serializeLockKey(lockPath, () => acquireSqliteLock(lockPath, () => runAt(index + 1), options), options);
   };
   return runAt(0);
 }
@@ -273,17 +300,86 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
   }
 }
 
-async function writeAtomicUnlocked(
+/**
+ * Creates `directory` (mode 0700) when asked and fails with `message` unless it
+ * is a real directory, not a symlink, owned by this user with mode 0700.
+ */
+export async function ensurePrivateDirectory(
+  directory: string,
+  options: { create?: boolean | undefined; message?: string | undefined } = {}
+): Promise<void> {
+  if (options.create) await mkdir(directory, { recursive: true, mode: 0o700 });
+  const stat = await lstat(directory);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) {
+    throw new Error(options.message ?? 'Unsafe private directory');
+  }
+}
+
+/**
+ * Reads and parses a small private JSON file without following symlinks or
+ * blocking on FIFOs. Returns undefined when the file is absent; throws `message`
+ * when it is not a private regular file within `maxBytes`. `mode` is the exact
+ * permission the file must carry (default 0600); pass `mask: 0o077` with
+ * `mode: 0` to accept any owner-only mode.
+ */
+/**
+ * Reads a small owner-only JSON file without following symlinks. A missing
+ * file reads as undefined and other open failures throw `message`, unless
+ * `rawOpenErrors` rethrows every open failure unchanged. `afterOpen` runs once
+ * the file is open and before it is checked or parsed.
+ */
+export async function readPrivateJson(
+  path: string,
+  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined; rawOpenErrors?: boolean | undefined; afterOpen?: (() => Promise<void>) | undefined } = {}
+): Promise<unknown> {
+  const message = options.message ?? 'Unsafe private file';
+  let file;
+  try {
+    file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (options.rawOpenErrors) throw error;
+    if (isMissing(error)) return undefined;
+    throw new Error(message, { cause: error });
+  }
+  try {
+    await options.afterOpen?.();
+    const stat = await file.stat();
+    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > (options.maxBytes ?? 1024 * 1024)) {
+      throw new Error(message);
+    }
+    return JSON.parse(await file.readFile('utf8')) as unknown;
+  } finally {
+    await file.close();
+  }
+}
+
+/**
+ * Writes `content` to a sibling temporary file and renames it over `path`.
+ * Does not take the cross-process lock; callers either hold their own lock or
+ * own the file exclusively.
+ */
+export async function writeAtomicPrivateFileUnlocked(
   path: string,
   content: string | Uint8Array,
-  options: { mode?: number | undefined; signal?: AbortSignal | undefined } = {}
-): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  options: {
+    mode?: number | undefined;
+    signal?: AbortSignal | undefined;
+    createDirectory?: boolean | undefined;
+    /** Runs after the temporary file is staged; returning false discards it without renaming. */
+    beforeRename?: (() => Promise<boolean> | boolean) | undefined;
+    /** Runs synchronously right after the rename publishes the file. */
+    onRenamed?: (() => void) | undefined;
+  } = {}
+): Promise<boolean> {
+  if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx' });
     options.signal?.throwIfAborted();
+    if (options.beforeRename && !await options.beforeRename()) return false;
     await rename(temporary, path);
+    options.onRenamed?.();
+    return true;
   } finally {
     await rm(temporary, { force: true });
   }
@@ -297,7 +393,7 @@ export async function writePrivateFileAtomic(
   const observer = privateFileObserverStorage.getStore();
   await serializePrivateFile(path, async () => {
     const prior = observer ? await readPrivateFileSnapshotUnlocked(path) : undefined;
-    await writeAtomicUnlocked(path, content, options);
+    await writeAtomicPrivateFileUnlocked(path, content, options);
     if (observer) {
       const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content);
       observer({ path: resolve(path), prior, writtenHash: hashFileBuffer(buf) });
@@ -341,7 +437,7 @@ export async function modifyPrivateFileAtomic<T>(
       }
       return outcome.result;
     }
-    await writeAtomicUnlocked(path, outcome.next, options);
+    await writeAtomicPrivateFileUnlocked(path, outcome.next, options);
     if (observer) {
       const buf = typeof outcome.next === 'string' ? Buffer.from(outcome.next, 'utf8') : Buffer.from(outcome.next);
       observer({ path: resolve(path), prior: current, writtenHash: hashFileBuffer(buf) });
@@ -363,18 +459,47 @@ export async function readPrivateFileHash(path: string): Promise<string | undefi
  * the same cross-process per-path lock and restores `prior` (or deletes the
  * file when absent) only while the expected write is still current.
  */
+/**
+ * Compare-and-swap publish: replaces `path` with `content` only while its
+ * current contents still hash to `expectedHash` (undefined means absent).
+ * The replacement is staged first and the live file is rechecked right before
+ * the rename, under the shared per-file lock. Returns the prior contents when
+ * published, or false when the file changed.
+ */
+export async function publishPrivateFileIfCurrent(
+  path: string,
+  expectedHash: string | undefined,
+  content: Buffer
+): Promise<{ prior: Buffer | undefined } | false> {
+  return serializePrivateFile(path, async () => {
+    let prior: Buffer | undefined;
+    const published = await writeAtomicPrivateFileUnlocked(path, content, {
+      mode: 0o600,
+      beforeRename: async () => {
+        prior = await readPrivateFileSnapshotUnlocked(path);
+        return hashFileBuffer(prior) === expectedHash;
+      }
+    });
+    return published ? { prior } : false;
+  }, { createDir: true });
+}
+
+/**
+ * Restores `prior` (or removes the file when it was absent) only while the
+ * current contents still hash to `expectedWrittenHash`. The restored contents
+ * are staged first and the file is rechecked right before the rename.
+ */
 export async function restorePrivateFileIfCurrent(
   path: string,
   expectedWrittenHash: string | undefined,
   prior: Buffer | undefined
 ): Promise<boolean> {
   return serializePrivateFile(path, async () => {
-    const current = await readPrivateFileSnapshotUnlocked(path);
-    if (hashFileBuffer(current) !== expectedWrittenHash) return false;
+    const stillCurrent = async () => hashFileBuffer(await readPrivateFileSnapshotUnlocked(path)) === expectedWrittenHash;
     if (prior !== undefined) {
-      await writeAtomicUnlocked(path, prior, { mode: 0o600 });
-      return true;
+      return writeAtomicPrivateFileUnlocked(path, prior, { mode: 0o600, beforeRename: stillCurrent });
     }
+    if (!await stillCurrent()) return false;
     await rm(path, { force: true });
     return true;
   }, { createDir: prior !== undefined });

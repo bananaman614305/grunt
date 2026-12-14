@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { hasOwnerMode, openPrivateFile, removeGroupWrite } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SQUIRE_CONNECT_COMMAND,
+  envPathValue,
   npmInstallCommand,
   privateDirFixCommand,
   privateFileFixCommand,
@@ -262,12 +262,6 @@ const defaultRun: SquireInstallRun = async (binary, args, options = {}) => {
   return stdout;
 };
 
-function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
-  if (platform !== 'win32') return env.PATH;
-  const entry = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH');
-  return entry?.[1];
-}
-
 async function isRegularFile(filePath: string): Promise<boolean> {
   try {
     return (await stat(filePath)).isFile();
@@ -408,16 +402,9 @@ async function ensurePrivateDir(dirPath: string): Promise<void> {
 async function readManifestFromPackageDir(packageDir: string, strictOwned: boolean): Promise<{ name?: unknown; version?: unknown }> {
   const manifestPath = join(packageDir, 'package.json');
   if (strictOwned) {
-    const file = await openPrivateFile(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || !hasOwnerMode(info, 0o000, 0o022) || info.size > MAX_MANIFEST_BYTES) {
-        throw new Error('Managed Squire package manifest is unsafe');
-      }
-      return JSON.parse(await file.readFile('utf8')) as { name?: unknown; version?: unknown };
-    } finally {
-      await file.close();
-    }
+    return await readPrivateJson(manifestPath, {
+      maxBytes: MAX_MANIFEST_BYTES, mode: 0o000, mask: 0o022, message: 'Managed Squire package manifest is unsafe', rawOpenErrors: true
+    }) as { name?: unknown; version?: unknown };
   }
   const info = await stat(manifestPath);
   if (!info.isFile() || info.size > MAX_MANIFEST_BYTES) {
@@ -708,13 +695,7 @@ async function writeUpdateState(directory: string, state: SquireUpdateState): Pr
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
     await ensurePrivateDir(runtimeRoot);
-    const temporary = join(runtimeRoot, `.${STATE_FILENAME}-${randomUUID()}`);
-    try {
-      await writeFile(temporary, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600 });
-      await rename(temporary, join(runtimeRoot, STATE_FILENAME));
-    } finally {
-      await rm(temporary, { force: true });
-    }
+    await writeAtomicPrivateFileUnlocked(join(runtimeRoot, STATE_FILENAME), JSON.stringify(state) + '\n', { createDirectory: false });
   } catch {
     // Cooldown metadata is best-effort; never break embedded signup if writing state fails.
   }
@@ -1211,13 +1192,7 @@ export async function probeSquireClientEntry(
 }
 
 export async function saveSquireClientPath(directory: string) {
-  const temporary = join(directory, `.${HINT_FILENAME}-${randomUUID()}`);
-  try {
-    await writeFile(temporary, packagedClient(), { flag: 'wx', mode: 0o600 });
-    await rename(temporary, join(directory, HINT_FILENAME));
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await writeAtomicPrivateFileUnlocked(join(directory, HINT_FILENAME), packagedClient(), { createDirectory: false });
 }
 
 export async function squireClientPath(directory: string, options?: SquireResolutionOptions): Promise<string> {
