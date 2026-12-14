@@ -3,7 +3,7 @@ import { diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { createVaultReceiptStore, validatePinnedProviderGrant, type ProviderGrant } from './provider-grant.js';
+import { assertFreshReceipt, createVaultReceiptStore, RECEIPT_MAX_AGE_MS, validatePinnedProviderGrant, type ProviderGrant } from './provider-grant.js';
 import { credentialFingerprint } from './vault.js';
 import { PromptPolicyRefusal } from './provider-error.js';
 import { clampMaxTokens, extractCatalogTokenLimits, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
@@ -17,7 +17,7 @@ export const POLLINATIONS_MODEL = 'community/morriszdweck/glm-5.3-flash-free';
 export const POLLINATIONS_WIRE_MODEL = `${POLLINATIONS_MODEL},`;
 export const POLLINATIONS_RETURNED_MODEL = 'poe/GLM-5.3-Flash-T';
 export const POLLINATIONS_ORIGIN = 'https://gen.pollinations.ai';
-export const POLLINATIONS_RECEIPT_MAX_AGE_MS = 30 * 86400000;
+export const POLLINATIONS_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 type AccessGrant = ProviderGrant;
 export interface PollinationsGrant extends AccessGrant {
   version: 1;
@@ -38,32 +38,16 @@ function accessGrant(value: unknown): AccessGrant {
 }
 function validateGrant(value: unknown): PollinationsGrant {
   const grant = object(value), access = accessGrant(value);
-  const verified = typeof grant.verified_at === 'string' ? Date.parse(grant.verified_at) : NaN;
   if (grant.version !== 1 || grant.upstream_origin !== POLLINATIONS_ORIGIN || grant.model !== POLLINATIONS_MODEL
-    || grant.free_account_verified !== true || grant.key_zero_budget_verified !== true || grant.quest_pollen_only !== true
-    || !Number.isFinite(verified) || verified > Date.now() + 60000 || Date.now() - verified > POLLINATIONS_RECEIPT_MAX_AGE_MS) throw rejected();
-  return { ...access, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL, verified_at: grant.verified_at as string,
+    || grant.free_account_verified !== true || grant.key_zero_budget_verified !== true || grant.quest_pollen_only !== true) throw rejected();
+  assertFreshReceipt(grant.verified_at, POLLINATIONS_RECEIPT_MAX_AGE_MS, rejected);
+  return { ...access, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL, verified_at: grant.verified_at,
     free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true };
 }
 export const {
   path: pollinationsGrantPath, resolve: resolvePollinationsGrant, read: readPollinationsGrant,
   writeReceipt: writePollinationsVaultReceipt, write: writePollinationsGrant
 } = createVaultReceiptStore('pollinations', validateGrant, rejected);
-
-async function readJSON(response: Response, signal: AbortSignal, limit: number): Promise<unknown> {
-  if (signal.aborted) { void response.body?.cancel().catch(() => {}); signal.throwIfAborted(); }
-  if (Number(response.headers.get('content-length')) > limit || !response.body) {
-    void response.body?.cancel().catch(() => {});
-    throw new SourceError('upstream', 'Pollinations returned an unsupported response');
-  }
-  try { return await readBoundedJson(response, signal, limit); }
-  catch (error) {
-    if (error instanceof ResponseTooLarge) {
-      throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
-    }
-    throw error;
-  }
-}
 // Nonbillable metadata only. The authoritative server's zero-budget rule
 // rejects every non-free model even when account funds exist. Quest-only keys
 // cannot consume purchased Pollen. Recheck before each actual inference.
@@ -78,7 +62,7 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
         headers: { Authorization: `Bearer ${access.token}` }, redirect: 'error', signal: combined
       });
       if (!response.ok) throw await openAiHttpFailure(response, 'Pollinations', { grant: access, endpoint: path.startsWith('/v1/models/') ? 'models' : 'account' });
-      return object(await readJSON(response, combined, 131072));
+      return await readBoundedJson(response, combined, 131072);
     };
     const pending = [get('/account/key'), get('/account/balance'), get(`/v1/models/${POLLINATIONS_MODEL}`)];
     let key, balance, catalog;
@@ -114,6 +98,7 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
   } catch (error) {
     options.signal?.throwIfAborted();
     if (signal.aborted) throw new SourceError('timeout', 'Pollinations free-access check timed out');
+    if (error instanceof ResponseTooLarge) throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
     if (error instanceof SourceError) throw error;
     throw new SourceError('upstream', 'Pollinations free-access check failed');
   }

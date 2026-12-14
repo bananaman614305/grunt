@@ -8,7 +8,7 @@ import { attachCredentialFingerprint } from './dead-key.js';
 import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { createActivityTimeout, readBoundedJson, type ActivityTimeout } from './http-transport.js';
+import { abortable, createActivityTimeout, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
@@ -70,9 +70,13 @@ export interface HttpCompletionDecode {
   toolCalls?: 'strict' | 'unique' | 'shape';
   requireText?: boolean;
   requireMessage?: boolean;
+  requireStringContent?: boolean;
   jsonLimit?: number;
-  stream?: Pick<StreamObserver, 'strictToolArgs' | 'allowAnyFinishReason' | 'allowEmptyFinishReason' | 'allowPostDoneMetadata' | 'maxReasoningOnlyMs' | 'quotaDelay'>;
+  stream?: Pick<StreamObserver, 'strictToolArgs' | 'allowAnyFinishReason' | 'allowEmptyFinishReason' | 'allowPostDoneMetadata' | 'maxReasoningOnlyMs' | 'quotaDelay' | 'maxBytes'>;
   clientStream?: boolean;
+  onStreamText?: ((delta: string) => void) | undefined;
+  onStreamReasoning?: ((delta: string) => void) | undefined;
+  json?: ((body: Record<string, unknown>, response: Response) => Completion) | undefined;
   // Not applied to truncated JSON replies.
   finish?: (reply: Completion) => Completion;
 }
@@ -102,6 +106,7 @@ export interface OpenAiHttpCompletion {
   recover?: (error: SourceError, signal: AbortSignal) => Promise<Error>;
   beforeDispatch?: () => void;
   onHttpFailure?: ((status: number) => void) | undefined;
+  unavailableMessage?: string | undefined;
   failure?: (response: Response) => Promise<Error>;
   parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
   // Checks response headers before the body is read. Throwing rejects the reply.
@@ -122,9 +127,9 @@ export interface OpenAiHttpFailureOptions {
   handleUpstreamBusy?: boolean | undefined;
   readErrorBody?: boolean | undefined;
   paymentAsRefusal?: boolean | undefined;
+  bareRateLimit?: boolean | undefined;
 }
 
-// The shared classification for a non-2xx chat completion.
 export async function openAiHttpFailure(
   response: Response,
   source: string,
@@ -154,7 +159,6 @@ export async function openAiHttpFailure(
       return new SourceError('refused', `${source} rejected prompt exceeding its context limit`, undefined, undefined, {
         httpStatus: response.status,
         ...requestLabels,
-        // A 413 rejects the body bytes; only a context-length error measures tokens.
         failureReason: response.status === 413 ? 'request_size' : 'request_context'
       });
     }
@@ -186,6 +190,7 @@ export async function openAiHttpFailure(
     httpMethod,
     endpointLabel: endpoint
   });
+  if (options.bareRateLimit && response.status === 429 && retry === undefined) rateLimit(failure);
   return options.grant ? attachCredentialFingerprint(failure, options.grant) : failure;
 }
 
@@ -218,10 +223,15 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   decode.body?.(body);
   decode.usage?.(usage, false);
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
-  if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
-  if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
-  if (decode.singleChoice && body.choices.length !== 1) throw new Error('Unexpected choice count');
+  const refused = Boolean(message.refusal || choice.finish_reason === 'content_filter');
+  if ((decode.strictJsonFinish || decode.singleChoice && !refused) && body.choices.length !== 1) {
+    throw new Error('Unexpected choice count');
+  }
+  if (refused) throw new PromptPolicyRefusal(`${source} refused the request`);
+  if (decode.requireStringContent && message.content !== undefined && message.content !== null && typeof message.content !== 'string') {
+    throw new Error('Invalid completion content');
+  }
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
@@ -297,7 +307,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   try {
     let response: Response;
     try {
-      response = await dispatchOpenAiCompletion(spec, signal);
+      response = await abortable(dispatchOpenAiCompletion(spec, signal), signal);
     } catch (error) {
       stopped();
       if (!probe) {
@@ -305,7 +315,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         if (error instanceof SourceError) throw error;
       }
       const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
-      throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${source} endpoint is unavailable`, undefined, undefined, {
+      throw new SourceError(signal.aborted ? 'timeout' : 'upstream', spec.unavailableMessage ?? `${source} endpoint is unavailable`, undefined, undefined, {
         ...labels, ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {})
       });
     }
@@ -326,12 +336,15 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         deadline.touch();
         const verifyModel = decode.verifyModel;
         const usage = decode.usage;
+        const textHandler = decode.onStreamText ?? (decode.clientStream ? emitStreamText : undefined);
+        const reasoningHandler = decode.onStreamReasoning ?? (decode.clientStream ? emitStreamReasoning : undefined);
         const reply = await readPromotionalStream(response, decode.expectedModel, signal, {
           ...decode.stream,
           ...(spec.beforeEvent ? { beforeEvent: spec.beforeEvent } : {}),
           ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
           progress: () => { deadline.touch(); progress?.(); },
-          ...(decode.clientStream ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
+          ...(textHandler ? { text: textHandler } : {}),
+          ...(reasoningHandler ? { reasoning: reasoningHandler } : {}),
           failure: (reason, streamCause) => { completionFailure = reason; completionStreamCause = streamCause; },
           cleanup: () => {
             if (probe) return;
@@ -345,20 +358,24 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
       }
       const body = await readBoundedJson(response, signal, decode.jsonLimit ?? COMPLETION_MAX_BYTES);
       signal.throwIfAborted();
-      return decodeJson(body, response, source, decode);
+      return decode.json ? decode.json(body, response) : decodeJson(body, response, source, decode);
     } catch (error) {
       interrupted();
       let failure: unknown = error;
       if (!(error instanceof SourceError)) {
-        const reason = completionFailure;
+        const oversized = !probe && error instanceof ResponseTooLarge;
+        const badJson = !probe && error instanceof SyntaxError;
+        const reason = completionFailure ?? (oversized ? 'response_body' : badJson ? 'response_json' : undefined);
         const streamCause = probe ? undefined : completionStreamCause;
         const networkCode = probe ? undefined : extractNetworkCode(error);
-        const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
-        const invalid = new SourceError('upstream', `${source} returned ${description}`, undefined, undefined, !probe && (reason || streamCause || networkCode) ? {
+        const message = oversized && decode.json
+          ? `${source} response exceeded the supported size`
+          : `${source} returned ${streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion'}`;
+        const invalid = new SourceError('upstream', message, undefined, undefined, !probe && (reason || streamCause || networkCode) ? {
           ...(reason ? { failureReason: reason } : {}),
           ...(streamCause ? { streamCause } : {}),
           ...(networkCode ? { networkCode } : {}),
-          ...(streamingResponse && streamCause === 'error_event' ? { httpStatus: 200 } : {}),
+          ...((oversized || badJson || streamingResponse && streamCause === 'error_event') ? { httpStatus: response.status } : {}),
           ...labels
         } : undefined);
         if (streamCause === 'error_event') {

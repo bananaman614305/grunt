@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRuntimeRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -12,7 +10,8 @@ import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
-import { readOpenCodeCatalog } from './opencode-catalog.js';
+import { openCodeApiKeyVersion, readOpenCodeCatalog } from './opencode-catalog.js';
+import { bundleOpenCodeRuntimePlugin } from './opencode-runtime-bundle.mjs';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { noModelRefusal, SourceError } from './source-contract.js';
@@ -22,23 +21,6 @@ import { Sources } from './source.js';
 const runtimePluginFile = 'grunt-opencode-runtime.mjs';
 const runtimeReadyFile = OPENCODE_RUNTIME_READY_FILE;
 let developmentRuntimePlugin: Promise<string> | undefined;
-
-async function bundleOpenCodeRuntimePlugin(): Promise<string> {
-  const { build } = await import('esbuild');
-  const { outputFiles } = await build({
-    stdin: {
-      contents: "export { default } from './opencode-runtime-plugin.js';",
-      resolveDir: dirname(fileURLToPath(import.meta.url)),
-    },
-    bundle: true,
-    write: false,
-    platform: 'node',
-    target: 'node22',
-    format: 'esm',
-    minify: false,
-  });
-  return outputFiles[0]!.text;
-}
 
 // This plugin runs inside OpenCode. Native tool schemas remain available to the
 // model, while the execution hook denies everything except Grunt's MCP tools.
@@ -60,9 +42,7 @@ export async function loadOpenCodeRuntimePlugin(): Promise<string> {
   }
 }
 
-export function openCodeApiKeyVersion(key: string): string {
-  return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
-}
+export { openCodeApiKeyVersion };
 
 export function opencodeNativeAuthPath(): string {
   const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');

@@ -3,26 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { bundleOpenCodeRuntimePlugin } from '../src/local/opencode-runtime-bundle.mjs';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 // The write-only PostHog project key for release builds (docs/router.md#4-usage-telemetry).
 const posthogKey = process.env.POSTHOG_PROJECT_KEY?.trim() ?? '';
 if (posthogKey && !/^phc_[A-Za-z0-9_-]+$/.test(posthogKey)) throw new Error('POSTHOG_PROJECT_KEY must be a PostHog project key (phc_...)');
-async function bundleOpenCodeRuntimePlugin() {
-  const { outputFiles } = await build({
-    stdin: {
-      contents: "export { default } from './opencode-runtime-plugin.js';",
-      resolveDir: fileURLToPath(new URL('../src/local', import.meta.url)),
-    },
-    bundle: true,
-    write: false,
-    platform: 'node',
-    target: 'node22',
-    format: 'esm',
-    minify: false,
-  });
-  return outputFiles[0].text;
-}
 
 async function bundleDaemon(outfile, openCodePluginSource) {
   const pluginSource = openCodePluginSource ?? await bundleOpenCodeRuntimePlugin();
@@ -76,6 +62,7 @@ execFileSync(process.execPath, [
   ...(outDir === 'dist' ? [] : ['--outDir', outDir])
 ], { stdio: 'inherit' });
 await copyFile('src/local/grunt-session.js', join(outDir, 'local/grunt-session.js'));
+await copyFile('src/local/opencode-runtime-bundle.mjs', join(outDir, 'local/opencode-runtime-bundle.mjs'));
 const openCodePluginSource = await bundleOpenCodeRuntimePlugin();
 await writeFile(join(outDir, 'local/opencode-runtime-plugin.mjs'), openCodePluginSource);
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.

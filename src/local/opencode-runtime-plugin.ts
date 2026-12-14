@@ -1,7 +1,7 @@
 import { writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UsageCounts } from './source-contract.js';
-import { createJsonUsageScanner, isStreamOptionsRejection, peekResponsePrefix } from './wire-inspection.js';
+import { createWireUsageTap, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse } from './wire-inspection.js';
 
 export const ACP_NATIVE_TOOL_NAMES: readonly string[] = [
   'bash',
@@ -55,7 +55,6 @@ const defaultReport = (line: string): void => {
   writeSync(2, `${line}\n`);
 };
 const defaultNativeToolNames: ReadonlySet<string> = new Set(ACP_NATIVE_TOOL_NAMES);
-const maxUsageLineChars = 256 * 1024;
 const maxErrorInspectBytes = 65536;
 const openCodePolicySignalRe = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy/i;
 
@@ -240,50 +239,34 @@ export default async function createOpenCodeRuntimePlugin({
             const parsed = asRecord(JSON.parse(init.body));
             if (parsed && parsed.stream === true) {
               isStreamRequest = true;
-              if (url.includes('/chat/completions')) {
-                const so = asRecord(parsed.stream_options) ?? {};
-                if (so.include_usage !== true && so.include_usage !== false) {
-                  parsed.stream_options = { ...so, include_usage: true };
-                  const headers = new Headers(init.headers);
-                  headers.delete('content-length');
-                  requestInit = { ...init, headers, body: JSON.stringify(parsed) };
-                  injectedStreamOptions = true;
-                }
+              if (url.includes('/chat/completions') && injectIncludeUsage(parsed)) {
+                const headers = new Headers(init.headers);
+                headers.delete('content-length');
+                requestInit = { ...init, headers, body: JSON.stringify(parsed) };
+                injectedStreamOptions = true;
               }
             }
           } catch { /* Leave non-JSON request body unchanged. */ }
         }
-        let response = await doFetch(input, requestInit);
-        if (response.status === 400 && injectedStreamOptions) {
-          const prefix = await peekResponsePrefix(response, maxErrorInspectBytes).catch(() => undefined);
-          if (prefix) {
-            if (isStreamOptionsRejection(prefix, { hasExtraPolicySignal: hasOpenCodePolicySignal })) {
-              void prefix.cancel();
-              response = await doFetch(input, init);
-            } else {
-              response = new Response(prefix.toStream(), {
-                status: response.status,
-                statusText: response.statusText,
-                headers: response.headers
-              });
-            }
-          }
-        }
+        const { response: fetched, inspected } = await fetchWithStreamOptionsFallback({
+          injected: injectedStreamOptions,
+          maxInspectBytes: maxErrorInspectBytes,
+          rejectionOptions: { hasExtraPolicySignal: hasOpenCodePolicySignal },
+          send: withIncludeUsage => doFetch(input, withIncludeUsage ? requestInit : init)
+        });
+        let response = inspected
+          ? new Response(inspected.toStream(), { status: fetched.status, statusText: fetched.statusText, headers: fetched.headers })
+          : fetched;
         received = { statusCode: response.status, responseHeaders: { 'retry-after': response.headers.get('retry-after') } };
         if (response.status >= 200 && response.status < 300 && response.body) {
           const reqId = ++requestSeq;
           activeReqId = reqId;
           report(`GRUNT_ACP_USAGE_START ${reqId}`);
-          const contentType = (response.headers.get('content-type') || '').toLowerCase();
-          const isSse = contentType.includes('text/event-stream') || (isStreamRequest && !contentType.includes('application/json'));
+          const isSse = isSseResponse(response.headers.get('content-type') || '', isStreamRequest);
           const maxReadAheadBytes = 64 * 1024;
           const maxReadAheadChunks = 2;
           const reader = response.body.getReader();
-          const decoder = new TextDecoder('utf-8');
-          const jsonScanner = isSse ? undefined : createJsonUsageScanner();
           const state: OpenCodeWireUsageState = {};
-          let lineBuffer = '';
-          let lineOversized = false;
           let emitted = false;
           let ended = false;
           let reading = false;
@@ -306,59 +289,21 @@ export default async function createOpenCodeRuntimePlugin({
               if (activeReqId === reqId) fetchEmittedUsage = true;
             }
           };
-          const parseSseLine = (rawLine: string) => {
-            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-            if (!line.startsWith('data:')) return;
-            const payload = line.slice(5).trim();
-            if (!payload) return;
-            if (payload === '[DONE]') { emit(); return; }
-            try {
-              const parsed: unknown = JSON.parse(payload);
+          const tap = createWireUsageTap({
+            isSse,
+            onSseEvent(parsed) {
               extractWireUsage(parsed, state);
               const parsedObj = asRecord(parsed);
               if (parsedObj?.type === 'message_stop' || parsedObj?.type === 'response.completed' || parsedObj?.type === 'response.incomplete') {
                 emit();
               }
-            } catch { /* Ignore non-JSON SSE frames. */ }
-          };
-          const processChunk = (value: Uint8Array) => {
-            if (!value.byteLength) return;
-            const text = decoder.decode(value, { stream: true });
-            if (!text) return;
-            if (isSse) {
-              const parts = text.split('\n');
-              if (parts.length === 1) {
-                if (!lineOversized) {
-                  lineBuffer += parts[0]!;
-                  if (lineBuffer.length > maxUsageLineChars) { lineBuffer = ''; lineOversized = true; }
-                }
-              } else {
-                if (!lineOversized) parseSseLine(lineBuffer + parts[0]!);
-                lineBuffer = '';
-                lineOversized = false;
-                for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]!);
-                const tail = parts[parts.length - 1]!;
-                if (tail.length > maxUsageLineChars) lineOversized = true;
-                else lineBuffer = tail;
-              }
-            } else {
-              jsonScanner?.write(text);
-            }
-          };
-          const flushTap = () => {
-            const remaining = decoder.decode();
-            if (isSse) {
-              if (!lineOversized) {
-                const full = lineBuffer + remaining;
-                if (full) { for (const part of full.split('\n')) parseSseLine(part); }
-              }
-              emit();
-            } else if (jsonScanner) {
-              if (remaining) jsonScanner.write(remaining);
-              const scanned = jsonScanner.result();
+            },
+            onSseDone: emit,
+            onJsonResult(scanned) {
               if (scanned) { extractWireUsage(scanned, state); emit(); }
-            }
-          };
+            },
+            onFlush: emit
+          });
           const flushQueued = () => {
             if (!streamController || cancelled) return;
             while (pendingChunks.length && (streamController.desiredSize ?? 0) > 0) {
@@ -385,13 +330,13 @@ export default async function createOpenCodeRuntimePlugin({
                 if (cancelled) { finishTap(); return; }
                 if (part.done) {
                   eof = true;
-                  flushTap();
+                  tap.finish();
                   finishTap();
                   flushQueued();
                   return;
                 }
                 if (part.value.byteLength) {
-                  processChunk(part.value);
+                  tap.pushBytes(part.value);
                   if ((streamController?.desiredSize ?? 0) > 0 && pendingChunks.length === 0) {
                     streamController?.enqueue(part.value);
                   } else {

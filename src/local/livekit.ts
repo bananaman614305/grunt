@@ -1,21 +1,23 @@
 import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
 import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, openPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
+import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
+import { stripAnsi } from './process-utils.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FreeApi, isDeepSeekV41Model } from './free-api.js';
+import { FREE_API_PROVIDERS, FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { createActivityTimeout } from './http-transport.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export const LIVEKIT_CLI_VERSION = '2.19.4';
-export const LIVEKIT_DEEPSEEK = 'deepseek-ai/deepseek-v4.1-flash';
+export const LIVEKIT_DEEPSEEK = FREE_API_PROVIDERS.livekit.model;
 export const LIVEKIT_GATEWAY = 'https://agent-gateway.livekit.cloud';
-export const LIVEKIT_RECEIPT_MAX_AGE_MS = 30 * 86400000;
+export const LIVEKIT_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 // Minted inference tokens are valid for 10m; reuse in memory for 8m and clear on 401/close.
 export const LIVEKIT_TOKEN_TTL_MS = 8 * 60 * 1000;
 export interface LiveKitFreeBuildReceipt {
@@ -43,7 +45,7 @@ export function livekitEnvironment(): NodeJS.ProcessEnv {
 export interface LiveKitProject { selector: string; id: string; url: string; default: boolean }
 // The official CLI's normal table includes an API-key column. Project only
 // public identity metadata and never use its secret-bearing JSON output.
-export const cleanLiveKitOutput = (output: string) => output.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
+export const cleanLiveKitOutput = (output: string) => stripAnsi(output).replaceAll('\r', '');
 export function parseLiveKitProjects(output: string): LiveKitProject[] {
   const result: LiveKitProject[] = [];
   const clean = cleanLiveKitOutput(output);
@@ -60,20 +62,20 @@ export function parseLiveKitProjects(output: string): LiveKitProject[] {
 }
 function validateReceipt(value: unknown): LiveKitFreeBuildReceipt {
   const receipt = value as Partial<LiveKitFreeBuildReceipt> | null;
-  const checked = typeof receipt?.checkedAt === 'string' ? Date.parse(receipt.checkedAt) : NaN;
+  const invalid = () => new SourceError('logged_out', 'LiveKit Free Build project verification is missing or expired; rerun usegrunt setup');
   let url: URL;
   try { url = new URL(typeof receipt?.projectURL === 'string' ? receipt.projectURL : ''); }
-  catch { throw new SourceError('logged_out', 'LiveKit Free Build project verification is missing or expired; rerun usegrunt setup'); }
+  catch { throw invalid(); }
+  assertFreshReceipt(receipt?.checkedAt, LIVEKIT_RECEIPT_MAX_AGE_MS, invalid);
   if (!receipt || receipt.version !== 1 || receipt.plan !== 'Build' || receipt.payAsYouGo !== false || receipt.paymentMethodPresent !== false || receipt.purchasedCredits !== 0
       || typeof receipt.projectSelector !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$/.test(receipt.projectSelector)
       || typeof receipt.projectId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(receipt.projectId)
       || url.protocol !== 'wss:' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.livekit\.cloud$/.test(url.hostname)
-      || url.username || url.password || url.port || url.search || url.hash || url.pathname !== '/'
-      || !Number.isFinite(checked) || checked > Date.now() + 60000 || Date.now() - checked > LIVEKIT_RECEIPT_MAX_AGE_MS) {
-    throw new SourceError('logged_out', 'LiveKit Free Build project verification is missing or expired; rerun usegrunt setup');
+      || url.username || url.password || url.port || url.search || url.hash || url.pathname !== '/') {
+    throw invalid();
   }
   return { version: 1, plan: 'Build', payAsYouGo: false, paymentMethodPresent: false, purchasedCredits: 0,
-    projectSelector: receipt.projectSelector, projectId: receipt.projectId, projectURL: url.origin, checkedAt: receipt.checkedAt! };
+    projectSelector: receipt.projectSelector, projectId: receipt.projectId, projectURL: url.origin, checkedAt: receipt.checkedAt };
 }
 async function privateDirectory(path: string, create = false) {
   try { await ensurePrivateDirectory(path, { create }); }

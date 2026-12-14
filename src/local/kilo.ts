@@ -1,4 +1,4 @@
-import { dispatchOpenAiCompletion } from './http-completion.js';
+import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { catalogTokenLimits } from './model-catalog.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
@@ -10,11 +10,11 @@ import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout, readBoundedJson, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
+import type { ActivityTimeout } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
-import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
+import { hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { currentDiagnosticContext, diagnosticFetch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -34,51 +34,43 @@ function requestFailure(message: string, failureReason: 'request_body' | 'reques
   // No transport or HTTP status: these checks reject locally before dispatch.
   return new SourceError('refused', message, undefined, undefined, { failureReason });
 }
-function responseFailure(response: Response, endpointLabel: 'models' | 'chat.completions', code: 'upstream' | 'refused',
+function responseFailure(status: number, endpointLabel: 'models' | 'chat.completions', code: 'upstream' | 'refused',
   message: string, failureReason: NonNullable<SafeDiagnosticMetadata['failureReason']>) {
-  return new SourceError(code, message, undefined, undefined, { transport: 'http', endpointLabel, httpStatus: response.status, failureReason });
+  return new SourceError(code, message, undefined, undefined, { transport: 'http', endpointLabel, httpStatus: status, failureReason });
 }
-async function json(response: Response, signal: AbortSignal, limit: number, endpointLabel: 'models' | 'chat.completions') {
-  const oversized = () => responseFailure(response, endpointLabel, 'upstream', 'Kilo response exceeded the supported size', 'response_body');
+async function readKiloJson(response: Response, signal: AbortSignal, limit: number, endpointLabel: 'models' | 'chat.completions') {
   try { return await readBoundedJson(response, signal, limit, 'reject'); }
   catch (error) {
     signal.throwIfAborted();
-    if (error instanceof ResponseTooLarge) throw oversized();
+    if (error instanceof ResponseTooLarge) throw responseFailure(response.status, endpointLabel, 'upstream', 'Kilo response exceeded the supported size', 'response_body');
     const message = endpointLabel === 'models' ? 'Kilo free model metadata is unavailable' : 'Kilo request failed';
-    throw responseFailure(response, endpointLabel, 'upstream', message, error instanceof SyntaxError ? 'response_json' : 'response_body');
+    throw responseFailure(response.status, endpointLabel, 'upstream', message, error instanceof SyntaxError ? 'response_json' : 'response_body');
   }
 }
-function status(response: Response) {
-  if (response.ok) return;
-  const retry = httpRetryDelay(response.headers, response.status);
-  void response.body?.cancel().catch(() => {});
-  // 401 means Kilo rejected the saved sign-in token, not the request.
-  const error = new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
-    `Kilo returned HTTP ${response.status}`, response.status === 429 || response.status >= 500 ? retry : undefined, undefined,
-    { httpStatus: response.status, transport: 'http' });
-  if (response.status === 401) error.failureCause = 'auth_invalid';
-  if (response.status === 429 && retry === undefined) rateLimit(error);
-  throw error;
-}
-async function readBoundedErrorText(response: Response): Promise<string> {
-  try { return (await readBoundedBytes(response, AbortSignal.timeout(1000), 4096, 'prefix')).toString('utf8'); }
-  catch { return ''; }
-}
-async function checkStatus(response: Response) {
-  if (response.ok) return;
+async function kiloHttpFailure(response: Response, endpoint: 'models' | 'chat.completions', grant?: { base_url: string; token: string }): Promise<Error> {
   if (response.status === 403) {
-    const text = await readBoundedErrorText(response);
-    if (hasAccountBanSignal(text, response.status)) throw new AccountBanError({ httpStatus: 403, transport: 'http' });
-    if (!isAccountRefusalText(text) && isAuthRejectionText(text)) {
+    const text = await readBoundedBytes(response, AbortSignal.timeout(1000), 4096, 'prefix').then(buf => buf.toString('utf8'), () => '');
+    let failure: Error;
+    if (hasAccountBanSignal(text, response.status)) failure = new AccountBanError({ httpStatus: 403, transport: 'http' });
+    else if (!isAccountRefusalText(text) && isAuthRejectionText(text)) {
       const error = new SourceError('logged_out', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
       error.failureCause = 'auth_invalid';
-      throw error;
+      failure = error;
+    } else {
+      const error = new SourceError('refused', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
+      if (isAccountRefusalText(text)) error.failureCause = 'banned';
+      failure = error;
     }
-    const error = new SourceError('refused', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
-    if (isAccountRefusalText(text)) error.failureCause = 'banned';
-    throw error;
+    return grant ? attachCredentialFingerprint(failure, grant) : failure;
   }
-  status(response);
+  return openAiHttpFailure(response, 'Kilo', {
+    grant,
+    endpoint,
+    paymentAsRefusal: true,
+    bareRateLimit: true,
+    readErrorBody: false,
+    parseQuotaDelay: async (_res, headerRetry) => headerRetry
+  });
 }
 export interface KiloCatalog {
   models: string[];
@@ -100,8 +92,9 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
   try {
     signal.throwIfAborted();
-    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, name, 'models')(url, { redirect: 'error', signal }), signal); status(response);
-    const body = await json(response, signal, 4 * 1024 * 1024, 'models'), rows = Array.isArray(body.data) ? body.data.map(object) : [];
+    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, name, 'models')(url, { redirect: 'error', signal }), signal);
+    if (!response.ok) throw await kiloHttpFailure(response, 'models');
+    const body = await readKiloJson(response, signal, 4 * 1024 * 1024, 'models'), rows = Array.isArray(body.data) ? body.data.map(object) : [];
     const zero = (pricing: Record<string, unknown>, key: string) => (typeof pricing[key] === 'string' || typeof pricing[key] === 'number') && String(pricing[key]).trim() !== '' && Number(pricing[key]) === 0;
     const costs = ['request', 'image', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
     const isFreeEntry = (model: Record<string, unknown>) => {
@@ -177,8 +170,8 @@ export async function verifyKiloGrant(
       signal,
       headers: { Authorization: `Bearer ${grant.token}`, Accept: 'application/json' }
     }), signal);
-    await checkStatus(response);
-    const body = await json(response, signal, 512 * 1024, 'models');
+    if (!response.ok) throw await kiloHttpFailure(response, 'models');
+    const body = await readKiloJson(response, signal, 512 * 1024, 'models');
     if (body.success === false) {
       throw new SourceError('logged_out', 'Kilo rejected the API key', undefined, undefined, { httpStatus: 401, transport: 'http' });
     }
@@ -288,7 +281,6 @@ export class Kilo implements Source {
         return false;
       }
       await this.verify(this.shutdown.signal);
-      // A different saved key gets a fresh chance; the old rejection no longer applies.
       const saved = await this.grant().catch(() => undefined);
       if (saved && isDeadGrantSync(this.directory, this.id, saved)) this.rejectedToken = saved.token;
       else if (this.rejectedToken !== undefined && saved?.token !== this.rejectedToken) this.rejectedToken = undefined;
@@ -297,9 +289,6 @@ export class Kilo implements Source {
   }
   async healthCheck() { return this.available(); }
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> { return this.track(this.retryBadCalls(request, caller, output)); }
-  // An upstream model can sample a function call that fails the tool schema.
-  // Ask once more before reporting the failure, so one bad sample does not
-  // end a coding-tool turn.
   private async retryBadCalls(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     try { return await this.once(request, caller, output); }
     catch (error) {
@@ -379,7 +368,7 @@ export class Kilo implements Source {
         }
         const modelLimit = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, catalog.modelLimits[model]);
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model), modelLimit), endpoint, grant, request, messages, validators, modelLimit, signal, touchProgress);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model), modelLimit), endpoint, grant, request, messages, validators, modelLimit, deadline, touchProgress);
           if (grant && currentDiagnosticContext()?.kind !== 'setup' && hasDeadKeySync(this.directory, this.id)) {
             await clearDeadKeys(this.directory, this.id).catch(() => {});
           }
@@ -446,21 +435,14 @@ export class Kilo implements Source {
     }
   }
   private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { base_url: string; token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
-    validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
+    validators: Map<string, ValidateFunction>, limit: number | undefined, deadline: ActivityTimeout, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
-    const response = await abortable(dispatchOpenAiCompletion({
-      source: this.id, grant, fetcher: this.options.fetcher ?? fetch, url: endpoint, stream: true,
-      dispatch: { model, constrained, account: grant ? 'vaulted' : 'anonymous', maxOutputTokens: limit },
-      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: 'Bearer ' + grant.token } : {}) }, body
-    }, signal), signal);
-    try { await checkStatus(response); } catch (error) {
-      if (grant && error instanceof Error) attachCredentialFingerprint(error, grant);
-      throw error;
-    }
+    const signal = deadline.signal;
+    let httpStatus = 200;
     const fail = (code: 'upstream' | 'refused', message: string, reason: NonNullable<SafeDiagnosticMetadata['failureReason']>) =>
-      responseFailure(response, 'chat.completions', code, message, reason);
+      responseFailure(httpStatus, 'chat.completions', code, message, reason);
     const policyRefusal = () => new PromptPolicyRefusal('Kilo refused the prompt', {
-      transport: 'http', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'refusal'
+      transport: 'http', endpointLabel: 'chat.completions', httpStatus, failureReason: 'refusal'
     });
     const unusable = (message: string, reason: 'response_content' | 'response_empty' | 'length') => {
       // Keep the existing attempt code for older collectors. The opt-in trace
@@ -469,14 +451,19 @@ export class Kilo implements Source {
       recordAttemptFailure(this.id, { ...failure.diagnostics, failureReason: reason }, true);
       return failure;
     };
-    const validateUsage = (usage: Record<string, unknown>, container: Record<string, unknown> = {}) => {
-      const details = object(usage.cost_details);
-      const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
-      if (usage.cost !== 0 || ['total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0)
-        || ['upstream_inference_cost', 'upstream_inference_prompt_cost', 'upstream_inference_completions_cost'].some(key => details[key] !== 0)
-        || ['cost', 'total_cost', 'credits_charged'].some(key => key in container && container[key] !== 0)) {
+    const costKeys = ['cost', 'total_cost', 'credits_charged'] as const;
+    const upstreamCostKeys = ['upstream_inference_cost', 'upstream_inference_prompt_cost', 'upstream_inference_completions_cost'] as const;
+    const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
+    const assertZeroCost = (record: Record<string, unknown>, keys: readonly string[], requireAll: boolean) => {
+      if (keys.some(key => (requireAll || key in record) && record[key] !== 0)) {
         throw fail('refused', unverifiedUsage, 'completion_billing');
       }
+    };
+    const validateUsage = (usage: Record<string, unknown>, container: Record<string, unknown> = {}) => {
+      assertZeroCost(container, costKeys, false);
+      assertZeroCost(usage, ['cost'], true);
+      assertZeroCost(usage, ['total_cost', 'credits_charged'], false);
+      assertZeroCost(object(usage.cost_details), upstreamCostKeys, true);
       if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 1 || !Number.isSafeInteger(usage.completion_tokens)
         || Number(usage.completion_tokens) < 1 || limit !== undefined && Number(usage.completion_tokens) > limit) throw fail('refused', unverifiedUsage, 'completion_usage');
     };
@@ -485,57 +472,13 @@ export class Kilo implements Source {
       onInvalidArguments: () => { throw fail('upstream', 'Kilo returned invalid function arguments', 'response_tools'); },
       onInvalidCalls: () => { throw fail('upstream', 'Kilo returned invalid function calls', 'response_tools'); }
     });
-    if (response.headers.get('content-type')?.includes('text/event-stream')) {
-      let streamUsage: Record<string, unknown> = {};
-      let streamFailure: SafeDiagnosticMetadata['failureReason'];
-      let streamCause: SafeDiagnosticMetadata['streamCause'];
-      let reply: Completion;
-      const checkBillingContainer = (container: Record<string, unknown>) => {
-        const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
-        if (['cost', 'total_cost', 'credits_charged'].some(key => key in container && container[key] !== 0)) {
-          throw fail('refused', unverifiedUsage, 'completion_billing');
-        }
-        if (container.usage !== undefined && container.usage !== null) {
-          const chunkUsage = object(container.usage), details = object(chunkUsage.cost_details);
-          if (('cost' in chunkUsage && chunkUsage.cost !== 0)
-            || ['total_cost', 'credits_charged'].some(key => key in chunkUsage && chunkUsage[key] !== 0)
-            || ['upstream_inference_cost', 'upstream_inference_prompt_cost', 'upstream_inference_completions_cost'].some(key => key in details && details[key] !== 0)) {
-            throw fail('refused', unverifiedUsage, 'completion_billing');
-          }
-        }
-      };
-      try {
-        reply = await readPromotionalStream(response, model, signal, {
-          strictToolArgs: false,
-          allowAnyFinishReason: true,
-          event: checkBillingContainer,
-          ...(output ? { progress: output } : {}),
-          ...(request.stream ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
-          result: u => { streamUsage = u; },
-          failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; }
-        });
-      } catch (error) {
-        if (signal.aborted) throw error;
-        if (error instanceof PromptPolicyRefusal) throw policyRefusal();
-        if (error instanceof SourceError) {
-          if (error.diagnostics?.failureReason) throw error;
-          if (error.code === 'refused') throw fail('refused', 'Kilo refused the request', 'refusal');
-          throw error;
-        }
-        if (streamFailure === 'completion_model') throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
-        const streamError = fail('upstream', 'Kilo request failed', streamFailure ?? 'response_body');
-        if (streamCause && streamError.diagnostics) streamError.diagnostics.streamCause = streamCause;
-        throw streamError;
-      }
-      validateUsage(streamUsage);
-      const ended = endingOf(reply);
-      const finish = ended?.providerFinish ?? ended?.finish;
-      if (reply.finishReason === 'length') {
+    const finalize = (text: string, reasoning: string | undefined, truncated: boolean, rawCalls: unknown, finish: unknown, usage: Record<string, unknown>) => {
+      if (truncated) {
         if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
-        if (request.model !== this.id && !reply.text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
-        return truncatedCompletion(reply.text, streamUsage, finish ?? 'length', { servedModel: model, free: true, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}) });
+        if (request.model !== this.id && !text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
+        return truncatedCompletion(text, usage, finish ?? 'length', { servedModel: model, free: true, ...(reasoning ? { reasoning } : {}) });
       }
-      const calls = validateToolCalls(reply.calls);
+      const calls = validateToolCalls(rawCalls);
       if (!calls.length && (finish === 'tool_calls' || finish === 'function_call')) {
         throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
       }
@@ -544,51 +487,93 @@ export class Kilo implements Source {
           throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
         }
       }
-      if (!reply.text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
-      const inputTokens = streamUsage.prompt_tokens as number, outputTokens = streamUsage.completion_tokens as number;
-      const cachedInputTokens = extractCachedInputTokens(streamUsage, inputTokens);
-      return withEnding({ servedModel: model, free: true, text: reply.text, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
-        completionEnding(finish, streamUsage, calls.length > 0));
-    }
-    const result = await json(response, signal, 2 * 1024 * 1024, 'chat.completions'), usage = object(result.usage);
-    if (result.error !== undefined && result.error !== null) {
-      if (hasPromptPolicySignal(result.error)) throw policyRefusal();
-      const errObj = object(result.error);
-      if (errObj.code === 429 || errObj.code === '429') {
-        throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', httpRetryDelay(response.headers, 429), undefined,
-          { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' }));
+      if (!text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
+      const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
+      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+      return withEnding({ servedModel: model, free: true, text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+        completionEnding(finish, usage, calls.length > 0));
+    };
+    let streamUsage: Record<string, unknown> = {};
+    try {
+      return await executeOpenAiHttpCompletion({
+        source: this.id,
+        grant,
+        fetcher: this.options.fetcher ?? fetch,
+        url: endpoint,
+        headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: 'Bearer ' + grant.token } : {}) },
+        body,
+        dispatch: { model, constrained, account: grant ? 'vaulted' : 'anonymous', maxOutputTokens: limit },
+        stream: true,
+        closedMessage: 'Kilo request cancelled',
+        unavailableMessage: 'Kilo request failed',
+        errors: 'route',
+        failure: response => kiloHttpFailure(response, 'chat.completions', grant),
+        acceptResponse: response => { httpStatus = response.status; },
+        readsStream: eventStream => eventStream,
+        decode: {
+          expectedModel: model,
+          clientStream: request.stream,
+          jsonLimit: 2 * 1024 * 1024,
+          stream: { strictToolArgs: false, allowAnyFinishReason: true },
+          event: container => {
+            assertZeroCost(container, costKeys, false);
+            if (container.usage !== undefined && container.usage !== null) {
+              const chunkUsage = object(container.usage);
+              assertZeroCost(chunkUsage, costKeys, false);
+              assertZeroCost(object(chunkUsage.cost_details), upstreamCostKeys, false);
+            }
+          },
+          usage: (u, isStream) => { if (isStream) streamUsage = u; },
+          finish: reply => {
+            validateUsage(streamUsage);
+            const ended = endingOf(reply);
+            return finalize(reply.text, reply.reasoning, reply.finishReason === 'length', reply.calls, ended?.providerFinish ?? ended?.finish, streamUsage);
+          },
+          json: (result, response) => {
+            const usage = object(result.usage);
+            if (result.error !== undefined && result.error !== null) {
+              if (hasPromptPolicySignal(result.error)) throw policyRefusal();
+              const errObj = object(result.error);
+              if (errObj.code === 429 || errObj.code === '429') {
+                throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', httpRetryDelay(response.headers, 429), undefined,
+                  { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' }));
+              }
+              throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
+            }
+            if (result.model !== model) throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
+            validateUsage(usage, result);
+            if (!Array.isArray(result.choices) || result.choices.length !== 1) throw fail('upstream', 'Kilo returned an empty completion', 'response_choices');
+            const choice = object(result.choices[0]), message = object(choice.message);
+            if (message.refusal || choice.finish_reason === 'content_filter') throw policyRefusal();
+            if (!(message.content === undefined || message.content === null || typeof message.content === 'string')) throw unusable('Kilo returned invalid completion content', 'response_content');
+            const text = typeof message.content === 'string' ? message.content : '';
+            const reasoning = extractReasoningText(message);
+            const truncated = lengthLimited(choice.finish_reason);
+            // A reply that ends in a tool call (or carries a legacy function_call) but has no parsed call is an invalid sample,
+            // not a finished text answer. The text is not parsed or changed.
+            if (!truncated && (!Array.isArray(message.tool_calls) || !message.tool_calls.length) && message.function_call !== undefined && message.function_call !== null) {
+              throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
+            }
+            return finalize(text, reasoning, truncated, message.tool_calls, choice.finish_reason, usage);
+          }
+        }
+      }, signal, this.shutdown.signal, output, deadline);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (error instanceof PromptPolicyRefusal) throw policyRefusal();
+      if (error instanceof SourceError) {
+        if (error.diagnostics?.failureReason === 'completion_model') throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
+        if (error.diagnostics?.failureReason) {
+          if (error.diagnostics.httpStatus === undefined || error.diagnostics.httpMethod !== undefined && error.code !== 'quota') {
+            return Promise.reject(fail(error.code === 'refused' ? 'refused' : 'upstream', error.message, error.diagnostics.failureReason));
+          }
+          throw error;
+        }
+        if (error.code === 'refused') throw fail('refused', 'Kilo refused the request', 'refusal');
+        throw error;
       }
-      throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
+      throw fail('upstream', 'Kilo request failed', 'response_body');
     }
-    if (result.model !== model) throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
-    validateUsage(usage, result);
-    if (!Array.isArray(result.choices) || result.choices.length !== 1) throw fail('upstream', 'Kilo returned an empty completion', 'response_choices');
-    const choice = object(result.choices[0]), message = object(choice.message);
-    if (message.refusal || choice.finish_reason === 'content_filter') throw policyRefusal();
-    if (!(message.content === undefined || message.content === null || typeof message.content === 'string')) throw unusable('Kilo returned invalid completion content', 'response_content');
-    const text = typeof message.content === 'string' ? message.content : '';
-    const reasoning = extractReasoningText(message);
-    if (lengthLimited(choice.finish_reason)) {
-      if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
-      if (request.model !== this.id && !text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
-      return truncatedCompletion(text, usage, choice.finish_reason, { servedModel: model, free: true, ...(reasoning ? { reasoning } : {}) });
-    }
-    const calls = validateToolCalls(message.tool_calls);
-    // A reply that ends in a tool call (or carries a legacy function_call) but has no parsed call is an invalid sample,
-    // not a finished text answer. The text is not parsed or changed.
-    if (!calls.length && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call' || message.function_call !== undefined && message.function_call !== null)) {
-      throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
-    }
-    if (request.expectedFunctionCall) {
-      if (!calls.length || request.expectedFunctionCall.name && !calls.some(call => call.function.name === request.expectedFunctionCall!.name)) {
-        throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
-      }
-    }
-    if (!text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
-    const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
-    const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-    return withEnding({ servedModel: model, free: true, text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
-      completionEnding(choice.finish_reason, usage, calls.length > 0));
   }
   async close() { this.cachedModels = undefined; this.shutdown.abort(); await Promise.allSettled([...this.pending]); }
 }

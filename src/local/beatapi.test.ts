@@ -94,7 +94,7 @@ function rotatingFixture(respond: (model: string, streaming: boolean) => Respons
   return { source, dispatched, advance: (ms: number) => { now += ms; } };
 }
 function wrapBeatAPI(source: BeatAPI, registry: () => Registry): Source {
-  return new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), registry);
+  return new RegistrySource(new RefusalSource(new ConsentSource(source), directory), registry);
 }
 
 async function routedFixture(respond: Parameters<typeof rotatingFixture>[0], acceptanceMs = 30) {
