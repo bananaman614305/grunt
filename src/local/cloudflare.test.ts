@@ -188,3 +188,27 @@ it('preserves HTTP 503 status and retry info during discovery while skipping ina
   expect(accepted).toMatchObject({ code: 'upstream', diagnostics: { httpStatus: 202 } });
   await expect(readFile(join(acceptedPath, 'cloudflare.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('reuses saved account access using injected env and fetcher without hitting process.env or global fetch (setup-account-path-env-1)', async () => {
+  const path = await directory();
+  await writeVaultEntry('cloudflare', { api_key: key }, path);
+  const discover = cloudflareApi({ 'https://api.cloudflare.com/client/v4/accounts': { success: true, result: [{ id: account }] }, [search]: gemma });
+  await setupCloudflare({ directory: path, env: {}, fetcher: discover, notify: () => {} });
+  // Remove on-disk vault entry so reuse must resolve GRUNT_VAULT_CLOUDFLARE_KEY strictly from injected env.
+  await rm(join(path, 'vault.json'), { force: true });
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected global fetch'); }));
+  const reuseFetcher = vi.fn<typeof fetch>(async () => { throw new Error('unexpected account discovery during reuse'); });
+  const notify = vi.fn();
+  try {
+    await expect(setupCloudflare({
+      directory: path,
+      env: { GRUNT_VAULT_CLOUDFLARE_KEY: key },
+      fetcher: reuseFetcher,
+      notify
+    })).resolves.toBe('reused');
+    expect(notify).toHaveBeenCalledWith('Cloudflare Workers AI Gemma 4: saved access reused');
+    expect(reuseFetcher).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

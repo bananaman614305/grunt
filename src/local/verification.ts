@@ -4,7 +4,7 @@ import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runSafeGitSync } from './git.js';
 import { ensurePrivateDirectory, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
-import { canonicalJson as canonical } from '../model-gate.js';
+import { canonicalJson as canonical } from '../validation-constants.js';
 
 export const hashPattern = /^[a-f0-9]{64}$/;
 export const headPattern = /^[a-f0-9]{40}$/;

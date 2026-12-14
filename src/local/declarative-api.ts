@@ -27,7 +27,7 @@ import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharin
 import { diagnosticFetch } from './diagnostic-types.js';
 import { isCatalogOfferZeroPrice, isCompatibleCatalogOffer, ModelNotFound, preferredLiveModel, servedModelCheck, servesEnoughContext } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
+import { declarativeQuirks, isDeclarativeAllowedHost, matchesDeclarativeModel } from './declarative-quirks.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { isPublicResolvedAddress } from './ip-safety.js';
@@ -251,47 +251,6 @@ function sameDeclarativeEntry(a: DeclarativeAdapter, b: DeclarativeAdapter): boo
   return isDeepStrictEqual(declarativeFingerprint(a), declarativeFingerprint(b));
 }
 
-export function matchesDeclarativeModel(returned: unknown, expected: string, headers?: Headers): boolean {
-  if (typeof returned !== 'string' || !returned) return false;
-  if (returned === expected) return true;
-  // Gateways like OrcaRouter echo the upstream vendor's bare model ID in JSON
-  // while attesting the exact routed free model with zero fallback via header.
-  const route = headers?.get('x-orca-route');
-  if (!route) return false;
-  const fields = route.split(';').map(part => part.trim());
-  const field = (name: string) => fields.find(part => part.startsWith(name + '='))?.slice(name.length + 1);
-  return field('model') === expected && field('fallback') === '0'
-    && returned === expected.replace(/^[^/]+\//, '').replace(/(?::free|-free)$/i, '');
-}
-
-// Exact extra Squire vault allowed_hosts verified during live provider trials
-// when a provider's signup host is a subdomain (not the apex) or key creation
-// occurs on a second verified provider host. Never infer shared parent domains.
-const VERIFIED_DECLARATIVE_VAULT_HOSTS: Readonly<Record<string, {
-  apiHost: string;
-  signupHost: string;
-  extra: readonly string[];
-}>> = {
-  exaone: { apiHost: 'api.exaone.ai', signupHost: 'id.exaone.ai', extra: ['docs.exaone.ai', '*.exaone.ai'] },
-  orcarouter: { apiHost: 'api.orcarouter.ai', signupHost: 'www.orcarouter.ai', extra: ['*.orcarouter.ai'] }
-};
-
-export function isDeclarativeAllowedHost(adapterId: string, host: string, apiHost: string, signupHost: string): boolean {
-  const normalized = host.toLowerCase();
-  const normalizedApi = apiHost.toLowerCase();
-  const normalizedSignup = signupHost.toLowerCase();
-  if (normalized === normalizedApi || normalized === normalizedSignup || normalized === `*.${normalizedSignup}`) {
-    return true;
-  }
-  const verified = Object.hasOwn(VERIFIED_DECLARATIVE_VAULT_HOSTS, adapterId)
-    ? VERIFIED_DECLARATIVE_VAULT_HOSTS[adapterId]
-    : undefined;
-  return !!verified
-    && verified.apiHost === normalizedApi
-    && verified.signupHost === normalizedSignup
-    && verified.extra.includes(normalized);
-}
-
 export function declarativeSquireStore(adapter: DeclarativeAdapter) {
   if (adapter.declarative.anonymousGateway || adapter.declarative.compatibleApi?.accountPath) return undefined;
   const origin = safePublicHttpsOrigin(adapter.declarative.baseUrl);
@@ -307,6 +266,7 @@ export function declarativeSquireStore(adapter: DeclarativeAdapter) {
 
 export interface DeclarativeApiOptions {
   directory?: string;
+  env?: NodeJS.ProcessEnv;
   registry?: () => Registry;
   adapter?: () => DeclarativeAdapter | undefined;
   fetcher?: typeof fetch;
@@ -404,9 +364,7 @@ export class DeclarativeApi implements Source {
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
 
-  // MillionSeek queues for 16–18 s even on tiny requests. Large prompts need
-  // time to clear the queue and prefill before the HTTP stream is accepted.
-  get acceptanceTimeoutMs() { return this.id === 'millionseek' ? 120_000 : undefined; }
+  get acceptanceTimeoutMs() { return declarativeQuirks(this.id).acceptanceTimeoutMs; }
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative adapter id: ${id}`);
@@ -515,12 +473,12 @@ export class DeclarativeApi implements Source {
     }
     const mode: ProviderCredentialMode = receipt ? { kind: 'receipt', config: receipt }
       : accountPath ? { kind: 'account', field: accountPath.field, path: accountPath } : 'declarative';
-    return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), mode)).grant;
+    return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), mode, { env: this.options.env })).grant;
   }
 
   private async grant(): Promise<ProviderGrant> {
     if (this.options.loadGrant) return validateProviderGrant(await this.options.loadGrant());
-    return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), 'declarative')).grant;
+    return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), 'declarative', { env: this.options.env })).grant;
   }
 
   async hasConfiguredAccess() {
@@ -667,9 +625,7 @@ export class DeclarativeApi implements Source {
         request: { ...request, model: this.id },
         limits,
         reasoning: adapter.declarative.reasoning,
-        // Workers AI Gemma may ignore a named choice object. Its required
-        // mode can enforce the same choice with just the selected function.
-        namedToolChoiceAsRequired: this.id === 'cloudflare',
+        namedToolChoiceAsRequired: declarativeQuirks(this.id).namedToolChoiceAsRequired === true,
         allowStream: adapter.declarative.stream === true,
         fetcher: this.options.fetcher ?? fetch,
         timeoutMs: this.options.timeout ?? adapter.declarative.timeoutMs ?? 180000,
@@ -1068,8 +1024,7 @@ export class DeclarativeApi implements Source {
     if (![this.id, 'grunt'].includes(request.model)) {
       throw new SourceError('refused', `Unsupported declarative model request for ${this.id}`);
     }
-    const millionSeek = this.id === 'millionseek';
-    if (!millionSeek && request.tools.some(tool => tool.type !== 'function')) {
+    if (!declarativeQuirks(this.id).allowCustomTools && request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
     if (!this.acceptsRequest(request)) throw requestRefusal(`${this.id} requires approved public request context`);
@@ -1139,7 +1094,7 @@ export class DeclarativeApi implements Source {
   }
 
   private async preparePromotional(initial: DeclarativeAdapter, request: ModelRequest, caller: AbortSignal, rejected?: string): Promise<OpenAiHttpCompletion> {
-    const millionSeek = this.id === 'millionseek';
+    const quirks = declarativeQuirks(this.id);
     const policy = declarativeDataSharingPolicy(initial);
     const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
     if (!dataSharingAccepted(this.id, [policy])) {
@@ -1147,8 +1102,8 @@ export class DeclarativeApi implements Source {
     }
 
     let validators: ReturnType<typeof compileToolSchemas> | undefined;
-    const clientTools = millionSeek ? millionSeekFunctionTools(request.tools) : request.tools;
-    if (initial.declarative.verifyToolSchema || millionSeek) {
+    const clientTools = quirks.translateTools ? quirks.translateTools(request.tools) : request.tools;
+    if (initial.declarative.verifyToolSchema || quirks.verifyToolSchema) {
       try { validateToolConversation({ ...request, tools: clientTools }); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
       validators = compileToolSchemas(clientTools, `Invalid ${this.id} function schema`);
     }
@@ -1180,27 +1135,17 @@ export class DeclarativeApi implements Source {
     const { adapter: current, model: selected, grant, limits, catalogInputCeiling, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
-    // EXAONE's tool continuations use prior reasoning and its catalog's
-    // low/high/max effort vocabulary. A single tool plus required expresses a
-    // named choice even when the upstream ignores the named choice object.
-    const exaoneTools = this.id === 'exaone' && (request.tools.length > 0
-      || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length)));
-    // MillionSeek can ignore a named choice whose name is absent from its
-    // OpenCode catalog. Send the selected client schema alone in required mode.
-    const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
-      && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
-    const { tools: availableTools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
-      exaoneTools || millionSeekNamed);
+    const { tools: availableTools, toolChoice } = upstreamToolSelection({ ...request, tools: clientTools },
+      quirks.namedChoiceAsRequired?.(request, clientTools) === true);
     // A named choice permits only that tool. Keep the native tool_choice and
     // omit the other definitions for gateways that otherwise choose among them.
     const tools = typeof toolChoice === 'object'
       ? availableTools.filter(tool => object(tool.function).name === toolChoice.function.name)
       : availableTools;
-    // DeepSeek uses prior reasoning to continue tool turns when tools are present.
-    const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
-    const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory
+    const preserveReasoning = Boolean(config.reasoning?.history || quirks.preserveReasoningHistory?.(request, tools));
+    const clientHistory = coalesceParallelToolCalls(preserveReasoning
       ? request.messages : stripReasoningHistory(request.messages));
-    const messages = millionSeek ? millionSeekHistory(clientHistory, request) : clientHistory;
+    const messages = quirks.translateHistory ? quirks.translateHistory(clientHistory, request) : clientHistory;
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
@@ -1213,7 +1158,7 @@ export class DeclarativeApi implements Source {
       });
     };
     const checkedReply = (reply: Completion) => {
-      const result = millionSeek ? millionSeekReply(reply, request, validators!) : reply;
+      const result = quirks.translateReply ? quirks.translateReply(reply, request, validators!) : reply;
       if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
       return result;
     };
@@ -1227,6 +1172,7 @@ export class DeclarativeApi implements Source {
         || maxTokens !== undefined && usage.completion_tokens > maxTokens)) throw new Error('Invalid completion usage');
     };
     const effort = effectiveReasoningEffort(request);
+    const extraBody = quirks.extraBody?.(request, effort);
     const payload = buildOpenAiChatBody({
       model: selected,
       messages,
@@ -1236,13 +1182,7 @@ export class DeclarativeApi implements Source {
       maxTokens,
       reasoning: config.reasoning,
       effort,
-      ...(exaoneTools ? {
-        extraBody: {
-          reasoning_effort: effort === 'max' || effort === 'xhigh' ? 'max' : effort === 'high' || effort === 'medium' ? 'high' : 'low',
-          chat_template_kwargs: { preserve_thinking: true },
-          parallel_tool_calls: false
-        }
-      } : {})
+      ...(extraBody ? { extraBody } : {})
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {
@@ -1287,22 +1227,21 @@ export class DeclarativeApi implements Source {
       },
       readsStream: eventStream => config.streamFallback ? eventStream : Boolean(config.stream),
       decode: {
-        verifyModel: (value, response) => this.id === 'bazaarlink' ? value === selected
-          : matchesDeclarativeModel(value, selected, model ? response.headers : undefined),
+        verifyModel: (value, response) => matchesDeclarativeModel(this.id, value, selected, model ? response.headers : undefined),
         ...(model ? { servedModel: model } : {}),
         event: assertZero,
         body: assertZero,
         usage: (usage, stream) => { if (!stream || Object.keys(usage).length) checkedUsage(usage); },
         strictJsonFinish: config.strictJsonFinish === true,
-        toolCalls: millionSeek ? 'unique' : 'strict',
+        toolCalls: quirks.toolCalls ?? 'strict',
         requireText: true,
         stream: {
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
-          ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
+          ...quirks.stream,
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now, config)
         },
-        clientStream: request.stream === true && this.reportsOutput && !millionSeek,
+        clientStream: request.stream === true && this.reportsOutput && !quirks.disableClientStream,
         finish: checkedReply
       }
     };
@@ -1325,7 +1264,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
   if (!dataSharingAccepted(id, [declarativeDataSharingPolicy(adapter)])) {
     throw new Error(`${name} requires its current data-sharing approval`);
   }
-  const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
+  const source = new DeclarativeApi(id, { directory, adapter: () => adapter, env, fetcher });
   if (await source.available(signal)) { notify(`${name}: saved access reused`); return 'reused' as const; }
   const key = await readVaultGrant(id, directory, env);
   if (!key) throw new Error(`${name} needs its API token: run usegrunt vault set ${id}`);
@@ -1556,7 +1495,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
       if (dead.reference) await recordDeadKey(directory, adapter.id, { reference: dead.reference, httpStatus: 401 }).catch(() => {});
     }
     if (!options.background || migratedAdapters.has(adapter.id)) {
-      ({ grant, keysRejected } = await captureAndVerify(adapter.id === 'millionseek' && !options.background));
+      ({ grant, keysRejected } = await captureAndVerify(declarativeQuirks(adapter.id).recoverOn401 === true && !options.background));
     }
   }
   if (!grant) {

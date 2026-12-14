@@ -49,7 +49,7 @@ function transport(completion: () => Response | Promise<Response>) {
 }
 const source = (fetcher: typeof fetch) => new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter, directory, fetcher, now: () => clock, loadGrant: async () => grant });
 beforeEach(async () => { clock = now; vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-stream-')); await recordDataSharingConsent(directory, ['millionseek']); });
-afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
 it('assembles content and reasoning deltas and reports usage, with the same Completion shape as a whole reply', async () => {
   const progress = vi.fn();
@@ -157,29 +157,82 @@ function pool(completion: () => Response | Promise<Response>, deadline: { first:
 }
 it('fails a request that receives no HTTP headers before the acceptance deadline', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
-  const started = performance.now();
-  await expect(pool(() => new Promise<Response>(() => {}), { first: 80, idle: 900 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal))
-    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('did not accept the request for 0.08 seconds') });
-  expect(performance.now() - started).toBeLessThan(2000);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const waiting = Promise.withResolvers<void>();
+  const sources = pool(() => { waiting.resolve(); return new Promise<Response>(() => {}); }, { first: 80, idle: 900 });
+  try {
+    const pending = sources.complete({ ...req(), model: 'grunt' }, new AbortController().signal).catch(error => error);
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(pending).resolves.toMatchObject({
+      code: 'timeout',
+      message: expect.stringContaining('did not accept the request for 0.08 seconds')
+    });
+  } finally {
+    await sources.close();
+  }
 });
 it('expires an accepted stream once its role-only event and comment are followed by silence', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   const parts = [': keepalive\n\n', event(chunk({ role: 'assistant' }))];
-  await expect(pool(() => new Response(new ReadableStream<Uint8Array>({ start(c) { for (const p of parts) c.enqueue(new TextEncoder().encode(p)); } }), { headers: { 'content-type': 'text/event-stream', ...headers } }), { first: 80, idle: 80 })
-    .complete({ ...req(), model: 'grunt' }, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  const reading = Promise.withResolvers<void>();
+  const sources = pool(() => new Response(new ReadableStream<Uint8Array>({
+    start(c) { for (const p of parts) c.enqueue(new TextEncoder().encode(p)); },
+    pull: () => reading.resolve()
+  }), { headers: { 'content-type': 'text/event-stream', ...headers } }), { first: 80, idle: 80 });
+  try {
+    const pending = sources.complete({ ...req(), model: 'grunt' }, new AbortController().signal).catch(error => error);
+    await reading.promise;
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(pending).resolves.toMatchObject({ code: 'timeout' });
+  } finally {
+    await sources.close();
+  }
 });
 it('cuts a stream that goes silent after starting, but not one that is slow yet steady', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   const encoder = new TextEncoder();
-  const silent = () => new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(encoder.encode(event(chunk({ content: 'one' })))); } }), { headers: { 'content-type': 'text/event-stream', ...headers } });
-  await expect(pool(silent, { first: 200, idle: 80 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal))
-    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('was silent for 0.08 seconds') });
+  const silentReading = Promise.withResolvers<void>();
+  const silentSources = pool(() => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(encoder.encode(event(chunk({ content: 'one' })))); },
+    pull: () => silentReading.resolve()
+  }), { headers: { 'content-type': 'text/event-stream', ...headers } }), { first: 200, idle: 80 });
   // Total time exceeds the idle deadline, but no gap does.
-  const steady = () => new Response(new ReadableStream<Uint8Array>({ async start(c) {
-    for (const word of ['a', 'b', 'c', 'd']) { await new Promise(r => setTimeout(r, 40)); c.enqueue(encoder.encode(event(chunk({ content: word })))); }
-    c.enqueue(encoder.encode(event(chunk({}, 'stop')) + event('[DONE]'))); c.close();
-  } }), { headers: { 'content-type': 'text/event-stream', ...headers } });
-  await expect(pool(steady, { first: 200, idle: 80 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal)).resolves.toMatchObject({ text: 'abcd' });
+  const steadyStarted = Promise.withResolvers<void>();
+  const steadySources = pool(() => new Response(new ReadableStream<Uint8Array>({
+    start(c) {
+      steadyStarted.resolve();
+      const words = ['a', 'b', 'c', 'd'];
+      words.forEach((word, index) => {
+        setTimeout(() => {
+          c.enqueue(encoder.encode(event(chunk({ content: word }))));
+          if (index === words.length - 1) {
+            c.enqueue(encoder.encode(event(chunk({}, 'stop')) + event('[DONE]')));
+            c.close();
+          }
+        }, (index + 1) * 40);
+      });
+    }
+  }), { headers: { 'content-type': 'text/event-stream', ...headers } }), { first: 200, idle: 80 });
+  try {
+    const silentPending = silentSources.complete({ ...req(), model: 'grunt' }, new AbortController().signal).catch(error => error);
+    await silentReading.promise;
+    await vi.advanceTimersByTimeAsync(80);
+    await expect(silentPending).resolves.toMatchObject({
+      code: 'timeout',
+      message: expect.stringContaining('was silent for 0.08 seconds')
+    });
+
+    const steadyPending = steadySources.complete({ ...req(), model: 'grunt' }, new AbortController().signal);
+    await steadyStarted.promise;
+    for (let step = 0; step < 4; step++) await vi.advanceTimersByTimeAsync(40);
+    await expect(steadyPending).resolves.toMatchObject({ text: 'abcd' });
+  } finally {
+    await silentSources.close();
+    await steadySources.close();
+  }
 });
 
 it('consumes a real HTTP event stream incrementally, before the upstream has finished', async () => {

@@ -5,7 +5,7 @@ import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js'
 import { decodeOpenAiChoice } from './http-completion.js';
 import { asRecord } from './plain-object.js';
 
-export const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
+const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 
 export function selectedReply(id: string, payload: unknown, request: ModelRequest, exactModel: (model: unknown) => boolean): Completion {
   const body = object(payload);

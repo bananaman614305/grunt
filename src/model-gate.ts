@@ -1,8 +1,6 @@
-import { canonicalJson, exactDayValid, httpsUrl, ID_PATTERN } from './validation-constants.js';
+import { exactDayValid, httpsUrl, ID_PATTERN } from './validation-constants.js';
 import { asRecord } from './local/plain-object.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-
-export { canonicalJson, exactDayValid, httpsUrl };
 
 // Model admission by unified numeric score (docs/router.md, "Model gate").
 // Each model record carries a single numeric `score` (< 0 rejected, 0 unscored,
