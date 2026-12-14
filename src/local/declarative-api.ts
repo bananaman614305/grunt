@@ -28,13 +28,14 @@ import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteLi
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
-import { servedModelCheck, verifiedModelFetch } from './deepseek-response.js';
-import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
+import { servedModelCheck } from './deepseek-response.js';
+import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { readBoundedJson } from './http-transport.js';
-import { compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-completion.js';
+import { COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-completion.js';
+import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
@@ -64,6 +65,10 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
+// How often an in-flight completion rechecks that its route is still offered,
+// and the shortest gap between rechecks driven by stream progress.
+const RETIREMENT_CHECK_MS = 1000;
+const RETIREMENT_PROGRESS_CHECK_MS = 100;
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
@@ -733,7 +738,7 @@ export class DeclarativeApi implements Source {
     return allowance.enabled;
   }
 
-  private async completeCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, output?: () => void, rejected?: string) {
+  private async prepareCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, rejected?: string): Promise<OpenAiHttpCompletion> {
     const config = adapter.declarative.compatibleApi!;
     if (!await this.approved(adapter)) {
       this.allowanceKey = undefined;
@@ -763,11 +768,9 @@ export class DeclarativeApi implements Source {
       ? (value: unknown) => typeof value === 'string' && modelKey(value) === modelKey(model)
         || Boolean(legacyVerify?.(model) && legacyVerify?.(value))
       : legacyVerify;
-    const timeoutMs = this.options.timeout ?? adapter.declarative.timeoutMs ?? 180000;
-    try {
-      // SSE progress is reported even for registry entries that only set
-      // stream. JSON replies never invoke the callback.
-      return await executeOpenAiHttpCompletion(compatibleHttpCompletion({
+    const allowanceConfig = config.allowance;
+    return {
+      ...compatibleHttpCompletion({
         source: this.id,
         grant,
         path: adapter.declarative.apiPath,
@@ -779,20 +782,29 @@ export class DeclarativeApi implements Source {
         // mode can enforce the same choice with just the selected function.
         namedToolChoiceAsRequired: this.id === 'cloudflare',
         allowStream: adapter.declarative.stream === true,
-        fetcher: verify ? verifiedModelFetch(verify, this.options.fetcher) : this.options.fetcher ?? fetch,
-        timeoutMs,
+        fetcher: this.options.fetcher ?? fetch,
+        timeoutMs: this.options.timeout ?? adapter.declarative.timeoutMs ?? 180000,
         closedMessage: `${this.id} source closed`,
+        errors: 'route',
+        jsonLimit: COMPLETION_MAX_BYTES,
         verifyModel: verify ?? (value => value === model),
+        // An attested model mismatch reads as a bad gateway reply.
+        ...(verify ? {
+          modelMismatch: () => attachCredentialFingerprint(classifyHttpFailure({
+            source: this.id, status: 502, httpMethod: 'POST', endpointLabel: 'chat.completions'
+          }), grant)
+        } : {}),
         preserveFinish: config.preserveFinish === true
-      }), signal, this.shutdown.signal, output);
-    } catch (error) {
-      if (config.catalogAvailabilityPath && modelNotFound(error) && !signal.aborted) throw new ModelNotFound(this.id, model);
-      if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
-      const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
-      signal.throwIfAborted();
-      if (allowance?.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance, error);
-      throw error;
-    }
+      }),
+      failure: response => this.responseFailure(response, 'chat.completions', adapter, model, grant).catch((error: Error) => error),
+      ...(allowanceConfig ? {
+        recover: async (error: SourceError, attempt: AbortSignal) => {
+          if (error.code !== 'quota') return error;
+          const allowance = await this.compatibleAllowance(allowanceConfig, grant, attempt).catch(() => undefined);
+          return allowance?.enabled && allowance.exhausted ? this.allowanceExhausted(allowanceConfig, allowance, error) : error;
+        }
+      } : {})
+    };
   }
 
   private isContextLimitError(status: number, body: Record<string, unknown>): boolean {
@@ -821,7 +833,9 @@ export class DeclarativeApi implements Source {
         httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint, failureReason: 'refusal'
       });
     }
-    if (model && adapter.declarative.modelsEndpoint && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
+    // Only a route that reads a live catalog can pick another model.
+    const catalog = adapter.declarative.compatibleApi ? adapter.declarative.compatibleApi.catalogAvailabilityPath : adapter.declarative.modelsEndpoint;
+    if (model && catalog && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
       throw new ModelNotFound(this.id, model);
     }
     if (endpoint === 'chat.completions' && this.isContextLimitError(response.status, body)) {
@@ -1176,7 +1190,44 @@ export class DeclarativeApi implements Source {
       if (initial.declarative.freeOfferGate) throw new SourceError('refused', `${this.id} vetted free promotion expired; select another free route`);
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
-    if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress, rejected);
+    const spec = initial.declarative.compatibleApi
+      ? await this.prepareCompatible(initial, request, caller, rejected)
+      : await this.preparePromotional(initial, request, caller, rejected);
+    return this.dispatch(spec, caller, progress);
+  }
+
+  // Runs one prepared attempt. It is stopped as soon as the route leaves the
+  // registry or retires, so a retired route never finishes a reply.
+  private async dispatch(spec: OpenAiHttpCompletion, caller: AbortSignal, progress?: () => void): Promise<Completion> {
+    const retire = new AbortController();
+    const check = () => {
+      if (retire.signal.aborted) return;
+      const current = this.entry();
+      if (current && !declarativeRetired(current, this.now)) return;
+      retire.abort(new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`));
+    };
+    let checkedAt = -Infinity;
+    const timer = setInterval(check, RETIREMENT_CHECK_MS);
+    timer.unref();
+    try {
+      const reply = await executeOpenAiHttpCompletion({ ...spec, retire: retire.signal }, caller, this.shutdown.signal, () => {
+        const now = performance.now();
+        if (now - checkedAt >= RETIREMENT_PROGRESS_CHECK_MS) { checkedAt = now; check(); }
+        progress?.();
+      });
+      check();
+      if (retire.signal.aborted) throw retire.signal.reason;
+      return reply;
+    } catch (error) {
+      this.cached = undefined;
+      throw error;
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  private async preparePromotional(initial: DeclarativeAdapter, request: ModelRequest, caller: AbortSignal, rejected?: string): Promise<OpenAiHttpCompletion> {
+    const millionSeek = this.id === 'millionseek';
     const policy = declarativeDataSharingPolicy(initial);
     const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
     if (!dataSharingAccepted(this.id, [policy])) {
@@ -1289,58 +1340,55 @@ export class DeclarativeApi implements Source {
         throw new SourceError('refused', `${this.id} allowance changed before dispatch`);
       }
     };
-    try {
-      return await executeOpenAiHttpCompletion({
-        source: this.id,
-        url: `${grant.base_url}${current.declarative.apiPath}`,
-        fetcher: this.transport(beforeConnect),
-        grant,
-        headers: {
-          Authorization: `Bearer ${grant.token}`,
-          'Content-Type': 'application/json',
-          'User-Agent': 'grunt',
-          ...(config.streamFallback && config.stream ? { Accept: 'text/event-stream, application/json' } : {})
-        },
-        body: payload,
-        stream: Boolean(config.stream),
-        dispatch: { model: selected, account: 'vaulted', maxOutputTokens: maxTokens },
-        timeoutMs: this.options.timeout ?? config.timeoutMs ?? 180000,
-        closedMessage: `${this.id} source closed`,
-        beforeDispatch: beforeConnect,
-        failure: response => this.responseFailure(response, 'chat.completions', current, selected, grant).catch((error: Error) => error),
-        acceptResponse: async response => {
-          if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
-            await response.body?.cancel();
-            throw new SourceError('refused', `${this.id} reported a model failover`);
-          }
-          if (config.dailyQuota?.from === 'modelsHeaders' && !this.observeDailyQuota(config.dailyQuota, {}, response.headers)) {
-            await response.body?.cancel();
-            throw new Error('Unverified free quota');
-          }
-        },
-        readsStream: eventStream => config.streamFallback ? eventStream : Boolean(config.stream),
-        decode: {
-          verifyModel: (value, response) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined),
-          ...(model ? { servedModel: model } : {}),
-          chunk: assertZero,
-          usage: (usage, stream) => { if (!stream || Object.keys(usage).length) checkedUsage(usage); },
-          strictJsonFinish: config.strictJsonFinish === true,
-          toolCalls: millionSeek ? 'unique' : 'strict',
-          requireText: true,
-          stream: {
-            ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
-            ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
-            ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
-            quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now)
-          },
-          clientStream: request.stream === true && this.reportsOutput && !millionSeek,
-          finish: checkedReply
+    return {
+      source: this.id,
+      url: `${grant.base_url}${current.declarative.apiPath}`,
+      fetcher: this.transport(beforeConnect),
+      grant,
+      headers: {
+        Authorization: `Bearer ${grant.token}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'grunt',
+        ...(config.streamFallback && config.stream ? { Accept: 'text/event-stream, application/json' } : {})
+      },
+      body: payload,
+      stream: Boolean(config.stream),
+      dispatch: { model: selected, account: 'vaulted', maxOutputTokens: maxTokens },
+      timeoutMs: this.options.timeout ?? config.timeoutMs ?? 180000,
+      closedMessage: `${this.id} source closed`,
+      errors: 'route',
+      beforeDispatch: beforeConnect,
+      failure: response => this.responseFailure(response, 'chat.completions', current, selected, grant).catch((error: Error) => error),
+      acceptResponse: async response => {
+        if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
+          await response.body?.cancel();
+          throw new SourceError('refused', `${this.id} reported a model failover`);
         }
-      }, caller, this.shutdown.signal, progress);
-    } catch (error) {
-      this.cached = undefined;
-      throw error;
-    }
+        if (config.dailyQuota?.from === 'modelsHeaders' && !this.observeDailyQuota(config.dailyQuota, {}, response.headers)) {
+          await response.body?.cancel();
+          throw new Error('Unverified free quota');
+        }
+      },
+      readsStream: eventStream => config.streamFallback ? eventStream : Boolean(config.stream),
+      decode: {
+        verifyModel: (value, response) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined),
+        ...(model ? { servedModel: model } : {}),
+        event: assertZero,
+        body: assertZero,
+        usage: (usage, stream) => { if (!stream || Object.keys(usage).length) checkedUsage(usage); },
+        strictJsonFinish: config.strictJsonFinish === true,
+        toolCalls: millionSeek ? 'unique' : 'strict',
+        requireText: true,
+        stream: {
+          ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
+          ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
+          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now)
+        },
+        clientStream: request.stream === true && this.reportsOutput && !millionSeek,
+        finish: checkedReply
+      }
+    };
   }
 
   async close(): Promise<void> {

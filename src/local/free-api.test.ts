@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
-import { Sources, endingOf } from './source.js';
+import { SourceError, Sources, endingOf } from './source.js';
 import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } from './free-api.js';
 import type { FreeApiProvider } from './free-api.js';
 import { MIN_CLAMPED_MAX_TOKENS, clampMaxTokens, estimatedInputTokens, extractCatalogTokenLimits } from './source-contract.js';
@@ -488,4 +488,42 @@ it('surfaces upstream HTTP 400 and 422 tool_choice rejections on FreeApi without
       }
     }
   }
+});
+
+// The standalone FreeApi contract stays as it was before the shared HTTP runner.
+it('checks JSON usage once and accepts the verified reply', async () => {
+  const verifyUsage = vi.fn((usage: Record<string, unknown>) => usage.prompt_tokens === 3);
+  const source = new FreeApi('zro', { loadGrant: async () => grant, verifyUsage,
+    fetcher: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'hi' } }], usage: { prompt_tokens: 3, completion_tokens: 2 } }) });
+  await expect(source.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'hi' });
+  expect(verifyUsage).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['a tool_calls finish without a message', () => Response.json({ choices: [{ finish_reason: 'tool_calls' }] }), {}, { code: 'upstream', message: 'zro returned an invalid completion' }],
+  ['a different model', () => Response.json({ model: 'other', choices: [{ message: { content: 'hi' } }] }), { expectedModel: 'expected' }, { code: 'upstream', message: 'zro returned a different model' }],
+  ['a provider stream error event', () => new Response([
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '' }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ error: { type: 'server_error', code: 'upstream_stream_error', message: 'PRIVATE' } })}\n\n`
+  ].join(''), { headers: { 'content-type': 'text/event-stream' } }), {}, { code: 'upstream', message: 'zro returned an invalid completion', diagnostics: undefined }],
+  ['a refusal raised by the transport', () => { throw new SourceError('refused', 'transport refused'); }, {}, { code: 'upstream', message: 'zro endpoint is unavailable' }]
+] as const)('keeps the standalone failure for %s', async (_label, reply, options, expected) => {
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => reply(), ...options });
+  await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject(expected);
+});
+
+it('accepts a JSON reply larger than the shared route limit', async () => {
+  const content = 'x'.repeat(5 * 1024 * 1024);
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => Response.json({ choices: [{ finish_reason: 'stop', message: { content } }] }) });
+  expect((await source.complete(request, AbortSignal.timeout(5000))).text).toHaveLength(content.length);
+});
+
+it('reports a response timeout after headers without diagnostics', async () => {
+  const source = new FreeApi('zro', { loadGrant: async () => grant, timeout: 25,
+    fetcher: async (_url, init) => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason), { once: true }); }
+    }), { headers: { 'Content-Type': 'application/json' } }) });
+  const error = await source.complete(request, new AbortController().signal).catch(failure => failure);
+  expect(error).toMatchObject({ code: 'timeout', message: 'zro endpoint is unavailable' });
+  expect(error.diagnostics).toBeUndefined();
 });

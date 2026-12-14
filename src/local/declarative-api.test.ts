@@ -2459,7 +2459,7 @@ it('clears obsolete served context when a refreshed free offer stops reporting c
 // Compatible and promotional routes share one HTTP completion lifecycle, so
 // each transcript below must classify the same way on both.
 const httpRoutes = ['compatible', 'promotional'] as const;
-async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch) {
+async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch, live: () => boolean = () => true) {
   if (mode === 'compatible') {
     const adapter = promoAdapter({
       id: 'runcrate',
@@ -2469,7 +2469,7 @@ async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch)
     return {
       model: 'deepseek-v4.1-v1',
       source: new DeclarativeApi('runcrate', {
-        directory, adapter: () => adapter, fetcher, now: () => NOW,
+        directory, adapter: () => live() ? adapter : undefined, fetcher, now: () => NOW,
         registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: ['deepseek-v4.1-v1'] }] }),
         loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' })
       })
@@ -2480,7 +2480,7 @@ async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch)
   return {
     model: PROMO_MODEL,
     source: new DeclarativeApi(adapter.id, {
-      directory, adapter: () => adapter, fetcher, now: () => NOW,
+      directory, adapter: () => live() ? adapter : undefined, fetcher, now: () => NOW,
       loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' })
     })
   };
@@ -2526,4 +2526,144 @@ it.each(httpRoutes)('cancels an in-flight %s request when the source closes', as
   await sent;
   await source.close();
   await expect(pending).rejects.toMatchObject({ code: 'cancelled', message: `${source.id} source closed` });
+});
+
+it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body when the route retires', async mode => {
+  let live = true;
+  let model = '';
+  const cancelled = vi.fn();
+  let firstChunk!: () => void;
+  const streaming = new Promise<void>(resolve => { firstChunk = resolve; });
+  const { source, model: served } = await httpRoute(mode, async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] })}\n\n`));
+    },
+    cancel: cancelled
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), () => live);
+  model = served;
+  try {
+    // The route retires after the last chunk, so only the periodic check can see it.
+    const pending = source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(5000), firstChunk);
+    await streaming;
+    live = false;
+    await expect(pending).rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    expect(cancelled).toHaveBeenCalled();
+  } finally { await source.close(); }
+});
+
+const catalogModels = { compatible: ['deepseek-ai/DeepSeek-V4.1-Flash', 'big-pickle'], promotional: [PROMO_MODEL, 'deepseek-v4.1-flash-free'] } as const;
+async function catalogRoute(mode: typeof httpRoutes[number], chat: (model: string) => Response, catalogFetch?: (url: string, init?: RequestInit) => Promise<Response> | undefined) {
+  const models = catalogModels[mode];
+  const dispatched: string[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const custom = catalogFetch?.(url, init);
+    if (custom) return custom;
+    if (url.endsWith('/v1/models')) {
+      return Response.json({ data: models.map(id => ({ id, is_free: true, owned_by: 'promo', pricing: { prompt: '0', completion: '0' }, context_length: 131072, capabilities: { tool_calling: true } })) });
+    }
+    const { model } = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+    dispatched.push(model);
+    return chat(model);
+  });
+  if (mode === 'compatible') {
+    const entry = promoAdapter({
+      id: 'runcrate',
+      model: models[0],
+      models: [...models],
+      declarative: {
+        ...promoAdapter().declarative, baseUrl: 'https://api.runcrate.ai', zeroPriceCheck: 'none', stream: false,
+        compatibleApi: {
+          catalogAvailabilityPath: '/v1/models', noConsent: true,
+          allowance: { path: '/v1/account', enabled: 'free_enabled', exhausted: 'free_exhausted', start: 'window_start', reset: ['window_reset'], staleSeconds: 30 }
+        }
+      }
+    });
+    return { dispatched, source: new DeclarativeApi('runcrate', {
+      directory, adapter: () => entry, fetcher, now: () => NOW,
+      loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' })
+    }) };
+  }
+  const adapter = promoAdapter();
+  adapter.models = [...models];
+  adapter.declarative.catalog = { equals: { owned_by: 'promo' } };
+  await approve(adapter);
+  return { dispatched, source: new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, fetcher, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' })
+  }) };
+}
+
+it.each(httpRoutes)('re-picks another live catalog model after a model_not_found HTTP 400 on the %s route', async mode => {
+  let rejected: string | undefined;
+  const { source, dispatched } = await catalogRoute(mode, model => {
+    rejected ??= model;
+    return model === rejected
+      ? Response.json({ error: { code: 'model_not_found', message: 'no such model' } }, { status: 400 })
+      : Response.json({ model, choices: [{ finish_reason: 'stop', message: { content: `answered by ${model}` } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+  });
+  try {
+    const reply = await source.complete(sampleRequest(source.id), AbortSignal.timeout(2000));
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched[1]).not.toBe(dispatched[0]);
+    expect(reply.text).toBe(`answered by ${dispatched[1]}`);
+  } finally { await source.close(); }
+});
+
+it.each(httpRoutes)('keeps the retry delay of a busy HTTP 503 on the %s route', async mode => {
+  const { source } = await catalogRoute(mode, () => Response.json({ error: { code: 'upstream_busy', retry_after_s: 42 } }, { status: 503 }));
+  try {
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 42 });
+  } finally { await source.close(); }
+});
+
+it('reports a closed source instead of the quota error while a compatible allowance refresh is pending', async () => {
+  let refreshing!: () => void;
+  const refresh = new Promise<void>(resolve => { refreshing = resolve; });
+  const { source } = await catalogRoute('compatible', () => Response.json({ error: { code: 'rate_limited' } }, { status: 429 }), (url, init) => {
+    if (!url.endsWith('/v1/account')) return undefined;
+    refreshing();
+    return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+  });
+  const pending = source.complete(sampleRequest(source.id), AbortSignal.timeout(5000));
+  await refresh;
+  await source.close();
+  await expect(pending).rejects.toMatchObject({ code: 'cancelled', message: 'runcrate source closed' });
+});
+
+it('rejects an oversized attested compatible reply without reading past the JSON limit', async () => {
+  const entry = promoAdapter({
+    id: 'runcrate',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+    declarative: {
+      ...promoAdapter().declarative, baseUrl: 'https://api.runcrate.ai', zeroPriceCheck: 'none', stream: false,
+      compatibleApi: { modelAttestation: 'deepseek-v4.1', noConsent: true }
+    }
+  });
+  const chunk = new TextEncoder().encode(' '.repeat(64 * 1024));
+  const total = 5 * 1024 * 1024;
+  let pulled = 0;
+  const source = new DeclarativeApi('runcrate', {
+    directory, adapter: () => entry, now: () => NOW,
+    loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled === 0) {
+          const head = new TextEncoder().encode('{"model":"deepseek-v4.1-flash","choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"pad":"');
+          pulled += head.length;
+          controller.enqueue(head);
+        } else if (pulled < total) {
+          pulled += chunk.length;
+          controller.enqueue(chunk);
+        } else {
+          controller.enqueue(new TextEncoder().encode('"}'));
+          controller.close();
+        }
+      }
+    }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'application/json' } })
+  });
+  try {
+    await expect(source.complete(sampleRequest('runcrate'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream', message: 'runcrate returned an invalid completion' });
+    expect(pulled).toBeLessThan(total);
+  } finally { await source.close(); }
 });

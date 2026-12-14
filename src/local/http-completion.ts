@@ -51,10 +51,14 @@ export interface HttpCompletionDecode {
   // Exact model the reply must name. A verifyModel check replaces it for streams.
   expectedModel?: string;
   verifyModel?: (model: unknown, response: Response) => boolean;
+  // The error for a JSON reply that names the wrong model.
+  modelMismatch?: () => Error;
   // Marks the reply as served free by this model.
   servedModel?: string;
-  // Receives every SSE event and the JSON body.
-  chunk?: (record: Record<string, unknown>) => void;
+  // Receives every SSE event.
+  event?: (record: Record<string, unknown>) => void;
+  // Receives the JSON body.
+  body?: (record: Record<string, unknown>) => void;
   // Receives the final usage object.
   usage?: (usage: Record<string, unknown>, stream: boolean) => void;
   // Report the provider's finish reason on the completion.
@@ -65,6 +69,10 @@ export interface HttpCompletionDecode {
   toolCalls?: 'strict' | 'unique' | 'shape';
   // A JSON reply without tool calls must have non-empty text.
   requireText?: boolean;
+  // A JSON choice must carry a message object, even with a tool_calls finish.
+  requireMessage?: boolean;
+  // Byte cap for a JSON reply. 'unbounded' reads the whole body.
+  jsonLimit?: number | 'unbounded';
   stream?: Pick<StreamObserver, 'strictToolArgs' | 'allowAnyFinishReason' | 'allowEmptyFinishReason' | 'allowPostDoneMetadata' | 'maxReasoningOnlyMs' | 'quotaDelay'>;
   // Forward text and reasoning deltas to the client stream.
   clientStream?: boolean;
@@ -84,6 +92,16 @@ export interface OpenAiHttpCompletion {
   dispatch: { model: string; account: 'configured' | 'vaulted'; maxOutputTokens?: number | undefined };
   timeoutMs: number;
   closedMessage: string;
+  // 'route' is the DeclarativeApi contract. 'probe' keeps the standalone
+  // FreeApi messages: every dispatch failure is an unavailable endpoint, a
+  // response timeout has no diagnostics, and other failures are a plain
+  // invalid completion.
+  errors: 'route' | 'probe';
+  // Aborting this stops the attempt and rethrows its reason.
+  retire?: AbortSignal;
+  // Gets each upstream failure with the attempt's signal and returns the
+  // error to report. Cancellation still wins after it settles.
+  recover?: (error: SourceError, signal: AbortSignal) => Promise<Error>;
   // Runs right before the request is sent. Throwing stops the request.
   beforeDispatch?: () => void;
   // Builds the error for a non-2xx reply. Defaults to openAiHttpFailure.
@@ -139,18 +157,18 @@ function finishStream(reply: Completion, decode: HttpCompletionDecode): Completi
 }
 
 function decodeJson(body: Record<string, unknown>, response: Response, source: string, decode: HttpCompletionDecode): Completion {
+  const mismatch = decode.expectedModel !== undefined && body.model !== decode.expectedModel
+    || decode.verifyModel !== undefined && !decode.verifyModel(body.model, response);
   if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${source} refused the prompt`);
-  if (decode.expectedModel !== undefined && body.model !== decode.expectedModel
-    || decode.verifyModel && !decode.verifyModel(body.model, response)) {
-    throw new SourceError('upstream', `${source} returned unexpected model`);
-  }
+  if (mismatch) throw decode.modelMismatch?.() ?? new SourceError('upstream', `${source} returned unexpected model`);
   observeServedModel(body.model);
   const usage = object(body.usage);
-  decode.chunk?.(body);
+  decode.body?.(body);
   decode.usage?.(usage, false);
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
   if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
+  if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
   if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
@@ -184,12 +202,34 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   return decode.finish ? decode.finish(reply) : reply;
 }
 
+async function readJson(response: Response, signal: AbortSignal, limit: HttpCompletionDecode['jsonLimit']) {
+  if (limit !== 'unbounded') return readBoundedJson(response, signal, limit ?? COMPLETION_MAX_BYTES);
+  return object(await response.json());
+}
+
 export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void): Promise<Completion> {
-  const { source, decode } = spec;
-  caller.throwIfAborted();
-  if (shutdown.aborted) throw new SourceError('cancelled', spec.closedMessage);
-  const deadline = createActivityTimeout(caller, shutdown, spec.timeoutMs);
+  const { source, decode, retire } = spec;
+  const probe = spec.errors === 'probe';
+  const closed = () => new SourceError('cancelled', spec.closedMessage);
+  const stopped = () => {
+    caller.throwIfAborted();
+    if (retire?.aborted) throw retire.reason;
+    if (shutdown.aborted) throw closed();
+  };
+  stopped();
+  const deadline = createActivityTimeout(caller, retire ? AbortSignal.any([shutdown, retire]) : shutdown, spec.timeoutMs);
   const signal = deadline.signal;
+  let streamingResponse = false;
+  // Cancellation and timeout outrank whatever error the aborted work raised.
+  const interrupted = () => {
+    stopped();
+    if (!signal.aborted) return;
+    if (streamingResponse) {
+      throw new SourceError('timeout', `${source} stream timed out`, undefined, undefined, { ...labels, httpStatus: 200, failureReason: 'deadline' });
+    }
+    if (probe) throw new SourceError('timeout', `${source} endpoint is unavailable`);
+    throw new SourceError('timeout', `${source} response timed out`, undefined, undefined, { ...labels, failureReason: 'deadline' });
+  };
   try {
     let response: Response;
     try {
@@ -199,16 +239,17 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
       });
     } catch (error) {
-      caller.throwIfAborted();
-      if (shutdown.aborted) throw new SourceError('cancelled', spec.closedMessage);
-      if (error instanceof SourceError) throw error;
+      stopped();
+      if (!probe) {
+        interrupted();
+        if (error instanceof SourceError) throw error;
+      }
       const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
       throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${source} endpoint is unavailable`, undefined, undefined, {
         ...labels, ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {})
       });
     }
 
-    let streamingResponse = false;
     let completionFailure: FailureReason | undefined;
     let completionStreamCause: StreamCause;
     try {
@@ -227,38 +268,39 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
           ...(decode.clientStream ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
           failure: (reason, streamCause) => { completionFailure = reason; completionStreamCause = streamCause; },
           cleanup: () => {
+            if (probe) return;
             recordTransport({ source, outcome: 'failed', ...labels, httpStatus: response.status, failureReason: 'stream_cleanup' });
           },
-          ...(decode.chunk ? { event: decode.chunk } : {}),
+          ...(decode.event ? { event: decode.event } : {}),
           ...(usage ? { result: value => usage(value, true) } : {})
         });
         signal.throwIfAborted();
         return finishStream(reply, decode);
       }
-      return decodeJson(await readBoundedJson(response, signal, COMPLETION_MAX_BYTES), response, source, decode);
+      return decodeJson(await readJson(response, signal, decode.jsonLimit), response, source, decode);
     } catch (error) {
-      caller.throwIfAborted();
-      if (shutdown.aborted) throw new SourceError('cancelled', spec.closedMessage);
-      if (signal.aborted) {
-        throw new SourceError('timeout', `${source} ${streamingResponse ? 'stream timed out' : 'endpoint is unavailable'}`, undefined, undefined, {
-          ...labels, ...(streamingResponse ? { httpStatus: 200 } : {}), failureReason: 'deadline'
-        });
-      }
-      if (error instanceof SourceError) throw error;
-      const reason = completionFailure;
-      const streamCause = completionStreamCause;
-      const networkCode = extractNetworkCode(error);
-      const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
-      const failure = new SourceError('upstream', `${source} returned ${description}`, undefined, undefined, reason || streamCause || networkCode ? {
-        ...(reason ? { failureReason: reason } : {}),
-        ...(streamCause ? { streamCause } : {}),
-        ...(networkCode ? { networkCode } : {}),
-        ...(streamingResponse && streamCause === 'error_event' ? { httpStatus: 200 } : {}),
-        ...labels
-      } : undefined);
-      if (streamCause === 'error_event') {
-        failure.failureCause = 'transient';
-        if (!hasEmittedStreamText()) failure.replay = 'safe';
+      interrupted();
+      let failure: unknown = error;
+      if (!(error instanceof SourceError)) {
+        const reason = completionFailure;
+        const streamCause = probe ? undefined : completionStreamCause;
+        const networkCode = probe ? undefined : extractNetworkCode(error);
+        const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
+        const invalid = new SourceError('upstream', `${source} returned ${description}`, undefined, undefined, !probe && (reason || streamCause || networkCode) ? {
+          ...(reason ? { failureReason: reason } : {}),
+          ...(streamCause ? { streamCause } : {}),
+          ...(networkCode ? { networkCode } : {}),
+          ...(streamingResponse && streamCause === 'error_event' ? { httpStatus: 200 } : {}),
+          ...labels
+        } : undefined);
+        if (streamCause === 'error_event') {
+          invalid.failureCause = 'transient';
+          if (!hasEmittedStreamText()) invalid.replay = 'safe';
+        }
+        failure = invalid;
+      } else if (spec.recover) {
+        failure = await spec.recover(error, signal).catch((recoverError: unknown) => recoverError);
+        interrupted();
       }
       throw failure;
     }
@@ -282,8 +324,11 @@ export function compatibleHttpCompletion(options: {
   fetcher: typeof fetch;
   timeoutMs: number;
   closedMessage: string;
+  errors: OpenAiHttpCompletion['errors'];
+  jsonLimit: number | 'unbounded';
   expectedModel?: string | undefined;
   verifyModel?: ((model: unknown, response: Response) => boolean) | undefined;
+  modelMismatch?: (() => Error) | undefined;
   verifyUsage?: ((usage: Record<string, unknown>) => boolean) | undefined;
   parseQuotaDelay?: OpenAiHttpCompletion['parseQuotaDelay'] | undefined;
   preserveFinish?: boolean | undefined;
@@ -317,14 +362,18 @@ export function compatibleHttpCompletion(options: {
     dispatch: { model: options.model, account: 'configured', maxOutputTokens: maxTokens },
     timeoutMs: options.timeoutMs,
     closedMessage: options.closedMessage,
+    errors: options.errors,
     ...(options.parseQuotaDelay ? { parseQuotaDelay: options.parseQuotaDelay } : {}),
     decode: {
       ...(options.expectedModel !== undefined ? { expectedModel: options.expectedModel } : {}),
       ...(options.verifyModel ? { verifyModel: options.verifyModel } : {}),
+      ...(options.modelMismatch ? { modelMismatch: options.modelMismatch } : {}),
       ...(verifyUsage ? {
-        chunk: record => { if (record.usage != null) checkUsage(record.usage); },
+        event: record => { if (record.usage != null) checkUsage(record.usage); },
         usage: checkUsage
       } : {}),
+      requireMessage: true,
+      jsonLimit: options.jsonLimit,
       preserveFinish: options.preserveFinish === true,
       toolCalls: 'shape',
       stream: { strictToolArgs: false, allowAnyFinishReason: true },
