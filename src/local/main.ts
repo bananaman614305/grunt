@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isCatalogBackedAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import { isCatalogBackedAdapter } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
 import { isEligibleRegistryProvider, isHybridAnonymousProvider, isPublicContextProvider } from './provider-selection.js';
 import { recommendedAdapters } from './routing.js';
@@ -15,7 +15,6 @@ import { OBSERVATION_PATH } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
-import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { accountParkedLocally } from './provider-refusal.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
@@ -129,7 +128,6 @@ export function start(env = process.env) {
         }
       }
       reconcile();
-      // Setup just finished: resume eligible background recovery and send queued setup_completed now.
       if (setupReleased && !foreground && !passive) {
         setupReleased = false;
         triggerRecovery();
@@ -170,7 +168,7 @@ export function start(env = process.env) {
       for (const adapter of recommendedAdapters(registry, Date.now(), id => signals.prior(id))) {
         const source = sources.sources.find(source => source.id === adapter.id);
         if (!source || !routable(source.id)) continue;
-        if (isDeclarativeAppAdapter(adapter) && await isDeclarativeAppBackedOff(adapter.id, directory)) continue;
+        if (await source.signupBackedOff?.()) continue;
         if (await sources.signupCandidate(source)) ids.push(source.id);
       }
       return ids;
@@ -372,7 +370,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt vault command failed. Run: usegrunt vault --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'apps') {
     try {
-      const { appsCommand } = await import('./app-sandbox.js');
+      const { appsCommand } = await import('./apps-cli.js');
       await appsCommand(process.argv.slice(3));
     } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt apps command failed. Run: usegrunt apps list'); process.exitCode = 1; }
   } else if (['--help', '-h'].includes(process.argv[2] ?? '')) {

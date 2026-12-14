@@ -16,7 +16,7 @@ import {
   safePublicHttpsUrl,
   scoutRetired
 } from '../registry.js';
-import type { Adapter, DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import { openAcpClient } from './acp-client.js';
 import type { AcpStderrEvent } from './acp-client.js';
@@ -43,13 +43,9 @@ import {
 import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
-import {
-  DEFAULT_PROVIDER_RUNTIME_HOOKS,
-  PtyMcpAppTransport,
-  isPtyNativeToolRequest,
-  ptyMcpProxyOptions
-} from './declarative-app-pty.js';
-import { getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
+import { PtyMcpAppTransport, isPtyNativeToolRequest } from './declarative-app-pty.js';
+import { augmentAdapter, DEFAULT_PROVIDER_RUNTIME_HOOKS, replaysHistory, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
+import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
@@ -79,10 +75,6 @@ const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | un
   app?.execution === 'inference' && (app.transport.type === 'local-http' || Boolean(app.mcpToolProxy));
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
-export function declarativeAppRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
-  return scoutRetired(adapter, now);
-}
 
 export async function isDeclarativeAppBackedOff(id: string, directory = configRoot(), now = Date.now()): Promise<boolean> {
   const state = await readAppState(id, directory);
@@ -203,14 +195,22 @@ export class DeclarativeApp implements Source {
   private readonly pending = new Set<Promise<unknown>>();
   private readonly http = new LocalHttpApp();
   private readonly session: McpSessionManager;
-  private readonly pty: PtyMcpAppTransport;
+  private ptyTransport: PtyMcpAppTransport | undefined;
 
   constructor(readonly id: string, private options: DeclarativeAppOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
-    this.session = new McpSessionManager(id, ptyMcpProxyOptions(id, DEFAULT_PROVIDER_RUNTIME_HOOKS));
-    this.pty = new PtyMcpAppTransport(id, DEFAULT_PROVIDER_RUNTIME_HOOKS, this.session);
+    this.session = new McpSessionManager(id, runtimeMcpProxyOptions(id));
+  }
+
+  // Only terminal apps drive a PTY; it shares this app's MCP session manager.
+  private get pty(): PtyMcpAppTransport {
+    return this.ptyTransport ??= new PtyMcpAppTransport(this.id, DEFAULT_PROVIDER_RUNTIME_HOOKS, this.session);
+  }
+
+  private classifyCliError(sample: string, patterns?: Parameters<typeof classifyCliError>[2]): SourceError {
+    return classifyCliError(this.id, sample, patterns, DEFAULT_PROVIDER_RUNTIME_HOOKS);
   }
 
   private get directory(): string { return this.options.directory ?? configRoot(); }
@@ -220,9 +220,7 @@ export class DeclarativeApp implements Source {
   private entry(): DeclarativeAppAdapter | undefined {
     const candidate = this.options.adapter?.() ?? this.options.registry?.().adapters.find(a => a.id === this.id);
     if (!isDeclarativeAppAdapter(candidate) || candidate.id !== this.id) return undefined;
-    const adapter = structuredClone(candidate);
-    this.pty.augmentAdapter(adapter);
-    return adapter;
+    return augmentAdapter(structuredClone(candidate));
   }
 
   // Client tools reach inference apps through their native API or the MCP tool proxy.
@@ -242,6 +240,10 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
 
+  signupBackedOff(): Promise<boolean> {
+    return isDeclarativeAppBackedOff(this.id, this.directory, this.now);
+  }
+
   async hasConfiguredAccess() {
     const authFile = this.entry()?.declarativeApp.auth.authFile;
     if (!authFile) return false;
@@ -251,10 +253,10 @@ export class DeclarativeApp implements Source {
     } catch { return false; }
   }
 
-  private async ready(signal: AbortSignal, { probing = false, appLockHeld = false } = {}): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
+  private async ready(signal: AbortSignal, { probing = false } = {}): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
     signal.throwIfAborted();
     const adapter = this.entry();
-    if (!adapter || declarativeAppRetired(adapter, this.now)) {
+    if (!adapter || scoutRetired(adapter, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
     }
     const policy = declarativeAppDataSharingPolicy(adapter);
@@ -273,8 +275,7 @@ export class DeclarativeApp implements Source {
     if (!state) await requireInstallOnDemand();
     let prepared = adapter;
     if (this.options.prepare) {
-      prepared = structuredClone(await this.options.prepare(adapter, signal));
-      this.pty.augmentAdapter(prepared);
+      prepared = augmentAdapter(structuredClone(await this.options.prepare(adapter, signal)));
     }
     if (needsInstall) {
       if (probing) {
@@ -286,7 +287,7 @@ export class DeclarativeApp implements Source {
       state = (await installDeclarativeApp(this.id, adapter.declarativeApp.installer, {
         // Cleanup can remove a previously installed app while this request waits for the lock.
         ...(state ? { beforeFirstInstall: requireInstallOnDemand } : {}),
-        directory: this.directory, appLockHeld, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
+        directory: this.directory, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
         ...(this.options.backend ? { backend: this.options.backend } : {}),
       })).state;
     }
@@ -324,9 +325,9 @@ export class DeclarativeApp implements Source {
   private async resolveReadyAdapter(
     request: ModelRequest,
     signal: AbortSignal,
-    options: { appLockHeld: boolean; requireNonEmptyPrompt: boolean }
+    options: { requireNonEmptyPrompt: boolean }
   ) {
-    const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: options.appLockHeld });
+    const { adapter, binaryRelPath } = await this.ready(signal);
     const selectFromList = !adapter.model && adapter.models?.length;
     if (selectFromList || (adapter.model && dispatchGate.getStore())) {
       const model = admittedModels(adapter, this.options.registry?.())[0];
@@ -389,7 +390,7 @@ export class DeclarativeApp implements Source {
   private async prepareExecutionWorkspace(
     request: ModelRequest,
     signal: AbortSignal,
-    options: { appLockHeld: boolean; includeRequestCwd: boolean; requireNonEmptyPrompt: boolean }
+    options: { includeRequestCwd: boolean; requireNonEmptyPrompt: boolean }
   ) {
     const resolved = await this.resolveReadyAdapter(request, signal, options);
     return this.buildExecutionWorkspace(request, resolved, options);
@@ -397,7 +398,7 @@ export class DeclarativeApp implements Source {
 
   private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void): Promise<Completion> {
     const initial = this.entry();
-    if (!initial || declarativeAppRetired(initial, this.now)) {
+    if (!initial || scoutRetired(initial, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
     }
     if (request.imageInput) throw new SourceError('refused', `${this.id} supports text input only`);
@@ -436,7 +437,7 @@ export class DeclarativeApp implements Source {
     const tryResume = (activeSignal: AbortSignal) => {
       if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
         return this.session.resume(request, activeSignal, {
-          replayHistory: this.pty.replaysHistory(initial)
+          replayHistory: replaysHistory(initial)
         });
       }
       return undefined;
@@ -461,12 +462,9 @@ export class DeclarativeApp implements Source {
           signal,
           dispatch,
           onLockAcquired: activeSignal => tryResume(activeSignal),
-          resolveTarget: async ({ appLockHeld, signal: activeSignal }) => {
+          resolveTarget: async ({ signal: activeSignal }) => {
             throwIfTimedOut();
-            const ready = await this.resolveReadyAdapter(request, activeSignal, {
-              appLockHeld,
-              requireNonEmptyPrompt: true
-            });
+            const ready = await this.resolveReadyAdapter(request, activeSignal, { requireNonEmptyPrompt: true });
             if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
               throw new SourceError('upstream', `${this.id} transport changed during preparation`);
             }
@@ -479,14 +477,11 @@ export class DeclarativeApp implements Source {
               terminalTimeoutMs: this.options.terminalTimeoutMs
             };
           },
-          prepareWorkspace: async ({ appLockHeld, includeRequestCwd, signal: activeSignal, target }) => {
+          prepareWorkspace: async ({ includeRequestCwd, signal: activeSignal, target }) => {
             throwIfTimedOut();
             const ready = target?.binaryRelPath !== undefined
               ? { adapter: target.adapter, binaryRelPath: target.binaryRelPath, prompt: target.prompt }
-              : await this.resolveReadyAdapter(request, activeSignal, {
-                appLockHeld,
-                requireNonEmptyPrompt: true
-              });
+              : await this.resolveReadyAdapter(request, activeSignal, { requireNonEmptyPrompt: true });
             if (ready.adapter.declarativeApp.transport.type !== 'pty-tui') {
               throw new SourceError('upstream', `${this.id} transport changed during preparation`);
             }
@@ -515,7 +510,6 @@ export class DeclarativeApp implements Source {
           throwIfTimedOut();
           // Local HTTP apps may reuse the server's startup workspace across requests.
           const ws = await this.prepareExecutionWorkspace(request, signal, {
-            appLockHeld: true,
             includeRequestCwd: false,
             requireNonEmptyPrompt: false
           });
@@ -550,7 +544,7 @@ export class DeclarativeApp implements Source {
               hasProjectInstructions: ws.hasProjectInstructions,
               dispatch,
               retainWorkspace: () => { retained = true; },
-              classify: sample => this.pty.classifyCliError(sample, transport.errors)
+              classify: sample => this.classifyCliError(sample, transport.errors)
             });
           } finally {
             if (!retained) await rm(ws.reqDir, { recursive: true, force: true }).catch(() => {});
@@ -559,7 +553,6 @@ export class DeclarativeApp implements Source {
       }
 
       const ws = await this.prepareExecutionWorkspace(request, signal, {
-        appLockHeld: false,
         includeRequestCwd: execution === 'inference',
         requireNonEmptyPrompt: true
       });
@@ -615,7 +608,7 @@ export class DeclarativeApp implements Source {
               ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
               backend
             });
-            if (res.code !== 0) throw this.pty.classifyCliError(res.stdout + '\n' + res.stderr, transport.errors);
+            if (res.code !== 0) throw this.classifyCliError(res.stdout + '\n' + res.stderr, transport.errors);
             return extractOneshotReply(res.stdout, transport.output);
           };
           dispatch();
@@ -667,7 +660,7 @@ export class DeclarativeApp implements Source {
             ...(endpoint ? { liveness: endpoint.liveness } : {}),
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
-            ...(transport.errors ? { classifyError: sample => this.pty.classifyCliError(sample, transport.errors) } : {}),
+            ...(transport.errors ? { classifyError: sample => this.classifyCliError(sample, transport.errors) } : {}),
             onStderrLine: line => {
               const event = this.options.acpStderr?.(this.id, line);
               if (event?.type === 'ignore') return;
@@ -710,7 +703,7 @@ export class DeclarativeApp implements Source {
               if (!dispatched) return;
               if (event?.type === 'error') return event.error;
               if (!transport.errors) return;
-              const error = this.pty.classifyCliError(line, transport.errors);
+              const error = this.classifyCliError(line, transport.errors);
               return error.code === 'upstream' ? undefined : error;
             },
             spawnChild: () => child
@@ -870,9 +863,10 @@ export async function setupDeclarativeApp(
     backend?: SandboxBackend;
   }
 ): Promise<'reused' | void> {
+  adapter = augmentAdapter(structuredClone(adapter));
   const { directory, squire, notify, signal: caller } = options;
   const now = (options.now ?? Date.now)();
-  if (declarativeAppRetired(adapter, now)) {
+  if (scoutRetired(adapter, now)) {
     throw new SetupRefusal('free promotion expired', `${adapter.id} declarative app is expired or retired`);
   }
   const policy = declarativeAppDataSharingPolicy(adapter);

@@ -12,7 +12,6 @@ import {
   SANDBOX_PKG,
   SANDBOX_WORK,
   appSandboxPaths,
-  appsCommand,
   buildBwrapInvocation,
   buildMacOsSandboxProfile,
   cleanAppSandbox,
@@ -28,8 +27,11 @@ import {
   sandboxPathsFor,
   seedAppHomeFiles,
   validateTarGzArchive,
+  withAppLock,
   writeAppState
 } from './app-sandbox.js';
+import { holdLock } from './held-lock.js';
+import { appsCommand } from './apps-cli.js';
 import { DECLARATIVE_APP_INSTALL } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
 
@@ -544,4 +546,19 @@ describe('app-sandbox', () => {
       await new Promise<void>(r => server.close(() => r()));
     }
   });
+});
+
+it('lets the app lock holder re-enter the lock, including through a held handle, while other callers wait', async () => {
+  const key = '/synthetic:reentrant-app';
+  const order: string[] = [];
+  const nested = await withAppLock(key, () => withAppLock(key, async () => 'nested'));
+  expect(nested).toBe('nested');
+
+  const lock = await holdLock(work => withAppLock(key, work));
+  const waiting = withAppLock(key, async () => { order.push('other'); });
+  await lock.run(() => withAppLock(key, async () => { order.push('holder'); }));
+  expect(order).toEqual(['holder']);
+  await lock.release();
+  await waiting;
+  expect(order).toEqual(['holder', 'other']);
 });

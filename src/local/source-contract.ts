@@ -717,6 +717,8 @@ export interface Source {
   refusalDeadline?(): number | undefined;
   // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
   refusalRecorded?(): boolean;
+  // A recent sign-in attempt is still backing off: background recovery does not start another.
+  signupBackedOff?(): Promise<boolean>;
   // Grunt's own active pacing or single-request guard (not provider quota).
   localLimit?(): SourceLocalLimit | undefined;
   acceptsRequest?(request: ModelRequest): boolean;

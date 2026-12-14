@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
+import { restoreHermesWorkingDirectory } from './declarative-app-hermes.js';
 import { PromptPolicyRefusal } from './provider-error.js';
 import type { ModelRequest } from './source-contract.js';
 
@@ -36,7 +37,7 @@ it.each([false, true])('restores verbatim user text and any prior tool results b
     toolNames: [],
     expectedTool: () => undefined,
     wireName: name => name,
-    workingDirectory: { sandbox: '/sandbox/work', request: request.cwd },
+    rewriteMessages: restoreHermesWorkingDirectory('/sandbox/work', request.cwd),
     conversation
   }, AbortSignal.timeout(5000), async base => {
     const response = await fetch(`${base}/chat/completions`, { method: 'POST', body: JSON.stringify({ model: request.model, messages }) });
