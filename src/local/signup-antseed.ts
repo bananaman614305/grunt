@@ -10,7 +10,7 @@ import { readBoundedText } from './http-transport.js';
 import { killProcessGroup } from './process-utils.js';
 import { object } from './selected-chat.js';
 import { logRecoveredError } from './debug-log.js';
-import { resolveNpmCommand } from './squire-client-path.js';
+import { resolveNpmCommand } from './isolated-npm.js';
 import { withNamedLock } from './vault.js';
 
 export interface SignupOffer {

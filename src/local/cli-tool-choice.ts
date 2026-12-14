@@ -59,7 +59,8 @@ interface CliToolChoiceOptions {
   expectedTool(): { name?: string } | undefined;
   wireName(name: string): string;
   liveness?: () => ProviderLiveness | undefined;
-  workingDirectory?: { sandbox: string; request: string };
+  /** Rewrites the CLI's outgoing messages in place before they reach the provider. */
+  rewriteMessages?(messages: unknown[]): void;
   conversation?: CliConversation | undefined;
   onUsage?: (usage: UsageCounts) => void;
   beginUsage?: () => UsageTracker;
@@ -97,18 +98,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
           return message.role === 'user' && message.content === conversation.marker ? conversation.messages : [value];
         });
       }
-      const cwd = options.workingDirectory;
-      if (cwd && Array.isArray(body.messages)) {
-        // Hermes emits this line in its native system prompt even with rules disabled.
-        const sandboxLine = `Current working directory: ${cwd.sandbox}`;
-        for (const value of body.messages) {
-          const message = record(value);
-          if (message.role === 'system' && typeof message.content === 'string') {
-            message.content = message.content.split('\n').map(line => line === sandboxLine
-              ? `Current working directory: ${cwd.request}` : line).join('\n');
-          }
-        }
-      }
+      if (options.rewriteMessages && Array.isArray(body.messages)) options.rewriteMessages(body.messages);
       const expected = options.expectedTool();
       const selected = expected?.name && options.wireName(expected.name);
       const tools = Array.isArray(body.tools) ? body.tools.filter((tool: unknown) => {

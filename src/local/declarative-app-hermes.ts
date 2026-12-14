@@ -14,13 +14,28 @@ import type { UsageCounts } from './source-contract.js';
 
 export const HERMES_FREE_MODEL = 'upstage/solar-mini-4-5:free';
 export const HERMES_NOUS_API = 'https://inference-api.nousresearch.com/v1';
-export const HERMES_TOOL_PREFIX = HERMES_MCP_TOOL_PREFIX;
+const HERMES_PACKAGE = 'hermes-agent';
 
 export function usesHermesNousRoute(adapter: DeclarativeAppAdapter): boolean {
   const { installer, transport } = adapter.declarativeApp;
-  return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && installer.package === 'hermes-agent'
+  return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && (installer.package === HERMES_PACKAGE || installer.package === `${HERMES_PACKAGE}[mcp]`)
     && transport.type === 'pty-tui' && transport.args.some((arg, index) => arg === '--provider' && transport.args[index + 1] === 'nous')
     && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
+}
+
+/** Hermes names its sandbox directory in its native system prompt even with rules disabled; show the request directory instead. */
+export function restoreHermesWorkingDirectory(sandbox: string, request: string) {
+  const sandboxLine = `Current working directory: ${sandbox}`;
+  return (messages: unknown[]) => {
+    for (const value of messages) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const message = value as Record<string, unknown>;
+      if (message.role === 'system' && typeof message.content === 'string') {
+        message.content = message.content.split('\n').map(line => line === sandboxLine
+          ? `Current working directory: ${request}` : line).join('\n');
+      }
+    }
+  };
 }
 
 export function withHermesInference<T>(
@@ -42,9 +57,9 @@ export function withHermesInference<T>(
       onUsage: usage => endpoint.recordUsage(usage),
       ...(endpoint.beginUsage ? { beginUsage: () => endpoint.beginUsage!() } : {})
     } : onUsage ? { onUsage } : {}),
-    wireName: name => HERMES_TOOL_PREFIX + name,
+    wireName: name => HERMES_MCP_TOOL_PREFIX + name,
     conversation,
-    ...(requestCwd === visibleWork ? {} : { workingDirectory: { sandbox: visibleWork, request: requestCwd } })
+    ...(requestCwd === visibleWork ? {} : { rewriteMessages: restoreHermesWorkingDirectory(visibleWork, requestCwd) })
   }, signal, run);
 }
 
@@ -80,12 +95,15 @@ export const hermesRuntimeHook: ProviderRuntimeHook = {
       identifierToolNames: true,
       strictToolChoice: true,
       providerSelectsTools: true,
-      maxToolNameLength: 64 - HERMES_TOOL_PREFIX.length
+      maxToolNameLength: 64 - HERMES_MCP_TOOL_PREFIX.length
     };
   },
   augmentAdapter(adapter) {
     // Keep the existing registry recipe readable by installed daemons. This
-    // runtime supplies the native MCP profile for its pinned Nous route.
+    // runtime installs Hermes with its MCP extra and supplies the native MCP
+    // profile for its pinned Nous route.
+    const { installer } = adapter.declarativeApp;
+    if (installer.type === 'uv' && installer.package === HERMES_PACKAGE) installer.package = `${HERMES_PACKAGE}[mcp]`;
     if (usesHermesNousRoute(adapter)) {
       adapter.declarativeApp.mcpToolProxy ??= { type: 'hermes-profile' };
     }

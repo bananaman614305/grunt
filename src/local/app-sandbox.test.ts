@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -13,7 +14,6 @@ import {
   SANDBOX_PKG,
   SANDBOX_WORK,
   appSandboxPaths,
-  appsCommand,
   buildBwrapInvocation,
   buildMacOsSandboxProfile,
   cleanAppSandbox,
@@ -30,8 +30,11 @@ import {
   sandboxPathsFor,
   seedAppHomeFiles,
   validateTarGzArchive,
+  withAppLock,
   writeAppState
 } from './app-sandbox.js';
+import { holdLock } from './held-lock.js';
+import { appsCommand } from './apps-cli.js';
 import { DECLARATIVE_APP_INSTALL } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
 import { FREEBUFF_ARCHIVE_ENTRIES, FREEBUFF_BINARY, resolveFreebuffTargetKey } from './freebuff-client.js';
@@ -751,4 +754,36 @@ describe('app-sandbox', () => {
       fetcher: makeFetcher({ [targetKey]: good.sha256 }, good.bytes)
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/pinned Freebuff release version/i) });
   });
+});
+
+it('lets the app lock holder re-enter the lock, including through a held handle, while other callers wait', async () => {
+  const key = '/synthetic:reentrant-app';
+  const order: string[] = [];
+  const nested = await withAppLock(key, () => withAppLock(key, async () => 'nested'));
+  expect(nested).toBe('nested');
+
+  const lock = await holdLock(work => withAppLock(key, work));
+  const waiting = withAppLock(key, async () => { order.push('other'); });
+  await lock.run(() => withAppLock(key, async () => { order.push('holder'); }));
+  expect(order).toEqual(['holder']);
+  await lock.release();
+  await waiting;
+  expect(order).toEqual(['holder', 'other']);
+});
+
+it('makes callbacks from a released app lock holder wait for the next holder', async () => {
+  const key = '/synthetic:released-holder';
+  const order: string[] = [];
+  let lateCallback!: () => Promise<void>;
+  await withAppLock(key, async () => {
+    const inHolderContext = AsyncLocalStorage.snapshot();
+    lateCallback = () => inHolderContext(() => withAppLock(key, async () => { order.push('former holder cleanup'); }));
+  });
+  const next = await holdLock(work => withAppLock(key, work));
+  const late = lateCallback();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  order.push('next holder still working');
+  await next.release();
+  await late;
+  expect(order).toEqual(['next holder still working', 'former holder cleanup']);
 });

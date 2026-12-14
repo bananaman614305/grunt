@@ -18,7 +18,6 @@ export const POLLINATIONS_MODEL = 'community/morriszdweck/glm-5.3-flash-free';
 export const POLLINATIONS_WIRE_MODEL = `${POLLINATIONS_MODEL},`;
 export const POLLINATIONS_RETURNED_MODEL = 'poe/GLM-5.3-Flash-T';
 export const POLLINATIONS_ORIGIN = 'https://gen.pollinations.ai';
-export const POLLINATIONS_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 type AccessGrant = ProviderGrant;
 export interface PollinationsGrant extends AccessGrant {
   version: 1;
@@ -41,7 +40,7 @@ function validateGrant(value: unknown): PollinationsGrant {
   const grant = object(value), access = accessGrant(value);
   if (grant.version !== 1 || grant.upstream_origin !== POLLINATIONS_ORIGIN || grant.model !== POLLINATIONS_MODEL
     || grant.free_account_verified !== true || grant.key_zero_budget_verified !== true || grant.quest_pollen_only !== true) throw rejected();
-  assertFreshReceipt(grant.verified_at, POLLINATIONS_RECEIPT_MAX_AGE_MS, rejected);
+  assertFreshReceipt(grant.verified_at, RECEIPT_MAX_AGE_MS, rejected);
   return { ...access, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL, verified_at: grant.verified_at,
     free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true };
 }
@@ -137,7 +136,6 @@ export class Pollinations implements Source {
   quotaObserved() { return this.observed ? { ...this.observed } : undefined; }
   private grant() { return (this.options.loadGrant?.() ?? readPollinationsGrant(this.options.directory)).then(validateGrant); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
-  private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>): Promise<T> { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private verifyAccess(grant: PollinationsGrant, signal: AbortSignal): Promise<ModelTokenLimits | undefined> {
     const key = credentialFingerprint(grant);
@@ -157,7 +155,7 @@ export class Pollinations implements Source {
       try {
         const signal = caller ? AbortSignal.any([caller, this.shutdown.signal]) : this.shutdown.signal;
         signal.throwIfAborted();
-        if (this.shutdown.signal.aborted || !await this.approved()) return false;
+        if (this.shutdown.signal.aborted || !dataSharingAccepted(this.id)) return false;
         await this.verifyAccess(await this.grant(), signal);
         signal.throwIfAborted();
         return true;
@@ -177,7 +175,7 @@ export class Pollinations implements Source {
       if (request.tools.length || request.messages.some(message => message.role === 'tool' || message.tool_calls?.length)) {
         throw requestRefusal('Pollinations supports text only');
       }
-      if (!await this.approved()) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
+      if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
       const grant = await this.grant();
       const limits = await this.verifyAccess(grant, signal);

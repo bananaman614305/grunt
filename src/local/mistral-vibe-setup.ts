@@ -9,7 +9,7 @@ import { abortable } from './http-transport.js';
 import { removePrivateFile } from './private-file.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import {
-  MISTRAL_VIBE_VERSION, mistralVibeEnvironment, mistralVibePaths,
+  MISTRAL_VIBE_VERSION, MISTRAL_VIBE_VERSION_PATTERN, mistralVibeEnvironment, mistralVibePaths,
   readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt
 } from './mistral-vibe.js';
 import { mistralVibeRuntimeMessage, privateFileFixCommand } from './dependency-hints.js';
@@ -142,7 +142,7 @@ export async function installMistralVibe(directory: string, signal?: AbortSignal
   try {
     const version = await command(paths.binary, ['--version'], env, signal, paths.work);
     await access(paths.python, constants.X_OK);
-    if (new RegExp(`(?:^|\\s)v?${MISTRAL_VIBE_VERSION.replaceAll('.', '\\.')}\\s*$`).test(version.trim())) return paths;
+    if (MISTRAL_VIBE_VERSION_PATTERN.test(version.trim())) return paths;
   } catch { signal?.throwIfAborted(); }
   let uv: string | undefined;
   try { uv = await executable('uv'); } catch { /* A managed venv is the fallback. */ }
@@ -166,7 +166,7 @@ export async function installMistralVibe(directory: string, signal?: AbortSignal
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   }
   const version = await command(paths.binary, ['--version'], env, signal, paths.work);
-  if (!new RegExp(`(?:^|\\s)v?${MISTRAL_VIBE_VERSION.replaceAll('.', '\\.')}\\s*$`).test(version.trim())) throw new Error('Mistral Vibe installation did not provide the pinned CLI version');
+  if (!MISTRAL_VIBE_VERSION_PATTERN.test(version.trim())) throw new Error('Mistral Vibe installation did not provide the pinned CLI version');
   await access(paths.python, constants.X_OK);
   return paths;
 }

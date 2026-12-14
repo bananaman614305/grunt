@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { ACP_NATIVE_TOOL_NAMES, openAcpClient, parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
+import { openAcpClient } from './acp-client.js';
 import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
@@ -18,9 +18,9 @@ import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './dat
 import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { executable } from './multiplexer.js';
-import { loadOpenCodeRuntimePlugin, openCodeApiKeyVersion, openCodeApp, opencodeNativeAuthPath, readOpenCodeEffectiveVersion, readOpenCodeLogin } from './opencode-app.js';
+import { loadOpenCodeRuntimePlugin, openCodeAcpStderr, openCodeApp, opencodeNativeAuthPath, parseAcpUsage, parseAcpUsageEvent, readOpenCodeEffectiveVersion, readOpenCodeLogin } from './opencode-app.js';
+import { openCodeApiKeyVersion } from './opencode-catalog.js';
 import createOpenCodeRuntimePlugin, {
-  ACP_NATIVE_TOOL_NAMES as PLUGIN_NATIVE_TOOL_NAMES,
   OPENCODE_RUNTIME_READY_FILE,
   extractEventTokens,
   extractWireUsage,
@@ -270,7 +270,7 @@ it('Reproduction meter-gap-1: meters OpenCode ACP tool turns and text turns into
     fetcher: async () => new Response(archiveBytes, { status: 200 })
   });
 
-  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
   const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
   pool.setDiagnostics(store);
   const app = createLocalApp(pool, { cwd: configDir });
@@ -630,7 +630,7 @@ it('waits for delayed OpenCode ACP tool-turn usage (>300ms) and prevents late fr
   await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
   await setupDeclarativeApp(adapter, { directory: configDir, squire: {}, notify: () => {}, background: true, backend, fetcher: async () => new Response(archiveBytes, { status: 200 }) });
 
-  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
   const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
   pool.setDiagnostics(store);
   const app = createLocalApp(pool, { cwd: configDir });
@@ -817,7 +817,7 @@ it('keeps post-USAGE_END step-finish fallback usage eligible on OpenCode ACP too
   await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
   await setupDeclarativeApp(adapter, { directory: configDir, squire: {}, notify: () => {}, background: true, backend, fetcher: async () => new Response(archiveBytes, { status: 200 }) });
 
-  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
   const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
   pool.setDiagnostics(store);
   const app = createLocalApp(pool, { cwd: configDir });
@@ -1003,7 +1003,7 @@ process.stdout.write(JSON.stringify(calls));
   await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
   await setupDeclarativeApp(adapter, { directory: configDir, squire: {}, notify: () => {}, background: true, backend, fetcher: async () => new Response(archiveBytes, { status: 200 }) });
 
-  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+  const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
   const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
   pool.setDiagnostics(store);
   const app = createLocalApp(pool, { cwd: configDir });
@@ -1094,8 +1094,7 @@ process.stdout.write(JSON.stringify(calls));
   }
 }, 20000);
 
-it('directly unit-tests extracted OpenCode plugin usage helpers, ACP_NATIVE_TOOL_NAMES sync, and native tool denial lifecycle', async () => {
-  expect(PLUGIN_NATIVE_TOOL_NAMES).toBe(ACP_NATIVE_TOOL_NAMES);
+it('directly unit-tests extracted OpenCode plugin usage helpers, and native tool denial lifecycle', async () => {
 
   // Usage line bounds and schema validation.
   expect(formatAcpUsageLine({ inputTokens: 120, outputTokens: 30, cachedInputTokens: 40, reasoningTokens: 6 }, 3))

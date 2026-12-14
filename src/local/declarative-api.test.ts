@@ -16,14 +16,13 @@ import {
   createPublicHttpsFetcher,
   declarativeSquireStore,
   declarativeTransport,
-  isCatalogOfferZeroPrice,
   isDeclarativeAllowedHost,
-  isUsageZeroCost,
   matchesDeclarativeModel,
-  servesEnoughContext,
   setupDeclarativeApi
 } from './declarative-api.js';
-import { isPublicResolvedAddress } from './http-transport.js';
+import { isUsageZeroCost } from './http-completion.js';
+import { isPublicResolvedAddress } from './ip-safety.js';
+import { isCatalogOfferZeroPrice, servesEnoughContext } from './model-catalog.js';
 import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContext } from '../model-gate.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './source-factory.js';

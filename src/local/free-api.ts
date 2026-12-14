@@ -14,7 +14,7 @@ import { compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-co
 const registryPins: Readonly<Record<string, { model: string; prefix: string }>> =
   Object.fromEntries(bundledRegistry.adapters.flatMap(adapter => {
     const api = bundledRegistry.openAiMigrations?.[adapter.id];
-    return (findBundledOpenAiRoute(adapter.id) || adapter.id === 'cloudflare') && adapter.model && api
+    return findBundledOpenAiRoute(adapter.id) && adapter.model && api
       ? [[adapter.id, { model: adapter.model, prefix: api.apiPath.replace(/\/chat\/completions$/u, '') }]]
       : [];
   }));
@@ -28,22 +28,13 @@ const standalonePins = {
 } as const;
 export const FREE_API_PROVIDERS = Object.assign({}, registryPins, standalonePins);
 export type FreeApiProvider = string;
-// Official API metadata maps deepseek-flash to DeepSeek-V4.1-Flash:
-// https://api-docs.deepseek.com/api/list-models/ . Other aliases below are the
-// explicit V4.1 IDs used by these providers, not loose family-name matches.
-const deepSeekV41Aliases = new Set(['deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
-  'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'free/deepseek-v4.1-flash']);
-export function isDeepSeekV41Model(value: unknown): boolean {
-  return typeof value === 'string' && deepSeekV41Aliases.has(value.toLowerCase().replace(/^deepseek(?:-ai)?\//, ''));
-}
-const directory = () => configRoot();
 function providerName(value: string): FreeApiProvider {
   if (!Object.hasOwn(FREE_API_PROVIDERS, value)) throw new Error('Unsupported free API provider');
   return value;
 }
 export async function readFreeApiGrant(
   provider: FreeApiProvider,
-  location = directory(),
+  location = configRoot(),
   env: NodeJS.ProcessEnv = process.env
 ): Promise<FreeApiGrant> {
   return (await vaultThenFile(providerName(provider), location, env)).grant;
@@ -53,23 +44,18 @@ export class FreeApi implements Source {
   readonly inferenceOnly = true;
   get reportsOutput() { return this.options.allowStream !== false; }
   get reportsProgress() { return this.options.allowStream !== false; }
-  get maxInputTokens() { return this.options.contextWindow; }
   readonly id: string;
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
   constructor(provider: string, private options: {
     directory?: string; fetcher?: typeof fetch; timeout?: number; expectedModel?: string;
     endpoint?: { model: string; path: string };
-    contextWindow?: number;
-    maxOutputTokens?: number;
     preserveFinish?: boolean;
     parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
     verifyModel?: (model: unknown, response: Response) => boolean;
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
     reasoning?: UpstreamReasoningCapabilities;
-    namedToolChoiceAsRequired?: boolean;
-    extraBody?: Record<string, unknown>;
     credentialVersion?: string | false;
   } = {}) {
     this.id = options.endpoint ? provider : providerName(provider);
@@ -102,23 +88,14 @@ export class FreeApi implements Source {
       throw missing;
     }
     const { model: defaultModel, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
-    const effectiveLimits: ModelTokenLimits | undefined =
-      limits || this.options.contextWindow !== undefined || this.options.maxOutputTokens !== undefined
-        ? {
-            ...(this.options.contextWindow !== undefined ? { contextWindow: this.options.contextWindow } : {}),
-            ...(this.options.maxOutputTokens !== undefined ? { maxOutputTokens: this.options.maxOutputTokens } : {}),
-            ...limits
-          }
-        : undefined;
     return executeOpenAiHttpCompletion(compatibleHttpCompletion({
       source: this.id,
       grant,
       path,
       model: selectedModel ?? defaultModel,
       request,
-      limits: effectiveLimits,
+      limits,
       reasoning: this.options.reasoning,
-      namedToolChoiceAsRequired: this.options.namedToolChoiceAsRequired,
       allowStream: this.options.allowStream !== false,
       fetcher: this.options.fetcher ?? fetch,
       timeoutMs: this.options.timeout ?? 180000,
@@ -134,7 +111,7 @@ export class FreeApi implements Source {
       parseQuotaDelay: this.options.parseQuotaDelay,
       preserveFinish: this.options.preserveFinish,
       emitClientStream: this.options.emitClientStream,
-      extraBody: { ...this.options.extraBody, ...call.extraBody },
+      extraBody: call.extraBody,
       credentialVersion: call.credentialVersion ?? this.options.credentialVersion
     }), caller, this.shutdown.signal, output, call.deadline);
   }

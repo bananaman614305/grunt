@@ -9,8 +9,6 @@ import {
   withAppLock
 } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
-import { freebuffRuntimeHook } from './declarative-app-freebuff.js';
-import { hermesRuntimeHook } from './declarative-app-hermes.js';
 import type {
   PreparedProviderTurn,
   ProviderPtyTurnContext,
@@ -18,9 +16,11 @@ import type {
   PtyTransportConfig,
   TuiExecutionOptions
 } from './declarative-app-hook.js';
+import { DEFAULT_PROVIDER_RUNTIME_HOOKS, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
 import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
 import { withMcpConfigFile } from './mcp-tool-proxy.js';
-import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
+import { holdLock } from './held-lock.js';
+import type { McpToolEndpoint, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, isTimeoutAbortReason, preventReplay, requestRefusal, withUsageCounts } from './source-contract.js';
@@ -210,14 +210,6 @@ export function classifyLivePersistedJsonScreen(options: {
   if (outsideLines.length === 0) return undefined;
   return classifyRegion(outsideText, { inStatusPanel: false, allowModalCta });
 }
-
-export type {
-  PreparedProviderTurn,
-  ProviderPtyTurnContext,
-  ProviderRuntimeHook,
-  PtyTransportConfig,
-  TuiExecutionOptions
-} from './declarative-app-hook.js';
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -493,50 +485,6 @@ export async function runTui(
   }
 }
 
-export async function acquireHeldAppLock(lockKey: string, signal: AbortSignal): Promise<() => Promise<void>> {
-  signal.throwIfAborted();
-  let releaseInner: (() => void) | undefined;
-  let onAcquired!: () => void;
-  let onAborted!: (reason: unknown) => void;
-  const acquired = new Promise<void>((resolveAcquire, rejectAcquire) => {
-    onAcquired = resolveAcquire;
-    onAborted = rejectAcquire;
-  });
-  let cancelledBeforeAcquire = false;
-  const abortWait = () => {
-    cancelledBeforeAcquire = true;
-    onAborted(signal.reason);
-  };
-  signal.addEventListener('abort', abortWait, { once: true });
-
-  const held = withAppLock(lockKey, () => {
-    signal.removeEventListener('abort', abortWait);
-    if (cancelledBeforeAcquire || signal.aborted) {
-      if (!cancelledBeforeAcquire) onAborted(signal.reason);
-      return Promise.resolve();
-    }
-    return new Promise<void>(resolveRelease => {
-      releaseInner = resolveRelease;
-      onAcquired();
-    });
-  });
-
-  await acquired;
-  let released = false;
-  return async () => {
-    if (!released) {
-      released = true;
-      releaseInner?.();
-    }
-    await held;
-  };
-}
-
-export const DEFAULT_PROVIDER_RUNTIME_HOOKS: readonly ProviderRuntimeHook[] = [
-  hermesRuntimeHook,
-  freebuffRuntimeHook
-];
-
 export interface ResolvedPtyTurnTarget {
   adapter: DeclarativeAppAdapter;
   binaryRelPath?: string | undefined;
@@ -564,25 +512,15 @@ export interface PtyTransportStartOptions {
   dispatch(): void;
   onLockAcquired?(signal: AbortSignal): Promise<Completion> | undefined;
   resolveTarget?(options: {
-    appLockHeld: boolean;
     signal: AbortSignal;
   }): Promise<ResolvedPtyTurnTarget>;
   prepareWorkspace(
     options: {
-      appLockHeld: boolean;
       includeRequestCwd: boolean;
       signal: AbortSignal;
       target?: ResolvedPtyTurnTarget | undefined;
     }
   ): Promise<PreparedPtyWorkspace>;
-}
-
-export function ptyMcpProxyOptions(id: string, hooks: readonly ProviderRuntimeHook[] = DEFAULT_PROVIDER_RUNTIME_HOOKS): McpToolProxyOptions | undefined {
-  for (const hook of hooks) {
-    const options = hook.mcpProxyOptions?.(id);
-    if (options) return options;
-  }
-  return undefined;
 }
 
 export function isPtyNativeToolRequest(adapter: DeclarativeAppAdapter, request: ModelRequest): boolean {
@@ -600,21 +538,7 @@ export class PtyMcpAppTransport {
     session?: McpSessionManager
   ) {
     this.hooks = hooks;
-    this.session = session ?? new McpSessionManager(id, ptyMcpProxyOptions(id, hooks));
-  }
-
-  augmentAdapter(adapter: DeclarativeAppAdapter): void {
-    for (const hook of this.hooks) {
-      hook.augmentAdapter?.(adapter);
-    }
-  }
-
-  replaysHistory(adapter: DeclarativeAppAdapter): boolean {
-    return this.hooks.some(hook => hook.replaysHistory?.(adapter) === true);
-  }
-
-  classifyCliError(sample: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
-    return classifyCliError(this.id, sample, patterns, this.hooks);
+    this.session = session ?? new McpSessionManager(id, runtimeMcpProxyOptions(id, hooks));
   }
 
   prepareTurn(options: {
@@ -640,7 +564,8 @@ export class PtyMcpAppTransport {
       // Acquire the app lock before readiness checks and workspace staging so queued cleanup
       // cannot remove the app between readiness and directory creation. Isolated-profile turns
       // release the lock right after workspace preparation; shared-home turns keep it.
-      let releaseLock: (() => Promise<void>) | undefined = await acquireHeldAppLock(options.lockKey, turnSignal);
+      const lock = await holdLock(work => withAppLock(options.lockKey, work), turnSignal);
+      let releaseLock: (() => Promise<void>) | undefined = lock.release;
       let prepared: PreparedPtyWorkspace | undefined;
       let sessionTookOwnership = false;
       let cleanupPromise: Promise<void> | undefined;
@@ -662,7 +587,7 @@ export class PtyMcpAppTransport {
         }
 
         const target = options.resolveTarget
-          ? await options.resolveTarget({ appLockHeld: true, signal: turnSignal })
+          ? await lock.run(() => options.resolveTarget!({ signal: turnSignal }))
           : undefined;
         let plan = this.prepareTurn(target
           ? { adapter: target.adapter, request: options.request, prompt: target.prompt }
@@ -677,12 +602,11 @@ export class PtyMcpAppTransport {
         const includeRequestCwd = plan.includeRequestCwd
           ?? (planAdapter.declarativeApp.execution === 'inference');
         turnSignal.throwIfAborted();
-        prepared = await options.prepareWorkspace({
-          appLockHeld: true,
+        prepared = await lock.run(() => options.prepareWorkspace({
           includeRequestCwd,
           signal: turnSignal,
           target
-        });
+        }));
         const ws = prepared;
         if (!target || ws.adapter !== target.adapter || ws.prompt !== target.prompt) {
           plan = this.prepareTurn({ adapter: ws.adapter, request: options.request, prompt: ws.prompt });
@@ -771,13 +695,5 @@ export class PtyMcpAppTransport {
         }
       }
     });
-  }
-
-  cancel(reason?: unknown): Promise<void> {
-    return this.session.cancel(reason);
-  }
-
-  close(): Promise<void> {
-    return this.session.close();
   }
 }

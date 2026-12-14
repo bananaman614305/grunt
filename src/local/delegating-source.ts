@@ -31,6 +31,7 @@ export class DelegatingSource implements Source {
   refusalRecorded() { return this.source.refusalRecorded?.() ?? false; }
   refusalDeadline() { return this.source.refusalDeadline?.(); }
   hasConfiguredAccess() { return this.source.hasConfiguredAccess?.() ?? Promise.resolve(false); }
+  signupBackedOff() { return this.source.signupBackedOff?.() ?? Promise.resolve(false); }
 
   available(signal?: AbortSignal) {
     signal?.throwIfAborted();

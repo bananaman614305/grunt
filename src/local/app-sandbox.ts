@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -12,12 +13,12 @@ import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { configRoot } from '../brand.js';
-import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
+import { ID_PATTERN, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { readBoundedBytes, ResponseTooLarge } from './http-transport.js';
+import { npmCliCandidates } from './isolated-npm.js';
 import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
-import { readEffectiveRegistry } from './registry.js';
 import {
   FREEBUFF_ARCHIVE_ENTRIES,
   FREEBUFF_BINARY,
@@ -90,17 +91,25 @@ export function registerAppTransport(paths: AppSandboxPaths, stop: () => Promise
   };
 }
 
-/** Serialize install, active use, and cleanup per app id. */
+// Each hold is revoked on release, so callbacks that outlive the holder's
+// async context queue for the lock instead of re-entering it.
+const heldAppLocks = new AsyncLocalStorage<ReadonlyMap<string, { live: boolean }>>();
+
+/** Serialize install, active use, and cleanup per app id. Re-entrant within the live holder's async context. */
 export async function withAppLock<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const held = heldAppLocks.getStore();
+  if (held?.get(key)?.live) return work();
   const previous = appLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>(resolveLock => { release = resolveLock; });
   const tail = previous.then(() => current);
   appLocks.set(key, tail);
   await previous;
+  const hold = { live: true };
   try {
-    return await work();
+    return await heldAppLocks.run(new Map([...held ?? []]).set(key, hold), work);
   } finally {
+    hold.live = false;
     release();
     if (appLocks.get(key) === tail) appLocks.delete(key);
   }
@@ -138,10 +147,9 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
   return paths;
 }
 
-// Returns the host path of a home-relative file after checking that every parent is a
-// private directory inside the home. Missing parents are created, or with
-// `create: false` the result is undefined.
-async function appHomeFileTarget(homeDir: string, relPath: string, create = true): Promise<string | undefined> {
+// Returns the host path of a home-relative file after creating missing parents and
+// checking that every parent is a private directory inside the home.
+async function appHomeFileTarget(homeDir: string, relPath: string): Promise<string> {
   if (!safeRelFilePath(relPath)) {
     throw new SourceError('refused', `Unsafe declarative app home file path: ${relPath}`);
   }
@@ -150,19 +158,12 @@ async function appHomeFileTarget(homeDir: string, relPath: string, create = true
   let current = realHome;
   for (const dirSeg of segments.slice(0, -1)) {
     current = join(current, dirSeg);
-    if (create) {
-      try {
-        await mkdir(current, { mode: 0o700 });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      }
+    try {
+      await mkdir(current, { mode: 0o700 });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
-    let st;
-    try { st = await lstat(current); }
-    catch (err) {
-      if (!create && (err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw err;
-    }
+    const st = await lstat(current);
     if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
       throw new SourceError('not_installed', `Unsafe private app directory: ${current}. Run: ${privateDirFixCommand(current)}`);
     }
@@ -180,7 +181,7 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
   const entries = Object.entries(seedFiles);
   if (!entries.length) return;
   for (const [relPath, content] of entries) {
-    const target = (await appHomeFileTarget(homeDir, relPath))!;
+    const target = await appHomeFileTarget(homeDir, relPath);
     try {
       await writeFile(target, content, { mode: 0o600, flag: 'wx' });
     } catch (err) {
@@ -190,7 +191,7 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
 }
 
 export async function createAppHomeTempDir(homeDir: string, prefix: string): Promise<string> {
-  return mkdtemp((await appHomeFileTarget(homeDir, prefix))!);
+  return mkdtemp(await appHomeFileTarget(homeDir, prefix));
 }
 
 export async function readAppState(id: string, directory = configRoot()): Promise<DeclarativeAppState | undefined> {
@@ -469,11 +470,7 @@ export function sandboxPathsFor(backend: SandboxBackend, pkgDir: string, workDir
 }
 
 async function resolveNpmPackageDir(realNode: string): Promise<{ npmPkgDir: string; npmCliRel: string; hostNpmCli: string } | undefined> {
-  const candidates = [
-    join(dirname(realNode), 'npm'),
-    join(dirname(dirname(realNode)), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-  ];
-  for (const candidate of candidates) {
+  for (const candidate of [join(dirname(realNode), 'npm'), ...npmCliCandidates(dirname(realNode))]) {
     try {
       const realNpm = await realpath(candidate);
       if (basename(realNpm) !== 'npm-cli.js' || basename(dirname(realNpm)) !== 'bin') continue;
@@ -1255,12 +1252,7 @@ function isFreebuffNpmInstaller(installer: DeclarativeAppInstaller): boolean {
   return installer.type === 'npm' && installer.package === 'freebuff';
 }
 
-function uvPackageName(installer: Extract<DeclarativeAppInstaller, { type: 'uv' }>): string {
-  return installer.package === 'hermes-agent' ? 'hermes-agent[mcp]' : installer.package;
-}
-
 export function installerFingerprint(installer: DeclarativeAppInstaller): string {
-  if (installer.type === 'uv') return JSON.stringify({ ...installer, package: uvPackageName(installer) });
   if (isFreebuffNpmInstaller(installer)) return JSON.stringify({ ...installer, strategy: 'freebuff-pinned-binary-v1' });
   return JSON.stringify(installer);
 }
@@ -1308,7 +1300,7 @@ export async function installDeclarativeApp(
   installer: DeclarativeAppInstaller,
   options: {
     directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string;
-    appLockHeld?: boolean; beforeFirstInstall?: () => Promise<void>;
+    beforeFirstInstall?: () => Promise<void>;
   }
 ): Promise<{ paths: AppSandboxPaths; state: DeclarativeAppState }> {
   const directory = options.directory ?? configRoot();
@@ -1443,8 +1435,7 @@ export async function installDeclarativeApp(
           extraRuntimeMounts: installMounts
         };
         if (!effectiveUvBin) throw new SourceError('not_installed', withRunHint(`${id} requires uv to be installed on PATH.`, uvInstallCommand(), `usegrunt add ${id}`));
-        const packageName = uvPackageName(installer);
-        const pkgSpec = installer.version ? `${packageName}==${installer.version}` : packageName;
+        const pkgSpec = installer.version ? `${installer.package}==${installer.version}` : installer.package;
         const res = await runSandboxedCommand(effectiveUvBin, ['tool', 'install', '--no-config', '--force', pkgSpec], {
           ...spec,
           env: {
@@ -1515,45 +1506,5 @@ export async function installDeclarativeApp(
       await removeTree(stagingRoot);
     }
   };
-  // Terminal and HTTP completions already hold this lock for their entire request.
-  return options.appLockHeld ? install() : withAppLock(`${resolve(directory)}:${id}`, install);
-}
-
-export async function appsCommand(args: string[], directory = configRoot()): Promise<void> {
-  const sub = args[0] ?? 'list';
-  if (sub === 'list') {
-    const installed = await listInstalledApps(directory);
-    if (!installed.length) {
-      console.log('No sandboxed declarative apps installed.');
-      return;
-    }
-    for (const app of installed) {
-      console.log(`${app.id}${app.state ? ` (installed ${app.state.installedAt})` : ' (partial)'}`);
-    }
-    return;
-  }
-  if (sub === 'clean') {
-    const registry = readEffectiveRegistry(directory);
-    const adapterFor = (id: string) => {
-      const candidate = registry.adapters.find(adapter => adapter.id === id);
-      return isDeclarativeAppAdapter(candidate) ? candidate : undefined;
-    };
-    const target = args[1];
-    if (!target || target === '--all') {
-      const installed = await listInstalledApps(directory);
-      if (!installed.length) { console.log('No sandboxed declarative apps to remove.'); return; }
-      for (const app of installed) {
-        const adapter = adapterFor(app.id);
-        await cleanAppSandbox(app.id, directory, adapter ? { adapter } : undefined);
-      }
-      console.log(`Removed ${installed.length} sandboxed app(s): ${installed.map(a => a.id).join(', ')}`);
-      return;
-    }
-    if (!ID_PATTERN.test(target)) throw new Error(`Invalid app id: ${target}. Run: usegrunt apps list`);
-    const adapter = adapterFor(target);
-    const removed = await cleanAppSandbox(target, directory, adapter ? { adapter } : undefined);
-    console.log(removed ? `Removed sandboxed app ${target}.` : `Sandboxed app ${target} is not installed.`);
-    return;
-  }
-  throw new Error('Usage: usegrunt apps <list | clean [<id> | --all]>');
+  return withAppLock(`${resolve(directory)}:${id}`, install);
 }

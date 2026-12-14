@@ -18,8 +18,6 @@ import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, v
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
 import { privateDirFixCommand } from './dependency-hints.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-export { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
-export type { PerchACP, PerchProcessOptions, PerchProcesses } from './perch-process.js';
 
 export const PERCH_MODEL_ALIAS = 'deepseek-flash-starter';
 export const PERCH_MODEL_OPTION_ID = 'openrouter-deepseek-deepseek-v4-1-flash-crusoe';
@@ -33,7 +31,6 @@ export const PERCH_CORE_SHA256 = {
   'dist/perch.mjs': '7802f39dd70cf1eace49a1bf0b44e632ed055be368f55dbde11c0866dffd1180',
   'package.json': 'a905a496431cd9c589b1c83a79a7fe00145e3e41466c84e73c15d3e863d02e34'
 } as const;
-export const PERCH_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 export const PERCH_TIMEOUT_MS = 175000;
 // These public vendor prompts are inline rC in the pinned, hashed CLI bundle.
 // They are NOT user SKILL.md files. Preflight guarantees gre(cwd).meta is null:
@@ -41,9 +38,8 @@ export const PERCH_TIMEOUT_MS = 175000;
 export const PERCH_BUILTIN_SKILLS = ['about-perch', 'browser-operator', 'data-quality', 'diagrams', 'documents', 'github', 'pdf',
   'presentations', 'release', 'research', 'skill-creator', 'spreadsheets', 'wait-operator', 'workspace'] as const;
 const builtinSkills = new Set<string>(PERCH_BUILTIN_SKILLS);
-const directoryDefault = () => configRoot();
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-export function perchPaths(directory = directoryDefault()) {
+export function perchPaths(directory = configRoot()) {
   const home = resolve(directory, 'perch'), binRoot = join(home, 'bin'), versionHome = join(binRoot, PERCH_VERSION), packageDirectory = join(versionHome, 'package');
   return { home, binRoot, versionHome, package: packageDirectory, binary: join(packageDirectory, 'bin', 'perch'),
     bundle: join(packageDirectory, 'dist', 'perch.mjs'), packageJSON: join(packageDirectory, 'package.json'),
@@ -57,7 +53,7 @@ export function perchPaths(directory = directoryDefault()) {
  * `authDirectory` replaces the live auth directory, so a native login can write
  * to an attempt-owned staging directory instead.
  */
-export function perchEnvironment(directory = directoryDefault(), requestDirectory?: string, authDirectory?: string): NodeJS.ProcessEnv {
+export function perchEnvironment(directory = configRoot(), requestDirectory?: string, authDirectory?: string): NodeJS.ProcessEnv {
   const p = perchPaths(directory), local = (name: 'settings' | 'state' | 'grants' | 'telemetry' | 'nativeHome' | 'consent' | 'splash' | 'background') => requestDirectory ? join(requestDirectory, name) : p[name];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:perch_|aws_|azure_|google_|gcp_|openai_|openrouter_|anthropic_|grok_|deepseek_|mistral_|qianfan_|cloudflare_|cf_|fireworks_|coreweave_|together_|crusoe_|gemini_|vertex_|wandb_|kimi_|moonshot_|zai_|zhipu_|minimax_|modal_|bedrock_|ai_gateway_|hf_|huggingface_)/i.test(key) && !/^node_(?:options|path|compile_cache)$/i.test(key)
     && !/^(?:SHELL|BASH_ENV|ENV|ZDOTDIR|LD_PRELOAD|DYLD_INSERT_LIBRARIES)$/i.test(key)
@@ -83,7 +79,7 @@ function receipt(value: unknown): PerchFreePlanReceipt {
   if (r.version !== 1 || r.plan !== 'Starter' || r.monthlyAllowancePT !== 20000
     || typeof r.dataProgramEnabled !== 'boolean' || typeof r.memoryUseEnabled !== 'boolean' || typeof r.memoryLearningEnabled !== 'boolean'
     || typeof r.email !== 'string' || r.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r.email)) throw eligibilityError();
-  assertFreshReceipt(r.checkedAt, PERCH_RECEIPT_MAX_AGE_MS, eligibilityError);
+  assertFreshReceipt(r.checkedAt, RECEIPT_MAX_AGE_MS, eligibilityError);
   return { version: 1, plan: 'Starter', email: r.email.toLowerCase(), monthlyAllowancePT: 20000, dataProgramEnabled: r.dataProgramEnabled, memoryUseEnabled: r.memoryUseEnabled, memoryLearningEnabled: r.memoryLearningEnabled, checkedAt: r.checkedAt };
 }
 function installation(value: unknown): PerchInstallReceipt {
@@ -111,14 +107,14 @@ export async function preparePerchDirectories(directory: string) {
   for (const path of [p.binRoot, p.versionHome, p.auth, p.settings, p.state, p.grants, p.telemetry, p.nativeHome, p.consent, p.splash, p.background, p.work]) await perchPrivateDirectory(path, true);
   return p;
 }
-export async function readPerchFreePlanReceipt(directory = directoryDefault()) { return receipt(await privateJSON(perchPaths(directory).receipt)); }
+export async function readPerchFreePlanReceipt(directory = configRoot()) { return receipt(await privateJSON(perchPaths(directory).receipt)); }
 /** The receipt with the hash of the exact bytes read, for a compare-and-swap revocation. */
-export async function readPerchFreePlanReceiptVersion(directory = directoryDefault()) {
+export async function readPerchFreePlanReceiptVersion(directory = configRoot()) {
   const { value, hash } = await privateJSONVersion(perchPaths(directory).receipt);
   return { receipt: receipt(value), hash };
 }
 export async function writePerchFreePlanReceipt(directory: string, value: PerchFreePlanReceipt) { await writeReceipt(directory, perchPaths(directory).receipt, receipt(value)); }
-export async function readPerchInstallReceipt(directory = directoryDefault()) { return installation(await privateJSON(perchPaths(directory).installReceipt)); }
+export async function readPerchInstallReceipt(directory = configRoot()) { return installation(await privateJSON(perchPaths(directory).installReceipt)); }
 export async function writePerchInstallReceipt(directory: string) {
   await verifyPerchCore(directory);
   await writeReceipt(directory, perchPaths(directory).installReceipt, installation({ version: 1, packageVersion: PERCH_VERSION, tarballSha256: PERCH_TARBALL_SHA256, npmIntegrity: PERCH_NPM_INTEGRITY }));
@@ -340,7 +336,7 @@ export class Perch implements Source {
   readonly supportsFunctionTools = false;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private busy = false;
   constructor(private options: { directory?: string; timeout?: number; processes?: PerchProcesses } = {}) {}
-  private get directory() { return this.options.directory ?? directoryDefault(); }
+  private get directory() { return this.options.directory ?? configRoot(); }
   private get processes() { return this.options.processes ?? defaultProcesses; }
   async hasConfiguredAccess() {
     try {

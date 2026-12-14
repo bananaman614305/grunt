@@ -10,12 +10,13 @@ import { executable } from './multiplexer.js';
 import { ensurePrivateDirectory, readPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { readBoundedBytes } from './http-transport.js';
 import { runProcessGroup } from './process-utils.js';
+import { runIsolatedNpm } from './isolated-npm.js';
+import { systemdQuote } from './service-helpers.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT, AntseedVikey } from './antseed-vikey.js';
 
 export const ANTSEED_CLI_VERSION = '0.1.253';
 export const ANTSEED_ROUTER_VERSION = '0.1.53';
-export { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT };
 export const ANTSEED_BUYER_UNIT = 'grunt-antseed-vikey.service';
 const receiptVersion = 1;
 const criticalFiles = ['node_modules/@antseed/cli/dist/cli/index.js', 'node_modules/@antseed/cli/dist/cli/commands/buyer/start.js',
@@ -108,7 +109,7 @@ function isolatedEnvironment(home: string): NodeJS.ProcessEnv {
 }
 const quoted = (value: string) => {
   if (/[\r\n\0]/.test(value)) throw failure();
-  return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%').replaceAll('$', '$$')}"`;
+  return systemdQuote(value);
 };
 export function antseedBuyerUnit(directory: string) {
   const p = antseedVikeyPaths(directory), env = isolatedEnvironment(p.nativeHome);
@@ -179,11 +180,9 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     const lock = antseedLock(), manifest = (JSON.parse(lock) as { packages: Record<string, unknown> }).packages[''];
     await writeFile(join(runtime, 'package.json'), JSON.stringify({ ...(manifest as object), private: true }) + '\n', { mode: 0o600, flag: 'wx' });
     await writeFile(join(runtime, 'package-lock.json'), lock, { mode: 0o600, flag: 'wx' });
-    const userconfig = join(temporary, 'user.npmrc'), globalconfig = join(temporary, 'global.npmrc');
-    await writeFile(userconfig, '', { mode: 0o600, flag: 'wx' }); await writeFile(globalconfig, '', { mode: 0o600, flag: 'wx' });
     const env = isolatedEnvironment(temporary);
-    await run(await executable('npm'), ['ci', '--prefix', runtime, '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org',
-      '--userconfig', userconfig, '--globalconfig', globalconfig, '--cache', join(temporary, 'cache')], { cwd: runtime, env, signal });
+    await runIsolatedNpm(temporary, ['ci', '--prefix', runtime, '--cache', join(temporary, 'cache')], await executable('npm'),
+      (binary, args) => run(binary, args, { cwd: runtime, env, signal }));
     if (await readFile(join(runtime, 'package-lock.json'), 'utf8') !== lock) throw failure();
     await packageVersion(runtime, '@antseed/cli', ANTSEED_CLI_VERSION); await packageVersion(runtime, '@antseed/router-local', ANTSEED_ROUTER_VERSION);
     await packageVersion(runtime, 'better-sqlite3', '12.11.1');
@@ -247,7 +246,7 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
       const server = createServer(); server.once('error', () => done(false));
       server.listen(Number(ANTSEED_BUYER_PORT), '127.0.0.1', () => { server.close(() => done(true)); });
     }));
-    if (!free) throw new Error('Antseed buyer port 8381 belongs to another process; existing services were preserved');
+    if (!free) throw new Error(`Antseed buyer port ${ANTSEED_BUYER_PORT} belongs to another process; existing services were preserved`);
   }
   try { await run('systemctl', ['--user', 'show-environment'], { cwd: options.directory, env, signal }); }
   catch { signal.throwIfAborted(); throw new Error('Antseed free buyer requires a running user systemd manager'); }

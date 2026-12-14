@@ -39,15 +39,21 @@ import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './dat
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { freebuffRuntimeHook, usesFreebuffClientRoute } from './declarative-app-freebuff.js';
-import { HERMES_FREE_MODEL, hermesRuntimeHook, usesHermesNousRoute } from './declarative-app-hermes.js';
+import { HERMES_FREE_MODEL, hermesRuntimeHook, restoreHermesWorkingDirectory, usesHermesNousRoute } from './declarative-app-hermes.js';
 import { loopbackHttpOrigin, LocalHttpApp } from './declarative-app-http.js';
-import { PtyMcpAppTransport, ptyMcpProxyOptions } from './declarative-app-pty.js';
-import { McpSessionManager } from './declarative-app-session.js';
+import { PtyMcpAppTransport } from './declarative-app-pty.js';
+import { augmentAdapter, replaysHistory, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
+import { classifyCliError, McpSessionManager } from './declarative-app-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
 import { withAvailabilityFailureCapture } from './provider-error.js';
 import { SourceError } from './source-contract.js';
 import { canReplay, Sources } from './source.js';
+import { openCodeAcpStderr } from './opencode-app.js';
+
+// Runtime hooks add Hermes's MCP extra before the installed fingerprint is recorded.
+const runtimeFingerprint = (installer: DeclarativeAppAdapter['declarativeApp']['installer']) =>
+  installerFingerprint(installer.type === 'uv' && installer.package === 'hermes-agent' ? { ...installer, package: 'hermes-agent[mcp]' } : installer);
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -930,7 +936,7 @@ it('replaces the native Hermes system cwd when it cannot mount the workspace at 
   });
   const status = await withCliToolChoice({
     upstreamBase: 'https://example.test/v1', label: 'Hermes', model: 'fixture', toolNames: [],
-    expectedTool: () => undefined, wireName: name => name, workingDirectory: { sandbox, request }
+    expectedTool: () => undefined, wireName: name => name, rewriteMessages: restoreHermesWorkingDirectory(sandbox, request)
   }, signal, async url => {
     const response = await fetch(`${url}/chat/completions`, {
       method: 'POST', body: JSON.stringify({ model: 'fixture', messages }), signal
@@ -1265,7 +1271,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     });
 
-    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
     expect(source.supportsFunctionTools).toBe(native);
     expect(source.inferenceOnly).toBe(true);
 
@@ -2118,7 +2124,7 @@ process.stdin.on('data', part => {
     version: 1,
     installedAt: new Date().toISOString(),
     binaryRelPath: 'hermes',
-    installerFingerprint: installerFingerprint(installer)
+    installerFingerprint: runtimeFingerprint(installer)
   }, directory);
 
   const realFetch = globalThis.fetch;
@@ -2274,7 +2280,7 @@ process.stdin.on('data', part => {
     version: 1,
     installedAt: new Date().toISOString(),
     binaryRelPath: 'hermes',
-    installerFingerprint: installerFingerprint(installer)
+    installerFingerprint: runtimeFingerprint(installer)
   }, directory);
 
   const upstreamMessages: unknown[][] = [];
@@ -2476,7 +2482,7 @@ it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP 
       version: 1,
       installedAt: new Date().toISOString(),
       binaryRelPath: 'hermes',
-      installerFingerprint: installerFingerprint(refreshInstaller)
+      installerFingerprint: runtimeFingerprint(refreshInstaller)
     }, directory);
 
     const refreshingSource = new DeclarativeApp('hermes', {
@@ -2608,7 +2614,7 @@ it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP 
         version: 1,
         installedAt: new Date().toISOString(),
         binaryRelPath: abortId,
-        installerFingerprint: installerFingerprint(abortInstaller)
+        installerFingerprint: runtimeFingerprint(abortInstaller)
       }, directory);
 
       const callerAbort = new AbortController();
@@ -2695,7 +2701,7 @@ const resumed = idx !== -1 ? args[idx + 1] : 'none';
       version: 1,
       installedAt: new Date().toISOString(),
       binaryRelPath: resumeId,
-      installerFingerprint: installerFingerprint(resumeInstaller)
+      installerFingerprint: runtimeFingerprint(resumeInstaller)
     }, directory);
 
     let abortFirstSetup = false;
@@ -2859,12 +2865,12 @@ it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/r
   expect(usesHermesNousRoute(hermesAdapter)).toBe(true);
   expect(usesFreebuffClientRoute(freebuffAdapter)).toBe(true);
 
-  const session = new McpSessionManager('hermes', ptyMcpProxyOptions('hermes', [hermesRuntimeHook, freebuffRuntimeHook]));
+  const session = new McpSessionManager('hermes', runtimeMcpProxyOptions('hermes', [hermesRuntimeHook, freebuffRuntimeHook]));
   const transport = new PtyMcpAppTransport('hermes', [hermesRuntimeHook, freebuffRuntimeHook], session);
   const augmentedHermes = structuredClone(hermesAdapter);
   const augmentedFreebuff = structuredClone(freebuffAdapter);
-  transport.augmentAdapter(augmentedHermes);
-  transport.augmentAdapter(augmentedFreebuff);
+  augmentAdapter(augmentedHermes, [hermesRuntimeHook, freebuffRuntimeHook]);
+  augmentAdapter(augmentedFreebuff, [hermesRuntimeHook, freebuffRuntimeHook]);
   expect(augmentedHermes.declarativeApp.mcpToolProxy).toEqual({ type: 'hermes-profile' });
   expect(augmentedFreebuff.declarativeApp.mcpToolProxy).toEqual({ type: 'freebuff-client' });
 
@@ -2888,7 +2894,7 @@ it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/r
     version: 1,
     installedAt: new Date().toISOString(),
     binaryRelPath: 'hermes',
-    installerFingerprint: installerFingerprint(installer)
+    installerFingerprint: runtimeFingerprint(installer)
   }, directory);
   const probe = createServer(socket => socket.resume());
   await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
@@ -2969,7 +2975,7 @@ process.stdin.on('data', part => {
     expect((await readdir(paths.tmp)).length).toBe(1);
     expect(activeSockets.size).toBe(1);
 
-    await transport.cancel();
+    await session.cancel();
     expect(await readdir(profilesDir)).toEqual([]);
     expect(await readdir(paths.tmp)).toEqual([]);
     await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
@@ -2995,7 +3001,7 @@ process.stdin.on('data', part => {
         ]
       },
       AbortSignal.timeout(10000),
-      { replayHistory: transport.replaysHistory(augmentedHermes) }
+      { replayHistory: replaysHistory(augmentedHermes, [hermesRuntimeHook, freebuffRuntimeHook]) }
     );
     expect(resumed?.text).toBe('done=recovered');
     expect(await readdir(profilesDir)).toEqual([]);
@@ -3035,7 +3041,7 @@ process.stdin.on('data', part => {
     await entered;
     const slowCleanupRejection = expect(slowCleanupOp).rejects.toThrow('hermes transport cancelled');
 
-    const cancelling = transport.cancel();
+    const cancelling = session.cancel();
     // Start a fresh paused session immediately while pausedBeforeCancel's pane teardown and slowCleanupOp's 150ms cleanup are still pending.
     const reqDuringCleanup = makeRequest('started-during-cleanup');
     const pausedDuringCleanup = await transport.start({
@@ -3062,7 +3068,7 @@ process.stdin.on('data', part => {
         ]
       },
       AbortSignal.timeout(10000),
-      { replayHistory: transport.replaysHistory(augmentedHermes) }
+      { replayHistory: replaysHistory(augmentedHermes, [hermesRuntimeHook, freebuffRuntimeHook]) }
     );
     expect(resumedAfterCancel?.text).toBe('done=independent-epoch');
 
@@ -3094,13 +3100,13 @@ process.stdin.on('data', part => {
     await oneshotRunning;
     const suppliedReason = new SourceError('cancelled', 'caller-supplied cancel reason');
     const suppliedErr = expect(activeOneshotTurn).rejects.toBe(suppliedReason);
-    await transport.cancel(suppliedReason);
+    await session.cancel(suppliedReason);
     await suppliedErr;
     expect(existsSync(oneshotDir)).toBe(false);
   } finally {
     for (const s of activeSockets) s.destroy();
     probe.close();
-    await transport.close();
+    await session.close();
   }
 }, 25000);
 
@@ -3153,7 +3159,7 @@ it('classifies missing sandbox binary ENOENT on LocalHttpApp.start as not_instal
   await recordDataSharingConsent(dir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
   await writeAppState(adapter.id, {
     version: 1, installedAt: new Date().toISOString(), binaryRelPath: 'fixture',
-    installerFingerprint: installerFingerprint(adapter.declarativeApp.installer)
+    installerFingerprint: runtimeFingerprint(adapter.declarativeApp.installer)
   }, dir);
   await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
   await writeFile(join(paths.pkg, 'fixture'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -3635,7 +3641,6 @@ it('throws generic MCP transport mismatch on non-config-file oneshot MCP and del
     run: async () => 'ok'
   })).rejects.toThrow('MCP entry does not match its transport');
 
-  const transport = new PtyMcpAppTransport('freebuff-cli', [hermesRuntimeHook, freebuffRuntimeHook]);
-  const refused = transport.classifyCliError('Free mode is only available through the freebuff CLI. Calling the API directly is not supported.');
+  const refused = classifyCliError('freebuff-cli', 'Free mode is only available through the freebuff CLI. Calling the API directly is not supported.', undefined, [hermesRuntimeHook, freebuffRuntimeHook]);
   expect(refused).toMatchObject({ code: 'refused', replay: 'unsafe' });
 });

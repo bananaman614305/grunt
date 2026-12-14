@@ -542,6 +542,7 @@ it('records replaySafe: false in attempt.failure diagnostics when a committed SS
   onTestFinished(() => store.close());
   const encoder = new TextEncoder();
   const stalling = new FreeApi('cloudflare', {
+    endpoint: { model: '@cf/google/gemma-4-26b-a4b-it', path: '/v1/chat/completions' },
     loadGrant: async () => ({ base_url: 'https://grant.test/cf', token: 'synthetic' }),
     fetcher: async () => new Response(new ReadableStream<Uint8Array>({
       start(controller) {

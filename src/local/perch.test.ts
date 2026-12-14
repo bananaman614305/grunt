@@ -13,9 +13,10 @@ const state = vi.hoisted(() => ({ personalHome: '' }));
 vi.mock('node:os', async original => { const m = await original<typeof OSModule>(); return { ...m, homedir: () => state.personalHome || m.homedir() }; });
 vi.mock('node:fs/promises', async original => { const m = await original<typeof FSModule>(); return { ...m, open: vi.fn(m.open) }; });
 vi.mock('./perch-process.js', async original => { const m = await original<typeof ProcessModule>(); return { ...m, verifyPerchCoreFiles: vi.fn(async () => {}) }; });
-import { Perch, PERCH_VERSION, PERCH_MODEL_ID, PERCH_MODEL_LABEL, PERCH_NPM_INTEGRITY, PERCH_TARBALL_SHA256, PERCH_CORE_SHA256, PERCH_BUILTIN_SKILLS,
+import { Perch, PERCH_MODEL_ID, PERCH_MODEL_LABEL, PERCH_NPM_INTEGRITY, PERCH_TARBALL_SHA256, PERCH_CORE_SHA256, PERCH_BUILTIN_SKILLS,
   perchPaths, perchEnvironment, preparePerchDirectories, readPerchFreePlanReceipt, writePerchFreePlanReceipt, writePerchInstallReceipt,
   verifyPerchIdentity, verifyPerchInstallation, verifyPerchStartupIsolation } from './perch.js';
+import { PERCH_VERSION } from './perch-process.js';
 import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { Sources } from './source.js';

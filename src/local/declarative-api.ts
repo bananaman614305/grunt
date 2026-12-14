@@ -1,5 +1,4 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { join } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
@@ -21,24 +20,21 @@ import {
   safeApiPath,
   safePublicHttpsOrigin
 } from '../registry.js';
-import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeCompatibleApi, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
+import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
+import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, modelKey, noteLiveOffers } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
-import { isDeepSeekV41Model } from './free-api.js';
-import type { FreeApiGrant } from './free-api.js';
-import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
+import { isCatalogOfferZeroPrice, isCompatibleCatalogOffer, ModelNotFound, preferredLiveModel, servedModelCheck, servesEnoughContext } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
-import { isPublicResolvedAddress, readBoundedJson, ResponseTooLarge } from './http-transport.js';
-import { removePrivateFile } from './private-file.js';
+import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
+import { isPublicResolvedAddress } from './ip-safety.js';
 import {
   buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion,
-  hasNonZeroMonetaryField, isUsageZeroCost, isZeroPriceValue, MONETARY_KEY_PATTERN,
-  openAiHttpFailure, PRICING_METADATA_KEYS
+  hasNonZeroMonetaryField, isUsageZeroCost, isZeroPriceValue,
+  openAiHttpFailure
 } from './http-completion.js';
-export { hasNonZeroMonetaryField, isUsageZeroCost, isZeroPriceValue };
 import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
   ProviderGrantError,
@@ -50,13 +46,15 @@ import {
   resolveSquireGrant,
   validateProviderGrant,
   validateGrantReceipt,
+  persistResolvedGrant,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
-import type { ProviderCredentialMode } from './provider-grant.js';
+import type { ProviderCredentialMode, ProviderGrant } from './provider-grant.js';
 import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
-import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
+import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
+import { listSquireApiKeyCredentials } from './setup-squire.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { AccountParkingError, classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
@@ -69,7 +67,6 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
-const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -201,81 +198,6 @@ export function declarativeRetired(adapter: Pick<Adapter, 'status' | 'expires'> 
       : !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires)));
 }
 
-// A model list row that publishes a context size below the shared floor cannot
-// route, whatever the model's card says. Rows that publish none fall back to the registry.
-export function servesEnoughContext(offer: Record<string, unknown>, route?: string): boolean {
-  const served = extractCatalogTokenLimits(offer)?.contextWindow;
-  if (route && typeof offer.id === 'string') noteServedContext(route, offer.id, served);
-  return served === undefined || served >= MIN_SERVED_CONTEXT;
-}
-export function isCompatibleCatalogOffer(
-  adapter: DeclarativeAdapter,
-  row: Record<string, unknown>,
-  now = Date.now(),
-  noteRoute?: string
-): boolean {
-  const config = adapter.declarative.compatibleApi;
-  if (!config || typeof row.id !== 'string') return false;
-  const verify = !adapter.model && !adapter.models ? undefined : servedModelCheck(config);
-  if (verify && !verify(row.id)) return false;
-  if (row.is_free === false || row.free === false) return false;
-  const accountCovered = config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none'
-    ? servedModelCheck(config) : undefined;
-  const freeOk = accountCovered
-    ? accountCovered(row.id) || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, now)
-    : adapter.declarative.zeroPriceCheck === 'none' && !hasNonZeroMonetaryField(row)
-      || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, now);
-  if (!freeOk) return false;
-  return servesEnoughContext(row, noteRoute);
-}
-
-export function servedModelCheck(config: DeclarativeCompatibleApi): ((model: unknown) => boolean) | undefined {
-  const aliases = config.servedModelAliases;
-  if (aliases) return model => typeof model === 'string' && aliases.includes(model.toLowerCase());
-  return config.modelAttestation === 'deepseek-v4.1' ? isDeepSeekV41Model : undefined;
-}
-
-export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now(), nestedFreeFlag = false): boolean {
-  if (offer.is_free !== undefined && offer.is_free !== true) return false;
-  if (offer.free !== undefined && offer.free !== true) return false;
-  const { free: freePricing, ...otherPricing } = object(offer.pricing);
-  const catalogFreeFlag = nestedFreeFlag && freePricing === true;
-  if (hasNonZeroMonetaryField(catalogFreeFlag ? { ...offer, pricing: otherPricing } : offer)) return false;
-  if (typeof offer.expiration_date === 'string') {
-    const parsed = Date.parse(offer.expiration_date);
-    if (!Number.isFinite(parsed) || now >= parsed) return false;
-  }
-  const capabilities = object(offer.capabilities);
-  if (capabilities.tool_calling === false) return false;
-  if (minContextLength !== undefined) {
-    const value = offer.context_length ?? offer.context_window;
-    const context = catalogFreeFlag && typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
-    if (!count(context) || context < minContextLength) return false;
-  }
-
-  let positiveProof = offer.is_free === true || offer.free === true
-    || (offer.price !== undefined && isZeroPriceValue(offer.price))
-    || (offer.cost !== undefined && isZeroPriceValue(offer.cost))
-    || (offer.model_price !== undefined && isZeroPriceValue(offer.model_price)) || catalogFreeFlag;
-
-  if (offer.pricing !== undefined) {
-    if (offer.pricing === null || typeof offer.pricing !== 'object' || Array.isArray(offer.pricing)) return false;
-    const pricing = catalogFreeFlag ? otherPricing : offer.pricing as Record<string, unknown>;
-    let seenZeroPriceField = false;
-    for (const [key, value] of Object.entries(pricing)) {
-      if (value === undefined || value === null) continue;
-      if (PRICING_METADATA_KEYS.has(key) && typeof value === 'string') continue;
-      if (typeof value === 'object') continue;
-      if (!isZeroPriceValue(value)) return false;
-      if (PRICING_PRIMARY_KEYS.has(key) || MONETARY_KEY_PATTERN.test(key) || typeof value === 'number' || typeof value === 'string') {
-        seenZeroPriceField = true;
-      }
-    }
-    if (seenZeroPriceField) positiveProof = true;
-  }
-  return positiveProof;
-}
-
 function metadataValue(body: unknown, path: string): unknown {
   return path.split('.').reduce<unknown>((value, key) => {
     const parent = object(value);
@@ -390,7 +312,7 @@ export interface DeclarativeApiOptions {
   lookup?: typeof dnsLookup;
   httpsRequest?: typeof httpsRequest;
   now?: () => number;
-  loadGrant?: () => Promise<FreeApiGrant>;
+  loadGrant?: () => Promise<ProviderGrant>;
   timeout?: number;
   maxReasoningOnlyMs?: number;
 }
@@ -420,7 +342,7 @@ function dailyAllowance(config: DeclarativeDailyQuota, body: unknown, headers: H
 
 interface PreflightEvidence {
   adapter: DeclarativeAdapter;
-  grant: FreeApiGrant;
+  grant: ProviderGrant;
   candidates?: { model: string; limits?: ModelTokenLimits }[];
   fixedModel?: string;
   accountLimits?: ModelTokenLimits;
@@ -433,7 +355,7 @@ interface PreflightEvidence {
 interface VerifiedAccess {
   adapter: DeclarativeAdapter;
   model: string;
-  grant: FreeApiGrant;
+  grant: ProviderGrant;
   limits?: ModelTokenLimits;
   catalogInputCeiling?: number;
   allowance?: DailyAllowance;
@@ -580,7 +502,7 @@ export class DeclarativeApi implements Source {
       || dataSharingAccepted(this.id, [declarativeDataSharingPolicy(adapter)]);
   }
 
-  private async compatibleGrant(adapter: DeclarativeAdapter): Promise<FreeApiGrant> {
+  private async compatibleGrant(adapter: DeclarativeAdapter): Promise<ProviderGrant> {
     if (!isVaultProvider(this.id)) throw new Error('Invalid compatible provider');
     const { receipt, accountPath } = adapter.declarative.compatibleApi!;
     if (this.options.loadGrant) {
@@ -594,7 +516,7 @@ export class DeclarativeApi implements Source {
     return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), mode)).grant;
   }
 
-  private async grant(): Promise<FreeApiGrant> {
+  private async grant(): Promise<ProviderGrant> {
     if (this.options.loadGrant) return validateProviderGrant(await this.options.loadGrant());
     return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), 'declarative')).grant;
   }
@@ -609,7 +531,7 @@ export class DeclarativeApi implements Source {
     } catch { return false; }
   }
 
-  private async readCompatibleMetadata(grant: FreeApiGrant, path: string, endpoint: 'account' | 'models', caller?: AbortSignal) {
+  private async readCompatibleMetadata(grant: ProviderGrant, path: string, endpoint: 'account' | 'models', caller?: AbortSignal) {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
     const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${grant.base_url}${path}`, {
       headers: { Authorization: `Bearer ${grant.token}` }, redirect: 'error', signal
@@ -618,7 +540,7 @@ export class DeclarativeApi implements Source {
     return readBoundedJson(response, signal, MODELS_MAX_BYTES);
   }
 
-  private compatibleAllowance(config: DeclarativeAllowanceWindow, grant: FreeApiGrant, caller?: AbortSignal) {
+  private compatibleAllowance(config: DeclarativeAllowanceWindow, grant: ProviderGrant, caller?: AbortSignal) {
     const key = credentialFingerprint(grant);
     this.allowanceKey = key;
     if (this.accountAllowance?.key !== key) this.accountAllowance = undefined;
@@ -640,7 +562,7 @@ export class DeclarativeApi implements Source {
       retry, original?.output, original?.diagnostics);
   }
 
-  private readModelCatalog(adapter: DeclarativeAdapter, grant: FreeApiGrant, read: (signal: AbortSignal) => Promise<{ body: Record<string, unknown>; headers: Headers }>,
+  private readModelCatalog(adapter: DeclarativeAdapter, grant: ProviderGrant, read: (signal: AbortSignal) => Promise<{ body: Record<string, unknown>; headers: Headers }>,
     caller?: AbortSignal, refresh = false) {
     const key = JSON.stringify([credentialFingerprint(grant), declarativeFingerprint(adapter)]);
     if (refresh && this.catalog?.key === key) this.catalog = undefined;
@@ -652,7 +574,7 @@ export class DeclarativeApi implements Source {
     }, caller, undefined, () => this.metadataTimeout('models'));
   }
 
-  private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
+  private async compatibleModel(adapter: DeclarativeAdapter, grant: ProviderGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
     const config = adapter.declarative.compatibleApi!;
     const path = config.catalogAvailabilityPath;
     if (!path) {
@@ -701,7 +623,7 @@ export class DeclarativeApi implements Source {
       this.accountAllowance = undefined;
       throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
-    let grant: FreeApiGrant;
+    let grant: ProviderGrant;
     try {
       grant = await this.compatibleGrant(adapter);
     } catch (error) {
@@ -796,7 +718,7 @@ export class DeclarativeApi implements Source {
     endpoint: 'account' | 'models' | 'chat.completions',
     adapter: DeclarativeAdapter,
     model?: string,
-    grant?: FreeApiGrant
+    grant?: ProviderGrant
   ): Promise<Error> {
     // Only a route that reads a live catalog can pick another model.
     const catalog = adapter.declarative.compatibleApi
@@ -921,7 +843,7 @@ export class DeclarativeApi implements Source {
       ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
-  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, refreshCatalog = false, onEndpoint?: (endpoint: 'account' | 'models') => void): Promise<PreflightEvidence | undefined> {
+  private async checkMetadata(adapter: DeclarativeAdapter, grant: ProviderGrant, availability: boolean, caller?: AbortSignal, refreshCatalog = false, onEndpoint?: (endpoint: 'account' | 'models') => void): Promise<PreflightEvidence | undefined> {
     const config = adapter.declarative;
     const quota = config.dailyQuota;
     let allowance: DailyAllowance | undefined;
@@ -1373,8 +1295,6 @@ export class DeclarativeApi implements Source {
   }
 }
 
-type DeclarativeSetupSquire = SquireSetupClient;
-
 export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
   directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;
 }) {
@@ -1431,7 +1351,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
 export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: {
   directory: string;
   registry?: () => Registry;
-  squire: DeclarativeSetupSquire;
+  squire: SquireSetupClient;
   notify(line: string): void;
   connect?: () => Promise<void>;
   signal?: AbortSignal;
@@ -1455,7 +1375,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   const { legacyCredential, requirePrimaryHost, reuseAccountKey, setupInstructions, setupKeyName, vaultHosts } = adapter.declarative;
   const allowedHost = (host: string) => isDeclarativeAllowedHost(adapter.id, host, apiHost, signupHost)
     || vaultHosts?.some(allowed => host === allowed || allowed.startsWith('*.') && host.endsWith(allowed.slice(1)));
-  const probeSource = (loadGrant?: () => Promise<FreeApiGrant>) => new DeclarativeApi(adapter.id, {
+  const probeSource = (loadGrant?: () => Promise<ProviderGrant>) => new DeclarativeApi(adapter.id, {
     directory,
     adapter: () => adapter,
     ...(options.registry ? { registry: options.registry } : {}),
@@ -1501,6 +1421,31 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
       return filterDead(list.filter(item => item.service?.trim().toLowerCase() === store.service
         && item.auth_strategy !== 'username_password'
         && item.field_names.some(field => /^(?:value|api_?key|token|key)$/i.test(field))));
+    }
+    // The shared lookup covers a dedicated, primary-host key. Legacy services,
+    // other vault services and any-position hosts need the custom match below.
+    if (requirePrimaryHost && !legacyCredential && store.service === adapter.id) {
+      const call = squire.call.bind(squire);
+      const listed = await listSquireApiKeyCredentials({
+        call: async (tool, args) => {
+          const result = await call(tool, args);
+          if (!Array.isArray(result.credentials)) throw new SetupRefusal('Provider credential lookup incomplete', `${adapter.id} vault lookup incomplete`);
+          // Match the service exactly, as the custom lookup does, so an unrelated
+          // or malformed row cannot fail the shared lookup's validation.
+          return { ...result, credentials: (result.credentials as unknown[]).filter(item =>
+            item !== null && typeof item === 'object' && (item as { service?: unknown }).service === store.service) };
+        }
+      }, {
+        service: store.service,
+        label: store.label,
+        host: apiHost,
+        displayName: adapter.id,
+        rejectMalformedMessage: `${adapter.id} needs a single API key with ${apiHost} as its first host`
+      });
+      if (listed.some(item => !item.allowed_hosts!.every(host => typeof host === 'string' && allowedHost(host)))) {
+        throw new Error(`${adapter.id} needs a single API key with ${apiHost} as its first host`);
+      }
+      return filterDead(listed);
     }
     const service = legacyCredential && legacyCredential.service !== store.service ? [store.service, legacyCredential.service] : store.service;
     const result = await squire.call('list_credentials', { service, fields: 'summary' });
@@ -1549,7 +1494,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     if (!matches.length) throw new SetupRefusal('No usable API key was captured',
       `${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
     let unauthorized = 0;
-    let deferred: (FreeApiGrant & { storedInVault: boolean }) | undefined;
+    let deferred: (ProviderGrant & { storedInVault: boolean }) | undefined;
     const grant = await firstWorkingGrant(
       matches.map(item => item.reference!),
       async reference => migratedAdapters.has(adapter.id)
@@ -1601,12 +1546,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   }
   signal?.throwIfAborted();
   await clearDeadKeys(directory, adapter.id).catch(() => {});
-  const directVault = grant.storedInVault || (capturedStaged && isVaultProvider(adapter.id));
-  if (directVault && isVaultProvider(adapter.id)) {
-    if (!grant.storedInVault) {
-      await writeVaultEntry(adapter.id, { api_key: grant.token, origin: validateDirectOrigin(adapter.id, grant.base_url), source: 'squire' }, directory);
-    }
-    await removePrivateFile(join(directory, `${adapter.id}.json`));
+  if ((grant.storedInVault || capturedStaged) && isVaultProvider(adapter.id)) {
+    await persistResolvedGrant(adapter.id, { ...grant, transport: 'direct' }, directory);
     notify(`${adapter.id}: declarative free route connected through local Grunt vault`);
     return;
   }

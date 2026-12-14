@@ -6,19 +6,26 @@ import type { BeatAPIGrant } from './beatapi.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
 import { matchApiKeyCredential } from './setup-squire.js';
+import type { SquireCredential } from './setup-squire.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
 import { assertProviderNotRefused, isAccountRefusal, isAccountRefusalText, recordProviderRefusal } from './provider-refusal.js';
 export const BEATAPI_STORE = { service: 'beatapi', label: 'grunt', api_hosts: [new URL(BEATAPI_ORIGIN).hostname], auth_shape: 'bearer' };
-interface Credential { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null; label?: string; allowed_hosts?: string[] }
+type Credential = SquireCredential & { allowed_hosts?: string[] };
 export interface BeatAPISetupSquire extends SquireGrantSource {
   signup(service: string, url: string, goal: string): Promise<void>;
   call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
-  credentials: { list(): Promise<Credential[]>; grant(reference: string): Promise<{ base_url: string; token: string }> };
 }
 export interface BeatAPISetupOptions { directory: string; squire: BeatAPISetupSquire; signal?: AbortSignal; notify?(line: string): void; fetcher?: typeof fetch; background?: boolean; upgradeExisting?: boolean; exportToVault?: boolean }
 const failure = (cause?: unknown) => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup', cause === undefined ? undefined : { cause });
 const connected = 'BeatAPI: verified free-only models connected; one successful request per minute';
 const deepseekOnly = 'BeatAPI: free DeepSeek V4.1 Flash connected; GLM 5.3 Flash is unavailable on this key';
+// Billing facts every BeatAPI receipt records after a verified free-only account check.
+const verifiedReceipt = (grant: { base_url: string; token: string }, balance: number, hasGLM: boolean, verifiedAt = new Date().toISOString()): BeatAPIGrant => {
+  const verified: Omit<BeatAPIGrant, 'version'> = { base_url: grant.base_url, token: grant.token, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: verifiedAt,
+    free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false,
+    credit_provenance: balance === 0 ? 'zero' : 'signup', baseline_balance: balance };
+  return hasGLM ? { ...verified, version: 2, models: BEATAPI_MODELS } : { ...verified, version: 1 };
+};
 const ownedKey = (c: Credential) => typeof c?.service === 'string'
   && matchApiKeyCredential(c, 'beatapi') !== undefined
   && c.label === BEATAPI_STORE.label && typeof c.reference === 'string' && Boolean(c.reference)
@@ -71,13 +78,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
           const usage = await abortable(() => verifyBeatAPIAccess(localVault, guards), signal);
           const hasGLM = await verifyBeatAPIModelAccess(localVault, guards);
           signal.throwIfAborted();
-          const verified: Omit<BeatAPIGrant, 'version'> = {
-            base_url: localVault.base_url, token: localVault.token,
-            upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: new Date().toISOString(),
-            free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false,
-            credit_provenance: usage.credit_balance === 0 ? 'zero' : 'signup', baseline_balance: usage.credit_balance
-          };
-          await writeBeatAPIVaultReceipt(hasGLM ? { ...verified, version: 2, models: BEATAPI_MODELS } : { ...verified, version: 1 }, options.directory);
+          await writeBeatAPIVaultReceipt(verifiedReceipt(localVault, usage.credit_balance, hasGLM), options.directory);
           options.notify?.(hasGLM ? connected : deepseekOnly);
           return;
         } catch (error) { if (signal.aborted) throw failure(); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
@@ -103,10 +104,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
       const hasGLM = await verifyBeatAPIModelAccess(grant, guards);
       signal.throwIfAborted();
       if (hasGLM || !verifiedLegacy) {
-        const verified: Omit<BeatAPIGrant, 'version'> = { base_url: grant.base_url, token: grant.token, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: verifiedLegacy?.verified_at ?? new Date().toISOString(),
-          free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false,
-          credit_provenance: usage.credit_balance === 0 ? 'zero' : 'signup', baseline_balance: usage.credit_balance };
-        const receipt: BeatAPIGrant = hasGLM ? { ...verified, version: 2, models: BEATAPI_MODELS } : { ...verified, version: 1 };
+        const receipt = verifiedReceipt(grant, usage.credit_balance, hasGLM, verifiedLegacy?.verified_at);
         if (grant.transport === 'direct') {
           await writeVaultEntry('beatapi', { api_key: grant.token, origin: BEATAPI_ORIGIN, source: 'squire' }, options.directory);
           await writeBeatAPIVaultReceipt(receipt, options.directory);

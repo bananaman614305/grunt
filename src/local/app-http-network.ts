@@ -8,7 +8,8 @@ import type { Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { abortable, isPublicResolvedAddress } from './http-transport.js';
+import { abortable } from './http-transport.js';
+import { isPublicResolvedAddress } from './ip-safety.js';
 
 // Runs with the app in a private bubblewrap network namespace. The host gives
 // it a connection ID over stdin. It opens a stream back over a read-only mount

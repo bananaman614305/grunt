@@ -1,4 +1,4 @@
-import { COST_KEYS, executeOpenAiHttpCompletion, hasNonZeroCostKeys, openAiHttpFailure, throwEmbeddedHttpError } from './http-completion.js';
+import { COST_KEYS, executeOpenAiHttpCompletion, isZeroPriceValue, hasNonZeroCostKeys, openAiHttpFailure, throwEmbeddedHttpError } from './http-completion.js';
 import { catalogTokenLimits } from './model-catalog.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
@@ -8,7 +8,8 @@ import { dataSharingAccepted } from './data-sharing.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
-import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
+import { configRoot } from '../brand.js';
+import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout, readBoundedJson, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import type { ActivityTimeout } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
@@ -90,11 +91,10 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     const body = await readBoundedJson(response, signal, 4 * 1024 * 1024, 'reject');
     catalogParsed = true;
     const rows = Array.isArray(body.data) ? body.data.map(object) : [];
-    const zero = (pricing: Record<string, unknown>, key: string) => (typeof pricing[key] === 'string' || typeof pricing[key] === 'number') && String(pricing[key]).trim() !== '' && Number(pricing[key]) === 0;
     const costs = ['request', 'image', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
     const isFreeEntry = (model: Record<string, unknown>) => {
       const pricing = object(model.pricing), parameters = model.supported_parameters;
-      return model.isFree === true && zero(pricing, 'prompt') && zero(pricing, 'completion') && !costs.some(key => key in pricing && !zero(pricing, key))
+      return model.isFree === true && isZeroPriceValue(pricing.prompt) && isZeroPriceValue(pricing.completion) && !costs.some(key => key in pricing && !isZeroPriceValue(pricing[key]))
         && Array.isArray(parameters) && ['tools', 'max_tokens'].every(key => parameters.includes(key));
     };
     const verified = (model: Record<string, unknown>) => isFreeEntry(model)
@@ -183,8 +183,8 @@ export async function verifyKiloGrant(
     if (signal.aborted) throw new SourceError('timeout', 'Kilo key verification timed out');
     if (error instanceof SourceError) throw error;
     if (grantResponse && !grantParsed) {
-      if (error instanceof ResponseTooLarge) throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo response exceeded the supported size', 'response_body');
-      throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo free model metadata is unavailable', error instanceof SyntaxError ? 'response_json' : 'response_body');
+      if (error instanceof ResponseTooLarge) throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo key verification response exceeded the supported size', 'response_body');
+      throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo key verification failed', error instanceof SyntaxError ? 'response_json' : 'response_body');
     }
     throw new SourceError('upstream', 'Kilo key verification failed');
   }
@@ -248,7 +248,7 @@ export class Kilo implements Source {
     this.id = options.pinned?.id ?? 'kilo';
   }
   private get now() { return (this.options.now ?? Date.now)(); }
-  private get directory() { return this.options.directory ?? providerGrantDirectory(); }
+  private get directory() { return this.options.directory ?? configRoot(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
     // The catalog check grades every listed model with the context the fresh
     // catalog publishes, so a model that just reached the floor is admitted on
@@ -267,7 +267,6 @@ export class Kilo implements Source {
     this.cachedModels = { catalog, modelsKey, at: this.now };
     return catalog;
   }
-  private async approved() { return dataSharingAccepted(this.id); }
   private async grant() {
     try { return validateProviderGrant(await readPrivateProviderGrant('kilo', this.directory)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SourceError('refused', 'Kilo vault grant is invalid'); }
@@ -281,7 +280,7 @@ export class Kilo implements Source {
   async available() {
     return this.track((async () => { try {
       if (this.shutdown.signal.aborted) return false;
-      if (!await this.approved()) {
+      if (!dataSharingAccepted(this.id)) {
         const consent = new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
         consent.failureCause = 'unconfigured';
         observeAvailabilityFailure(consent);
@@ -315,7 +314,7 @@ export class Kilo implements Source {
       if (pinned && !pinned.modalities.includes('image') && wantsImage) throw requestFailure('This Kilo route supports text inputs', 'request_body');
       if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw requestFailure('Kilo requires a positive integer output-token budget', 'request_body');
       const { messages, validators } = conversation(request);
-      if (!await this.approved()) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
+      if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
       const maxBytes = wantsImage ? KILO_IMAGE_MAX_BYTES : KILO_TEXT_MAX_BYTES;
       const reasoningEffort = effectiveReasoningEffort(request);

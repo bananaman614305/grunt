@@ -22,7 +22,10 @@ import type { Completion, ModelRequest, Source, UsageCounts } from './source-con
 export const MISTRAL_VIBE_VERSION = '3.1.2';
 export const MISTRAL_VIBE_MODEL = 'zai-glm-5-3-flash';
 export const MISTRAL_VIBE_WIRE_MODEL = 'zai-glm-5-3-flash-vibe-free';
-export const MISTRAL_VIBE_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
+// The one model preset Grunt configures; completions must report its exact limits.
+const VIBE_MODEL_PRESET = { name: MISTRAL_VIBE_WIRE_MODEL, alias: MISTRAL_VIBE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144, thinking: 'high', thinking_levels: ['low', 'high', 'max'] };
+/** Matches the pinned CLI's `--version` output. */
+export const MISTRAL_VIBE_VERSION_PATTERN = new RegExp(`(?:^|\\s)v?${MISTRAL_VIBE_VERSION.replaceAll('.', '\\.')}\\s*$`);
 export interface MistralVibeFreePlanReceipt {
   version: 1;
   plan: 'Free';
@@ -31,8 +34,7 @@ export interface MistralVibeFreePlanReceipt {
   purchasedCredits: 0;
   checkedAt: string;
 }
-const configDirectory = () => configRoot();
-export function mistralVibePaths(directory = configDirectory()) {
+export function mistralVibePaths(directory = configRoot()) {
   const home = resolve(directory, 'mistral-vibe');
   return { home, binary: join(home, 'bin', process.platform === 'win32' ? 'vibe.exe' : 'vibe'), python: join(home, 'tools', 'mistral-vibe', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), work: join(home, 'work'), receipt: join(home, 'free-plan.json') };
 }
@@ -40,7 +42,7 @@ export function mistralVibePaths(directory = configDirectory()) {
 // must never silently replace this private Free Vibe login. `home` replaces
 // the live Vibe home, so a native login can write to an attempt-owned staging
 // directory instead.
-export function mistralVibeEnvironment(directory = configDirectory(), home?: string): NodeJS.ProcessEnv {
+export function mistralVibeEnvironment(directory = configRoot(), home?: string): NodeJS.ProcessEnv {
   return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^vibe_/i.test(key) && !/^mistral_api_key$/i.test(key))), VIBE_HOME: home ?? mistralVibePaths(directory).home, VIBE_TEST_DISABLE_KEYRING: '1', PYTHON_KEYRING_BACKEND: 'keyring.backends.fail.Keyring' };
 }
 function validateReceipt(value: unknown): MistralVibeFreePlanReceipt {
@@ -49,12 +51,12 @@ function validateReceipt(value: unknown): MistralVibeFreePlanReceipt {
   if (!receipt || receipt.version !== 1 || receipt.plan !== 'Free' || receipt.payAsYouGo !== false || receipt.paymentMethodPresent !== false || receipt.purchasedCredits !== 0) {
     throw expired();
   }
-  assertFreshReceipt(receipt.checkedAt, MISTRAL_VIBE_RECEIPT_MAX_AGE_MS, expired);
+  assertFreshReceipt(receipt.checkedAt, RECEIPT_MAX_AGE_MS, expired);
   return receipt as MistralVibeFreePlanReceipt;
 }
 // This receipt records the browser's Free/billing check, not a new entitlement.
 // Recheck it at least every 30 days; never enable overage billing during setup.
-export async function readMistralVibeFreePlanReceipt(directory = configDirectory()) {
+export async function readMistralVibeFreePlanReceipt(directory = configRoot()) {
   let value: unknown;
   try { value = await readPrivateJson(mistralVibePaths(directory).receipt, { maxBytes: 4096, rawOpenErrors: true }); }
   catch (error) {
@@ -160,7 +162,7 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
   const providers = Array.isArray(config.providers) ? config.providers.map(object) : [];
   const provider = providers.find(row => row.name === 'mistral');
   if (config.active_model !== MISTRAL_VIBE_MODEL || selected.name !== MISTRAL_VIBE_WIRE_MODEL || selected.provider !== 'mistral'
-      || selected.max_context_length !== 262144 || selected.auto_compact_threshold !== 202144
+      || selected.max_context_length !== VIBE_MODEL_PRESET.max_context_length || selected.auto_compact_threshold !== VIBE_MODEL_PRESET.auto_compact_threshold
       || object(config.compaction_model).name !== MISTRAL_VIBE_WIRE_MODEL || object(config.compaction_model).provider !== 'mistral'
       || provider?.api_base !== apiBase) throw invalidCompletion('Mistral Vibe did not use the vetted Free GLM model', 'completion_model');
   const truncated = run.exit_code === 3 && ['length', 'token_limit', 'max_tokens'].includes(String(run.outcome));
@@ -289,8 +291,8 @@ export class MistralVibe implements Source {
         VIBE_ACTIVE_MODEL: MISTRAL_VIBE_MODEL, VIBE_ALLOWED_MODELS: JSON.stringify([MISTRAL_VIBE_WIRE_MODEL]),
         // These are the authenticated native Free preset's actual limits. Pin
         // the wire ID before inference; Vibe's non-admin allowlist fails open.
-        VIBE_MODELS: JSON.stringify([{ name: MISTRAL_VIBE_WIRE_MODEL, alias: MISTRAL_VIBE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144, thinking: 'high', thinking_levels: ['low', 'high', 'max'] }]),
-        VIBE_COMPACTION_MODEL: JSON.stringify({ name: MISTRAL_VIBE_WIRE_MODEL, alias: MISTRAL_VIBE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144, thinking: 'high', thinking_levels: ['low', 'high', 'max'] }),
+        VIBE_MODELS: JSON.stringify([VIBE_MODEL_PRESET]),
+        VIBE_COMPACTION_MODEL: JSON.stringify(VIBE_MODEL_PRESET),
         VIBE_UTILITY_MODELS: '{"title":"active","smart_approve":"active"}',
         ...(cap === undefined ? {} : { VIBE_AGENT_MAX_OUTPUT_TOKENS: String(cap) }), VIBE_OUTPUT_LIMIT_RETRIES: '0', VIBE_ENABLE_UPDATE_CHECKS: 'false',
         VIBE_ENABLE_MCP: 'false',

@@ -2,14 +2,15 @@ import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
 import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, readPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { assertFreshReceipt, RECEIPT_MAX_AGE_MS } from './provider-grant.js';
-import { stripAnsi } from './process-utils.js';
+import { stripTerminalAnsi } from './declarative-app-session.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { FREE_API_PROVIDERS, FreeApi, isDeepSeekV41Model } from './free-api.js';
+import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
+import { isDeepSeekV41Model } from './model-catalog.js';
 import { createActivityTimeout } from './http-transport.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
@@ -17,7 +18,6 @@ import type { ModelRequest, Source } from './source-contract.js';
 export const LIVEKIT_CLI_VERSION = '2.19.4';
 export const LIVEKIT_DEEPSEEK = FREE_API_PROVIDERS.livekit.model;
 export const LIVEKIT_GATEWAY = 'https://agent-gateway.livekit.cloud';
-export const LIVEKIT_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 // Minted inference tokens are valid for 10m; reuse in memory for 8m and clear on 401/close.
 export const LIVEKIT_TOKEN_TTL_MS = 8 * 60 * 1000;
 export interface LiveKitFreeBuildReceipt {
@@ -31,8 +31,7 @@ export interface LiveKitFreeBuildReceipt {
   projectURL: string;
   checkedAt: string;
 }
-const configDirectory = () => configRoot();
-export function livekitPaths(directory = configDirectory(), nativeDirectory = join(homedir(), '.livekit')) {
+export function livekitPaths(directory = configRoot(), nativeDirectory = join(homedir(), '.livekit')) {
   const home = resolve(directory, 'livekit');
   return { home, binary: join(home, 'bin', process.platform === 'win32' ? 'lk.exe' : 'lk'),
     work: join(home, 'work'), receipt: join(home, 'free-build.json'), nativeHome: nativeDirectory, nativeConfig: join(nativeDirectory, 'cli-config.yaml') };
@@ -45,17 +44,27 @@ export function livekitEnvironment(): NodeJS.ProcessEnv {
 export interface LiveKitProject { selector: string; id: string; url: string; default: boolean }
 // The official CLI's normal table includes an API-key column. Project only
 // public identity metadata and never use its secret-bearing JSON output.
-export const cleanLiveKitOutput = (output: string) => stripAnsi(output).replaceAll('\r', '');
+const PROJECT_SELECTOR = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$/;
+const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const HOST = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.livekit\\.cloud';
+const PROJECT_HOST = new RegExp(`^${HOST}$`);
+const PROJECT_URL = new RegExp(`^wss://${HOST}/?$`, 'i');
+/** The project Grunt creates and verifies is always named grunt-*. */
+export const isGruntLiveKitProject = (project: Pick<LiveKitProject, 'url'>) => /^wss:\/\/grunt-[a-z0-9-]+\.livekit\.cloud$/.test(project.url);
+export function liveKitFreeBuildReceipt(project: { selector: string; id: string; url: string }, checkedAt = new Date().toISOString()): LiveKitFreeBuildReceipt {
+  return { version: 1, plan: 'Build', payAsYouGo: false, paymentMethodPresent: false, purchasedCredits: 0,
+    projectSelector: project.selector, projectId: project.id, projectURL: project.url, checkedAt };
+}
 export function parseLiveKitProjects(output: string): LiveKitProject[] {
   const result: LiveKitProject[] = [];
-  const clean = cleanLiveKitOutput(output);
+  const clean = stripTerminalAnsi(output);
   for (const line of clean.split('\n')) {
     const columns = line.split(/[│┃|]/).map(value => value.trim()).filter(Boolean);
     if (columns.length < 4) continue;
     const [label, id, url] = columns;
-    if (!label || !id || !url || !/^wss:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.livekit\.cloud\/?$/i.test(url)) continue;
+    if (!label || !id || !url || !PROJECT_URL.test(url)) continue;
     const selector = label.replace(/^\*\s*/, '');
-    if (!/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$/.test(selector) || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) continue;
+    if (!PROJECT_SELECTOR.test(selector) || !PROJECT_ID.test(id)) continue;
     result.push({ selector, id, url: new URL(url).origin, default: label.startsWith('*') });
   }
   return result;
@@ -66,16 +75,15 @@ function validateReceipt(value: unknown): LiveKitFreeBuildReceipt {
   let url: URL;
   try { url = new URL(typeof receipt?.projectURL === 'string' ? receipt.projectURL : ''); }
   catch { throw invalid(); }
-  assertFreshReceipt(receipt?.checkedAt, LIVEKIT_RECEIPT_MAX_AGE_MS, invalid);
+  assertFreshReceipt(receipt?.checkedAt, RECEIPT_MAX_AGE_MS, invalid);
   if (!receipt || receipt.version !== 1 || receipt.plan !== 'Build' || receipt.payAsYouGo !== false || receipt.paymentMethodPresent !== false || receipt.purchasedCredits !== 0
-      || typeof receipt.projectSelector !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$/.test(receipt.projectSelector)
-      || typeof receipt.projectId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(receipt.projectId)
-      || url.protocol !== 'wss:' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.livekit\.cloud$/.test(url.hostname)
+      || typeof receipt.projectSelector !== 'string' || !PROJECT_SELECTOR.test(receipt.projectSelector)
+      || typeof receipt.projectId !== 'string' || !PROJECT_ID.test(receipt.projectId)
+      || url.protocol !== 'wss:' || !PROJECT_HOST.test(url.hostname)
       || url.username || url.password || url.port || url.search || url.hash || url.pathname !== '/') {
     throw invalid();
   }
-  return { version: 1, plan: 'Build', payAsYouGo: false, paymentMethodPresent: false, purchasedCredits: 0,
-    projectSelector: receipt.projectSelector, projectId: receipt.projectId, projectURL: url.origin, checkedAt: receipt.checkedAt };
+  return liveKitFreeBuildReceipt({ selector: receipt.projectSelector, id: receipt.projectId, url: url.origin }, receipt.checkedAt);
 }
 async function privateDirectory(path: string, create = false) {
   try { await ensurePrivateDirectory(path, { create }); }
@@ -95,7 +103,7 @@ async function receiptSnapshot(paths: ReturnType<typeof livekitPaths>) {
   if (!receiptBytes) throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
   return { receipt: validateReceipt(JSON.parse(receiptBytes.toString('utf8'))), receiptBytes };
 }
-export async function readLiveKitFreeBuildReceipt(directory = configDirectory()) {
+export async function readLiveKitFreeBuildReceipt(directory = configRoot()) {
   return (await receiptSnapshot(livekitPaths(directory))).receipt;
 }
 // Setup supplies these public metadata and billing facts only after an actual

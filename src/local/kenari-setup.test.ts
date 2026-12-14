@@ -93,6 +93,7 @@ it('uses the first of several credentials that passes the free check, in backgro
 
 it.each([
   { allowed_hosts: ['example.invalid', 'kenari.id'] },
+  { allowed_hosts: ['kenari.id', 'example.invalid'] },
   { field_names: ['username', 'password'], auth_strategy: 'username_password' }
 ])('rejects a mismatched dedicated credential without minting a grant', async invalid => {
   const squire = squireClient();
@@ -100,6 +101,27 @@ it.each([
   await recordDataSharingConsent(directory, ['kenari']);
   await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('kenari.id as its first host');
   expect(squire.signup).not.toHaveBeenCalled();
+  expect(squire.credentials.grant).not.toHaveBeenCalled();
+});
+
+it.each([
+  { service: 'Kenari', label: 'Grunt Free', reference: 'vault://cased-service', allowed_hosts: ['example.invalid'], field_names: ['api_key'] },
+  { service: 42, label: 'Grunt Free', reference: 'vault://malformed-service' },
+  null
+])('uses a valid saved key alongside an unrelated Squire row', async unrelated => {
+  const squire = squireClient();
+  squire.call.mockResolvedValueOnce({ credentials: [unrelated, metadata] });
+  await recordDataSharingConsent(directory, ['kenari']);
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
+  expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
+});
+
+it('refuses setup when the scoped Squire lookup returns no credential list', async () => {
+  const squire = squireClient();
+  squire.call.mockResolvedValueOnce({});
+  await recordDataSharingConsent(directory, ['kenari']);
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false }))
+    .rejects.toMatchObject({ reason: 'Provider credential lookup incomplete', message: 'kenari vault lookup incomplete' });
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 

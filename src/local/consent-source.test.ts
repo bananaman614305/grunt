@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { RegistrySource } from './registry-source.js';
 import { ConsentSource } from './consent-source.js';
 import { configure } from './source-factory.js';
+import { writeAppState } from './app-sandbox.js';
 import { RefusalSource } from './provider-refusal.js';
 import type { ModelRequest } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -81,5 +82,21 @@ it('enforces registry revocation with Codex in the same list', async () => {
   expect(await zro.available()).toBe(false);
   await expect(Promise.resolve().then(() => zro.complete(request, AbortSignal.timeout(1000)))).rejects.toMatchObject({ code: 'refused' });
   expect(available).toHaveBeenCalledOnce(); expect(complete).toHaveBeenCalledOnce();
+  await sources.close();
+});
+
+it('reports a saved signup backoff through the configured OpenCode source', async () => {
+  const path = await directory();
+  const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_SOURCES: 'opencode' });
+  const opencode = sources.sources.find(source => source.id === 'opencode')!;
+  expect(await opencode.signupBackedOff?.()).toBe(false);
+  await writeAppState('opencode', {
+    version: 1,
+    installerFingerprint: 'test',
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'opencode',
+    signupBackoffUntil: Date.now() + 60_000
+  }, path);
+  expect(await opencode.signupBackedOff?.()).toBe(true);
   await sources.close();
 });
