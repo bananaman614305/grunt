@@ -908,8 +908,9 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
       return nowMs;
     }
   };
+  let intervalFn: (() => void) | undefined;
   const runner = new Function('document', 'fetch', 'EventSource', 'setInterval', 'Date', UI_CLIENT_JS);
-  runner(doc, mockFetch, undefined, () => 0, FakeDate);
+  runner(doc, mockFetch, undefined, (fn: () => void) => { intervalFn = fn; return 0; }, FakeDate);
   // Flush the initial fetchOnce() microtask chain.
   await new Promise(resolve => setTimeout(resolve, 0));
   return {
@@ -917,6 +918,10 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
       const node = byId.get(id);
       if (!node) throw new Error(`Missing element #${id}`);
       return node;
+    },
+    tick: (ms: number) => {
+      nowMs += ms;
+      intervalFn?.();
     },
     setSnapshot: async (next: UiSnapshot) => {
       currentSnap = next;
@@ -991,6 +996,16 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     const coolingBtn = dom.el('filterGroup').children.find(btn => btn.textContent === 'Cooling down (3)')!;
     coolingBtn.click();
     expect(dom.el('routesTbody').children).toHaveLength(3);
+
+    // The 1s timer rewrites countdown text in place instead of rebuilding the tables.
+    const rowsBefore = [...dom.el('routesTbody').children];
+    const subBefore = dom.el('sumNextSub').children[3];
+    dom.tick(1000);
+    expect(dom.el('sumNextSub').textContent).toBe('Next back: LiveKit in 38m 27s (01:07 UTC)');
+    expect(dom.el('sumNextSub').children[3]).toBe(subBefore);
+    expect(dom.el('routesTbody').children).toEqual(rowsBefore);
+    dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
+    dom.tick(-1000);
 
     // Static snapshot HTML matches Card 1 and Card 3.
     const readyStatic = renderStaticSnapshotHtml(snap);
