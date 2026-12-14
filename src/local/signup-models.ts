@@ -6,7 +6,7 @@ import { openCodeApp } from './opencode-app.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { object, selectedReply } from './selected-chat.js';
-import { logSetupDebug } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import { SignupAntseed } from './signup-antseed.js';
 import type { SignupOffer } from './signup-antseed.js';
 import { SourceError } from './source-contract.js';
@@ -73,7 +73,7 @@ export class SignupModels {
       if (call) return { call, source, model };
     } catch (error) {
       signal.throwIfAborted();
-      logSetupDebug(`signup model ${source}`, error);
+      logRecoveredError('setup', `signup model ${source}`, error);
     }
   }
 
@@ -85,7 +85,7 @@ export class SignupModels {
         return result.calls?.find(call => call.function.name === request.expectedFunctionCall?.name);
       } catch (error) {
         signal.throwIfAborted();
-        logSetupDebug(`signup model ${source.id}`, error);
+        logRecoveredError('setup', `signup model ${source.id}`, error);
       }
     };
     const catalog = await readOpenCodeCatalog(AbortSignal.any([signal, AbortSignal.timeout(6000)]), fetch, 'signup').catch(() => undefined);

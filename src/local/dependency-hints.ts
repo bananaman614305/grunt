@@ -10,11 +10,54 @@ export interface DependencyEnv {
   env?: NodeJS.ProcessEnv;
 }
 
-export const SQUIRE_CONNECT_COMMAND = [
-  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.9 node --input-type=module -e \'',
-  'import { existsSync } from "node:fs";',
-  'import { delimiter, join } from "node:path";',
-  'import { pathToFileURL } from "node:url";',
+/** The Trusty Squire package the printed connect and update commands run. */
+export const SQUIRE_PACKAGE_SPEC = '@trusty-squire/mcp@1.4.1-rc.9';
+
+interface LinuxPackageNames {
+  debian: string;
+  rpm: string;
+  arch: string;
+  alpine: string;
+  suse: string;
+  void?: string;
+  nix?: string;
+  generic: string;
+}
+
+const LINUX_PACKAGE_MANAGERS: readonly (readonly [string, (pkgs: LinuxPackageNames) => string | undefined])[] = [
+  ['apt-get', pkgs => `sudo apt-get update && sudo apt-get install -y ${pkgs.debian}`],
+  ['dnf', pkgs => `sudo dnf install -y ${pkgs.rpm}`],
+  ['pacman', pkgs => `sudo pacman -S --needed ${pkgs.arch}`],
+  ['apk', pkgs => `sudo apk add ${pkgs.alpine}`],
+  ['zypper', pkgs => `sudo zypper install -y ${pkgs.suse}`],
+  ['xbps-install', pkgs => `sudo xbps-install -Sy ${pkgs.void ?? pkgs.generic}`],
+  ['nix-env', pkgs => pkgs.nix ? `nix-env -iA nixpkgs.${pkgs.nix}` : undefined]
+];
+const OS_RELEASE_MANAGERS: readonly (readonly [string, string])[] = [
+  ['debian', 'apt-get'], ['ubuntu', 'apt-get'], ['fedora', 'dnf'], ['rhel', 'dnf'], ['centos', 'dnf'],
+  ['arch', 'pacman'], ['alpine', 'apk'], ['suse', 'zypper']
+];
+
+/**
+ * Inline script statements that return the install command for `pkg` on the
+ * machine running the script, using the same package-manager commands as
+ * `linuxPackageInstallCommand`. They expect an `hc(binary)` PATH check.
+ */
+function inlineLinuxInstallLookup(pkg: string): string {
+  const pkgs: LinuxPackageNames = { debian: pkg, rpm: pkg, arch: pkg, alpine: pkg, suse: pkg, generic: pkg };
+  const command = (manager: string) => LINUX_PACKAGE_MANAGERS.find(([name]) => name === manager)?.[1](pkgs);
+  const byCommand = LINUX_PACKAGE_MANAGERS.flatMap(([manager, install]) => {
+    const line = install(pkgs);
+    return line ? [`if (hc(${JSON.stringify(manager)})) return ${JSON.stringify(line)};`] : [];
+  });
+  const byRelease = OS_RELEASE_MANAGERS.map(([distro, manager]) => `if (osr.includes(${JSON.stringify(distro)})) return ${JSON.stringify(command(manager))};`);
+  return [...byCommand, 'let osr = ""; try { osr = readFileSync("/etc/os-release", "utf8").toLowerCase(); } catch {}', ...byRelease,
+    `return "install ${pkg} with your system package manager";`].join(' ');
+}
+
+// Shared start of the inline connect and update scripts: pin the Grunt Squire
+// profile, find the installed package and stop it from touching coding tools.
+const SQUIRE_INLINE_PREAMBLE = [
   'const p = (process.env.TRUSTY_SQUIRE_PROFILE ?? "").trim() || "grunt";',
   'if (p !== "default") { delete process.env.TRUSTY_SQUIRE_ACCOUNT_ID; delete process.env.TRUSTY_SQUIRE_PROFILE_DIR; }',
   'process.env.TRUSTY_SQUIRE_PROFILE = p;',
@@ -24,6 +67,14 @@ export const SQUIRE_CONNECT_COMMAND = [
   'const u = (...s) => pathToFileURL(join(d, "..", "@trusty-squire", "mcp", "dist", ...s)).href;',
   'const { AGENTS } = await import(u("install", "agents.js"));',
   'for (const a of Object.values(AGENTS)) { a.detect = async () => false; a.writeConfig = async () => {}; }',
+];
+
+export const SQUIRE_CONNECT_COMMAND = [
+  `npx --yes --package=${SQUIRE_PACKAGE_SPEC} node --input-type=module -e '`,
+  'import { existsSync } from "node:fs";',
+  'import { delimiter, join } from "node:path";',
+  'import { pathToFileURL } from "node:url";',
+  ...SQUIRE_INLINE_PREAMBLE,
   'const { runCli } = await import(u("install", "cli.js"));',
   'const f = p === "grunt" ? ["--profile-name=grunt"] : p === "default" ? [] : ["--profile-name=" + p];',
   'await runCli(["connect", ...f, ...process.argv.slice(1)]);',
@@ -32,22 +83,14 @@ export const SQUIRE_CONNECT_COMMAND = [
 ].join(' ');
 
 export const SQUIRE_UPDATE_COMMAND = [
-  'npx --yes --package=@trusty-squire/mcp@1.4.1-rc.9 node --input-type=module -e \'',
+  `npx --yes --package=${SQUIRE_PACKAGE_SPEC} node --input-type=module -e '`,
   'import { execFileSync } from "node:child_process";',
   'import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";',
   'import { createConnection } from "node:net";',
   'import { homedir } from "node:os";',
   'import { delimiter, dirname, join } from "node:path";',
   'import { pathToFileURL } from "node:url";',
-  'const p = (process.env.TRUSTY_SQUIRE_PROFILE ?? "").trim() || "grunt";',
-  'if (p !== "default") { delete process.env.TRUSTY_SQUIRE_ACCOUNT_ID; delete process.env.TRUSTY_SQUIRE_PROFILE_DIR; }',
-  'process.env.TRUSTY_SQUIRE_PROFILE = p;',
-  'process.env["TRUSTY_SQUIRE_" + "SKIP_VERSION_CHECK"] = "1";',
-  'const d = (process.env.PATH ?? "").split(delimiter).find(x => existsSync(join(x, "..", "@trusty-squire", "mcp", "dist", "install", "cli.js")));',
-  'if (!d) throw new Error("Missing @trusty-squire/mcp");',
-  'const u = (...s) => pathToFileURL(join(d, "..", "@trusty-squire", "mcp", "dist", ...s)).href;',
-  'const { AGENTS } = await import(u("install", "agents.js"));',
-  'for (const a of Object.values(AGENTS)) { a.detect = async () => false; a.writeConfig = async () => {}; }',
+  ...SQUIRE_INLINE_PREAMBLE,
   'const { CHROME_PROFILE_DIR, processBirthIdentity, processBirthIdentityState, profileOperationLockPath, profilePathIdentity, resolveNamedProfileDir } = await import(u("bot", "profile.js"));',
   'const { brokerConnectionTarget, brokerSocketPath, defaultBrokerSocket, liveUnixSocket, probeBrokerServingVersion } = await import(u("bot", "broker", "discovery.js"));',
   'const { readBrokerUnitMarkerSync } = await import(u("bot", "broker", "managed-marker.js"));',
@@ -78,7 +121,7 @@ export const SQUIRE_UPDATE_COMMAND = [
   'const uid = process.getuid?.();',
   'let noLsof = false;',
   'const hc = b => (process.env.PATH ?? "").split(delimiter).some(x => { if (!x) return false; try { accessSync(join(x, b), constants.X_OK); return true; } catch { return false; } });',
-  'const li = () => { if (process.platform === "darwin") return hc("brew") ? "brew install lsof" : "xcode-select --install"; if (hc("apt-get")) return "sudo apt-get update && sudo apt-get install -y lsof"; if (hc("dnf")) return "sudo dnf install -y lsof"; if (hc("pacman")) return "sudo pacman -S --needed lsof"; if (hc("apk")) return "sudo apk add lsof"; if (hc("zypper")) return "sudo zypper install -y lsof"; let osr = ""; try { osr = readFileSync("/etc/os-release", "utf8").toLowerCase(); } catch {} if (osr.includes("debian") || osr.includes("ubuntu")) return "sudo apt-get update && sudo apt-get install -y lsof"; if (osr.includes("fedora") || osr.includes("rhel") || osr.includes("centos")) return "sudo dnf install -y lsof"; if (osr.includes("arch")) return "sudo pacman -S --needed lsof"; if (osr.includes("alpine")) return "sudo apk add lsof"; if (osr.includes("suse")) return "sudo zypper install -y lsof"; return "install lsof with your system package manager"; };',
+  `const li = () => { if (process.platform === "darwin") return hc("brew") ? "brew install lsof" : "xcode-select --install"; ${inlineLinuxInstallLookup('lsof')} };`,
   'const pu = sk => { if (process.platform !== "linux") return null; let sym = false; try { sym = lstatSync(sk).isSymbolicLink(); } catch { return null; } let txt = ""; try { txt = readFileSync("/proc/net/unix", "utf8"); } catch { return null; } const tgs = sym ? new Set([rp(sk)]) : new Set([sk, rp(sk)]); const inos = new Set(); for (const ln of txt.split(nl).slice(1)) { const s = ln.trim(); if (!s) continue; let idx = 0; let col = 0; const cols = []; while (idx < s.length && col < 7) { while (idx < s.length && (s[idx] === " " || s[idx] === tb)) idx++; const st = idx; while (idx < s.length && s[idx] !== " " && s[idx] !== tb) idx++; if (idx > st) { cols.push(s.slice(st, idx)); col++; } } while (idx < s.length && (s[idx] === " " || s[idx] === tb)) idx++; const pth = s.slice(idx); if (cols.length === 7 && pth && tgs.has(pth) && cols[6] && cols[6] !== "0") inos.add("socket:[" + cols[6] + "]"); } if (inos.size === 0) return null; const ows = new Set(); let pds = []; try { pds = readdirSync("/proc"); } catch { return null; } for (const d0 of pds) { const n = Number(d0); if (!Number.isSafeInteger(n) || n <= 0 || n === process.pid) continue; let fds = []; try { fds = readdirSync("/proc/" + n + "/fd"); } catch { continue; } for (const fd of fds) { try { if (inos.has(readlinkSync("/proc/" + n + "/fd/" + fd))) { ows.add(n); break; } } catch {} } } return ows.size === 1 ? [...ows][0] : null; };',
   'const so = sk => { const fd = new Set(); for (const tg of new Set([sk, rp(sk)])) { try { const la = uid !== undefined ? ["-w", "-a", "-t", "-u", String(uid), "-U", "--", tg] : ["-w", "-a", "-t", "-U", "--", tg]; const out = execFileSync("lsof", la, { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }); for (const tk of out.split(nl)) { const n = Number(tk.trim()); if (Number.isSafeInteger(n) && n > 0 && n !== process.pid) fd.add(n); } } catch (e) { if (e?.code === "ENOENT" || e?.code === "EACCES" || e?.status === 127) noLsof = true; } } return fd.size === 1 ? [...fd][0] : null; };',
   'const lh = () => { if (uid === undefined) return null; try { const out = execFileSync("lsof", ["-w", "-a", "-Fpl", "-u", String(uid), "--", profileOperationLockPath(CHROME_PROFILE_DIR)], { encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }); let cur = 0; const hs = new Set(); for (const ln of out.split(nl)) { if (ln.startsWith("p")) cur = Number(ln.slice(1)); if (ln.startsWith("l") && (ln.includes("w") || ln.includes("W")) && Number.isSafeInteger(cur) && cur > 0) hs.add(cur); } return hs.size === 1 ? [...hs][0] : null; } catch (e) { if (e?.code === "ENOENT" || e?.code === "EACCES" || e?.status === 127) noLsof = true; return null; } };',
@@ -179,16 +222,6 @@ const HARNESS_INSTALL_COMMANDS: Record<string, string> = {
   claude: 'npm install --global @anthropic-ai/claude-code'
 };
 
-interface LinuxPackageNames {
-  debian: string;
-  rpm: string;
-  arch: string;
-  alpine: string;
-  suse: string;
-  void?: string;
-  nix?: string;
-  generic: string;
-}
 
 /** The PATH value from `env`, matching the key case-insensitively on Windows. */
 export function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
@@ -270,13 +303,10 @@ function linuxPackageInstallCommand(
   hasCommand: (binary: string) => boolean,
   options: { brewPackage?: string } = {}
 ): string {
-  if (hasCommand('apt-get')) return `sudo apt-get update && sudo apt-get install -y ${pkgs.debian}`;
-  if (hasCommand('dnf')) return `sudo dnf install -y ${pkgs.rpm}`;
-  if (hasCommand('pacman')) return `sudo pacman -S --needed ${pkgs.arch}`;
-  if (hasCommand('apk')) return `sudo apk add ${pkgs.alpine}`;
-  if (hasCommand('zypper')) return `sudo zypper install -y ${pkgs.suse}`;
-  if (hasCommand('xbps-install')) return `sudo xbps-install -Sy ${pkgs.void ?? pkgs.generic}`;
-  if (pkgs.nix && hasCommand('nix-env')) return `nix-env -iA nixpkgs.${pkgs.nix}`;
+  for (const [manager, install] of LINUX_PACKAGE_MANAGERS) {
+    const command = install(pkgs);
+    if (command && hasCommand(manager)) return command;
+  }
   if (options.brewPackage && hasCommand('brew')) return `brew install ${options.brewPackage}`;
   return linuxDistroLookupCommand(pkgs);
 }
@@ -479,14 +509,6 @@ export function uvAndGitInstallGuidance(
   }
   if (followUp) lines.push(`Then run: ${followUp}`);
   return lines.join('\n');
-}
-
-export function squireConnectCommand(): string {
-  return SQUIRE_CONNECT_COMMAND;
-}
-
-export function squireUpdateCommand(): string {
-  return SQUIRE_UPDATE_COMMAND;
 }
 
 export function harnessInstallCommand(harnessId: string): string | undefined {

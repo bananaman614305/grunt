@@ -3,13 +3,13 @@ import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readBoundedText } from './http-transport.js';
 import { killProcessGroup } from './process-utils.js';
 import { object } from './selected-chat.js';
-import { logSetupDebug } from './setup-debug.js';
+import { logRecoveredError } from './debug-log.js';
 import { resolveNpmCommand } from './squire-client-path.js';
 import { withNamedLock } from './vault.js';
 
@@ -74,7 +74,7 @@ export class SignupAntseed {
 
   start() {
     this.buyer ??= this.startBuyer().then(buyer => this.running = buyer).catch(error => {
-      logSetupDebug('antseed buyer', error);
+      logRecoveredError('setup', 'antseed buyer', error);
       this.running = null;
       return undefined;
     });
@@ -90,7 +90,7 @@ export class SignupAntseed {
         const userConfig = join(temporary, 'user.npmrc');
         const globalConfig = join(temporary, 'global.npmrc');
         await Promise.all([writeFile(userConfig, '', { mode: 0o600 }), writeFile(globalConfig, '', { mode: 0o600 })]);
-        const env = { PATH: `${dirname(process.execPath)}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+        const env = { PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}` };
         const npm = async (args: string[]) => {
           const command = await resolveNpmCommand([...args, '--prefix', temporary, '--registry=https://registry.npmjs.org',
             '--userconfig', userConfig, '--globalconfig', globalConfig], { env });
@@ -144,7 +144,7 @@ export class SignupAntseed {
       }
     } catch (error) {
       signal.throwIfAborted();
-      if (!deadline.aborted) logSetupDebug('antseed offers', error);
+      if (!deadline.aborted) logRecoveredError('setup', 'antseed offers', error);
     }
     signal.throwIfAborted();
     return [];
@@ -173,7 +173,7 @@ export class SignupAntseed {
       });
     } catch (error) {
       signal.throwIfAborted();
-      logSetupDebug('antseed offers', error);
+      logRecoveredError('setup', 'antseed offers', error);
     }
   }
 

@@ -1,5 +1,5 @@
 import { configRoot } from '../brand.js';
-import { isDeclarativeAdapter, safePublicHttpsOrigin } from '../registry.js';
+import { bundledRuntimeRegistry, isDeclarativeAdapter, safePublicHttpsOrigin } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { defaultProviderOrigin, extractCredentialSecret, isVaultProvider, validateDirectOrigin, validateVaultToken, writeVaultEntry } from './vault.js';
 import type { VaultProvider } from './vault.js';
@@ -25,21 +25,23 @@ export interface PersistedCaptureSummary {
   storedInVault: boolean;
 }
 
-const SERVICE_TO_VAULT_PROVIDER: Record<string, VaultProvider> = {
-  '100milionseek': 'millionseek',
-  'goedel machines': 'goedel'
-};
-
 /**
  * Maps a signup service name (which may differ from the adapter id, e.g.
- * `100milionseek`) to its canonical local Grunt vault provider id.
+ * `100milionseek`) to its canonical local Grunt vault provider id. Aliases come
+ * from `vaultService` and legacy credential service names: first in the active
+ * registry, then in the bundled migration configs, which keep retired providers
+ * such as Gödel.
  */
-export function vaultProviderForService(service: string): VaultProvider | undefined {
+export function vaultProviderForService(service: string, registry: Registry = bundledRuntimeRegistry): VaultProvider | undefined {
   const normalized = service.trim().toLowerCase();
-  if (Object.hasOwn(SERVICE_TO_VAULT_PROVIDER, normalized)) {
-    return SERVICE_TO_VAULT_PROVIDER[normalized];
-  }
-  return isVaultProvider(normalized) ? normalized : undefined;
+  if (isVaultProvider(normalized)) return normalized;
+  const aliased = (config: { vaultService?: string | undefined; legacyCredential?: { service: string } | undefined } | undefined) =>
+    [config?.vaultService, config?.legacyCredential?.service].some(alias => alias?.trim().toLowerCase() === normalized);
+  const active = registry.adapters.find(entry => isDeclarativeAdapter(entry) && isVaultProvider(entry.id) && aliased(entry.declarative));
+  if (active && isVaultProvider(active.id)) return active.id;
+  const migrations = { ...bundledRuntimeRegistry.openAiMigrations, ...bundledRuntimeRegistry.declarativeMigrations };
+  const migrated = Object.keys(migrations).find(id => isVaultProvider(id) && aliased(migrations[id]));
+  return migrated && isVaultProvider(migrated) ? migrated : undefined;
 }
 
 /**
@@ -59,7 +61,7 @@ export async function persistCapturedCredential(input: {
 }): Promise<PersistedCaptureSummary | undefined> {
   if (input.credential.kind !== 'api_key') return undefined;
   const directory = input.directory ?? configRoot();
-  const vaultProvider = vaultProviderForService(input.provider) ?? vaultProviderForService(input.credential.service);
+  const vaultProvider = vaultProviderForService(input.provider, input.registry) ?? vaultProviderForService(input.credential.service, input.registry);
   const keyLookupName = vaultProvider ?? input.provider;
   const rawSecret = extractCredentialSecret(input.credential.fields, keyLookupName);
   if (!rawSecret) {

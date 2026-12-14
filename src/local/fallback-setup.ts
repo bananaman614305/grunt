@@ -2,8 +2,8 @@ import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writePrivateFileAtomic } from './private-file.js';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
-import type { SetupSquire } from './setup.js';
 import { matchApiKeyCredential } from './setup-squire.js';
+import type { SetupSquire } from './setup-squire.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRuntimeRegistry, findBundledOpenAiRoute, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -13,7 +13,7 @@ import { SourceError } from './source-contract.js';
 import { registryDataSharingPolicies } from './data-sharing.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { hasDeadKey } from './dead-key.js';
-import { SQUIRE_CONNECT_COMMAND, gitInstallCommand, python312InstallCommand, uvInstallCommand } from './dependency-hints.js';
+import { SQUIRE_CONNECT_COMMAND, python312InstallCommand, uvAndGitInstallGuidance, uvInstallCommand } from './dependency-hints.js';
 import type { SetupSession } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptContext, SignupAttemptResult, SignupAttemptSquire, SignupAttemptVerifyResult } from './signup-attempt.js';
@@ -37,14 +37,6 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
     connect: 'unlessReuseOnly', passBackground: true,
     success: 'Free-Pi: public-project free access connected under the approved data terms',
     failure: 'Free-Pi setup needs attention; other free sources continue.'
-  },
-  'reflection-beam': {
-    success: 'Reflection Beam: anonymous free access verified',
-    failure: 'Reflection Beam free check failed; other routes remain available.'
-  },
-  fikra: {
-    connect: 'pass', passBackground: true,
-    failure: 'fikra: temporary free setup pending; other routes remain available.'
   },
   cloudflare: {
     connect: 'pass', passBackground: true,
@@ -94,13 +86,10 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   },
   nous: {
     connect: 'pass', passBackground: true, preferDirectFailureReason: true,
-    failure: () => {
-      const gitCmd = gitInstallCommand();
-      const installHint = gitCmd.includes('case ')
-        ? `Install uv (${uvInstallCommand()}) and locate your Git package (${gitCmd})`
-        : `If uv or Git is missing, run: ${gitCmd} && ${uvInstallCommand()}`;
-      return `Nous setup needs Hermes device approval or an official Hermes installation. ${installHint}, then run usegrunt add nous; other free routes continue.`;
-    }
+    failure: () => uvAndGitInstallGuidance(
+      'Nous setup needs Hermes device approval or an official Hermes installation; other free routes continue. If uv or Git is missing:',
+      ['uv', 'git'], undefined, 'usegrunt add nous'
+    )
   },
   nvidia: {
     connect: 'always', requireRuns: true,

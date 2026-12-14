@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { driveSignupBrowser, readSignupEmail } from './signup-browser.js';
+import { SIGNUP_KEY_LIST_PAGES } from './setup.js';
 import type { SignupBrowserInput } from './signup-browser.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -259,7 +260,7 @@ it('opens and submits Token Harbor’s key form when its visible key list is emp
   choose.mockResolvedValueOnce(select({ action: 'type', control: 1, fact: 'key_name' }))
     .mockResolvedValueOnce(select({ action: 'capture', control: 1 }));
 
-  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]), keyListPage: SIGNUP_KEY_LIST_PAGES.tokenharbor }))
     .resolves.toEqual({ captured: true });
   expect(browser.observe).toHaveBeenCalledWith(expect.objectContaining({ mode: 'full' }), expect.anything());
   expect(browser.click.mock.calls.map(([target]) => target)).toEqual([{ kind: 'ref', ref: 'new' }, { kind: 'ref', ref: 'create' }]);
@@ -276,7 +277,7 @@ it('does not open a Token Harbor key form when the empty-state text is hidden', 
   }));
   choose.mockResolvedValue(select({ action: 'capture', control: 2 }));
 
-  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]) }))
+  await expect(driveSignupBrowser({ ...input, provider: 'tokenharbor', providerOrigins: new Set([tokenHarbor]), keyListPage: SIGNUP_KEY_LIST_PAGES.tokenharbor }))
     .resolves.toEqual({ captured: true });
   expect(browser.click).not.toHaveBeenCalled();
 });

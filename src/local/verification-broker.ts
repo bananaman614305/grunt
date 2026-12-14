@@ -1,17 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { cp, lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { promisify } from 'node:util';
-import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, hardenedGitArgs, hardenedGitEnv, hashPattern as hash, headPattern as head, idPattern as names, object, ownerOnly, passedReleaseReceipt, pathWithin as inside, readVerificationJson, readVerificationReceipt, requestIdPattern as ids, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
+import { runSafeGit } from './git.js';
+import { readPrivateFile } from './private-file.js';
+import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, hashPattern as hash, headPattern as head, idPattern as names, object, passedReleaseReceipt, pathWithin as inside, readVerificationJson, readVerificationReceipt, requestIdPattern as ids, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
 import { isProcessLeaseAlive, readProcessStartTicks } from './lease-lock.js';
 import { logRecoveredError } from './debug-log.js';
 import type { VerificationPlan, VerificationReceipt, VerificationState } from './verification.js';
 import { measureWorkTiming, startWorkTiming } from './work-timing.js';
 import type { WorkTimingObserver } from './work-timing.js';
 
-const execute = promisify(execFile);
 const safeError = () => new Error('Invalid or unsafe verification broker request or authority state.');
 export interface VerificationBrokerRequest { version: 1; id: string; planId: string; checkId: string; expectedHead: string; expectedTreeDigest: string }
 export interface VerificationBrokerStatus { version: 1; id: string; state: 'queued' | 'running' | 'completed' | 'failed'; checkId: string; planId: string; code?: 'execution_failed' | 'inputs_changed' | 'interrupted' | 'capture_failed'; receipt?: VerificationReceipt; ownerPid?: number; ownerStartTicks?: string; completedAt?: number }
@@ -34,13 +33,13 @@ const atomic = writeVerificationJson;
 async function keyFile(path: string) {
   try { const f = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600); try { await f.writeFile(randomBytes(32)); await f.sync(); } finally { await f.close(); } }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
-  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { const st = await f.stat(); if (!st.isFile() || st.nlink !== 1 || !ownerOnly(st) || st.size !== 32) throw safeError(); return new Uint8Array(await f.readFile()); }
-  finally { await f.close(); }
+  const key = await readPrivateFile(path, { mode: 0, mask: 0o077, maxBytes: 32, requireSingleLink: true, message: safeError().message, rawOpenErrors: true });
+  if (key?.byteLength !== 32) throw safeError();
+  return new Uint8Array(key);
 }
 const startTicks = readProcessStartTicks;
 const ownerAlive = (pid: number, ticks?: string) => isProcessLeaseAlive({ ownerPid: pid, token: '', ...(ticks ? { startTicks: ticks } : {}) }, { strictStartTime: true });
-async function git(args: string[], cwd?: string) { await execute('git', hardenedGitArgs(args), { ...(cwd ? { cwd } : {}), env: hardenedGitEnv(), timeout: 60000, maxBuffer: 1024 * 1024 }); }
+async function git(args: string[], cwd?: string) { await runSafeGit(args, { cwd, isolatedConfig: true, optionalLocks: false, timeoutMs: 60000, maxBufferBytes: 1024 * 1024 }); }
 async function snapshot(project: string, destination: string, before: VerificationState, artifacts: readonly string[]) {
   await git(['clone', '--no-checkout', '--no-hardlinks', '--', project, destination]);
   await git(['checkout', '--detach', before.head], destination);

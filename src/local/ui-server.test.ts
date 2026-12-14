@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
 import { DiagnosticsStore } from './diagnostics.js';
-import { parseStatus } from './dashboard.js';
+import { parseStatus } from './daemon-client.js';
 import { observedQuota } from './quota-policy.js';
 import { DelegatingSource } from './delegating-source.js';
 import { FreePi, FREEPI_CLIENT_MIN, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
@@ -1354,5 +1354,63 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(domSingle.el('chartBars').children).toHaveLength(1);
     expect(domSingle.el('chartBars').children[0]?.className).toContain('selected');
     expect(domSingle.el('chartBars').children[0]?.className).toContain('partial');
+  });
+});
+
+describe('UI snapshot resilience and mobile inspector', () => {
+  it.each([{}, { version: 1 }, { version: 1, daemon: null, routes: {}, inFlight: 'none' }])('keeps the snapshot when /v1/observe returns %j', async observe => {
+    const now = Date.now();
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now, { observe }), now: () => now });
+    expect(snap.daemonReachable).toBe(true);
+    expect(snap.daemonVersion).toBeNull();
+    expect(snap.daemonUptimeMs).toBeNull();
+    expect(snap.inFlight).toEqual([]);
+    expect(snap.routes.length).toBeGreaterThan(0);
+  });
+
+  it('closes the mobile inspector sheet when the inspected route leaves the snapshot', async () => {
+    const now = Date.now();
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now), now: () => now });
+    const dom = await renderClientDom(snap, now);
+    dom.el('routesTbody').children[0]!.click();
+    expect(dom.el('detailPanel').classList.contains('open-mobile')).toBe(true);
+
+    const inspected = dom.el('detailPanel').children[0]!.textContent;
+    const remaining = snap.routes.filter(route => !inspected.includes(route.name));
+    expect(remaining).toHaveLength(snap.routes.length - 1);
+    await dom.setSnapshot({ ...snap, routes: remaining });
+    expect(dom.el('detailPanel').classList.contains('open-mobile')).toBe(false);
+    expect(dom.el('detailPanel').classList.contains('hidden')).toBe(true);
+
+    // The route coming back does not reopen the dismissed sheet.
+    await dom.setSnapshot(snap);
+    expect(dom.el('detailPanel').classList.contains('open-mobile')).toBe(false);
+  });
+
+  it('shows the same empty-window cache wording in the static snapshot as in the live card', async () => {
+    const now = Date.now();
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now), now: () => now });
+    const empty = withSummaries({ ...snap, totals: { ...snap.totals, attempts: 0 } });
+    expect(empty.cacheSummary.kind).toBe('none');
+    expect(renderStaticSnapshotHtml(empty)).toContain('No attempts in window');
+    const dom = await renderClientDom(empty, now);
+    expect(dom.el('sumTokCacheMeta').textContent).toBe('No attempts in window');
+  });
+
+  it('leaves the cache card out of the static snapshot when diagnostics metrics are unavailable', async () => {
+    const now = Date.now();
+    const daemon = mockDaemonFetcher(now);
+    const fetcher: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/v1/diagnostics/')) throw new Error('ECONNREFUSED');
+      return daemon(input, init);
+    };
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher, now: () => now });
+    expect(snap.metricsAvailable).toBe(false);
+    const html = renderStaticSnapshotHtml(snap);
+    expect(html).not.toContain('No attempts in window');
+    expect(html).not.toContain('attempts reported cache');
+    const dom = await renderClientDom(snap, now);
+    expect(dom.el('sumTokCacheMeta').textContent).toBe('');
   });
 });

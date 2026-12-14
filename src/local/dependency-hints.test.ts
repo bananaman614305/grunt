@@ -24,8 +24,6 @@ import {
   serviceManagerCheckCommand,
   serviceStartCommand,
   serviceStatusCommand,
-  squireConnectCommand,
-  squireUpdateCommand,
   tailscaleConnectCommand,
   tarInstallCommand,
   tmuxInstallCommand,
@@ -231,14 +229,12 @@ describe('dependency-hints', () => {
   });
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
-    expect(squireConnectCommand()).toBe(SQUIRE_CONNECT_COMMAND);
-    expect(squireConnectCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(squireConnectCommand()).toContain('--profile-name=grunt');
-    expect(squireConnectCommand()).toContain('AGENTS');
-    expect(squireUpdateCommand()).toBe(SQUIRE_UPDATE_COMMAND);
-    expect(squireUpdateCommand()).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(squireUpdateCommand()).toContain('installBrokerService');
-    expect(squireUpdateCommand()).toContain('isRelayProfileAck');
+    expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
+    expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
+    expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
+    expect(SQUIRE_UPDATE_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
+    expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
+    expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
 
     expect(harnessInstallCommand('pi')).toBe('npm install --global @earendil-works/pi-coding-agent');
     expect(harnessInstallCommand('opencode')).toBe('npm install --global opencode-ai');

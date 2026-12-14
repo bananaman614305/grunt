@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
-import { fetchStatus, parseStatus, renderDashboard, startDashboard, statusCommand } from './dashboard.js';
+import { renderDashboard, startDashboard, statusCommand } from './dashboard.js';
+import { fetchStatus, parseStatus } from './daemon-client.js';
 import { supportsColor } from './setup-ui.js';
 import type { PoolSnapshot } from './source-status.js';
 

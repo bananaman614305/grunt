@@ -18,7 +18,8 @@ import { selectedReply } from './selected-chat.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { SourceStatus } from './source-status.js';
-import { CACHE_LOW_SAMPLE_TOKENS, UI_CLIENT_JS, renderStaticSnapshotHtml } from './ui-assets.js';
+import { UI_CLIENT_JS, renderStaticSnapshotHtml } from './ui-assets.js';
+import { CACHE_LOW_SAMPLE_TOKENS } from './ui-format.js';
 import { collectUiSnapshot } from './ui-data.js';
 
 const tempDirs: string[] = [];
