@@ -31,14 +31,21 @@ export async function readProcessStartTicks(pid: number): Promise<string | undef
   }
 }
 
-export async function isProcessLeaseAlive(owner: ProcessLease): Promise<boolean> {
+/**
+ * With `strictStartTime`, a recorded start time must match the live process:
+ * an unreadable `/proc` entry or a process owned by another user counts as gone.
+ */
+export async function isProcessLeaseAlive(owner: ProcessLease, options: { strictStartTime?: boolean } = {}): Promise<boolean> {
   try {
     process.kill(owner.ownerPid, 0);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false;
+    if (!options.strictStartTime) return true;
   }
-  const ticks = owner.startTicks ? await readProcessStartTicks(owner.ownerPid) : undefined;
-  return !owner.startTicks || ticks === undefined || ticks === owner.startTicks;
+  if (!owner.startTicks) return true;
+  const ticks = await readProcessStartTicks(owner.ownerPid);
+  if (ticks === undefined) return !options.strictStartTime;
+  return ticks === owner.startTicks;
 }
 
 export async function linkExclusiveJson(path: string, value: unknown, prefix = '.lease-'): Promise<void> {

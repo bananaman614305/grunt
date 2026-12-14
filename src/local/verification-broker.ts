@@ -45,7 +45,7 @@ async function keyFile(path: string) {
   finally { await f.close(); }
 }
 const startTicks = readProcessStartTicks;
-const ownerAlive = (pid: number, ticks?: string) => isProcessLeaseAlive({ ownerPid: pid, token: '', ...(ticks ? { startTicks: ticks } : {}) });
+const ownerAlive = (pid: number, ticks?: string) => isProcessLeaseAlive({ ownerPid: pid, token: '', ...(ticks ? { startTicks: ticks } : {}) }, { strictStartTime: true });
 const gitEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
 async function git(args: string[], cwd?: string) { await execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { ...(cwd ? { cwd } : {}), env: gitEnv(), timeout: 60000, maxBuffer: 1024 * 1024 }); }
 async function snapshot(project: string, destination: string, before: VerificationState, artifacts: readonly string[]) {
