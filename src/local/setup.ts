@@ -78,11 +78,9 @@ function setupReason(...values: unknown[]): string {
     .map(redactedText).filter(Boolean))].join(' ');
 }
 function redactedText(value: string) {
-  return value.normalize('NFKC')
+  return redactVaultSecrets(value.normalize('NFKC')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ')
-    .replace(/https?:\/\/\S+/gi, '[link omitted]')
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, '[redacted]')
-    .replace(/\b(?:gsk_|nvapi-|sk-|sk_|ghp_|eyJ)[A-Za-z0-9_+/.=-]+/g, '[redacted]')
+    .replace(/https?:\/\/\S+/gi, '[link omitted]'))
     .replace(/[A-Za-z0-9_+/=-]{24,}/g, '[redacted]')
     .split(/(?<=[.!?;])\s+/)
     .filter(sentence => !/\b(?:passwords?|passcodes?|passphrases?|secrets?|credentials?|authorization|cookies?|session[ _-]+tokens?)\b/i.test(sentence))

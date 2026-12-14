@@ -12,6 +12,7 @@ import { SourceError } from './source-contract.js';
 import { registryDataSharingPolicies } from './data-sharing.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { hasDeadKey } from './dead-key.js';
+import { isApiKeyFieldName } from './vault.js';
 import { SQUIRE_CONNECT_COMMAND, gitInstallCommand, python312InstallCommand, uvInstallCommand } from './dependency-hints.js';
 import type { SetupSession } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
@@ -229,7 +230,7 @@ export async function setupFallbacks(options: {
               await connect();
               context.signal.throwIfAborted();
               const findCredential = async () => (await squire.credentials.list()).find(c => c.service?.trim().toLowerCase() === 'opencode'
-                && c.auth_strategy !== 'username_password' && c.field_names.some(field => /^(?:api_?key|token|key)$/i.test(field)));
+                && c.auth_strategy !== 'username_password' && c.field_names.some(field => isApiKeyFieldName(field, 'opencode')));
               let credential = await findCredential();
               let signedUpNow = false;
               if (!credential) {

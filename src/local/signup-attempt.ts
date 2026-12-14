@@ -111,8 +111,6 @@ export function currentAttemptTracker(): SignupAttemptRollbackTracker | undefine
 
 export function sanitizeAttemptReason(value: string): string {
   return redactVaultSecrets(value)
-    .replace(/\b(?:Bearer|Basic)\s+\S+/gi, '[redacted]')
-    .replace(/\b(?:gsk_|nvapi-|sk-|sk_|ghp_|eyJ)[A-Za-z0-9_+/.=-]+/g, '[redacted]')
     .replace(/\b[A-Za-z0-9_+-]{32,}={0,2}\b/g, '[redacted]')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ')
     .replace(/\s+/g, ' ')

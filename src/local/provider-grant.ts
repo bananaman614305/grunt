@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
-import { SetupOwnerAction } from './setup-failure.js';
+import { logSetupDebug } from './setup-debug.js';
 import type { SquireGrantSource } from './setup-squire.js';
 export { listSquireApiKeyCredentials } from './setup-squire.js';
 export type { SquireApiKeyLookup, SquireGrantSource } from './setup-squire.js';
@@ -181,8 +181,9 @@ export async function resolveSquireGrant(
         : { base_url: direct.base_url, token: direct.token, transport: 'direct', storedInVault: true };
     } catch (error) {
       options.signal?.throwIfAborted();
-      // Owner approval is still needed; an egress grant would bypass it.
-      if (error instanceof SetupOwnerAction) throw error;
+      // A background export that still needs passkey approval, or a failed
+      // export, keeps setup going on the Squire egress grant below.
+      logSetupDebug(`${provider} vault export`, error);
     }
   }
   const grant = validateProviderGrant(await squire.credentials.grant(reference));

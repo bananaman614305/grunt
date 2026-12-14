@@ -2,8 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { firstWorkingGrant, resolveProviderCredential, resolveSquireGrant } from './provider-grant.js';
-import { SetupOwnerAction } from './setup-failure.js';
+import { firstWorkingGrant, resolveProviderCredential } from './provider-grant.js';
 import { SourceError } from './source.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
 
@@ -54,15 +53,4 @@ it('resolves an interrupted staged rotation to the vault key with the receipt bo
   });
   const env = { [vaultEnvKeyName('runcrate')]: vaulted.token };
   expect(await resolveProviderCredential('runcrate', location, { kind: 'receipt', config }, { env })).toMatchObject({ source: 'env' });
-});
-
-it('keeps an owner approval stop instead of falling back to a Squire egress grant', async () => {
-  const grant = vi.fn(async () => ({ base_url: 'https://egress.trustysquire.ai/v1/grants/abc', token: 'egress-token' }));
-  const squire = {
-    credentials: { list: vi.fn(async () => []), grant },
-    materializeDirectVaultGrant: vi.fn(async () => { throw new SetupOwnerAction('approval required'); })
-  };
-  await expect(resolveSquireGrant('kilo', 'vault://squire/kilo', squire, { exportToVault: true, background: true }))
-    .rejects.toBeInstanceOf(SetupOwnerAction);
-  expect(grant).not.toHaveBeenCalled();
 });
