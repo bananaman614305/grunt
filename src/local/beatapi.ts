@@ -1,11 +1,11 @@
 import { providerLiveness } from './provider-liveness.js';
 import { bundledRegistry, type Registry } from '../registry.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { constants } from 'node:fs';
-import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
 import { providerGrantDirectory, registerAdapterGrantReader } from './provider-grant.js';
@@ -120,9 +120,7 @@ export async function readBeatAPIGrant(
 }
 async function persistBeatAPIFile(payload: Record<string, unknown>, directory: string) {
   await privateDirectory(directory, true);
-  const temporary = join(directory, `.beatapi-${randomUUID()}.tmp`);
-  try { await writeFile(temporary, JSON.stringify(payload), { flag: 'wx', mode: 0o600 }); await rename(temporary, beatapiGrantPath(directory)); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(beatapiGrantPath(directory), JSON.stringify(payload));
 }
 // Refusal tracking reads the active BeatAPI key through this receipt-aware reader.
 registerAdapterGrantReader('beatapi', resolveBeatAPIGrant);

@@ -731,7 +731,7 @@ export class BrowserSquire implements SetupSquire {
     signal.throwIfAborted();
     if (this.signupEmailResolved) return this.signupEmailResolved.value;
     let lookup = this.signupEmailLookup;
-    if (!lookup) {
+    if (!lookup || lookup.controller.signal.aborted) {
       const controller = new AbortController();
       const chooserSignal = AbortSignal.any([this.signal, controller.signal]);
       const waiters = new Set<AbortSignal>();
@@ -753,6 +753,7 @@ export class BrowserSquire implements SetupSquire {
     const onAbort = () => {
       lookup!.waiters.delete(signal);
       if (lookup!.waiters.size === 0) {
+        if (this.signupEmailLookup === lookup) this.signupEmailLookup = undefined;
         lookup!.controller.abort(signal.reason ?? new Error('Provider signup cancelled'));
       }
     };
@@ -1031,6 +1032,7 @@ export class BrowserSquire implements SetupSquire {
       }
       const email = configuredEmail ?? await this.resolveSignupEmail(signal);
       signal.throwIfAborted();
+      const activeTracker = currentAttemptTracker();
       const recorded = new Set<string>();
       const browser = await this.openSession!({
         url,
@@ -1058,8 +1060,10 @@ export class BrowserSquire implements SetupSquire {
               storeInMemory: grant => { this.capturedInMemory.set(grant.provider, grant); },
             });
             const captured = !stageInMemory && isVaultProvider(normalized)
-              ? await trackVault(normalized, this.directory, persist)
-              : await persist();
+              ? await trackVault(normalized, this.directory, persist, activeTracker)
+              : activeTracker
+                ? await activeTracker.trackFile(this.directory, persist)
+                : await persist();
             if (!captured) throw new Error('The browser did not capture a provider key');
             this.metadata = undefined;
             this.grants.delete(localVaultReference(normalized));

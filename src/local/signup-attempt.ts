@@ -1,19 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
-import { withDeferredDeadKeyClear } from './dead-key.js';
+import { clearDeadKeys, withDeferredDeadKeyClear } from './dead-key.js';
 import { hashFileBuffer, restorePrivateFileIfCurrent, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
 import { SourceError } from './source-contract.js';
-import { readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withNamedLock, withVaultMutationObserver } from './vault.js';
+import { redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
 
 export type SignupAttemptStatus = 'reused' | 'opened' | 'owner_action' | 'failed' | 'cancelled';
@@ -129,14 +127,6 @@ function sameVaultEntry(a: VaultEntry | undefined, b: VaultEntry | undefined): b
   return a.api_key === b.api_key && a.origin === b.origin && a.source === b.source && a.updated_at === b.updated_at;
 }
 
-async function readFileSnapshot(filePath: string): Promise<Buffer | undefined> {
-  try { return await readFile(filePath); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    return undefined;
-  }
-}
-
 const EXCLUDED_STATE_FILES = new Set([
   'vault.json',
   'kilo-route.json',
@@ -151,6 +141,13 @@ const EXCLUDED_STATE_DIRS = new Set([
   'refused-providers',
   'dead-keys',
   'diagnostics'
+]);
+
+const TRACKED_NESTED_FILES = new Set([
+  'credentials.json',
+  'auth.json',
+  'free-plan.json',
+  'free-build.json'
 ]);
 
 /**
@@ -172,11 +169,7 @@ function isTrackedCredentialFile(filePath: string, directory: string): boolean {
     return first.endsWith('.json');
   }
   const leaf = parts.at(-1)!;
-  return leaf.endsWith('.json') && (leaf === 'credentials.json' || leaf === 'auth.json' || leaf.includes('receipt'));
-}
-
-function fileLockName(filePath: string): string {
-  return `file-state-${createHash('sha256').update(resolve(filePath)).digest('hex').slice(0, 16)}`;
+  return leaf.endsWith('.json') && (TRACKED_NESTED_FILES.has(leaf) || leaf.includes('receipt'));
 }
 
 interface TrackedVaultRecord {
@@ -201,6 +194,7 @@ interface TrackedEnvRecord {
 interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   recordVaultMutation(change: VaultMutation): void;
   recordFileMutation(change: PrivateFileMutation): void;
+  hasWrites(): boolean;
   runCommitHooks(): Promise<void>;
   rollback(): Promise<void>;
 }
@@ -245,54 +239,16 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  const trackVault: SignupAttemptRollbackTracker['trackVault'] = async (provider, directory, work) => {
-    const key = vaultKey(directory, provider);
-    const hadRecord = vaultRecords.has(key);
-    const priorFallback = hadRecord ? undefined : await readVaultEntry(provider, directory).catch(() => undefined);
-    try {
-      return await work();
-    } finally {
-      // If `work` wrote via writeVaultEntry/deleteVaultEntry, the lock-scoped
-      // observer already recorded the exact prior and written entries. Only fall
-      // back when a stub or custom writer bypassed vault.ts.
-      if (!vaultRecords.has(key)) {
-        const after = await readVaultEntry(provider, directory).catch(() => undefined);
-        if (!sameVaultEntry(priorFallback, after)) {
-          vaultRecords.set(key, {
-            provider,
-            directory,
-            prior: priorFallback ? { ...priorFallback } : undefined,
-            written: after ? { ...after } : undefined
-          });
-        }
-      }
-    }
-  };
+  const withWriteObservers = <T>(work: () => Promise<T>): Promise<T> =>
+    withVaultMutationObserver(recordVaultMutation, () => withPrivateFileObserver(recordFileMutation, work));
 
-  const trackFile: SignupAttemptRollbackTracker['trackFile'] = async (filePath, work) => {
-    const canonical = resolve(filePath);
-    const lockName = fileLockName(canonical);
-    return withNamedLock(attemptDirectory, lockName, async () => {
-      const hadRecord = fileRecords.has(canonical);
-      const priorFallback = hadRecord ? undefined : await readFileSnapshot(canonical);
-      try {
-        return await work();
-      } finally {
-        if (!fileRecords.has(canonical)) {
-          const after = await readFileSnapshot(canonical);
-          const priorHash = hashFileBuffer(priorFallback);
-          const afterHash = hashFileBuffer(after);
-          if (priorHash !== afterHash) {
-            fileRecords.set(canonical, {
-              filePath: canonical,
-              prior: priorFallback,
-              writtenHash: afterHash
-            });
-          }
-        }
-      }
-    });
-  };
+  const trackVault: SignupAttemptRollbackTracker['trackVault'] = async (_provider, _directory, work) =>
+    withWriteObservers(work);
+
+  const trackFile: SignupAttemptRollbackTracker['trackFile'] = async (_filePath, work) =>
+    withWriteObservers(work);
+
+  const hasWrites = () => vaultRecords.size > 0 || fileRecords.size > 0 || envRecords.size > 0;
 
   const trackEnv: SignupAttemptRollbackTracker['trackEnv'] = (key, value) => {
     const existing = envRecords.get(key);
@@ -334,16 +290,9 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     for (const entry of fileRecords.values()) {
       const priorHash = hashFileBuffer(entry.prior);
       if (priorHash === entry.writtenHash) continue;
-      try {
-        // Compare and restore under both the cross-process storage lock and the
-        // per-path serialization lock used by writePrivateFileAtomic.
-        await withNamedLock(attemptDirectory, fileLockName(entry.filePath), () =>
-          restorePrivateFileIfCurrent(entry.filePath, entry.writtenHash, entry.prior)
-        );
-      } catch {
-        // If lock directory was removed concurrently, still attempt serialized compare-and-restore.
-        await restorePrivateFileIfCurrent(entry.filePath, entry.writtenHash, entry.prior).catch(() => {});
-      }
+      // Compare and restore under the same per-path serialization lock used by
+      // writePrivateFileAtomic and removePrivateFile.
+      await restorePrivateFileIfCurrent(entry.filePath, entry.writtenHash, entry.prior).catch(() => {});
     }
     for (const entry of vaultRecords.values()) {
       if (sameVaultEntry(entry.prior, entry.written)) continue;
@@ -354,7 +303,7 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
+  return { recordVaultMutation, recordFileMutation, hasWrites, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 /**
@@ -598,6 +547,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     }
     // Only clear prior dead-key markers after verification and commit succeed.
     await tracker.runCommitHooks().catch(() => {});
+    if (tracker.hasWrites()) await clearDeadKeys(directory, id).catch(() => {});
 
     return { id, status: reused ? 'reused' : 'opened', reused, stage: 'commit' };
   } finally {

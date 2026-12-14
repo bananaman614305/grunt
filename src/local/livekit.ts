@@ -1,9 +1,8 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { access, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
@@ -93,10 +92,9 @@ export async function readLiveKitFreeBuildReceipt(directory = configDirectory())
 // Setup supplies these public metadata and billing facts only after an actual
 // browser check. The receipt never contains the CLI-owned API key or secret.
 export async function writeLiveKitFreeBuildReceipt(directory: string, receipt: LiveKitFreeBuildReceipt) {
-  const value = validateReceipt(receipt), paths = livekitPaths(directory), temporary = join(paths.home, `.free-build-${randomUUID()}.tmp`);
+  const value = validateReceipt(receipt), paths = livekitPaths(directory);
   await privateDirectory(paths.home, true);
-  try { await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await rename(temporary, paths.receipt); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(paths.receipt, JSON.stringify(value));
 }
 // Inspect metadata only. The official CLI remains the only code reading its
 // native API keys and signing its short-lived inference token.

@@ -6,6 +6,7 @@ import { serve } from '@hono/node-server';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
+import { BEATAPI_MODEL, BEATAPI_ORIGIN, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { hasDeadKey, isDeadGrant, recordDeadKey } from './dead-key.js';
 import { setupFallbacks } from './fallback-setup.js';
@@ -13,6 +14,7 @@ import { FreePi, FREEPI_BASE } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { writePrivateFileAtomic } from './private-file.js';
+import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import type { SetupSession } from './setup-session.js';
@@ -948,5 +950,317 @@ describe('SignupAttempt unified lifecycle owner', () => {
       reused: true,
       stage: 'commit'
     }]);
+  });
+
+  it('rolls back a newly captured BeatAPI grant file when verification rejects it', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['beatapi']);
+    const session = await beginSetupSession(dir, ['beatapi']);
+    sessions.push(session);
+
+    const result = await runSignupAttempt({
+      id: 'beatapi',
+      directory: dir,
+      session,
+      skipPreflight: true,
+      acquire: async () => {
+        await writeBeatAPIGrant({
+          version: 1,
+          base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop',
+          token: 'beatapi-newly-captured-token',
+          upstream_origin: BEATAPI_ORIGIN,
+          model: BEATAPI_MODEL,
+          verified_at: new Date().toISOString(),
+          free_account_verified: true,
+          lifetime_paid: 0,
+          payment_method_present: false,
+          auto_recharge: false,
+          credit_provenance: 'signup',
+          baseline_balance: 2
+        }, dir);
+        return { status: 'acquired' };
+      },
+      verify: async () => {
+        expect((await readBeatAPIGrant(dir)).token).toBe('beatapi-newly-captured-token');
+        return { ok: false, reason: 'key test failed' };
+      }
+    });
+
+    expect(result).toEqual({
+      id: 'beatapi',
+      status: 'failed',
+      reused: false,
+      reason: 'key test failed',
+      stage: 'verify'
+    });
+    await expect(readBeatAPIGrant(dir)).rejects.toThrow();
+    expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
+  });
+
+  it('preserves a Kilo vault key written independently while Squire grant lookup is pending', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['kilo']);
+    const session = await beginSetupSession(dir, ['kilo']);
+    sessions.push(session);
+
+    let releaseGrant!: () => void;
+    const grantStarted = new Promise<void>(resolve => {
+      releaseGrant = resolve;
+    });
+    let resumeGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => {
+      resumeGrant = resolve;
+    });
+
+    const squire: SetupSquire = {
+      credentials: {
+        list: vi.fn(async () => [{ service: 'kilo', reference: 'vault://remote-kilo', field_names: ['api_key'] }]),
+        grant: vi.fn(async () => {
+          releaseGrant();
+          await grantGate;
+          return { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_kilo_remote', token: 'remote-egress-token' };
+        })
+      },
+      runs: { start: vi.fn(), get: vi.fn() }
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      data: [{ id: KILO_FIXTURE_MODEL, isFree: true }]
+    })));
+    const results: SignupAttemptResult[] = [];
+    const pending = setupFallbacks({
+      directory: dir,
+      adapters: ['kilo'],
+      kiloAccount: true,
+      session,
+      squire,
+      registry: () => legacyKiloRegistry,
+      connect: async () => {},
+      run: async () => {},
+      notify: () => {},
+      verifyAttempt: async () => ({ ok: false, reason: 'key test failed' }),
+      onAttemptResult: r => { results.push(r); }
+    });
+
+    await grantStarted;
+    // Independent writer saves a fresh Kilo key into the vault while grant lookup is in flight.
+    await writeVaultEntry('kilo', { api_key: 'independent-kilo-key', origin: 'https://api.kilo.ai', source: 'local' }, dir);
+    resumeGrant();
+
+    const outcome = await pending;
+    expect(outcome).toEqual({ unavailable: ['kilo'] });
+    expect(results).toEqual([{
+      id: 'kilo',
+      status: 'failed',
+      reused: false,
+      reason: 'key test failed',
+      stage: 'verify'
+    }]);
+    // Rollback must remove the attempt's own kilo.json grant file while preserving the independently written vault key.
+    await expect(access(join(dir, 'kilo.json'))).rejects.toThrow();
+    const vaulted = await readVaultGrant('kilo', dir);
+    expect(vaulted?.token).toBe('independent-kilo-key');
+  });
+
+  it('keeps Kilo dead-key marker intact when daemon setup probe returns an empty completion and clears it only after commit', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['kilo']);
+    const oldGrant = { base_url: 'https://api.kilo.ai', token: 'old-rejected-kilo-key' };
+    await writeVaultEntry('kilo', { api_key: oldGrant.token, origin: oldGrant.base_url, source: 'squire' }, dir);
+    await recordDeadKey(dir, 'kilo', { grant: oldGrant, httpStatus: 401 });
+    expect(await hasDeadKey(dir, 'kilo')).toBe(true);
+
+    let replyText = '';
+    let innerCalls = 0;
+    const inner: Source = {
+      id: 'kilo',
+      available: async () => true,
+      complete: async () => {
+        innerCalls++;
+        return { text: replyText, source: 'kilo' };
+      }
+    };
+    const wrapped = new RefusalSource(inner, dir);
+    const sources = new Sources([wrapped], { registry: () => legacyKiloRegistry });
+    const daemon = await startLoopbackDaemon(sources);
+    const session = await beginSetupSession(dir, ['kilo']);
+    sessions.push(session);
+
+    try {
+      // 1. Daemon setup probe returns an empty completion from RefusalSource -> Sources rejects it (503) -> verification fails -> rollback restores old key AND dead-key marker stays.
+      const failed = await runSignupAttempt({
+        id: 'kilo',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => {
+          await writeVaultEntry('kilo', { api_key: 'empty-reply-replacement', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
+          return { status: 'acquired' };
+        },
+        verify: async ({ signal }) => {
+          sources.pending.add('kilo');
+          sources.verifying.add('kilo');
+          try {
+            const response = await fetch(`http://127.0.0.1:${daemon.port}/v1/chat/completions`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: 'kilo', cwd: dir, messages: [{ role: 'user', content: 'ready' }] }),
+              signal
+            });
+            if (!response.ok) return { ok: false, reason: 'empty completion' };
+            const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+            const text = body.choices?.[0]?.message?.content?.trim() ?? '';
+            return text ? { ok: true } : { ok: false, reason: 'empty completion' };
+          } finally {
+            sources.verifying.delete('kilo');
+            sources.pending.delete('kilo');
+          }
+        }
+      });
+
+      expect(innerCalls).toBe(1);
+      expect(failed).toEqual({
+        id: 'kilo',
+        status: 'failed',
+        reused: false,
+        reason: 'empty completion',
+        stage: 'verify'
+      });
+      expect((await readVaultGrant('kilo', dir))?.token).toBe(oldGrant.token);
+      expect(await hasDeadKey(dir, 'kilo')).toBe(true);
+      expect(await isDeadGrant(dir, 'kilo', oldGrant)).toBe(true);
+
+      // 2. Replacement key passes daemon verification and commits -> dead-key marker is cleared.
+      replyText = 'ready';
+      const succeeded = await runSignupAttempt({
+        id: 'kilo',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => {
+          await writeVaultEntry('kilo', { api_key: 'working-replacement-key', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
+          return { status: 'acquired' };
+        },
+        verify: async ({ signal }) => {
+          sources.pending.add('kilo');
+          sources.verifying.add('kilo');
+          try {
+            const response = await fetch(`http://127.0.0.1:${daemon.port}/v1/chat/completions`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ model: 'kilo', cwd: dir, messages: [{ role: 'user', content: 'ready' }] }),
+              signal
+            });
+            expect(response.status).toBe(200);
+            const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+            const text = body.choices?.[0]?.message?.content?.trim() ?? '';
+            return text ? { ok: true } : { ok: false, reason: 'empty completion' };
+          } finally {
+            sources.verifying.delete('kilo');
+            sources.pending.delete('kilo');
+          }
+        }
+      });
+
+      expect(innerCalls).toBe(2);
+
+      expect(succeeded).toEqual({
+        id: 'kilo',
+        status: 'opened',
+        reused: false,
+        stage: 'commit'
+      });
+      expect((await readVaultGrant('kilo', dir))?.token).toBe('working-replacement-key');
+      expect(await hasDeadKey(dir, 'kilo')).toBe(false);
+    } finally {
+      await daemon.close();
+      await sources.close();
+    }
+  });
+
+  it('gives a signup started during cancelled AccountChooser teardown a fresh chooser', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['opencode', 'zro']);
+
+    let chooserStarts = 0;
+    let providerOpens = 0;
+    let firstChooserEntered!: () => void;
+    const entered = new Promise<void>(resolve => { firstChooserEntered = resolve; });
+    let finishFirstClose!: () => void;
+    const firstCloseGate = new Promise<void>(resolve => { finishFirstClose = resolve; });
+    let firstCloseStarted!: () => void;
+    const closeStarted = new Promise<void>(resolve => { firstCloseStarted = resolve; });
+
+    const openSession = vi.fn(async (input: OpenClientSessionOptions) => {
+      if (input.url.includes('AccountChooser')) {
+        chooserStarts++;
+        if (chooserStarts === 1) {
+          return {
+            currentPage: async (opts?: { signal?: AbortSignal }) => {
+              firstChooserEntered();
+              return await new Promise<never>((_resolve, reject) => {
+                if (opts?.signal?.aborted) {
+                  reject(opts.signal.reason ?? new Error('aborted'));
+                  return;
+                }
+                opts?.signal?.addEventListener('abort', () => {
+                  reject(opts.signal?.reason ?? new Error('aborted'));
+                }, { once: true });
+              });
+            },
+            pages: async () => ({ ok: true, result: [] }),
+            observe: async () => ({ ok: true, result: { elements: [] } }),
+            close: async () => {
+              firstCloseStarted();
+              await firstCloseGate;
+            }
+          } as unknown as SquireClientSession;
+        }
+        return {
+          currentPage: async () => ({ ok: true, result: { contextId: 'c2', pageId: 'p2', docGen: 1, url: input.url, origin: 'https://accounts.google.com' } }),
+          pages: async () => ({ ok: true, result: [] }),
+          observe: async () => ({ ok: true, result: { elements: [] } }),
+          close: async () => {}
+        } as unknown as SquireClientSession;
+      }
+      providerOpens++;
+      return {
+        currentPage: async () => ({ ok: true, result: { contextId: 'p', pageId: 'p', docGen: 1, url: input.url, origin: new URL(input.url).origin } }),
+        pages: async () => ({ ok: true, result: [] }),
+        observe: async () => ({ ok: true, result: { elements: [], notices: [{ text: 'account suspended' }] } }),
+        close: async () => {}
+      } as unknown as SquireClientSession;
+    });
+
+    const squire = new BrowserSquire({
+      directory: dir,
+      signupRuntime: { connect: async () => ({ state: 'existing', openSession }) }
+    });
+    try {
+      const controller = new AbortController();
+      const pendingOpenCode = setupFallbacks({
+        directory: dir,
+        adapters: ['opencode'],
+        squire,
+        signal: controller.signal,
+        connect: async () => {},
+        run: async () => {},
+        notify: () => {},
+        verify: async () => { throw new SourceError('logged_out', 'OpenCode returned HTTP 401'); }
+      });
+
+      await entered;
+      controller.abort(new Error('cancel-during-teardown'));
+      await closeStarted;
+      await expect(pendingOpenCode).rejects.toThrow('cancel-during-teardown');
+
+      // Start the next signup WHILE the cancelled chooser's browser.close() is still pending.
+      await expect(squire.signup('zro', 'https://zro.moonmath.ai/overview', 'Check account')).rejects.toThrow(/refused this account/);
+      expect(chooserStarts).toBe(2);
+      expect(providerOpens).toBe(1);
+    } finally {
+      finishFirstClose();
+      await squire.close();
+    }
   });
 });

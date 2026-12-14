@@ -28,7 +28,7 @@ import { BrowserSquire } from './setup.js';
 import { DailyMaintenance } from './maintenance.js';
 import { DeclarativeApi } from './declarative-api.js';
 import * as fallbackSetup from './fallback-setup.js';
-import { readSetupSession } from './setup-session.js';
+import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 
@@ -380,6 +380,62 @@ it('shows all concurrently opening background providers as connecting in /v1/sta
     expect(finalConnecting).toEqual([]);
   } finally {
     for (const release of gates.values()) release();
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
+
+it('keeps a parked owner_action provider parked when an unrelated foreground session is cancelled and resumes only the provider released by the owner', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-owner-action-scope-')); directories.push(directory);
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
+  const adapters = [
+    { ...template, id: 'cand-parked', fit: 'great' as const },
+    { ...template, id: 'cand-other', fit: 'great' as const }
+  ];
+  const attempts = new Map<string, number>();
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(Sources.prototype, 'needsSignup').mockReturnValue(true);
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    attempts.set(id, (attempts.get(id) ?? 0) + 1);
+    if (id === 'cand-parked') {
+      options.onAttemptResult?.({ id, status: 'owner_action', reused: false, reason: 'approval required', stage: 'acquire' });
+    } else {
+      options.onAttemptResult?.({ id, status: 'failed', reused: false, reason: 'setup failed', stage: 'acquire' });
+    }
+    return { unavailable: [id] };
+  });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18799' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(attempts.get('cand-parked')).toBe(1), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const base = 'http://127.0.0.1:18799';
+
+    // An unrelated foreground session (for cand-other) opens and is cancelled without completing.
+    const unrelated = await beginSetupSession(directory, ['cand-other']);
+    await fetch(new Request(`${base}/v1/status`));
+    await unrelated.close();
+    await fetch(new Request(`${base}/v1/status`, { headers: { 'X-Grunt-Setup-Complete': '1' } }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(attempts.get('cand-parked')).toBe(1);
+
+    // A foreground session that verifies and releases cand-parked clears only cand-parked's owner_action park.
+    const ownerResume = await beginSetupSession(directory, ['cand-parked']);
+    await fetch(new Request(`${base}/v1/status`));
+    await ownerResume.release('cand-parked');
+    await fetch(new Request(`${base}/v1/status`));
+    await ownerResume.close();
+    await fetch(new Request(`${base}/v1/status`, { headers: { 'X-Grunt-Setup-Complete': '1' } }));
+    await vi.waitFor(() => expect(attempts.get('cand-parked')).toBe(2), WAIT);
+  } finally {
     await running.close();
     for (const signal of signals) for (const listener of process.listeners(signal)) {
       if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);

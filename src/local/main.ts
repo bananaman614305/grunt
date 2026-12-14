@@ -59,6 +59,9 @@ export function start(env = process.env) {
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
   sources.setFeedback((id, outcome, elapsed, tool, ttft, tps, toolWorkload, anomaly) => {
     if (accountParkedLocally(directory, id)) return;
+    if (outcome === 'ok' && !sources.pending.has(id) && !sources.verifying.has(id) && !(id === 'kilo' && anonymousKilo)) {
+      recovery.clearOwnerAction(id);
+    }
     telemetry.record(id, outcome, elapsed, tool, ttft);
     if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });
@@ -96,11 +99,17 @@ export function start(env = process.env) {
       for (const id of session?.pending ?? []) if (sources.sources.some(source => source.id === id)) sources.pending.add(id);
       sources.verifying.clear();
       for (const id of session?.verifying ?? []) if (sources.pending.has(id)) sources.verifying.add(id);
+      if (foregroundSession) {
+        for (const id of session!.owned) {
+          if (!session!.pending.has(id) && !(id === 'kilo' && session!.anonymousKilo === true)) {
+            recovery.clearOwnerAction(id);
+          }
+        }
+      }
       reconcile();
-      // Setup just finished: clear parked owner-action holds and send queued setup_completed now.
+      // Setup just finished: resume eligible background recovery and send queued setup_completed now.
       if (setupReleased && !foreground && !passive) {
         setupReleased = false;
-        recovery.clearOwnerAction();
         triggerRecovery();
         void telemetry.exchange();
       }

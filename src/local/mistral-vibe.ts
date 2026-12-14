@@ -1,4 +1,4 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
@@ -7,9 +7,8 @@ import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { addUsageCounts, endingOf, extractUsageCounts, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal, subtractUsageCounts, withEnding, withUsageCounts } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
@@ -62,10 +61,9 @@ export async function readMistralVibeFreePlanReceipt(directory = configDirectory
   } finally { await file.close(); }
 }
 export async function writeMistralVibeFreePlanReceipt(directory: string, receipt: MistralVibeFreePlanReceipt) {
-  const value = validateReceipt(receipt), paths = mistralVibePaths(directory), temporary = join(paths.home, `.free-plan-${randomUUID()}.tmp`);
+  const value = validateReceipt(receipt), paths = mistralVibePaths(directory);
   await mkdir(paths.home, { recursive: true, mode: 0o700 });
-  try { await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await rename(temporary, paths.receipt); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(paths.receipt, JSON.stringify(value));
 }
 
 export interface MistralVibeProcessResult { stdout: string; code: number | null }

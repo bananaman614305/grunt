@@ -134,18 +134,10 @@ export class SourceRecovery {
   constructor(private options: RecoveryOptions) {}
   queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
   ownerActionPending(): readonly string[] { return [...this.ownerActionRequired]; }
-  clearOwnerAction(id?: string): void {
-    if (id !== undefined) {
-      this.ownerActionRequired.delete(id);
-      this.failed.delete(id);
-      this.failedSinceSync.delete(id);
-    } else {
-      for (const parked of this.ownerActionRequired) {
-        this.failed.delete(parked);
-        this.failedSinceSync.delete(parked);
-      }
-      this.ownerActionRequired.clear();
-    }
+  clearOwnerAction(id: string): void {
+    if (!this.ownerActionRequired.delete(id)) return;
+    this.failed.delete(id);
+    this.failedSinceSync.delete(id);
     this.demandEmptyUntil = 0;
   }
   private hasReadyResignup(): boolean {

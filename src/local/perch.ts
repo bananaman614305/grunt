@@ -1,10 +1,9 @@
 import { providerLiveness } from './provider-liveness.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { access, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
@@ -100,9 +99,7 @@ async function privateJSON(path: string, limit = 4096): Promise<unknown> {
 }
 async function writeReceipt(directory: string, path: string, value: unknown) {
   const p = perchPaths(directory); await perchPrivateDirectory(p.home, true);
-  const temporary = join(p.home, `.receipt-${randomUUID()}`);
-  try { await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(path, JSON.stringify(value));
 }
 export async function preparePerchDirectories(directory: string) {
   const p = perchPaths(directory);
