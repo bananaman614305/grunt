@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { access, chmod, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,6 +10,7 @@ import type { DeclarativeAppAdapter } from '../registry.js';
 import { ACP_NATIVE_TOOL_NAMES, parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
 import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
+import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -1233,3 +1234,63 @@ it('copies and bundles the extracted OpenCode runtime plugin reliably in built d
   expect(daemonSource).toContain('GRUNT_ACP_USAGE ');
   expect(daemonSource).toContain(OPENCODE_RUNTIME_READY_FILE);
 }, 60000);
+
+it('records OpenCode verified credential inside opencode-app rather than app-sandbox.sandboxInvocation', async () => {
+  const dir = await makeTemp('grunt-opencode-cred-');
+  const authJson = JSON.stringify({ opencode: { type: 'api', key: 'oc-secret-key-123' } });
+  let sandboxRecorded: { id: string; version: string } | undefined;
+  await withVerifiedCredentialCapture(
+    (id, version) => { sandboxRecorded = { id, version }; },
+    async () => {
+      await sandbox.sandboxInvocation('/bin/true', [], {
+        mode: 'run',
+        pkgDir: dir,
+        workDir: dir,
+        env: { OPENCODE_AUTH_CONTENT: authJson }
+      }, { kind: 'sandbox-exec', binary: '/usr/bin/sandbox-exec' });
+    }
+  );
+  expect(sandboxRecorded).toBeUndefined();
+
+  const installed = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'opencode');
+  if (!isDeclarativeAppAdapter(installed)) throw new Error('Missing OpenCode app migration');
+  const paths = await sandbox.prepareAppDirectories('opencode', dir);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeFile(join(paths.pkg, 'opencode'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await sandbox.writeAppState('opencode', {
+    version: 1,
+    binaryRelPath: 'opencode',
+    installedAt: '2026-12-06T00:00:00Z',
+    installerFingerprint: sandbox.installerFingerprint(installed.declarativeApp.installer)
+  }, dir);
+  await recordDataSharingConsent(dir, ['opencode'], [declarativeAppDataSharingPolicy(installed)]);
+  vi.stubEnv('OPENCODE_AUTH_CONTENT', authJson);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    opencode: { models: {
+      'deepseek-v4.1-flash-free': { id: 'deepseek-v4.1-flash-free', cost: { input: 0, output: 0 }, limit: { context: 200000 } }
+    } }
+  })));
+  const source = openCodeApp(dir, () => ['deepseek-v4.1-flash-free']);
+  try {
+    let captured: { id: string; version: string } | undefined;
+    await withVerifiedCredentialCapture(
+      (id, version) => { captured = { id, version }; },
+      async () => {
+        await source.complete({
+          model: 'opencode',
+          cwd: dir,
+          messages: [{ role: 'user', content: 'Say OK' }],
+          tools: [],
+          stream: false
+        }, AbortSignal.timeout(5000)).catch(() => {});
+      }
+    );
+    expect(captured).toEqual({
+      id: 'opencode',
+      version: sandbox.openCodeApiKeyVersion('oc-secret-key-123')
+    });
+  } finally {
+    vi.unstubAllEnvs();
+    await source.close();
+  }
+});

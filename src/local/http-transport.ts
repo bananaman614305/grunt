@@ -1,5 +1,12 @@
+import { isIP } from 'node:net';
+import ipaddr from 'ipaddr.js';
 import { SourceError } from './source-contract.js';
 import { providerLiveness } from './provider-liveness.js';
+
+export function isPublicResolvedAddress(address: string): boolean {
+  if (!isIP(address)) return false;
+  try { return ipaddr.process(address).range() === 'unicast'; } catch { return false; }
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

@@ -43,17 +43,17 @@ import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './ap
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import {
+  DEFAULT_PROVIDER_RUNTIME_HOOKS,
   PtyMcpAppTransport,
-  classifyCliError,
-  getByDotPath,
   isPtyNativeToolRequest,
-  stripTerminalAnsi
+  ptyMcpProxyOptions
 } from './declarative-app-pty.js';
+import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
 import { openSandboxPane } from './multiplexer.js';
-import { PromptPolicyRefusal } from './provider-error.js';
+import { observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SourceError,
@@ -112,7 +112,6 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
     const sessionId = typeof rawSession === 'string' && SAFE_SESSION_ID.test(rawSession) ? rawSession : undefined;
     return { text: rawText, ...(sessionId ? { sessionId } : {}) };
   }
-  // jsonl
   let text = '';
   let sessionId: string | undefined;
   for (const line of stdout.split('\n')) {
@@ -206,13 +205,15 @@ export class DeclarativeApp implements Source {
   private readonly busySessions = new Map<string, symbol>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly http = new LocalHttpApp();
+  private readonly session: McpSessionManager;
   private readonly pty: PtyMcpAppTransport;
 
   constructor(readonly id: string, private options: DeclarativeAppOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
-    this.pty = new PtyMcpAppTransport(id);
+    this.session = new McpSessionManager(id, ptyMcpProxyOptions(id, DEFAULT_PROVIDER_RUNTIME_HOOKS));
+    this.pty = new PtyMcpAppTransport(id, DEFAULT_PROVIDER_RUNTIME_HOOKS, this.session);
   }
 
   private get directory(): string { return this.options.directory ?? configRoot(); }
@@ -304,11 +305,12 @@ export class DeclarativeApp implements Source {
   async available(caller?: AbortSignal): Promise<boolean> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000), ...(caller ? [caller] : [])]);
     try { await this.ready(signal, { probing: true }); return true; }
-    catch { return false; }
-  }
-
-  async healthCheck(caller?: AbortSignal): Promise<boolean> {
-    return this.available(caller);
+    catch (error) {
+      caller?.throwIfAborted();
+      if (error instanceof SourceError && error.code === 'quota') throw error;
+      observeAvailabilityFailure(error);
+      return false;
+    }
   }
 
   async complete(request: ModelRequest, caller: AbortSignal, _output?: () => void, beforeNativeWork?: () => void): Promise<Completion> {
@@ -430,7 +432,9 @@ export class DeclarativeApp implements Source {
 
     const tryResume = (activeSignal: AbortSignal) => {
       if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
-        return this.pty.resume({ adapter: initial, request, signal: activeSignal });
+        return this.session.resume(request, activeSignal, {
+          replayHistory: this.pty.replaysHistory(initial)
+        });
       }
       return undefined;
     };
@@ -614,7 +618,7 @@ export class DeclarativeApp implements Source {
           dispatch();
           if (native && request.tools.length) {
             transportOwnsDirectory = true;
-            return await this.pty.startOneshotMcp({
+            return await this.session.startOneshotMcp({
               request,
               signal,
               timeoutMs,
@@ -790,7 +794,7 @@ export class DeclarativeApp implements Source {
         };
         if (native === 'acp-http' && request.tools.length) {
           transportOwnsDirectory = true;
-          return await this.pty.startAcpMcp({
+          return await this.session.startAcpMcp({
             request,
             signal,
             timeoutMs,
@@ -819,7 +823,7 @@ export class DeclarativeApp implements Source {
 
   async close(): Promise<void> {
     this.shutdown.abort();
-    await this.pty.close();
+    await this.session.close();
     await Promise.allSettled([...this.pending]);
     await this.http.close();
   }
@@ -1026,10 +1030,12 @@ export async function setupDeclarativeApp(
           const confirmation = AbortSignal.any([
             loginSignal, AbortSignal.timeout(auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS)
           ]);
+          let pollMs = 50;
           while (!confirmation.aborted) {
             authed = await checkAppAuth(adapter, directory, state.binaryRelPath, confirmation, backend);
             if (authed) break;
-            await delay(250, undefined, { signal: confirmation }).catch(() => {});
+            await delay(pollMs, undefined, { signal: confirmation }).catch(() => {});
+            pollMs = Math.min(250, pollMs + 50);
           }
           loginSignal.throwIfAborted();
         } finally {

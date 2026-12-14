@@ -34,10 +34,7 @@ export interface PriorToolUsage {
   complete: boolean;
   total?: UsageCounts;
 }
-export interface McpToolEndpoint {
-  url: string;
-  headers: { Authorization: string };
-  tools: readonly string[];
+interface ToolEndpointBase {
   timeoutMs: number;
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
@@ -49,41 +46,36 @@ export interface McpToolEndpoint {
   priorToolUsage?(): PriorToolUsage;
 }
 
+export interface McpToolEndpoint extends ToolEndpointBase {
+  url: string;
+  headers: { Authorization: string };
+  tools: readonly string[];
+}
+
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 interface NativeTool {
   name: string;
   description: string | undefined;
   inputSchema: Record<string, unknown>;
 }
-export interface NativeToolEndpoint {
+export interface NativeToolEndpoint extends ToolEndpointBase {
   tools: readonly NativeTool[];
-  timeoutMs: number;
-  completedToolTurns(): number;
-  expectedTool(): { name?: string } | undefined;
-  liveness?(): ProviderLiveness | undefined;
   callTool(name: string, args: unknown): Promise<string>;
-  recordUsage?(usage: UsageCounts): void;
-  beginUsage?(): UsageTracker;
-  currentUsage?(): UsageCounts | undefined;
-  hasPendingUsage?(): boolean;
-  priorToolUsage?(): PriorToolUsage;
 }
 type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 
 // Keep the bearer in a private per-request file. Removing the app from another
 // process unlinks this file and cancels the same sandbox process group.
-export async function withCopilotMcpConfig<T>(directory: string, visible: string, endpoint: McpToolEndpoint, signal: AbortSignal,
+export function withCopilotMcpConfig<T>(directory: string, visible: string, endpoint: McpToolEndpoint, signal: AbortSignal,
   run: (args: string[], signal: AbortSignal) => Promise<T>) {
-  const removed = new AbortController();
-  const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
-  const file = join(directory, 'mcp.json');
-  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers, tools: endpoint.tools } } }), { mode: 0o600, flag: 'wx' });
-  const watcher = watch(file, cancel);
-  watcher.once('error', cancel);
-  try {
-    const tools = endpoint.tools.map(name => 'grunt-' + name);
-    return await run(['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools], AbortSignal.any([signal, removed.signal]));
-  } finally { watcher.close(); }
+  const tools = endpoint.tools.map(name => 'grunt-' + name);
+  const args = ['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools];
+  return withWatchedMcpConfig(
+    join(directory, 'mcp.json'),
+    JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers, tools: endpoint.tools } } }),
+    signal,
+    runSignal => run(args, runSignal)
+  );
 }
 
 // Writes the server as a standard `mcpServers` HTTP entry to `path` inside the
@@ -208,7 +200,7 @@ class Session {
       }
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
-      if (tool.type !== 'function' || !fn || typeof fn.name !== 'string' || !schema || typeof schema !== 'object' || Array.isArray(schema)
+      if (!fn || typeof fn.name !== 'string' || !schema || typeof schema !== 'object' || Array.isArray(schema)
         || schema.type !== undefined && schema.type !== 'object' && !(Array.isArray(schema.type) && schema.type.includes('object'))) {
         throw requestRefusal('MCP tool inputs require an object schema', 'request_tool_schema');
       }

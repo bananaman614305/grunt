@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { ValidateFunction } from 'ajv';
+import { shellQuote } from './process-utils.js';
 import { endingOf, SourceError, withEnding } from './source-contract.js';
 import type { Completion, Message, ModelRequest, Tool, ToolCall } from './source-contract.js';
 
@@ -48,7 +49,6 @@ function commandPaths(command: string, workdir?: string): string {
   const root = workdir && !posix.isAbsolute(workdir) ? posix.relative('/' + workdir, '/') || '.' : '.';
   return command.replace(/\/tmp\/opencode\/[\w-]+(\/|(?=$|[\s'"\x60;|&()<>]))/g, (_match, slash) => slash ? root + '/' : root);
 }
-const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 function timeoutInSeconds(properties: Fields): boolean {
   return /\bseconds?\b/i.test(string(object(properties.timeout).description) ?? '');
@@ -89,7 +89,7 @@ function canonical(kind: string | undefined, args: Fields, properties: Fields = 
     case 'run_tests': {
       const paths = Array.isArray(args.paths) ? args.paths.map(localPath) : [];
       if (!paths.length || paths.some(path => path === undefined)) return undefined;
-      const command = ['npm', 'test', '--', ...(args.bail === false ? ['--no-bail'] : []), ...paths.map(path => quote(path!))].join(' ');
+      const command = ['npm', 'test', '--', ...(args.bail === false ? ['--no-bail'] : []), ...paths.map(path => shellQuote(path!))].join(' ');
       return { name: 'bash', args: { command } };
     }
     case 'glob':
@@ -167,7 +167,7 @@ function shellReadArgs(command: string): Fields | undefined {
   const [, start, end, quotedPath] = match;
   const filePath = quotedPath!.replaceAll("'\\''", "'");
   const offset = line(Number(start)), last = line(Number(end));
-  if (offset === undefined || last === undefined || offset > last || quote(filePath) !== `'${quotedPath}'`) return undefined;
+  if (offset === undefined || last === undefined || offset > last || shellQuote(filePath) !== `'${quotedPath}'`) return undefined;
   return { filePath, offset, limit: last - offset + 1 };
 }
 
@@ -223,7 +223,7 @@ function adapt(operation: Operation, client: ClientTool, cwd: string): Fields | 
     const start = line(args.offset) ?? 1;
     const end = start + (line(args.limit) ?? DEFAULT_READ_LIMIT) - 1;
     if (!Number.isSafeInteger(end)) return undefined;
-    return { cmd: `sed -n '${start},${end}p' -- ${quote(String(path))}` };
+    return { cmd: `sed -n '${start},${end}p' -- ${shellQuote(String(path))}` };
   }
   if (kind !== name) return undefined;
   switch (name) {
@@ -256,7 +256,7 @@ function adapt(operation: Operation, client: ClientTool, cwd: string): Fields | 
     case 'bash': {
       let command = String(args.command);
       const workdir = string(args.workdir);
-      if (workdir && workdir !== '.' && !set(posix.resolve(cwd, workdir), 'workdir', 'cwd')) command = `cd -- ${quote(workdir)} && ${command}`;
+      if (workdir && workdir !== '.' && !set(posix.resolve(cwd, workdir), 'workdir', 'cwd')) command = `cd -- ${shellQuote(workdir)} && ${command}`;
       const milliseconds = duration(args.timeout);
       if (milliseconds !== undefined && !set(milliseconds, 'timeout_ms')) {
         const seconds = milliseconds / 1000;

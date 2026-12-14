@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
-import ipaddr from 'ipaddr.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
@@ -32,8 +31,8 @@ import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
-import { readBoundedJson } from './http-transport.js';
-import { COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-completion.js';
+import { isPublicResolvedAddress, readBoundedJson } from './http-transport.js';
+import { buildOpenAiChatBody, COMPLETION_MAX_BYTES, compatibleHttpCompletion, executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import type { OpenAiHttpCompletion } from './http-completion.js';
 import {
   declarativeGrantAllowed,
@@ -47,15 +46,14 @@ import {
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
 import type { ProviderCredentialMode } from './provider-grant.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
 import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { AccountParkingError, classifyHttpFailure, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, effectiveReasoningEffort, estimatedInputTokens, extractCatalogTokenLimits, rateLimit, requestRefusal, stripReasoningHistory, upstreamReasoningParams, upstreamToolSelection } from './source-contract.js';
+import { AccountParkingError, classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, effectiveReasoningEffort, estimatedInputTokens, extractCatalogTokenLimits, requestRefusal, stripReasoningHistory, upstreamToolSelection } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
 import { resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -64,8 +62,6 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
-// How often a stalled in-flight completion rechecks that its route is still offered.
-const RETIREMENT_CHECK_MS = 1000;
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
@@ -74,11 +70,6 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-
-export function isPublicResolvedAddress(address: string): boolean {
-  if (!isIP(address)) return false;
-  try { return ipaddr.process(address).range() === 'unicast'; } catch { return false; }
-}
 
 // Connection-time DNS lookup and pinned-IP HTTPS transport used by default so
 // DNS rebinding or private A/AAAA records can never reach internal targets.
@@ -236,7 +227,6 @@ export function hasNonZeroMonetaryField(value: unknown, insideMonetary = false, 
   return false;
 }
 
-// Refuse any response usage/body/stream payload that reports a non-zero monetary cost.
 export function isUsageZeroCost(record: Record<string, unknown>): boolean {
   return !hasNonZeroMonetaryField(record);
 }
@@ -389,7 +379,6 @@ const VERIFIED_DECLARATIVE_VAULT_HOSTS: Readonly<Record<string, {
   signupHost: string;
   extra: readonly string[];
 }>> = {
-  anyapi: { apiHost: 'api.anyapi.ai', signupHost: 'dash.anyapi.ai', extra: ['*.anyapi.ai'] },
   exaone: { apiHost: 'api.exaone.ai', signupHost: 'id.exaone.ai', extra: ['docs.exaone.ai', '*.exaone.ai'] },
   orcarouter: { apiHost: 'api.orcarouter.ai', signupHost: 'www.orcarouter.ai', extra: ['*.orcarouter.ai'] }
 };
@@ -506,12 +495,9 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
-// Generic OpenAI-compatible free-API source driven solely by validated registry
-// data. Enforces HTTPS origin pinning, connection-time public IP resolution,
-// Squire grant host checks, data-sharing receipts, optional live /models
-// zero-price verification, TOCTOU entry pinning, exact pinned model attestation,
-// zero-cost checks across completions and every SSE event, native function
-// tools, and enforcement of promotion deadlines.
+// Registry-driven OpenAI-compatible free-API source (promotional and compatible modes),
+// enforcing HTTPS origin pinning, connection-time public IP resolution, model attestation,
+// and offer retirement.
 export class DeclarativeApi implements Source {
   readonly inferenceOnly = true;
   readonly supportsFunctionTools = true;
@@ -742,13 +728,22 @@ export class DeclarativeApi implements Source {
       this.accountAllowance = undefined;
       throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
-    const grant = await this.compatibleGrant(adapter).catch(() => undefined);
-    signal.throwIfAborted();
-    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-    if (!grant) {
-      const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
-      missing.failureCause = 'unconfigured';
-      throw missing;
+    let grant: FreeApiGrant;
+    try {
+      grant = await this.compatibleGrant(adapter);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+      const unverified = error instanceof Error && (
+        (error as NodeJS.ErrnoException).code === 'ENOENT'
+        || /free account verification|Invalid account identifier/.test(error.message)
+      );
+      if (unverified) {
+        const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+        missing.failureCause = 'unconfigured';
+        throw missing;
+      }
+      throw error;
     }
     this.assertActiveEntry(adapter);
     // A cached allowance read never stops a request; the provider decides.
@@ -793,7 +788,7 @@ export class DeclarativeApi implements Source {
         } : {}),
         preserveFinish: config.preserveFinish === true
       }),
-      failure: response => this.responseFailure(response, 'chat.completions', adapter, model, grant).catch((error: Error) => error),
+      failure: response => this.responseFailure(response, 'chat.completions', adapter, model, grant),
       ...(allowanceConfig ? {
         recover: async (error: SourceError, attempt: AbortSignal) => {
           if (error.code !== 'quota') return error;
@@ -823,52 +818,34 @@ export class DeclarativeApi implements Source {
     return false;
   }
 
-  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string, grant?: FreeApiGrant): Promise<never> {
-    const body = await readQuotaError(response);
-    if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
-      throw new PromptPolicyRefusal(`${this.id} refused the prompt`, {
-        httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint, failureReason: 'refusal'
-      });
-    }
+  private responseFailure(
+    response: Response,
+    endpoint: 'account' | 'models' | 'chat.completions',
+    adapter: DeclarativeAdapter,
+    model?: string,
+    grant?: FreeApiGrant
+  ): Promise<Error> {
     // Only a route that reads a live catalog can pick another model.
-    const catalog = adapter.declarative.compatibleApi ? adapter.declarative.compatibleApi.catalogAvailabilityPath : adapter.declarative.modelsEndpoint;
-    if (model && catalog && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
-      throw new ModelNotFound(this.id, model);
-    }
-    if (endpoint === 'chat.completions' && this.isContextLimitError(response.status, body)) {
-      throw new SourceError('refused', `${this.id} rejected prompt exceeding its context limit`, undefined, undefined, {
-        httpStatus: response.status,
-        transport: 'http',
-        httpMethod: 'POST',
-        endpointLabel: endpoint,
-        // A 413 rejects the body bytes; only a context-length error measures tokens.
-        failureReason: response.status === 413 ? 'request_size' : 'request_context'
-      });
-    }
-    const now = this.now;
-    if (endpoint === 'chat.completions' && response.status === 503) {
-      const delay = upstreamBusyDelay(response.headers, body, now);
-      if (delay !== undefined) {
-        throw rateLimit(new SourceError('quota', `${this.id} upstream is busy`, delay, undefined,
-          { httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint }));
+    const catalog = adapter.declarative.compatibleApi
+      ? adapter.declarative.compatibleApi.catalogAvailabilityPath
+      : adapter.declarative.modelsEndpoint;
+    return openAiHttpFailure(response, this.id, {
+      grant,
+      endpoint,
+      now: this.now,
+      handleUpstreamBusy: true,
+      ...(model && catalog ? {
+        onModelNotFound: (status, body) =>
+          status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found'
+            ? new ModelNotFound(this.id, model)
+            : undefined
+      } : {}),
+      contextLimit: (status, body) => this.isContextLimitError(status, body),
+      extraRetryDelay: (_status, body) => {
+        const details = object(body.error);
+        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now);
       }
-    }
-    const details = object(body.error);
-    const retry = httpRetryDelay(response.headers, response.status, now)
-      ?? ([402, 429].includes(response.status)
-        ? quotaBodyDelay(body, now) ?? dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, now)
-        : undefined);
-    const failure = classifyHttpFailure({
-      source: this.id,
-      status: response.status,
-      accountBanned: hasAccountBanSignal(body, response.status),
-      accountNoCredit: hasAccountNoCreditSignal(body, response.status),
-      consentRequired: hasProviderConsentRequirement(body),
-      ...(retry === undefined ? {} : { retryAfter: retry }),
-      httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
-      endpointLabel: endpoint
     });
-    throw grant ? attachCredentialFingerprint(failure, grant) : failure;
   }
 
   private metadataTimeout(endpoint: 'account' | 'models'): SourceError {
@@ -990,7 +967,7 @@ export class DeclarativeApi implements Source {
           signal,
           headers: { Authorization: `Bearer ${grant.token}`, 'User-Agent': 'grunt' }
         });
-        if (!response.ok) return await this.responseFailure(response, endpoint, adapter, undefined, grant);
+        if (!response.ok) throw await this.responseFailure(response, endpoint, adapter, undefined, grant);
         if (maxBytes === undefined) await response.body?.cancel();
         return { headers: response.headers, body: maxBytes === undefined ? {} : await readBoundedJson(response, signal, maxBytes) };
       } catch (error) {
@@ -1000,6 +977,9 @@ export class DeclarativeApi implements Source {
           throw this.metadataTimeout(endpoint);
         }
         requestSignal?.throwIfAborted();
+        if (error instanceof Error && error.message === 'Response body too large') {
+          throw new SourceError('refused', `${this.id} ${endpoint} metadata exceeded size limit`);
+        }
         throw error;
       }
     };
@@ -1030,9 +1010,6 @@ export class DeclarativeApi implements Source {
         } catch (error) {
           caller?.throwIfAborted();
           if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-          if (error instanceof SourceError && error.code === 'timeout' && !error.diagnostics) {
-            throw this.metadataTimeout('models');
-          }
           throw error;
         }
       }
@@ -1105,6 +1082,9 @@ export class DeclarativeApi implements Source {
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
       if (timeout.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
         throw this.metadataTimeout('account');
+      }
+      if (error instanceof Error && error.message === 'Response body too large') {
+        throw new SourceError('refused', `${this.id} account metadata exceeded size limit`);
       }
       throw error;
     }
@@ -1203,9 +1183,21 @@ export class DeclarativeApi implements Source {
       if (current && !declarativeRetired(current, this.now)) return;
       retire.abort(new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`));
     };
-    // Every SSE event is checked before it is processed; the timer covers a stalled stream.
-    const timer = setInterval(check, RETIREMENT_CHECK_MS);
-    timer.unref();
+    let timer: NodeJS.Timeout | undefined;
+    const scheduleExpiry = () => {
+      clearTimeout(timer);
+      if (retire.signal.aborted) return;
+      const current = this.entry();
+      if (!current || declarativeRetired(current, this.now)) {
+        check();
+        return;
+      }
+      if (current.expires === undefined) return;
+      const remaining = Date.parse(current.expires) + DAY_MS - this.now;
+      timer = setTimeout(scheduleExpiry, Math.min(2_147_483_647, Math.max(1, remaining)));
+      timer.unref();
+    };
+    scheduleExpiry();
     try {
       const reply = await executeOpenAiHttpCompletion({ ...spec, retire: retire.signal, beforeEvent: check }, caller, this.shutdown.signal, progress);
       check();
@@ -1215,7 +1207,7 @@ export class DeclarativeApi implements Source {
       this.cached = undefined;
       throw error;
     } finally {
-      clearInterval(timer);
+      clearTimeout(timer);
     }
   }
 
@@ -1246,6 +1238,7 @@ export class DeclarativeApi implements Source {
         missing.failureCause = 'unconfigured';
         throw missing;
       }
+      throw error;
     }
     caller.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
@@ -1307,19 +1300,21 @@ export class DeclarativeApi implements Source {
         || maxTokens !== undefined && usage.completion_tokens > maxTokens)) throw new Error('Invalid completion usage');
     };
     const effort = effectiveReasoningEffort(request);
-    const payload = JSON.stringify({
+    const payload = buildOpenAiChatBody({
       model: selected,
       messages,
-      tools: tools.length ? tools : undefined,
-      ...(toolChoice ? { tool_choice: toolChoice } : {}),
+      tools,
+      toolChoice,
       stream: Boolean(config.stream),
-      ...(config.stream ? { stream_options: { include_usage: true } } : {}),
-      max_tokens: maxTokens,
-      ...upstreamReasoningParams(config.reasoning, effort),
+      maxTokens,
+      reasoning: config.reasoning,
+      effort,
       ...(exaoneTools ? {
-        reasoning_effort: effort === 'max' || effort === 'xhigh' ? 'max' : effort === 'high' || effort === 'medium' ? 'high' : 'low',
-        chat_template_kwargs: { preserve_thinking: true },
-        parallel_tool_calls: false
+        extraBody: {
+          reasoning_effort: effort === 'max' || effort === 'xhigh' ? 'max' : effort === 'high' || effort === 'medium' ? 'high' : 'low',
+          chat_template_kwargs: { preserve_thinking: true },
+          parallel_tool_calls: false
+        }
       } : {})
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
@@ -1351,7 +1346,7 @@ export class DeclarativeApi implements Source {
       closedMessage: `${this.id} source closed`,
       errors: 'route',
       beforeDispatch: beforeConnect,
-      failure: response => this.responseFailure(response, 'chat.completions', current, selected, grant).catch((error: Error) => error),
+      failure: response => this.responseFailure(response, 'chat.completions', current, selected, grant),
       acceptResponse: async response => {
         if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
           await response.body?.cancel();
@@ -1413,7 +1408,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
       const response = await fetcher(`${key.base_url}${path}`, { headers: { Authorization: `Bearer ${key.token}` }, redirect: 'error', signal: timeout });
       if (response.status !== 200) { await response.body?.cancel(); return {}; }
       return await readBoundedJson(response, timeout, MODELS_MAX_BYTES);
-    } catch { signal?.throwIfAborted(); return {}; }
+    } catch (error) { signal?.throwIfAborted(); throw error; }
   };
   const setting = `${id.toUpperCase().replaceAll('-', '_')}_${config.field.toUpperCase()}`;
   const configured = gruntEnv(setting, env)?.trim().toLowerCase();
