@@ -2,7 +2,7 @@ import { ID_PATTERN } from '../registry.js';
 import { providerLiveness } from './provider-liveness.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { quotaRetryAfter } from './quota-timing.js';
+import { quotaRetryAfter, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 
 export const detailTypes = ['request.output', 'attempt.failure', 'route.eligible', 'account.available'] as const;
 export const observationTypes = ['request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch'] as const;
@@ -17,6 +17,41 @@ export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in
   'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
 export class DiagnosticInputError extends Error {}
 export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'] as const;
+
+export type ProviderFailureCause =
+  | 'transient'
+  | 'exhausted'
+  | 'auth_invalid'
+  | 'banned'
+  | 'offer_ended'
+  | 'unconfigured';
+
+export const providerFailureCauses = new Set<ProviderFailureCause>([
+  'transient',
+  'exhausted',
+  'auth_invalid',
+  'banned',
+  'offer_ended',
+  'unconfigured'
+]);
+
+export function classifyHttpStatus(
+  status: number,
+  options: { retryAfter?: number; paymentAsRefusal?: boolean } = {}
+): { code: typeof diagnosticErrors[number]; cause: ProviderFailureCause } {
+  if (status === 401) return { code: 'logged_out', cause: 'auth_invalid' };
+  if (status === 402) {
+    return options.paymentAsRefusal
+      ? { code: 'refused', cause: 'banned' }
+      : { code: 'quota', cause: 'exhausted' };
+  }
+  if (status === 403) return { code: 'refused', cause: 'banned' };
+  if (status === 429) {
+    const short = options.retryAfter !== undefined && Number.isFinite(options.retryAfter) && options.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
+    return { code: 'quota', cause: short ? 'transient' : 'exhausted' };
+  }
+  return { code: 'upstream', cause: 'transient' };
+}
 export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;
 export const diagnosticNetworks = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'] as const;
 export const diagnosticFailureReasons = [
@@ -363,7 +398,7 @@ export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointL
       if (response.status === 200 && !isSse) liveness?.accept();
       const retry = quotaRetryAfter(response.headers.get('retry-after'));
       recordTransport({ ...base, httpStatus: response.status, durationMs: Math.max(0, performance.now() - started), outcome: response.ok ? 'passed' : 'failed',
-        ...(!response.ok ? { errorCode: response.status === 401 ? 'logged_out' : response.status === 403 ? 'refused' : [402, 429].includes(response.status) ? 'quota' : 'upstream' } as const : {}),
+        ...(!response.ok ? { errorCode: classifyHttpStatus(response.status, retry === undefined ? {} : { retryAfter: retry }).code } : {}),
         ...(retry !== undefined ? { retryAfterSeconds: retry } : {}) });
       return response;
     } catch (error) {

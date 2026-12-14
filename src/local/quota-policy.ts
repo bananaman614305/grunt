@@ -1,9 +1,9 @@
 import { findBundledOpenAiRoute, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 import type { QuotaPolicy } from '../quota-policy-schema.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 
-// Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
-export const TRANSIENT_RETRY_WINDOW_SECONDS = 60;
+export { TRANSIENT_RETRY_WINDOW_SECONDS };
 
 // Public policy for the exact free route. Numeric limits describe documented
 // scopes, not a local counter or a promise about live upstream capacity.
@@ -135,7 +135,7 @@ export function calendarQuotaDelay(id: string, now = Date.now(), policy?: QuotaP
 }
 
 export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number, config?: DeclarativeOpenAiConfig) {
-  const marker = config?.dailyQuotaError ?? (id === 'anyapi' ? 'free_daily_limit' : undefined);
+  const marker = config?.dailyQuotaError;
   if (marker && (code === marker || type === marker)) return { retryAfter: calendarQuotaDelay(id, now, config?.quotaPolicy) };
 }
 

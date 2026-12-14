@@ -8,7 +8,7 @@ import { Sources } from './source.js';
 import { clampMaxTokens } from './source-contract.js';
 import { withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { Nvidia, NVIDIA_DEEPSEEK, readNvidiaGrant, writeNvidiaGrant } from './nvidia.js';
 import { setup } from './setup.js';
 import { signupPlanner } from './fixtures/signup-planner.js';

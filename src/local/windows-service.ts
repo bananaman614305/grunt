@@ -1,10 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { daemonFile } from './daemon-files.js';
-import { openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { readPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { xml } from './service-helpers.js';
 import { serviceStatusCommand } from './dependency-hints.js';
 
@@ -24,16 +23,16 @@ export async function writeWindowsLauncher(target: string, env: Record<string, s
 }
 
 async function launcherEnvironment(directory: string): Promise<Record<string, string>> {
-  const file = await openPrivateFile(join(runtime(directory), launcher), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || info.size > 65536) throw new Error('The Grunt task launcher is unsafe. Run: npx usegrunt setup');
-    const line = (await file.readFile('utf8')).split('\n')[0] ?? '';
-    if (!line.startsWith(prefix) || !line.endsWith(';')) throw new Error('The Grunt task launcher is invalid. Run: npx usegrunt setup');
-    const env = JSON.parse(line.slice(prefix.length, -1)) as Record<string, string>;
-    if (!env || env.GRUNT_CONFIG_DIR !== directory || Object.values(env).some(value => typeof value !== 'string')) throw new Error(`The existing Grunt task uses a different configuration directory. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
-    return env;
-  } finally { await file.close(); }
+  const content = await readPrivateFile(join(runtime(directory), launcher), {
+    maxBytes: 65536,
+    message: 'The Grunt task launcher is unsafe. Run: npx usegrunt setup',
+    rawOpenErrors: true
+  });
+  const line = (content?.toString('utf8') ?? '').split('\n')[0] ?? '';
+  if (!line.startsWith(prefix) || !line.endsWith(';')) throw new Error('The Grunt task launcher is invalid. Run: npx usegrunt setup');
+  const env = JSON.parse(line.slice(prefix.length, -1)) as Record<string, string>;
+  if (!env || env.GRUNT_CONFIG_DIR !== directory || Object.values(env).some(value => typeof value !== 'string')) throw new Error(`The existing Grunt task uses a different configuration directory. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
+  return env;
 }
 
 interface Task { state: number; node: string; args: string; limited: boolean }

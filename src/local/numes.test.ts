@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { NUMES_DEEPSEEK_FLASH_CONSENT, recordDataSharingConsent } from './data-sharing.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { randomUUID } from 'node:crypto';
 import { Sources } from './source.js';

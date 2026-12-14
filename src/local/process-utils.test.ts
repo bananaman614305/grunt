@@ -109,3 +109,47 @@ it('keeps the escalation timer referenced in a standalone caller after the group
   expect(parsed.subPid).toBeGreaterThan(0);
   expect(() => process.kill(parsed.subPid, 0)).toThrow();
 });
+
+it('defaults maxStdoutBytes from maxOutputBytes and supports ignoreStdout/ignoreStderr', async () => {
+  const nineMiB = 9 * 1024 * 1024;
+  const large = await runProcessGroup(
+    process.execPath,
+    ['-e', `process.stdout.write(Buffer.alloc(${nineMiB}, 97));`],
+    { maxOutputBytes: 12 * 1024 * 1024 }
+  );
+  expect(large.code).toBe(0);
+  expect(large.oversized).toBe(false);
+  expect(large.stdout.length).toBe(nineMiB);
+
+  const ignored = await runProcessGroup(
+    process.execPath,
+    ['-e', 'process.stdout.write("hidden-out"); process.stderr.write("hidden-err");'],
+    { ignoreStdout: true, ignoreStderr: true }
+  );
+  expect(ignored).toMatchObject({
+    code: 0,
+    stdout: '',
+    stderr: '',
+    oversized: false,
+    timedOut: false,
+    aborted: false
+  });
+});
+
+it('reaps background group members before resolving when the leader exits normally', async () => {
+  const result = await runProcessGroup(
+    process.execPath,
+    [
+      '-e',
+      [
+        'const { spawn } = require("node:child_process");',
+        'const sub = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });',
+        'process.stdout.write(String(sub.pid));',
+        'process.exit(0);'
+      ].join(' ')
+    ]
+  );
+  const orphanPid = Number(result.stdout.trim());
+  expect(orphanPid).toBeGreaterThan(0);
+  expect(() => process.kill(orphanPid, 0)).toThrow();
+});

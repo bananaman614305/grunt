@@ -1,15 +1,25 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, unlink } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { hashFileBuffer, hasOwnerMode, openPrivateFile } from './private-read.js';
+import { hashFileBuffer, hasOwnerMode, openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-read.js';
 
-export { hashFileBuffer, hasOwnerMode, openPrivateFile, readPrivateFile, readPrivateJson, readPrivateJsonVersion } from './private-read.js';
+export {
+  hashFileBuffer,
+  hasOwnerMode,
+  openPrivateFile,
+  readPrivateFile,
+  readPrivateJson,
+  readPrivateJsonSync,
+  readPrivateJsonVersion,
+  syncDirectory,
+  writeAtomicPrivateFileUnlocked
+} from './private-read.js';
 export type { ReadPrivateFileOptions, ReadPrivateJsonOptions } from './private-read.js';
 
 export interface PrivateFileMutation {
@@ -418,114 +428,6 @@ export async function ensurePrivateDirectory(
     if (!sameCanonicalPath(actual, configured)) {
       throw new Error(message);
     }
-  }
-}
-
-/**
- * Synchronous `readPrivateJson` for callers that cannot await. A missing file
- * reads as undefined; any other unsafe or unreadable file throws `message`.
- */
-export function readPrivateJsonSync<T = unknown>(
-  path: string,
-  options: {
-    maxBytes?: number | undefined;
-    mode?: number | undefined;
-    mask?: number | undefined;
-    message?: string | undefined;
-    requirePrivateParent?: boolean | undefined;
-    parse?: ((text: string) => T) | undefined;
-  } = {}
-): T | undefined {
-  const message = options.message ?? 'Unsafe private file';
-  const maxBytes = options.maxBytes ?? 1024 * 1024;
-  if (options.requirePrivateParent) {
-    let parent: Stats;
-    try {
-      parent = lstatSync(dirname(path));
-    } catch (error) {
-      if (isMissing(error)) return undefined;
-      throw new Error(message, { cause: error });
-    }
-    if (!parent.isDirectory() || parent.isSymbolicLink() || !hasOwnerMode(parent, 0o700)) {
-      throw new Error(message);
-    }
-  }
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
-    if (isMissing(error)) return undefined;
-    throw new Error(message, { cause: error });
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || !hasOwnerMode(stat, options.mode ?? 0o600, options.mask) || stat.size > maxBytes) {
-      throw new Error(message);
-    }
-    // Windows has no O_NOFOLLOW; confirm the opened file is still the path's file.
-    const current = lstatSync(path);
-    if (!current.isFile() || current.isSymbolicLink() || current.dev !== stat.dev || current.ino !== stat.ino) {
-      throw new Error(message);
-    }
-    const text = readFileSync(fd, 'utf8');
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(message);
-    const parse = options.parse ?? ((raw: string) => JSON.parse(raw) as T);
-    return parse(text);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-export async function syncDirectory(path: string): Promise<void> {
-  // Windows cannot open a directory for fsync through Node's file API.
-  if (process.platform === 'win32') return;
-  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { await directory.sync(); } finally { await directory.close(); }
-}
-
-/**
- * Writes `content` to a sibling temporary file and renames it over `path`.
- * Does not take the cross-process lock; callers either hold their own lock or
- * own the file exclusively.
- */
-export async function writeAtomicPrivateFileUnlocked(
-  path: string,
-  content: string | Uint8Array,
-  options: {
-    mode?: number | undefined;
-    signal?: AbortSignal | undefined;
-    createDirectory?: boolean | undefined;
-    /** Runs after the temporary file is staged; returning false discards it without renaming. */
-    beforeRename?: (() => Promise<boolean> | boolean) | undefined;
-    /**
-     * Runs synchronously right after the rename publishes the file, with the
-     * published file's identity (a rename or link keeps the inode).
-     */
-    onRenamed?: ((published: { dev: number; ino: number }) => void) | undefined;
-    /** Flush the temporary file's data to disk before the rename. */
-    flush?: boolean | undefined;
-    /** Flush the parent directory after the rename so the new name survives a crash. */
-    syncDirectory?: boolean | undefined;
-    /** Create `path` only if it does not exist yet; an existing file fails with EEXIST and is left alone. */
-    exclusive?: boolean | undefined;
-  } = {}
-): Promise<boolean> {
-  if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx', flush: options.flush === true });
-    const identity = options.onRenamed ? await lstat(temporary) : undefined;
-    options.signal?.throwIfAborted();
-    if (options.beforeRename && !await options.beforeRename()) return false;
-    // A hard link publishes the complete file atomically but, unlike rename,
-    // never replaces an existing one.
-    if (options.exclusive) await link(temporary, path);
-    else await rename(temporary, path);
-    if (identity) options.onRenamed?.({ dev: identity.dev, ino: identity.ino });
-    if (options.syncDirectory) await syncDirectory(dirname(path));
-    return true;
-  } finally {
-    await rm(temporary, { force: true });
   }
 }
 

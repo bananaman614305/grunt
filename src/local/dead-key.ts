@@ -230,15 +230,6 @@ async function clearDeadKeysNow(directory: string, provider: string): Promise<bo
   ), { createDir: false });
 }
 
-function sameDeadKeyVersion(a: DeadKeyRecord, b: DeadKeyRecord): boolean {
-  if (a.revision !== b.revision) return false;
-  if (a.rejected_at !== b.rejected_at) return false;
-  if (a.fingerprints.length !== b.fingerprints.length || a.references.length !== b.references.length) return false;
-  for (let i = 0; i < a.fingerprints.length; i++) if (a.fingerprints[i] !== b.fingerprints[i]) return false;
-  for (let i = 0; i < a.references.length; i++) if (a.references[i] !== b.references[i]) return false;
-  return true;
-}
-
 export async function clearDeadKeysIfUnchanged(
   directory: string,
   provider: string,
@@ -248,21 +239,6 @@ export async function clearDeadKeysIfUnchanged(
   return modifyPrivateFileAtomic(markerPath(directory, provider), current => {
     if (current === undefined) return { unchanged: true, result: false };
     if (hashFileBuffer(current) !== expectedHash) return { unchanged: true, result: false };
-    return { next: undefined, result: true };
-  }, { createDir: false });
-}
-
-export async function clearSupersededDeadKeys(
-  directory: string,
-  provider: string,
-  superseded: DeadKeyRecord | undefined
-): Promise<boolean> {
-  if (!superseded || (!superseded.fingerprints.length && !superseded.references.length)) return false;
-  return modifyPrivateFileAtomic(markerPath(directory, provider), current => {
-    if (current === undefined) return { unchanged: true, result: false };
-    const record = parseDeadKeyBuffer(current);
-    if (!record) return { unchanged: true, result: false };
-    if (!sameDeadKeyVersion(record, superseded)) return { unchanged: true, result: false };
     return { next: undefined, result: true };
   }, { createDir: false });
 }

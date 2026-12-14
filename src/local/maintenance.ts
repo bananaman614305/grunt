@@ -1,8 +1,6 @@
 import { diagnosticErrors } from './diagnostic-types.js';
-import { ensurePrivateDirectory, ensurePrivateSqliteFile, isSqliteBusy, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, isSqliteBusy, readPrivateJson, withSqliteLockFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import type { Client } from '@libsql/client';
 import { ID_PATTERN } from '../registry.js';
 
 export const MAINTENANCE_INTERVAL = 24 * 60 * 60 * 1000;
@@ -78,7 +76,7 @@ export class DailyMaintenance {
   scheduleRecovery(id: string, at: number) {
     if (this.closed || !time(at) || !this.ids().includes(id)) return;
     this.recoveries.set(id, at);
-    if (this.coordination) this.schedule();
+    if (this.started) this.schedule();
   }
   private recoveryAt(id: string) {
     const at = this.recoveries.get(id);
@@ -96,10 +94,8 @@ export class DailyMaintenance {
   private initialization: Promise<void> | undefined;
   private active: Promise<void> | undefined;
   private closed = false;
+  private started = false;
   private controller = new AbortController();
-  // A separate database supplies an OS-owned lock, released even if its owner
-  // crashes. Never lock the diagnostics database or wait on a sibling's probe.
-  private coordination: Client | undefined;
   constructor(private options: MaintenanceOptions) {}
   private now() { return (this.options.now ?? Date.now)(); }
   private gap() {
@@ -129,8 +125,8 @@ export class DailyMaintenance {
     return this.initialization ??= (async () => {
       await this.load();
       if (this.closed) return;
-      await this.openCoordination();
       await this.exclusive(async () => { await this.load(); this.reconcile(); await this.persist(); });
+      this.started = true;
       this.schedule();
     })();
   }
@@ -167,17 +163,19 @@ export class DailyMaintenance {
       if (entry) this.entries.set(id, entry);
     }
   }
-  private async openCoordination() {
-    const path = join(this.options.directory, 'maintenance-lock.db');
-    await ensurePrivateSqliteFile(path, { message: unsafeStateMessage });
-    const { createClient } = await import('@libsql/client');
-    this.coordination = createClient({ url: pathToFileURL(path).href });
-    await this.coordination.execute('PRAGMA busy_timeout=0');
-  }
   private async exclusive(work: () => Promise<void>) {
-    let transaction;
-    try { transaction = await this.coordination!.transaction('write'); }
-    catch (error) {
+    // A separate database supplies an OS-owned lock, released even if its owner
+    // crashes. Never lock the diagnostics database or wait on a sibling's probe.
+    try {
+      await withSqliteLockFile(
+        join(this.options.directory, 'maintenance-lock.db'),
+        async () => {
+          this.contentionUntil = 0;
+          await work();
+        },
+        { nonBlocking: true, unsafeMessage: unsafeStateMessage }
+      );
+    } catch (error) {
       // Contention is expected, not a maintenance/storage failure. A later
       // timer reads the latest schedule after the current owner releases it.
       if (isSqliteBusy(error)) {
@@ -186,9 +184,6 @@ export class DailyMaintenance {
       }
       throw error;
     }
-    this.contentionUntil = 0;
-    try { await work(); }
-    finally { try { await transaction.rollback(); } finally { transaction.close(); } }
   }
   private async persist() {
     await this.directory();
@@ -273,6 +268,5 @@ export class DailyMaintenance {
     // Do not race a timeout against a native process: a new check cannot start
     // until the callback actually settles and its resource cleanup finishes.
     await this.active;
-    this.coordination?.close();
   }
 }

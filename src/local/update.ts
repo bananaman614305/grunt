@@ -8,14 +8,13 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, serviceEnvironment, serviceEnvironmentTokens as environmentTokens } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, SERVICE_NAME, serviceEnvironment, serviceEnvironmentTokens as environmentTokens, systemdServiceProperty } from './service-helpers.js';
 import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { ResponseTooLarge, readBoundedBytes, readBoundedJson } from './http-transport.js';
 import { ensurePrivateDirectory } from './private-file.js';
 import { parsePort } from './daemon-client.js';
-import { isSafeServiceFile } from './service-helpers.js';
 import { runningRuntimeVersion } from './runtime-version.js';
 import { startWindowsService, stopWindowsService, windowsService, writeWindowsLauncher } from './windows-service.js';
 import {
@@ -102,9 +101,9 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
   }
   const recoveryRun = (binary: string, args: string[]) => run(binary, args, { env, timeout: 210000 });
   if (platform === 'linux') {
-    const identity = 'grunt.service';
+    const identity = `${SERVICE_NAME}.service`;
     const properties = ['LoadState', 'ExecStart', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment', 'ActiveState'];
-    const values = await Promise.all(properties.map(property => run('systemctl', ['--user', 'show', identity, '-p', property, '--value'], opts))).catch(() => undefined);
+    const values = await Promise.all(properties.map(property => systemdServiceProperty((binary, args) => run(binary, args, opts), property))).catch(() => undefined);
     if (!values || values[0]?.trim() !== 'loaded') throw failed('No installed Grunt service was found; run npx usegrunt setup first');
     const effective = serviceEnvironment(values[2] ?? '');
     const stateDirectory = gruntEnv('CONFIG_DIR', effective);

@@ -7,7 +7,7 @@ import { createLocalApp } from './api.js';
 import { approveDataSharing, DATA_SHARING_POLICIES, NUMES_DEEPSEEK_FLASH_CONSENT, readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 
 vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }));
 const originalPolicies = DATA_SHARING_POLICIES.map(policy => ({ ...policy }));

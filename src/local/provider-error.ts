@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { classifyHttpStatus } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { SourceError, providerFailureCauses } from './source-contract.js';
-import type { AccountParkingReason, ErrorCode, ProviderFailureCause } from './source-contract.js';
+import type { AccountParkingReason, ProviderFailureCause } from './source-contract.js';
 import { hasPromptPolicySignal } from './wire-inspection.js';
 
 export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-export { hasPromptPolicySignal, providerFailureCauses };
+export { classifyHttpStatus, hasPromptPolicySignal, providerFailureCauses };
 export type { ProviderFailureCause };
 
 export class PromptPolicyRefusal extends SourceError {
@@ -107,24 +108,6 @@ export function completionQuotaError(httpStatus: number): SourceError {
   return new SourceError('quota', 'Provider reported exhausted credits or quota', undefined, undefined, {
     transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus, failureReason: 'completion_billing'
   });
-}
-
-export function classifyHttpStatus(
-  status: number,
-  options: { retryAfter?: number; paymentAsRefusal?: boolean } = {}
-): { code: ErrorCode; cause: ProviderFailureCause } {
-  if (status === 401) return { code: 'logged_out', cause: 'auth_invalid' };
-  if (status === 402) {
-    return options.paymentAsRefusal
-      ? { code: 'refused', cause: 'banned' }
-      : { code: 'quota', cause: 'exhausted' };
-  }
-  if (status === 403) return { code: 'refused', cause: 'banned' };
-  if (status === 429) {
-    const short = options.retryAfter !== undefined && Number.isFinite(options.retryAfter) && options.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
-    return { code: 'quota', cause: short ? 'transient' : 'exhausted' };
-  }
-  return { code: 'upstream', cause: 'transient' };
 }
 
 export function classifyHttpFailure(options: {

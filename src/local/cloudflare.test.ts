@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { configure } from './main.js';
+import { configure } from './source-factory.js';
 import { Sources } from './source.js';
 import { writeVaultEntry } from './vault.js';
 

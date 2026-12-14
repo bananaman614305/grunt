@@ -61,15 +61,7 @@ export function validateToolConversation(request: ModelRequest): void {
   if (pending.size) throw refuse();
 }
 
-// JSON object key order is insignificant in both tool arguments and schema definitions.
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  if (value !== null && typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    return '{' + Object.keys(obj).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(obj[key])).join(',') + '}';
-  }
-  return JSON.stringify(value);
-}
+export { canonicalJson } from '../model-gate.js';
 
 // Harness tools declare their JSON Schema dialect. Claude Code 2.1.x emits
 // `"$schema": "https://json-schema.org/draft/2020-12/schema"` on every tool; the

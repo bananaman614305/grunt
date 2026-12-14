@@ -20,7 +20,8 @@ import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
-import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute, isQuotaLow } from './recovery.js';
+import { isQuotaLow } from './quota-policy.js';
+import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute } from './recovery.js';
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -32,7 +33,6 @@ import { installedRuntimeVersion } from './runtime-version.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
 import { configure } from './source-factory.js';
 
-export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
 
 function positive(value: string | undefined, fallback: number): number {
@@ -109,11 +109,12 @@ export function start(env = process.env) {
       const foregroundSession = Boolean(session && !session.background && session.owned.size);
       setupReleased ||= foreground && !foregroundSession;
       foreground = foregroundSession;
-      // Setup owns the Kilo route while it runs; afterwards keep the verified one.
-      anonymousKilo = session?.owned.has('kilo')
-        ? (session.background
-          ? (session.kiloAccount ? false : await readKiloRoute(directory) === 'anonymous')
-          : session.anonymousKilo === true)
+      // Setup owns the hybrid anonymous route while it runs; afterwards keep the verified one.
+      const hybridOwned = session ? [...session.owned].some(isHybridAnonymousProvider) : false;
+      anonymousKilo = hybridOwned
+        ? (session!.background
+          ? (session!.kiloAccount ? false : await readKiloRoute(directory) === 'anonymous')
+          : session!.anonymousKilo === true)
         : await readKiloRoute(directory) === 'anonymous';
       sources.pending.clear();
       for (const id of session?.pending ?? []) if (sources.sources.some(source => source.id === id)) sources.pending.add(id);

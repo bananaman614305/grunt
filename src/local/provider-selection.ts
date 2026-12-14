@@ -2,12 +2,14 @@ import {
   bundledRuntimeRegistry,
   disabledAdapters,
   hasShippedAppMigration,
+  hybridAnonymousAdapters,
   isDeclarativeAdapter,
   isDeclarativeAppAdapter,
   isRegistryRetired,
   isSupportedAdapter,
   knownAdapters,
   localOptInAdapterIds,
+  publicContextAdapters,
   scoutRetired
 } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
@@ -60,11 +62,11 @@ export function filterActiveSavedProviderIds(
 }
 
 export function isHybridAnonymousProvider(id: string): boolean {
-  return id === 'kilo';
+  return hybridAnonymousAdapters.has(id);
 }
 
 export function isPublicContextProvider(id: string, registry: Registry): boolean {
-  if (id === 'freepi') return true;
+  if (publicContextAdapters.has(id)) return true;
   const entry = registry.adapters.find(adapter => adapter.id === id);
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 }
