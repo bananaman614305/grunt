@@ -12,8 +12,6 @@ const {
   normalizeBenchmarkScore
 } = await tsImport('../src/model-gate.ts', import.meta.url);
 
-export { modelKey, normalizeBenchmarkScore, modelRecordErrors as validateCandidateRecords };
-
 export const DEFAULT_OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
 export const DEFAULT_BENCHMARKS_URL = 'https://www.tbench.ai/';

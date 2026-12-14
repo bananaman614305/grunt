@@ -19,14 +19,15 @@ import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider,
 import { AUTOMATIC_POOL_FILE, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
-import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, runHarness } from './harnesses.js';
+import { connectHarness, detectHarnesses, HARNESSES, onPath, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
+import { configurePi } from './pi-setup.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import { beginSetupSession, readKiloRoute } from './setup-session.js';
 import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult, SignupAttemptVerifyResult } from './signup-attempt.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, isSafeServiceFile, launchAgent, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceEnvironmentTokens, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty } from './service-helpers.js';
+import { bootoutService, isSafeServiceFile, launchAgent, readSystemdServiceEnvironment, SERVICE_NAME, serviceEntryReplacement, serviceEnvironment, serviceFilePath, systemdEnvironment, systemdQuote, systemdServiceProperty, UNSUPPORTED_SYSTEMD_ENV_ERROR } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
@@ -59,10 +60,7 @@ export async function command(binary: string, args: string[], interactive = fals
     child.once('error', () => reject(new Error(missingBinaryMessage(binary, `Could not run ${binary}`))));
     child.once('exit', code => {
       if (code === 0) { resolve(); return; }
-      const retryHint = binary === 'npm' && args[0] === 'install'
-        ? `npm ${args.join(' ')}`
-        : serviceStatusCommand();
-      reject(new Error(`${binary} failed; inspect its service status before retrying. Run: ${retryHint}`));
+      reject(new Error(`${binary} failed; inspect its service status before retrying. Run: ${serviceStatusCommand()}`));
     });
   });
   await (interactive ? withTerminal(run) : run());
@@ -173,6 +171,33 @@ async function enableLinger(signal?: AbortSignal) {
 }
 const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
 const supportedSourceId = (id: string, registry: Registry = bundledRuntimeRegistry) => isSupportedRuntimeAdapter(id, registry);
+async function readServiceEnvironment(
+  file: string,
+  linux: boolean,
+  read: (binary: string, args: string[]) => Promise<string>,
+  options: { requirePort?: boolean; requireLoaded?: boolean } = {}
+): Promise<{ env: NodeJS.ProcessEnv; hasEndpointOverride: boolean; trustedSources: boolean } | undefined> {
+  if (linux) {
+    if (options.requireLoaded && (await systemdServiceProperty(read, 'LoadState')).trim() !== 'loaded') return undefined;
+    const systemdEnv = await readSystemdServiceEnvironment(read);
+    return {
+      env: systemdEnv.env,
+      hasEndpointOverride: systemdEnv.hasEndpointOverride,
+      trustedSources: !systemdEnv.hasSelectionOverride
+    };
+  }
+  const plist = (key: string) => read('plutil', ['-extract', `EnvironmentVariables.${key}`, 'raw', '-o', '-', file]);
+  return {
+    env: {
+      GRUNT_CONFIG_DIR: await plist('GRUNT_CONFIG_DIR'),
+      GRUNT_DAEMON: await plist('GRUNT_DAEMON').catch(() => undefined),
+      GRUNT_SOURCES: await plist('GRUNT_SOURCES').catch(() => undefined),
+      ...(options.requirePort ? { GRUNT_PORT: await plist('GRUNT_PORT') } : {})
+    },
+    hasEndpointOverride: false,
+    trustedSources: true
+  };
+}
 async function readVerifiedServiceSources(directory: string): Promise<string[] | undefined> {
   const normalizedDir = resolve(directory);
   const run = async (binary: string, args: string[]) =>
@@ -192,24 +217,9 @@ async function readVerifiedServiceSources(directory: string): Promise<string[] |
     const contents = await readFile(file, 'utf8');
     const entry = join(normalizedDir, 'runtime', daemonFile);
     if (serviceEntryReplacement(contents, linux, join(dirname(entry), legacyDaemonFile), entry) === undefined) return;
-    let effective: NodeJS.ProcessEnv;
-    if (linux) {
-      const [loadState, envValue, files, unset] = await Promise.all(
-        ['LoadState', 'Environment', 'EnvironmentFiles', 'UnsetEnvironment'].map(property => systemdServiceProperty(run, property))
-      ) as [string, string, string, string];
-      if (loadState.trim() !== 'loaded') return;
-      const removedSettings = serviceEnvironmentTokens(unset).map(value => value.split('=', 1)[0]!);
-      const removed = Object.fromEntries(removedSettings.map(setting => [setting, '1']));
-      // EnvironmentFiles or UnsetEnvironment can override Environment; skip receipt recovery when ambiguous.
-      if (files.trim() || removed.GRUNT_CONFIG_DIR || removed.GRUNT_SOURCES || removed.GRUNT_DAEMON) return;
-      effective = serviceEnvironment(envValue);
-    } else {
-      effective = {
-        GRUNT_CONFIG_DIR: await run('plutil', ['-extract', 'EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw', '-o', '-', file]),
-        GRUNT_DAEMON: await run('plutil', ['-extract', 'EnvironmentVariables.GRUNT_DAEMON', 'raw', '-o', '-', file]).catch(() => undefined),
-        GRUNT_SOURCES: await run('plutil', ['-extract', 'EnvironmentVariables.GRUNT_SOURCES', 'raw', '-o', '-', file]).catch(() => undefined)
-      };
-    }
+    const readEnv = await readServiceEnvironment(file, linux, run, { requireLoaded: true });
+    if (!readEnv?.trustedSources) return;
+    const { env: effective } = readEnv;
     if (effective.GRUNT_CONFIG_DIR !== normalizedDir || effective.GRUNT_DAEMON !== '1') return;
     const raw = effective.GRUNT_SOURCES;
     if (raw === undefined) return;
@@ -407,15 +417,14 @@ export async function installBackgroundService(entry: string, env: Record<string
     const replacement = serviceEntryReplacement(contents, linux, join(dirname(entry), legacyDaemonFile), entry);
     if (replacement === undefined) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const property = (prop: string) => systemdServiceProperty(read, prop);
-    const plist = (key: string, format: string) => read('plutil', ['-extract', key, format, '-o', '-', file]);
-    const effective: NodeJS.ProcessEnv = linux ? serviceEnvironment(await property('Environment'))
-      : { GRUNT_CONFIG_DIR: await plist('EnvironmentVariables.GRUNT_CONFIG_DIR', 'raw'),
-        GRUNT_PORT: await plist('EnvironmentVariables.GRUNT_PORT', 'raw'),
-        GRUNT_SOURCES: await plist('EnvironmentVariables.GRUNT_SOURCES', 'raw').catch(() => undefined) };
+    const { env: effective, hasEndpointOverride, trustedSources } = (await readServiceEnvironment(file, linux, read, { requirePort: true }))!;
+    // Environment files or explicit removals can override Environment. Refuse
+    // an ambiguous endpoint rather than probing or saving the wrong port.
+    if (hasEndpointOverride) throw new Error(UNSUPPORTED_SYSTEMD_ENV_ERROR);
     if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error(`The existing Grunt service uses a different configuration directory; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const port = effective.GRUNT_PORT ?? '';
     parsePort(port, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}` });
-    const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
+    const serviceSources = trustedSources ? effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
     const uniqueServiceSources = serviceSources === undefined ? undefined : [...new Set(serviceSources)];
     const canWritePool = uniqueServiceSources !== undefined && (
       uniqueServiceSources.length > 0
@@ -1085,7 +1094,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (revised && smoked && harness) {
       try {
         await table.wait(`Configuring ${harness.name}`, () => (actions.connectHarness ?? connectHarness)(harness, port,
-          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
+          (binary, args, env, _timeoutMs, options) => runHarness(binary, args, env, 45000, { ...options, signal: session!.signal })), { tty: true, log: false });
         configured.set(harness.id, harness);
       } catch (error) {
         session.signal.throwIfAborted();

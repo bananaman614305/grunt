@@ -33,10 +33,23 @@ const LINUX_PACKAGE_MANAGERS: readonly (readonly [string, (pkgs: LinuxPackageNam
   ['xbps-install', pkgs => `sudo xbps-install -Sy ${pkgs.void ?? pkgs.generic}`],
   ['nix-env', pkgs => pkgs.nix ? `nix-env -iA nixpkgs.${pkgs.nix}` : undefined]
 ];
-const OS_RELEASE_MANAGERS: readonly (readonly [string, string])[] = [
-  ['debian', 'apt-get'], ['ubuntu', 'apt-get'], ['fedora', 'dnf'], ['rhel', 'dnf'], ['centos', 'dnf'],
-  ['arch', 'pacman'], ['alpine', 'apk'], ['suse', 'zypper']
+const LINUX_DISTRO_MANAGERS: readonly (readonly [readonly string[], string])[] = [
+  [['debian', 'ubuntu'], 'apt-get'],
+  [['fedora', 'rhel', 'centos'], 'dnf'],
+  [['arch'], 'pacman'],
+  [['alpine'], 'apk'],
+  [['suse'], 'zypper'],
+  [['void'], 'xbps-install']
 ];
+const OS_RELEASE_MANAGERS: readonly (readonly [string, string])[] = LINUX_DISTRO_MANAGERS
+  .filter(([, manager]) => manager !== 'xbps-install')
+  .flatMap(([distros, manager]) => distros.map(distro => [distro, manager] as const));
+
+const uniformLinuxPackages = (pkg: string, extras: Partial<LinuxPackageNames> = {}): LinuxPackageNames => ({
+  debian: pkg, rpm: pkg, arch: pkg, alpine: pkg, suse: pkg, generic: pkg, ...extras
+});
+const linuxManagerCommand = (manager: string, pkgs: LinuxPackageNames) =>
+  LINUX_PACKAGE_MANAGERS.find(([name]) => name === manager)?.[1](pkgs);
 
 /**
  * Inline script statements that return the install command for `pkg` on the
@@ -44,13 +57,12 @@ const OS_RELEASE_MANAGERS: readonly (readonly [string, string])[] = [
  * `linuxPackageInstallCommand`. They expect an `hc(binary)` PATH check.
  */
 function inlineLinuxInstallLookup(pkg: string): string {
-  const pkgs: LinuxPackageNames = { debian: pkg, rpm: pkg, arch: pkg, alpine: pkg, suse: pkg, generic: pkg };
-  const command = (manager: string) => LINUX_PACKAGE_MANAGERS.find(([name]) => name === manager)?.[1](pkgs);
+  const pkgs = uniformLinuxPackages(pkg);
   const byCommand = LINUX_PACKAGE_MANAGERS.flatMap(([manager, install]) => {
     const line = install(pkgs);
     return line ? [`if (hc(${JSON.stringify(manager)})) return ${JSON.stringify(line)};`] : [];
   });
-  const byRelease = OS_RELEASE_MANAGERS.map(([distro, manager]) => `if (osr.includes(${JSON.stringify(distro)})) return ${JSON.stringify(command(manager))};`);
+  const byRelease = OS_RELEASE_MANAGERS.map(([distro, manager]) => `if (osr.includes(${JSON.stringify(distro)})) return ${JSON.stringify(linuxManagerCommand(manager, pkgs))};`);
   return [...byCommand, 'let osr = ""; try { osr = readFileSync("/etc/os-release", "utf8").toLowerCase(); } catch {}', ...byRelease,
     `return "install ${pkg} with your system package manager";`].join(' ');
 }
@@ -223,7 +235,6 @@ const HARNESS_INSTALL_COMMANDS: Record<string, string> = {
 };
 
 
-/** The PATH value from `env`, matching the key case-insensitively on Windows. */
 export function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   if (platform !== 'win32') return env.PATH;
   return Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1];
@@ -282,17 +293,14 @@ function safeCliPath(path: string, platform: NodeJS.Platform): string {
  * command for the missing package without assuming apt-get exists.
  */
 function linuxDistroLookupCommand(pkgs: LinuxPackageNames): string {
-  const voidPkg = pkgs.void ?? pkgs.generic;
+  const arms = LINUX_DISTRO_MANAGERS.map(([distros, manager]) =>
+    `${distros.map(distro => `*${distro}*`).join('|')}) echo "Run: ${linuxManagerCommand(manager, pkgs)}" ;;`
+  );
   return [
     '. /etc/os-release 2>/dev/null;',
     'echo "OS: ${PRETTY_NAME:-unknown} (${ID:-unknown})";',
     'case "${ID:-} ${ID_LIKE:-}" in',
-    `*debian*|*ubuntu*) echo "Run: sudo apt-get update && sudo apt-get install -y ${pkgs.debian}" ;;`,
-    `*fedora*|*rhel*|*centos*) echo "Run: sudo dnf install -y ${pkgs.rpm}" ;;`,
-    `*arch*) echo "Run: sudo pacman -S --needed ${pkgs.arch}" ;;`,
-    `*alpine*) echo "Run: sudo apk add ${pkgs.alpine}" ;;`,
-    `*suse*) echo "Run: sudo zypper install -y ${pkgs.suse}" ;;`,
-    `*void*) echo "Run: sudo xbps-install -Sy ${voidPkg}" ;;`,
+    ...arms,
     `*) echo "Install package: ${pkgs.generic} (see \${HOME_URL:-your distro package index})" ;;`,
     'esac'
   ].join(' ');
@@ -311,7 +319,6 @@ function linuxPackageInstallCommand(
   return linuxDistroLookupCommand(pkgs);
 }
 
-/** Format a scannable CLI guidance message with an exact copy-pasteable command. */
 export function withRunHint(message: string, command: string, followUp?: string): string {
   const lines = [message, `Run: ${command}`];
   if (followUp) lines.push(`Then run: ${followUp}`);
@@ -366,11 +373,12 @@ export function npmInstallCommand(depEnv?: DependencyEnv): string {
     if (hasCommand('brew')) return 'brew install node@22 && brew link --overwrite --force node@22';
     return nodeInstallCommand(depEnv);
   }
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y npm';
-  if (hasCommand('dnf')) return 'sudo dnf install -y npm';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed npm';
-  if (hasCommand('apk')) return 'sudo apk add npm';
-  if (hasCommand('zypper')) return 'sudo zypper install -y npm';
+  const npmPkgs = uniformLinuxPackages('npm');
+  for (const [manager, install] of LINUX_PACKAGE_MANAGERS) {
+    if (manager === 'xbps-install' || manager === 'nix-env') continue;
+    const command = install(npmPkgs);
+    if (command && hasCommand(manager)) return command;
+  }
   return nodeInstallCommand(depEnv);
 }
 
@@ -378,10 +386,7 @@ export function bwrapInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'darwin') return 'xcode-select --install';
   if (platform === 'win32') return 'wsl --install';
-  return linuxPackageInstallCommand(
-    { debian: 'bubblewrap', rpm: 'bubblewrap', arch: 'bubblewrap', alpine: 'bubblewrap', suse: 'bubblewrap', nix: 'bubblewrap', generic: 'bubblewrap' },
-    hasCommand
-  );
+  return linuxPackageInstallCommand(uniformLinuxPackages('bubblewrap', { nix: 'bubblewrap' }), hasCommand);
 }
 
 export function uvInstallCommand(depEnv?: DependencyEnv): string {
@@ -410,7 +415,6 @@ export function python312InstallCommand(depEnv?: DependencyEnv): string | undefi
   return undefined;
 }
 
-/** Returns a command that installs a guaranteed Python 3.12+ runtime. */
 export function pythonInstallCommand(depEnv?: DependencyEnv): string {
   const direct = python312InstallCommand(depEnv);
   if (direct) return direct;
@@ -421,7 +425,6 @@ export function pythonInstallCommand(depEnv?: DependencyEnv): string {
     : `${uvCmd} && uv python install 3.12`;
 }
 
-/** Formats Mistral Vibe runtime recovery guidance (uv everywhere, plus verified Python 3.12 where supported). */
 export function mistralVibeRuntimeMessage(depEnv?: DependencyEnv): string {
   const lines = [
     'Mistral Vibe needs uv or Python 3.12+. Install either, then rerun usegrunt setup.',

@@ -3099,4 +3099,23 @@ class web:
       await sources.close();
     }
   });
+
+  it('classifies "Provider setup session ended" thrown from acquire as cancelled', async () => {
+    const dir = await tempDir();
+    const result = await runSignupAttempt({
+      id: 'kilo',
+      directory: dir,
+      skipPreflight: true,
+      acquire: async () => {
+        throw new Error('Provider setup session ended');
+      }
+    });
+    expect(result).toEqual({
+      id: 'kilo',
+      status: 'cancelled',
+      reused: false,
+      reason: 'cancelled',
+      stage: 'acquire'
+    });
+  });
 });

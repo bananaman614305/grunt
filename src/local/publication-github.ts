@@ -2,12 +2,12 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { HostRefusal, isGitSha, isGithubPagesUrl, publicationMarker, safeRelative } from './publication.js';
+import { HostRefusal, isGitSha, isGithubPagesUrl, publicationMarker } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationTransport } from './publication.js';
 import { privateProjectPath } from './project-paths.js';
+import { object, safeRelative } from './verification.js';
 
 type Json = Record<string, unknown>;
-const object = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
 const privateArtifact = (path: string) => privateProjectPath(path) || path.split('/').some(part => part === '.github' || part === '.gitmodules');
 const MAX_ARTIFACT_DIRECTORIES = 4000;
 const MAX_ARTIFACT_DEPTH = 32;

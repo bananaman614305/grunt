@@ -62,6 +62,45 @@ it('publishes listed adapters without scout receipts', async () => {
   expect(published.retired).not.toContain('opencode');
 });
 
+it('prefers openAiMigrations over declarativeMigrations consistently in effectiveAdapter', async () => {
+  const registry = {
+    ...baseRegistry(),
+    adapters: [{
+      id: 'dual-route',
+      kind: 'model' as const,
+      modalities: ['text' as const],
+      install: 'builtin:dual-route',
+      model: 'legacy-model'
+    }],
+    candidates: [],
+    retired: [],
+    openAiMigrations: {
+      'dual-route': {
+        baseUrl: 'https://openai.example.test',
+        modelsEndpoint: '/v1/models',
+        catalog: { equals: { id: 'openai-migrated-model' } }
+      }
+    },
+    declarativeMigrations: {
+      'dual-route': {
+        baseUrl: 'https://declarative.example.test',
+        modelsEndpoint: '/v1/models',
+        catalog: { equals: { id: 'declarative-migrated-model' } }
+      }
+    }
+  };
+  const result = await scan(
+    registry,
+    {},
+    {},
+    '2026-12-14',
+    async () => ({ status: 'ok', http: 200, models: ['openai-migrated-model'], free: [] })
+  );
+  expect(result.reports[0]?.endpoint).toBe('https://openai.example.test/v1/models');
+  expect(result.reports[0]?.evidence[0]?.expected).toEqual(['openai-migrated-model']);
+  expect(result.reports[0]?.evidence[0]?.present).toEqual(['openai-migrated-model']);
+});
+
 it.each([
   { status: 'ok', models: ['unlisted:free'], retired: true },
   { status: 'ok', models: [], incomplete: true, retired: false },

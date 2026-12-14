@@ -128,7 +128,32 @@ export interface UiCacheView {
   meta?: string;
 }
 
-// The live client inlines these with toString(), so they use only their arguments.
+export function fmtTokenSplit(t: { input: number; output: number; reasoning: number }, num: (n: unknown) => string): string {
+  return 'In ' + num(t.input) + ' · Out ' + num(t.output) + (t.reasoning > 0 ? ' (incl. ' + num(t.reasoning) + ' rsn)' : '');
+}
+
+export function fmtCompactTokens(input: number, output: number, reasoning: number, num: (n: unknown) => string): string {
+  return num(input) + 'i · ' + num(output) + 'o' + (reasoning > 0 ? ' (' + num(reasoning) + 'r)' : '');
+}
+
+export function fmtQuotaRemaining(
+  q: { tier: string; remaining?: number | null | undefined; limit?: number | null | undefined; unit?: string | null | undefined },
+  num: (n: unknown) => string,
+  shortUnit = true
+): string {
+  if (q.tier === 'verified') {
+    const unit = shortUnit ? (q.unit === 'tokens' ? 'tok' : q.unit || '') : (q.unit || '');
+    const hasLimit = typeof q.limit === 'number' && q.limit > 0;
+    const amount = hasLimit ? num(q.remaining ?? 0) + ' / ' + num(q.limit) : num(q.remaining ?? 0);
+    return (amount + ' ' + unit).trim();
+  }
+  if (q.tier === 'estimate') {
+    const unit = shortUnit ? (q.unit === 'tokens' ? 'tok' : 'req') : (q.unit || '');
+    return ('~' + num(q.remaining ?? 0) + ' / ' + num(q.limit ?? 0) + ' ' + unit).trim();
+  }
+  return 'Not reported';
+}
+
 export function cacheCardView(cs: UiCacheStats, num: (n: unknown) => string, exact: (n: unknown) => string): UiCacheView {
   if (cs.kind === 'none') return { meta: 'No attempts in window' };
   if (cs.kind === 'unreported') return { meta: 'Cache split unreported (0/' + num(cs.attempts) + ' attempts)' };
@@ -148,6 +173,17 @@ export function cacheRouteView(cs: UiCacheStats, num: (n: unknown) => string, ex
     return { pill: { text: 'Low sample', low: true }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' tok measured' + attempts };
   }
   return { pill: { text: cs.pctRounded + '% hit', low: false }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' measured' + attempts };
+}
+
+export function cacheChartView(cs: UiCacheStats, num: (n: unknown) => string, exact: (n: unknown) => string): UiCacheView {
+  if (cs.kind === 'none') return {};
+  if (cs.kind === 'unreported') return { meta: '· Cache unreported (0/' + cs.attempts + ' att)' };
+  const suffix = ' (' + num(cs.measured) + '/' + num(cs.attempts) + ' att)'
+    + (cs.unmeasuredInput > 0 ? ' · ' + num(cs.unmeasuredInput) + ' older/unreported' : '');
+  if (cs.kind === 'low_sample') {
+    return { pill: { text: 'Low sample', low: true }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' tok measured' + suffix };
+  }
+  return { pill: { text: cs.pctExact + '% hit', low: false }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' measured' + suffix };
 }
 
 export interface UiCooldownCounts {

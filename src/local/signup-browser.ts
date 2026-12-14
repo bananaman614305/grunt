@@ -200,7 +200,7 @@ export async function readSignupEmail(open: OpenSignupBrowser, signal: AbortSign
 
 function consentControl(control: Element, label: string) {
   const consent = /\b(?:terms|privacy|consent|cookies?|data sharing|marketing|training|observability|retention|optional)\b/i;
-  return guardedSignupChoice('', label) && ((control.role === 'checkbox' || control.type === 'checkbox')
+  return guardedSignupChoice(label) && ((control.role === 'checkbox' || control.type === 'checkbox')
     ? control.checked === false && consent.test(label)
     : /^(?:accept|allow|agree to) all(?: cookies)?[.!]?$/i.test(label));
 }
@@ -223,7 +223,7 @@ async function answerKeyNamePrompt(browser: Browser, scope: Pick<Page, 'contextI
   if (!Array.isArray(dialogs) || dialogs.length !== 1) return;
   const [dialog] = dialogs;
   if (dialog?.type !== 'prompt' || typeof dialog.id !== 'string' || typeof dialog.message !== 'string'
-    || !keyNamePrompt.test(dialog.message) || !guardedSignupChoice('', dialog.message)) return;
+    || !keyNamePrompt.test(dialog.message) || !guardedSignupChoice(dialog.message)) return;
   return browser.rpc('page.answerDialog', { ...scope, action: 'accept', dialogId: dialog.id, promptText: keyName }, call);
 }
 
@@ -478,7 +478,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
         await delay(1500, undefined, { signal });
         continue;
       }
-      if (!target || !guardedSignupChoice('', target.label)) {
+      if (!target || !guardedSignupChoice(target.label)) {
         return { stopped: googleConsent ? 'Google consent controls unavailable' : 'Google or GitHub sign-in needs verification' };
       }
       if (await click(target) && googlePage && !googleConsent && signupEmail) selectedGooglePage = page.pageId;
@@ -556,7 +556,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       previousPassiveAction = 'scroll';
       continue;
     }
-    if (args.action === 'click' && target && guardedSignupChoice('', label, choiceOptions)) {
+    if (args.action === 'click' && target && guardedSignupChoice(label, choiceOptions)) {
       const submit = target.control.inputType === 'submit' || target.control.type === 'submit';
       const submission = submit ? JSON.stringify([page.pageId, page.docGen, snapshot, label]) : undefined;
       if (submission !== undefined && submission === previousSubmission) {
@@ -603,7 +603,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
     }
     if (args.action === 'select' && ref && target && Number.isSafeInteger(args.option)) {
       const option = target.control.selectOptions?.[args.option! - 1];
-      if (option && guardedSignupChoice('', label) && guardedSignupChoice('', option.text)) {
+      if (option && guardedSignupChoice(label) && guardedSignupChoice(option.text)) {
         const result = recordAction('select', await browser.select(ref, option.text, scope, call), args.control);
         if (await reobserveAfterChange(result)) continue;
         getResult(result);
@@ -635,7 +635,7 @@ async function driveSignupSteps(input: SignupBrowserInput, progress: SignupProgr
       continue;
     }
     if (args.action === 'capture' && input.expectsKey && capturePage && ref
-      && /\b(?:copy|api key|access token|reveal|secret key)\b/i.test(label) && guardedSignupChoice('', label)) {
+      && /\b(?:copy|api key|access token|reveal|secret key)\b/i.test(label) && guardedSignupChoice(label)) {
       const reply = recordAction('capture', await browser.vaultCaptureFromPage({ ...scope, expectedOrigin: page.origin, target: ref,
         strategy: /\bcopy\b/i.test(label) ? 'copy_click' : 'element', name: input.provider, fieldName: 'api_key',
         operationId: randomUUID(), kind: 'api_key' }, call), args.control);

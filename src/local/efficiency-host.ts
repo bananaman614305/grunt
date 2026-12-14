@@ -440,5 +440,3 @@ export async function executionHostCommand(args: string[]) {
   try { const host = await openExecutionHost(policy, { timing: measurements.timing }); if (once) await host.tick(controller.signal); else await host.serve(controller.signal); }
   finally { process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop); await measurements.close(); await release(); }
 }
-
-export type { PublicationRecord };

@@ -74,7 +74,7 @@ it('completes one guarded Squire signup then checks newly captured metadata', as
   const { options, squire } = fixture(); squire.call.mockResolvedValueOnce({ credentials: [] }).mockResolvedValueOnce({ credentials: [key()] });
   await setupDeclarativeApi(millionseekAdapter, options); expect(squire.signup).toHaveBeenCalledTimes(1); expect(squire.signup).toHaveBeenCalledWith('100milionseek', 'https://100milionseek.top/signup', expect.stringContaining('Do not add a card')); expect(squire.call).toHaveBeenCalledTimes(2);
 });
-it.each([429, 'deadline', 401, 403])('persists a newly captured key when the first check ends with %s only if it can be retried', async status => {
+it.each([429, 'deadline', 401, 403])('rejects a newly captured key when account verification ends with %s', async status => {
   await recordDataSharingConsent(directory, ['millionseek']);
   const { options, squire } = fixture();
   squire.call.mockResolvedValueOnce({ credentials: [] }).mockResolvedValueOnce({ credentials: [key()] });
@@ -84,13 +84,9 @@ it.each([429, 'deadline', 401, 403])('persists a newly captured key when the fir
   });
   const setup = setupDeclarativeApi(millionseekAdapter, { ...options, fetcher });
   const file = join(directory, 'millionseek.json');
-  if (status === 401 || status === 403) {
-    await expect(setup).rejects.toThrow();
-    await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
-  } else {
-    await expect(setup).resolves.toBeUndefined();
-    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ token: 'synthetic' });
-  }
+  await expect(setup).rejects.toThrow();
+  await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(options.notify).not.toHaveBeenCalledWith(expect.stringMatching(/connected|reused/));
   expect(squire.signup).toHaveBeenCalledOnce();
   expect(fetcher).toHaveBeenCalledOnce();
 });

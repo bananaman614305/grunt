@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-14T19:30:00Z",
+  "published": "2026-12-14T20:57:58Z",
   "adapters": [
     {
       "id": "opencode",
@@ -241,6 +241,44 @@
         "policyVersion": "2026-12-08",
         "policyUrl": "https://cheapllm.shop/privacy",
         "name": "CheapLLM",
+        "setupKeyName": "Grunt Free"
+      }
+    },
+    {
+      "id": "nararouter",
+      "kind": "model",
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://router.bynara.id/register",
+      "model": "glm-5.3-flash-free",
+      "expires": "2027-02-28",
+      "hints": "On /register press 'Sign up with Google' and use the Squire-connected account, or reuse the existing NaraRouter login. Stay on the unfunded Free account. Open API keys and create one key named Grunt Free; restrict it to glm-5.3-flash-free if model restrictions are offered. Press 'Copy' when the secret is shown so it is stored, then finish. Grunt verifies the Free plan, zero available, held and spendable credit, zero USD equivalent, and access to glm-5.3-flash-free through /v1/me before accepting a new or saved key and before every request. Never add a card, top up, buy credits, upgrade, or select a paid model or model combo.",
+      "declarative": {
+        "baseUrl": "https://router.bynara.id",
+        "apiPath": "/v1/chat/completions",
+        "zeroPriceCheck": "none",
+        "account": {
+          "path": "/v1/me",
+          "equals": {
+            "account.plan": "free"
+          },
+          "zero": [
+            "credit.available",
+            "credit.held",
+            "credit.spendable",
+            "credit.usd_equivalent"
+          ],
+          "includes": {
+            "models": "glm-5.3-flash-free"
+          }
+        },
+        "stream": true,
+        "disclosure": "Prompts, code, tool definitions and tool results pass through NaraRouter to the upstream model provider or publisher account serving glm-5.3-flash-free. NaraRouter states zero prompt/output retention by default and no training on that content; request metadata and short-lived redacted error diagnostics are retained. Upstream retention and data-use terms apply and are not independently verified. Grunt requires the Free plan and zero available, held, spendable and USD-equivalent credit verified through /v1/me before each request. Never fund the account or add a payment method; the catalog also advertises PAYG pricing.",
+        "policyVersion": "2026-12-02",
+        "policyUrl": "https://router.bynara.id/privacy",
+        "name": "NaraRouter",
         "setupKeyName": "Grunt Free"
       }
     },

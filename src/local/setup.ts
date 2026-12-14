@@ -56,16 +56,19 @@ import { SquireNativeCrashError } from './squire-client-path.js';
 import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, isOwnerActionError, isSquireUpgradeOrProfileError, isTransientProviderFailure, setupFailureReason } from './setup-failure.js';
 import { removePrivateFile } from './private-file.js';
 import { currentAttemptTracker } from './signup-attempt.js';
-import type { SignupAttemptRollbackTracker } from './signup-attempt.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { abortable } from './http-transport.js';
 
-import { matchApiKeyCredential, redactUntrustedText, sanitizeSquireReason } from './setup-squire.js';
+import { matchApiKeyCredential, redactUntrustedText } from './setup-squire.js';
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSetupClient } from './setup-squire.js';
-export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gtw.ai.id/masuk', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
+export const PROVIDERS: Record<string, string> = {
+  groq: 'https://console.groq.com/keys',
+  kilo: 'https://app.kilo.ai/profile',
+  nvidia: 'https://build.nvidia.com/settings/api-keys'
+};
 export type Provider = keyof typeof PROVIDERS;
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
 // Select only diagnostic text, never serialize the browser result or vault data.
@@ -103,7 +106,7 @@ export class SetupFailure extends SetupRefusal {
 // The provider's own HTTP 401 or 403 to a request with the saved key.
 const rejectedStatus = (error: unknown) => error instanceof SourceError && [401, 403].includes(error.diagnostics?.httpStatus ?? 0) ? error.diagnostics!.httpStatus : undefined;
 
-export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } ) {
+export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean } ) {
   const dropped: string[] = [];
   const reused: string[] = [];
   const ownerActions = new Map<string, string>();
@@ -300,12 +303,10 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
   directory: string; registry: Registry; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
   onAccessReused?: (id: string) => void;
-  tracker?: SignupAttemptRollbackTracker;
   skipPreflight?: boolean;
 }): Promise<'reused' | void> {
   const { id } = adapter;
   const { directory, registry, signal } = options;
-  const tracker = options.tracker ?? currentAttemptTracker();
   const { receipt, billingChecks } = adapter.declarative.compatibleApi!;
   if (!isVaultProvider(id)) throw new Error(`Unsupported vault provider ${id}`);
   const source = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry });
@@ -423,7 +424,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
   } : undefined;
   try {
     const result = await setupProviders(squire, { hasKey, addGrant, ...(addVerifiedGrant ? { addVerifiedGrant } : {}) }, {
-      ...options, providers: [id], ...(staged ? { stageExport: true } : {}), ...(tracker ? { tracker } : {})
+      ...options, providers: [id], ...(staged ? { stageExport: true } : {})
     });
     if (result.ownerActions.has(id)) throw new SetupOwnerAction(result.ownerActions.get(id)!);
     if (result.dropped.length) throw new Error(`${id} setup incomplete; rerun usegrunt setup`);
@@ -734,7 +735,7 @@ export class BrowserSquire implements SetupSquire {
       const raw = error instanceof Error ? error.message : String(error);
       const ownerReason = classifyOwnerActionStop(raw);
       if (ownerReason) throw new SetupOwnerAction(ownerReason, raw);
-      const reason = sanitizeSquireReason(raw);
+      const reason = redactUntrustedText(raw);
       const wrapped = new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
       if (error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
         (wrapped as Error & { code?: string }).code = (error as { code: string }).code;
@@ -1074,9 +1075,8 @@ export async function bootstrapKilo(
   squire: SetupSquire,
   directory: string,
   notify: (line: string) => void,
-  options: { fetcher?: typeof fetch; signal?: AbortSignal; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } = {}
+  options: { fetcher?: typeof fetch; signal?: AbortSignal; onAccessReused?: (id: string) => void; skipPreflight?: boolean } = {}
 ): Promise<'reused' | void> {
-  const tracker = options.tracker ?? currentAttemptTracker();
   const kiloGrantPath = join(directory, 'kilo.json');
   const result = await setupProviders(squire, {
     addGrant: async (_provider, grant) => {
@@ -1103,7 +1103,6 @@ export async function bootstrapKilo(
     directory,
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.onAccessReused ? { onAccessReused: options.onAccessReused } : {}),
-    ...(tracker ? { tracker } : {}),
     ...(options.skipPreflight ? { skipPreflight: true } : {})
   });
   if (result.ownerActions.has('kilo')) throw new SetupOwnerAction(result.ownerActions.get('kilo')!);
@@ -1111,7 +1110,7 @@ export async function bootstrapKilo(
   return result.reused.includes('kilo') ? ('reused' as const) : undefined;
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean; tracker?: SignupAttemptRollbackTracker } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean } = {}) {
   const location = options.directory ?? configRoot();
   const currentRegistry = options.registry?.() ?? bundledRuntimeRegistry;
   if (!options.skipPreflight) {
@@ -1142,7 +1141,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
     if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
   }
-  const tracker = options.tracker ?? currentAttemptTracker();
   const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
   if (options.squire instanceof BrowserSquire && options.registry) options.squire.useRegistry(options.registry);
   const squire = options.squire ?? owned!;
@@ -1286,7 +1284,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         directory: location, registry: currentRegistry, notify, signal: options.signal, ...reuseOpt,
         ...(options.background !== undefined ? { background: options.background } : {}),
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
-        ...(tracker ? { tracker } : {}),
         ...(options.skipPreflight ? { skipPreflight: true } : {})
       }));
     }
@@ -1321,7 +1318,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           providers: ['nvidia'], notify, directory: location, ...signalOpt, ...reuseOpt,
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
-          ...(tracker ? { tracker } : {}),
           ...(options.skipPreflight ? { skipPreflight: true } : {})
         });
         if (result.ownerActions.has('nvidia')) throw new SetupOwnerAction(result.ownerActions.get('nvidia')!);

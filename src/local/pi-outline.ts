@@ -1,6 +1,7 @@
 import { extname } from 'node:path';
 import { Language, Parser, type Node as SyntaxNode } from 'web-tree-sitter';
 import { PI_GRAMMAR_SPECS, resolvePiGrammarAsset } from './pi-bundles.js';
+import { PI_OUTLINE_BANNER, PI_OUTLINE_OMITTED_BANNER } from './pi-file-utils.js';
 
 export type OutlineGrammarName = 'html' | 'javascript' | 'typescript' | 'tsx' | 'css' | 'python';
 
@@ -682,7 +683,6 @@ async function extractHtmlFallback(content: string, explicitDir?: string): Promi
     });
   }
 
-  // The fallback recognizes a fixed set of landmarks and includes their IDs when present.
   const lines = content.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
@@ -791,10 +791,10 @@ export async function generateOutline(
     maxEntries,
     maxBytes
   );
-  const header = `[Outline of ${filePath} (${totalLines} lines) — showing structure instead of full dump. Use read({ path: ${JSON.stringify(filePath)}, offset: <start>, limit: <count> }) to inspect lines, or full: true for the entire file.]`;
+  const header = PI_OUTLINE_BANNER(filePath, totalLines);
   const parts = [header, ...lines];
   if (omitted > 0) {
-    parts.push(`[... ${omitted} more outline entries omitted; use read({ path: ${JSON.stringify(filePath)}, offset, limit }) to inspect specific sections.]`);
+    parts.push(PI_OUTLINE_OMITTED_BANNER(omitted, filePath));
   }
   return parts.join('\n');
 }

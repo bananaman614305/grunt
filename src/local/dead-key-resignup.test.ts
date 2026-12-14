@@ -671,56 +671,53 @@ describe('dead key detection, background resignup queue, and verification before
     }
   });
 
-  it('limits key-replacement rotation strictly to the full rejected key identity from the observed control or key row', () => {
+  it('limits key-replacement rotation strictly to the full rejected key identity from the observed control label', () => {
     // Account, plan, and destructive controls are blocked with and without allowKeyReplacement.
     for (const opts of [{}, { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] }] as const) {
-      expect(guardedSignupChoice('btn', 'Close account', opts)).toBe(false);
-      expect(guardedSignupChoice('btn', 'Cancel plan', opts)).toBe(false);
-      expect(guardedSignupChoice('btn', 'Delete account', opts)).toBe(false);
-      expect(guardedSignupChoice('btn', 'Delete API key', opts)).toBe(false);
-      expect(guardedSignupChoice('btn', 'Revoke API key', opts)).toBe(false);
-      expect(guardedSignupChoice('btn', 'Upgrade plan', opts)).toBe(false);
+      expect(guardedSignupChoice('Close account', opts)).toBe(false);
+      expect(guardedSignupChoice('Cancel plan', opts)).toBe(false);
+      expect(guardedSignupChoice('Delete account', opts)).toBe(false);
+      expect(guardedSignupChoice('Delete API key', opts)).toBe(false);
+      expect(guardedSignupChoice('Revoke API key', opts)).toBe(false);
+      expect(guardedSignupChoice('Upgrade plan', opts)).toBe(false);
     }
 
     // Creating a new key stays allowed even when no rotation identity is established.
-    expect(guardedSignupChoice('btn', 'Create new API key', { allowKeyReplacement: true })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Create API key')).toBe(true);
+    expect(guardedSignupChoice('Create new API key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('Create API key')).toBe(true);
 
     // Without an established rejected key identity, all rotations are blocked.
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt-free-kilo', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for grunt-free-kilo', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for grunt', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('Regenerate API key', { allowKeyReplacement: true })).toBe(false);
 
-    // Partial prefix matches, separator changes (hyphen vs underscore vs space), and control-ID collisions must NEVER authorize rotation.
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt_free_kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt free kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'], rowText: 'grunt_free_kilo' })).toBe(false);
-    expect(guardedSignupChoice('grunt', 'Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('grunt-free-kilo', 'Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
-    expect(guardedSignupChoice('grunt', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    // Partial prefix matches and separator changes (hyphen vs underscore vs space) must NEVER authorize rotation.
+    expect(guardedSignupChoice('Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for grunt_free_kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for grunt free kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
 
     // Unrelated account controls and other named keys stay blocked.
-    expect(guardedSignupChoice('btn', 'Reset password', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Reset 2FA', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Reset account', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Reset', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Reset settings', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for production', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate API key for staging', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Rotate personal API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset password', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset 2FA', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset account', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset settings', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for production', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate API key for staging', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Rotate personal API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
 
-    // Exact full-identity matches from the observed control label or key row are permitted ONLY when allowKeyReplacement is true.
-    expect(guardedSignupChoice('btn', 'Regenerate grunt API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Rotate API key for grunt-free-kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Reset grunt-free-kilo key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
-    expect(guardedSignupChoice('btn', 'grunt-free-kilo: Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'], rowText: 'grunt-free-kilo' })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'], rowText: 'grunt QA' })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Regenerate grunt API key', { replacementKeyNames: ['grunt'] })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Reset grunt-free-kilo key', { replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    // Exact full-identity matches from the observed control label are permitted ONLY when allowKeyReplacement is true.
+    expect(guardedSignupChoice('Regenerate grunt API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(true);
+    expect(guardedSignupChoice('Rotate API key for grunt-free-kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
+    expect(guardedSignupChoice('Reset grunt-free-kilo key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
+    expect(guardedSignupChoice('grunt-free-kilo: Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(true);
+    expect(guardedSignupChoice('Regenerate grunt API key', { replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('Reset grunt-free-kilo key', { replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
   });
 
   it('does not mark a replacement key dead when no snapshot existed at dispatch or when transport carries an older fingerprint', async () => {

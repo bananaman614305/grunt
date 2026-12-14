@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { clientTextBlocks, messageText } from './source-contract.js';
@@ -86,12 +87,23 @@ export function taskText(value: string): string {
 export function taskTurns(request: ModelRequest): string[] {
   return userTurns(request).map(taskText).filter(s => s.length > 0);
 }
+export const HARNESS_NAMES = ['Pi', 'Codex', 'OpenCode', 'Claude Code'] as const;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const formatHarnessReadinessPrompt = (tool: string, check: string) =>
+  `Reply only: grunt is ready for ${tool} (check ${check}). Do not use tools or change files.`;
+// Free services refuse a message repeated word for word as automated use, so each check differs.
+export const harnessReadinessPrompt = (tool: (typeof HARNESS_NAMES)[number]) =>
+  formatHarnessReadinessPrompt(tool, String(randomInt(1000, 10000)));
+const HARNESS_READINESS_PATTERN = escapeRegExp(formatHarnessReadinessPrompt('\0TOOL\0', '\0CHECK\0'))
+  .replace('\0TOOL\0', `(?:${HARNESS_NAMES.map(escapeRegExp).join('|')})`)
+  .replace('\0CHECK\0', '\\d+');
+const HOUSEKEEPING_SIDE_RE = new RegExp(`^(?:generate a concise title for this conversation\\.?|quota (?:probe|check)\\.?|warm[- ]?up (?:probe|check)\\.?|${HARNESS_READINESS_PATTERN})$`, 'i');
+
 export function housekeeping(request: ModelRequest): string | undefined {
   const instructions = request.messages.filter(m => m.role === 'system' || m.role === 'developer').map(m => messageText(m.content)).join('\n').replace(/^x-anthropic-billing-header:[^\n]*\n?/gm, '').replace(/^You are Claude Code, Anthropic's official CLI for Claude\.\n?/gm, '').trimStart();
-  const side = /^(?:generate a concise title for this conversation\.?|quota (?:probe|check)\.?|warm[- ]?up (?:probe|check)\.?|reply only: grunt is ready for (?:Pi|Codex|OpenCode|Claude Code) \(check \d+\)\. do not use tools or change files\.)$/i;
   const sideLines = instructions.split('\n').map(line => line.trim()).filter(Boolean);
   const claudeTitle = /^You are naming a coding session so the user can pick it out of a long list of sessions\./.test(instructions);
-  if (!claudeTitle && (!sideLines.length || !sideLines.every(line => side.test(line)))) return;
+  if (!claudeTitle && (!sideLines.length || !sideLines.every(line => HOUSEKEEPING_SIDE_RE.test(line)))) return;
   const first = userTurns(request)[0];
   const text = claudeTitle ? first?.match(/<session>\n([\s\S]*?)\n<\/session>/)?.[1] : first;
   const reply = text?.replace(/\s+/g, ' ').slice(0, 80) || 'Ready';

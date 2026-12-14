@@ -6,7 +6,10 @@ import { dirname, join, resolve } from 'node:path';
 import { openPrivateFile, syncDirectory, writeAtomicPrivateFileUnlocked } from './private-read.js';
 import { acquireProcessLease, isProcessLeaseAlive } from './lease-lock.js';
 import { SetupRefusal } from './setup-failure.js';
+import { combine, objectOrEmpty } from './config-helpers.js';
+import type { ConfigChange as Change } from './config-helpers.js';
 import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource, stampPiModuleReferences } from './pi-bundles.js';
+import type { PiBundleName } from './pi-bundles.js';
 
 export const PI_WORKING_CONTEXT_TOKENS = 262144;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
@@ -465,15 +468,4 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   if (primary.length !== 1 || !managedPiModel(primary[0]!)) return { changed: false };
   return updatePiProfile(current, selected, models, port, env, options, true);
 }
-type Change = { changed: boolean; backup?: string | undefined };
-export const objectOrEmpty = (value: unknown, what: string) => {
-  if (value === undefined) return {};
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${what}`);
-  return value as Record<string, unknown>;
-};
-export const combine = (...changes: Change[]): Change => {
-  const written = changes.filter(change => change.changed);
-  return written.length ? { changed: true, backup: written.find(change => change.changed && change.backup)?.backup } : { changed: false };
-};
-type PiBundleName = keyof typeof PI_BUNDLES;
 

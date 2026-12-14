@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { POSTHOG_QUERY_URL } from './posthog-query.mjs';
+import { queryPostHog } from './posthog-query.mjs';
 
 const quorumSize = 3;
 const fields = { ok: 'ok', okTool: 'ok_tool', toolFault: 'tool_fault', transientFail: 'transient_fail',
@@ -52,13 +52,7 @@ export function buildSignals(rows, listed, now = new Date()) {
 }
 
 async function queryRows(key, daily) {
-  const response = await fetch(POSTHOG_QUERY_URL, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
-    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: { kind: 'HogQLQuery', query: fleetQuery(daily) } })
-  });
-  if (!response.ok) throw new Error(`PostHog query failed (HTTP ${response.status})`);
-  const { columns, results } = await response.json();
+  const { columns, results } = await queryPostHog(key, { query: { kind: 'HogQLQuery', query: fleetQuery(daily) } });
   return results.map(values => Object.fromEntries(columns.map((column, i) => [column, values[i]])));
 }
 

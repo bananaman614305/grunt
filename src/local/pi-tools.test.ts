@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateOutline } from './pi-outline.js';
-import { bundlePiModule, copyPiGrammars, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-bundles.js';
+import { bundlePiModule, copyPiGrammars, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE } from './pi-bundles.js';
+const PI_TOOLS_MODULE_FILE = PI_BUNDLES.tools.file;
 import { createEditToolDefinition, createReadToolDefinition, hashLine, registerGruntPiTools, type PiToolDefinition } from './pi-tools.js';
 
 let tempDirs: string[] = [];

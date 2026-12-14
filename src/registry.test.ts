@@ -58,6 +58,37 @@ it.each([
   { adapters: [bundledRegistry.adapters[0], bundledRegistry.adapters[0]] }
 ])('rejects invalid registries: %j', invalid => { expect(() => validateRegistry({ ...bundledRegistry, ...invalid })).toThrow(); });
 
+it('ships NaraRouter with only the qualified free model and a cardless zero-spend setup', () => {
+  const adapter = bundledRegistry.adapters.find(entry => entry.id === 'nararouter')!;
+  expect(adapter).toMatchObject({
+    install: 'declarative:openai', model: 'glm-5.3-flash-free',
+    signup: 'https://router.bynara.id/register',
+    declarative: {
+      baseUrl: 'https://router.bynara.id', apiPath: '/v1/chat/completions',
+      zeroPriceCheck: 'none',
+      account: {
+        path: '/v1/me', equals: { 'account.plan': 'free' },
+        zero: ['credit.available', 'credit.held', 'credit.spendable', 'credit.usd_equivalent'],
+        includes: { models: 'glm-5.3-flash-free' }
+      },
+      policyVersion: '2026-12-02', policyUrl: 'https://router.bynara.id/privacy'
+    }
+  });
+  expect(adapterErrors(adapter)).toEqual([]);
+  expect(catalogPolicyErrors({ ...bundledRegistry, adapters: [adapter] })).toEqual([]);
+  expect(adapter).not.toHaveProperty('models');
+  expect(adapter.declarative).not.toHaveProperty('modelsEndpoint');
+  expect(adapter.declarative).not.toHaveProperty('catalog');
+  expect(adapter.hints).not.toContain('Lifetime spend limit');
+  expect(adapter.hints).not.toContain('Accept the terms and all consent options');
+  expect(adapter.hints).toContain('Never add a card');
+  expect(publishedRegistry(bundledRegistry, Date.parse('2026-12-14T12:00:00Z')).adapters).toContainEqual(adapter);
+  expect(effectiveModelScore(adapter.id, adapter.model!, bundledRegistry.modelScores!)).toBe(96.1);
+  expect(dispatchGate.run({ automatic: true }, () => catalogModelOrder(adapter, [
+    'glm-5.4', 'glm-5.3-flash', 'glm-5.3-flash-free'
+  ]))).toEqual(['glm-5.3-flash-free']);
+});
+
 it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar settings', id => {
   const registry = structuredClone(id === 'kilo' ? rawKiloRegistry : bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;

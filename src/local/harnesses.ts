@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -7,13 +7,13 @@ import { isAbsolute, join } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
+import { combine, objectOrEmpty } from './config-helpers.js';
+import type { ConfigChange as Change } from './config-helpers.js';
 import { defaultHasCommand, missingBinaryMessage } from './dependency-hints.js';
-import { combine, configurePi, objectOrEmpty, piProfilePath } from './pi-setup.js';
+import { harnessReadinessPrompt as prompt } from './harness.js';
+import { configurePi, piProfilePath } from './pi-setup.js';
 import { writeAtomicPrivateFileUnlocked } from './private-read.js';
 import { killProcessGroup } from './process-utils.js';
-export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS,
-  PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES,
-  getPiSessionExtensionSource, configurePi, migrateManagedPiWorkingContext } from './pi-setup.js';
 
 export async function writeConfig(path: string, text: string, mode = 0o600) {
   let old: Buffer | undefined;
@@ -28,7 +28,6 @@ export async function writeConfig(path: string, text: string, mode = 0o600) {
   await writeAtomicPrivateFileUnlocked(path, text, { mode });
   return { changed: true, backup } as const;
 }
-type Change = { changed: boolean; backup?: string | undefined };
 async function readJson(path: string, what: string) {
   try { return objectOrEmpty(JSON.parse(await readFile(path, 'utf8')), what); }
   catch (error) {
@@ -137,8 +136,6 @@ export async function configureClaude(port = 8788): Promise<Change> {
   return writeConfig(claudeProfilePath(), JSON.stringify({ env: claudeEnv(port) }, null, 2) + '\n');
 }
 
-// Free services refuse a message repeated word for word as automated use, so each check differs.
-const prompt = (tool: string) => `Reply only: grunt is ready for ${tool} (check ${randomInt(1000, 10000)}). Do not use tools or change files.`;
 export interface Harness {
   id: 'pi' | 'codex' | 'opencode' | 'claude';
   name: string;
@@ -238,7 +235,7 @@ export async function runHarness(binary: string, args: string[], env: Record<str
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) onAbort();
       let stdout = '', stderr = '', limited = false;
-      const outputWatcher = 'watchOutput' in options ? options.watchOutput : binary === 'opencode' ? watchOpenCodeOutput : undefined;
+      const outputWatcher = options.watchOutput;
       const watch = (text: string) => {
         const issue = outputWatcher?.(text);
         if (limited || !issue) return;

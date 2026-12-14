@@ -53,7 +53,7 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   const all = snapshot.sources;
   const visible = all.filter(s => s.state !== 'disabled' || options.showDisabled);
   const selectedIndex = Math.max(0, Math.min(visible.length - 1, options.selected ?? 0));
-  const stateOf = (source: SourceSnapshot) => offline ? 'unknown' : approvals.has(source.id) && !source.active ? 'approval' : source.state;
+  const stateOf = (source: SourceSnapshot) => offline ? 'unknown' : source.state;
   const counts = new Map<string, number>();
   for (const source of all) { const state = stateOf(source); counts.set(state, (counts.get(state) ?? 0) + 1); }
   const lines: string[] = [];

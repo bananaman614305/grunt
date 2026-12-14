@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { isPublicResolvedAddress } from './ip-safety.js';
-import { detectPiImageMime, resolveExistingPiPath } from './pi-file-utils.js';
+import { detectPiWebImageMime, resolveLiteralOrPiPath } from './pi-file-utils.js';
 import { resolveGruntBaseUrl } from './pi-resume.js';
 import type { PiSessionContext, RuntimeEntry } from './pi-session-types.js';
 
@@ -321,7 +321,7 @@ export function registerGruntWebTools(registerTool: (tool: object) => void) {
       let file;
       let bytes;
       try {
-        fullPath = resolveExistingPiPath(imagePath, ctx?.cwd || process.cwd(), { literalFirst: true });
+        fullPath = resolveLiteralOrPiPath(imagePath, ctx?.cwd || process.cwd());
         file = await open(fullPath, OPEN_READ_FLAGS);
         const info = await file.stat();
         if (!info.isFile()) return textResult('Cannot inspect ' + imagePath + ': path is not a file.');
@@ -339,7 +339,7 @@ export function registerGruntWebTools(registerTool: (tool: object) => void) {
         await file?.close().catch(() => {});
       }
 
-      const mime = detectPiImageMime(bytes, { broadFormats: true });
+      const mime = detectPiWebImageMime(bytes);
       if (!mime) return textResult('Cannot inspect ' + imagePath + ': unsupported image format (expected PNG, JPEG, WEBP, or GIF).');
 
       let response;
