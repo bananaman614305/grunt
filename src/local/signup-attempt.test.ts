@@ -2429,7 +2429,10 @@ class NousPortalAdapter:
             return {'api_key': 'hermes-temp-bearer'}
         data = json.load(open(os.path.join(os.environ['HERMES_HOME'], 'auth.json')))
         nous_state = data['providers']['nous']
-        return {'api_key': nous_state.get('access_token') or nous_state.get('agent_key')}
+        access_token = nous_state.get('access_token')
+        if not isinstance(access_token, str) or not access_token:
+            raise RuntimeError('No access token found for Nous Portal login.')
+        return {'api_key': access_token}
     def get_retry_credential(self):
         auth_path = os.path.join(os.environ['HERMES_HOME'], 'auth.json')
         data = json.load(open(auth_path))
@@ -2645,6 +2648,59 @@ class web:
       const effectiveAccessTokenAdmitted = await runNousVerify();
       expect(effectiveAccessTokenAdmitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
       expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
+
+      // 6. Removing access_token completely while leaving cached agent_key at its verified value
+      //    must keep Nous on hold rather than falling back to agent_key.
+      await session.hold('nous');
+      await writeNousAuth('hermes-verified-tok', 'hermes-verified-tok');
+
+      const missingAccessTokenSession: SetupSession = {
+        ...session,
+        release: async (id, opts) => {
+          await withNousAuthStoreLock(dir, async () => {
+            await writeFile(authPath, JSON.stringify({
+              active_provider: 'nous',
+              providers: { nous: { type: 'oauth', agent_key: 'hermes-verified-tok' } }
+            }), { mode: 0o600 });
+          }, { env });
+          return session.release(id, opts);
+        }
+      };
+
+      const missingAccessToken = await runSignupAttempt({
+        id: 'nous',
+        directory: dir,
+        session: missingAccessTokenSession,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('nous');
+          sources.verifying.add('nous');
+          try {
+            await sources.complete({
+              model: 'nous',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('nous');
+            sources.pending.delete('nous');
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(missingAccessToken).toEqual({
+        id: 'nous',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(true);
     } finally {
       await sources.close();
     }

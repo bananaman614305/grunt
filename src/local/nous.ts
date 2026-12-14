@@ -358,75 +358,32 @@ export function nousBearerVersion(token: string): string {
   return `nous:bearer:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
 }
 
-function parseExpiryMs(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value > 1e12 ? value : value * 1000;
-  }
-  if (typeof value === 'string' && value.trim()) {
-    const numeric = Number(value);
-    if (Number.isFinite(numeric)) return numeric > 1e12 ? numeric : numeric * 1000;
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
-}
-
-function pickEffectiveNousBearer(record: Record<string, unknown>, now = Date.now()): string | undefined {
-  // Matches Hermes auth_nous.py (_NousRuntimeResolve / _select_nous_invoke_jwt):
-  // access_token is the authoritative invoke JWT and overrides any cached agent_key copy.
-  if ('access_token' in record) {
-    const accessToken = record.access_token;
-    return typeof accessToken === 'string' && accessToken.trim()
-      ? accessToken.trim()
-      : undefined;
-  }
-  const candidates: Array<{ token: string; expired: boolean }> = [];
-  for (const [tokenKey, expiryKey] of [
-    ['agent_key', 'agent_key_expires_at'],
-    ['api_key', 'expires_at'],
-    ['token', 'expires_at']
-  ] as const) {
-    const raw = record[tokenKey];
-    if (typeof raw !== 'string' || !raw.trim()) continue;
-    const expiryMs = parseExpiryMs(record[expiryKey]);
-    candidates.push({ token: raw.trim(), expired: expiryMs !== undefined && expiryMs <= now });
-  }
-  return (candidates.find(entry => !entry.expired) ?? candidates[0])?.token;
+function pickEffectiveNousBearer(record: Record<string, unknown>): string | undefined {
+  // Matches pinned Hermes (hermes_cli/auth.py resolve_nous_access_token /
+  // resolve_nous_runtime_credentials): access_token is required and overrides
+  // any cached agent_key; when access_token is absent, never fall back to agent_key.
+  const accessToken = record.access_token;
+  return typeof accessToken === 'string' && accessToken.trim()
+    ? accessToken.trim()
+    : undefined;
 }
 
 function extractStoredNousBearer(raw: unknown): string | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const root = raw as Record<string, unknown>;
-  const providers = root.providers && typeof root.providers === 'object' && !Array.isArray(root.providers)
-    ? root.providers as Record<string, unknown>
-    : undefined;
-  const providerNous = providers?.nous && typeof providers.nous === 'object' && !Array.isArray(providers.nous)
-    ? providers.nous as Record<string, unknown>
-    : undefined;
-  if (providerNous) {
-    return pickEffectiveNousBearer(providerNous);
+  if (root.providers && typeof root.providers === 'object' && !Array.isArray(root.providers)) {
+    const providerNous = (root.providers as Record<string, unknown>).nous;
+    return providerNous && typeof providerNous === 'object' && !Array.isArray(providerNous)
+      ? pickEffectiveNousBearer(providerNous as Record<string, unknown>)
+      : undefined;
   }
-  const systems = root.systems && typeof root.systems === 'object' && !Array.isArray(root.systems)
-    ? root.systems as Record<string, unknown>
-    : undefined;
-  const legacyNous = systems?.nous_portal && typeof systems.nous_portal === 'object' && !Array.isArray(systems.nous_portal)
-    ? systems.nous_portal as Record<string, unknown>
-    : undefined;
-  if (legacyNous) {
-    return pickEffectiveNousBearer(legacyNous);
+  if (root.systems && typeof root.systems === 'object' && !Array.isArray(root.systems)) {
+    const legacyNous = (root.systems as Record<string, unknown>).nous_portal;
+    return legacyNous && typeof legacyNous === 'object' && !Array.isArray(legacyNous)
+      ? pickEffectiveNousBearer(legacyNous as Record<string, unknown>)
+      : undefined;
   }
-  const pool = root.credential_pool && typeof root.credential_pool === 'object' && !Array.isArray(root.credential_pool)
-    ? (root.credential_pool as Record<string, unknown>).nous
-    : undefined;
-  if (Array.isArray(pool)) {
-    for (const entry of pool) {
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-        const fromPool = pickEffectiveNousBearer(entry as Record<string, unknown>);
-        if (fromPool) return fromPool;
-      }
-    }
-  }
-  return pickEffectiveNousBearer(root);
+  return undefined;
 }
 
 export function nousCredentialPath(directory: string, env = process.env): string {
