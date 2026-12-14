@@ -2455,3 +2455,75 @@ it('clears obsolete served context when a refreshed free offer stops reporting c
     await source.close();
   }
 });
+
+// Compatible and promotional routes share one HTTP completion lifecycle, so
+// each transcript below must classify the same way on both.
+const httpRoutes = ['compatible', 'promotional'] as const;
+async function httpRoute(mode: typeof httpRoutes[number], fetcher: typeof fetch) {
+  if (mode === 'compatible') {
+    const adapter = promoAdapter({
+      id: 'runcrate',
+      model: 'deepseek-v4.1-v1',
+      declarative: { ...promoAdapter().declarative, baseUrl: 'https://api.runcrate.ai', zeroPriceCheck: 'none', stream: true, compatibleApi: { noConsent: true } }
+    });
+    return {
+      model: 'deepseek-v4.1-v1',
+      source: new DeclarativeApi('runcrate', {
+        directory, adapter: () => adapter, fetcher, now: () => NOW,
+        registry: () => ({ ...bundledRegistry, modelScores: [{ family: 'Test', score: 100, aliases: ['deepseek-v4.1-v1'] }] }),
+        loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' })
+      })
+    };
+  }
+  const adapter = promoAdapter({ declarative: withoutCatalog({ stream: true }) });
+  await approve(adapter);
+  return {
+    model: PROMO_MODEL,
+    source: new DeclarativeApi(adapter.id, {
+      directory, adapter: () => adapter, fetcher, now: () => NOW,
+      loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-shared-http-token' })
+    })
+  };
+}
+
+it.each(httpRoutes)('reports a pre-output SSE error event as a replay-safe upstream stream error on the %s route', async mode => {
+  let model = '';
+  const { source, model: served } = await httpRoute(mode, async () => new Response([
+    { model, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] },
+    { error: { type: 'server_error', code: 'upstream_stream_error', message: 'PRIVATE_STREAM_FAIL' } }
+  ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(''), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+  model = served;
+  try {
+    const error = await source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(2000)).catch(failure => failure);
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({
+      code: 'upstream', message: `${source.id} returned an upstream stream error`, replay: 'safe', failureCause: 'transient',
+      diagnostics: { httpStatus: 200, streamCause: 'error_event', endpointLabel: 'chat.completions' }
+    });
+    expect(String(error.message)).not.toContain('PRIVATE_STREAM_FAIL');
+  } finally { await source.close(); }
+});
+
+it.each(httpRoutes)('labels a connection failure as an unavailable endpoint with its network code on the %s route', async mode => {
+  const cause = Object.assign(new Error('PRIVATE socket detail'), { code: 'ECONNRESET' });
+  const { source } = await httpRoute(mode, async () => { throw new TypeError('fetch failed', { cause }); });
+  try {
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'upstream', message: `${source.id} endpoint is unavailable`,
+      diagnostics: { networkCode: 'ECONNRESET', transport: 'http', endpointLabel: 'chat.completions' }
+    });
+  } finally { await source.close(); }
+});
+
+it.each(httpRoutes)('cancels an in-flight %s request when the source closes', async mode => {
+  let dispatched!: () => void;
+  const sent = new Promise<void>(resolve => { dispatched = resolve; });
+  const { source } = await httpRoute(mode, (_input, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    dispatched();
+  }));
+  const pending = source.complete(sampleRequest(source.id), AbortSignal.timeout(5000));
+  await sent;
+  await source.close();
+  await expect(pending).rejects.toMatchObject({ code: 'cancelled', message: `${source.id} source closed` });
+});
