@@ -15,6 +15,7 @@ import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { selectedReply } from './selected-chat.js';
+import { SourceError } from './source-contract.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { SourceStatus } from './source-status.js';
@@ -323,6 +324,13 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
       choices: [{ finish_reason: 'length', message: { content: 'cut' } }],
       usage: { prompt_tokens: 400, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 250 } }
     }, req, () => true)).toEqual({ text: 'cut', finishReason: 'length', inputTokens: 400, cachedInputTokens: 250, outputTokens: 10 });
+  });
+
+  it('selectedReply classifies malformed tool-call JSON as an upstream failure', () => {
+    const request = baseRequest('vikey', { tools: [sampleTool] });
+    expect(() => selectedReply('vikey', { model: 'deepseek-v4.1-flash', choices: [{ finish_reason: 'tool_calls', message: {
+      content: '', tool_calls: [{ ...sampleCall, function: { ...sampleCall.function, arguments: '{' } }]
+    } }] }, request, () => true)).toThrowError(SourceError);
   });
 });
 

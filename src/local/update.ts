@@ -13,7 +13,9 @@ import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { abortable, readBoundedJson } from './http-transport.js';
-import { hasOwnerMode } from './private-file.js';
+import { ensurePrivateDirectory } from './private-file.js';
+import { parsePort } from './daemon-client.js';
+import { isSafeServiceFile } from './service-helpers.js';
 import { runningRuntimeVersion } from './runtime-version.js';
 import { startWindowsService, stopWindowsService, windowsService, writeWindowsLauncher } from './windows-service.js';
 import {
@@ -46,12 +48,11 @@ export const runCommand: UpdateRun = async (binary, args, options = {}) => {
   }
 };
 function port(value: string | undefined) {
-  if (value === undefined || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw failed(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
-  return Number(value);
+  if (value === undefined) throw failed(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
+  return parsePort(value, { errorMessage: `Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}` });
 }
 async function privateDirectory(path: string) {
-  const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0o700)) throw failed(`Grunt update requires a private, owned installation directory. Run: ${privateDirFixCommand(path)} && usegrunt update`);
+  await ensurePrivateDirectory(path, { message: `Grunt update requires a private, owned installation directory. Run: ${privateDirFixCommand(path)} && usegrunt update` });
 }
 function unquote(value: string) { return value.replace(/^"(.*)"$/, '$1'); }
 function systemdDecode(value: string) { return value.replace(/\\x([a-fA-F0-9]{2})/g, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16))); }
@@ -111,7 +112,7 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
   const plist = unquote(print.match(/^\s*path = (.+)$/m)?.[1]?.trim() ?? '');
   if (!plist.startsWith('/')) throw failed('No installed Grunt service was found; run npx usegrunt setup first');
   const stat = await lstat(plist);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o022)) throw failed(`The existing Grunt service file is unsafe. Run: ${privateFileFixCommand(plist, { platform: 'darwin' })} && usegrunt update`);
+  if (!isSafeServiceFile(stat)) throw failed(`The existing Grunt service file is unsafe. Run: ${privateFileFixCommand(plist, { platform: 'darwin' })} && usegrunt update`);
   const stateDirectory = await readVariable(plist, 'GRUNT_CONFIG_DIR');
   if (!stateDirectory?.startsWith('/') || resolve(stateDirectory) !== directory) {
     throw failed(`The Grunt service uses a different configuration directory; its runtime was not changed. Inspect with: ${serviceStatusCommand({ platform: 'darwin' })}`);

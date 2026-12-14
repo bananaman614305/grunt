@@ -138,7 +138,7 @@ it('keeps a working v8 cache until v10 publishes without reusing its ETag across
   const path = await directory(), cache = join(path, 'registry.json');
   const older = published(2000, ['zro', 'tokenharbor', 'runcrate']);
   const current = publishedCatalogRegistry(older);
-  await writeFile(cache, JSON.stringify({ registry: older, etag: '"v8"', feed: 8 }), { mode: 0o600 });
+  await writeFile(cache, JSON.stringify({ registry: older, etag: '"v9"', feed: 9 }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
@@ -149,7 +149,7 @@ it('keeps a working v8 cache until v10 publishes without reusing its ETag across
   expect(sync.current).toBe(initial);
   expect(sync.current).toEqual(resolveRegistryMigrations(older));
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
-  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v8/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v8"' } })]);
+  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v9/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v9"' } })]);
   await sync.sync();
   await sync.close();
   expect(sync.current).toEqual(resolveRegistryMigrations(current));
@@ -247,13 +247,13 @@ it('ignores legacy caches without admission data and persists the current feed',
   expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
 });
 
-it.each([8, 10])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
+it.each([9, 10])('exposes the same runtime adapters from the bundle, v%s sync and offline cache', async feed => {
   const path = await directory();
   const raw = publishedRegistry({ ...bundledRegistry, published: published(1000).published });
-  const wire = feed === 8 ? raw : publishedCatalogRegistry(raw);
+  const wire = feed === 9 ? raw : publishedCatalogRegistry(raw);
   const changed = vi.fn();
   const sync = new RegistrySync({ directory: path, changed, fetcher: async url =>
-    feed === 8 && url === REGISTRY_URL ? new Response(null, { status: 404 }) : Response.json(wire) });
+    feed === 9 && url === REGISTRY_URL ? new Response(null, { status: 404 }) : Response.json(wire) });
   expect(readEffectiveRegistry(path)).toBe(bundledRuntimeRegistry);
   expect(sync.current.adapters.find(entry => entry.id === 'opencode')?.install).toBe('declarative:app');
   await sync.sync();

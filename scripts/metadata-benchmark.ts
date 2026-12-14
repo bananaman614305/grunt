@@ -1,9 +1,9 @@
 /** Offline metadata benchmark; all HTTP responses and credentials are synthetic. */
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { BeatAPI, BEATAPI_MODEL, BEATAPI_ORIGIN } from '../src/local/beatapi.js';
 import { DeclarativeApi } from '../src/local/declarative-api.js';
@@ -89,29 +89,21 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
   } finally { allLoaded(); await source?.close(); await rm(directory, { recursive: true, force: true }); }
 }
 export async function runMetadataBenchmark(args: string[]) {
-  let baseline: string | undefined, iterations = 5, callers = 8;
+  let iterations = 5, callers = 8;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i], value = args[++i];
-    if (!value) throw new Error('Usage: metadata-benchmark.ts [--baseline /trusted/checkout] [--iterations 1–20] [--callers 2–32]');
-    if (flag === '--baseline') baseline = value;
+    if (!value) throw new Error('Usage: metadata-benchmark.ts [--iterations 1–20] [--callers 2–32]');
+    if (flag === '--baseline') throw new Error('The --baseline option is no longer supported; the previous Darus implementation has been removed.');
     else if (flag === '--iterations') iterations = Number(value);
     else if (flag === '--callers') callers = Number(value);
     else throw new Error('Unknown metadata benchmark option.');
   }
   if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 20 || !Number.isSafeInteger(callers) || callers < 2 || callers > 32) throw new Error('Invalid metadata benchmark bounds.');
-  const identity = async (root: string, adapterFile: string) => Object.fromEntries(await Promise.all(['beatapi.ts', adapterFile, 'metadata-flight.ts'].map(async file =>
+  const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+  const sourceIdentity = Object.fromEntries(await Promise.all(['beatapi.ts', 'declarative-api.ts', 'metadata-flight.ts'].map(async file =>
     [file, createHash('sha256').update(await readFile(join(root, 'src/local', file))).digest('hex')])));
-  const sourceIdentity = { current: await identity(resolve(fileURLToPath(new URL('..', import.meta.url))), 'declarative-api.ts') } as { current: Record<string, string>; baseline?: Record<string, string> };
-  let before: MetadataRuntime | undefined;
-  if (baseline) {
-    const root = await realpath(resolve(baseline));
-    sourceIdentity.baseline = await identity(root, 'darus.ts');
-    // Explicit developer invocation trusts the local checkout code, never a URL.
-    const [beat, darus] = await Promise.all([import(pathToFileURL(join(root, 'src/local/beatapi.ts')).href), import(pathToFileURL(join(root, 'src/local/darus.ts')).href)]);
-    before = { BeatAPI: beat.BeatAPI, createDarus: options => new darus.Darus(options) };
-  }
   const measurements: Array<MetadataMeasurement & { implementation: string; iteration: number }> = [];
-  const implementations = [...(before ? [{ name: 'baseline', runtime: before }] : []), { name: 'current', runtime: current }];
+  const implementations = [{ name: 'current', runtime: current }];
   for (let iteration = 0; iteration < iterations; iteration++) for (const impl of iteration % 2 ? [...implementations].reverse() : implementations) {
     for (const provider of ['beatapi', 'darus'] as const) for (const dispatch of [false, true]) {
       measurements.push({ implementation: impl.name, iteration, ...await measureMetadata(impl.runtime, provider, callers, dispatch) });

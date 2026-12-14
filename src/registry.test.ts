@@ -346,6 +346,7 @@ it('orders active routes by fleet reliability prior (falling back to registry or
   expect(fleetRanked.at(-1)?.id).toBe('opencode');
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
+  expect(scoutRetired({ ...base, expires: 'not-a-date' }, now)).toBe(true);
   for (const bad of [{ status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
     expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...base, ...bad }] })).toThrow('Invalid adapter registry');
   }

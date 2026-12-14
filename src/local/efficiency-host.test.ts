@@ -358,6 +358,13 @@ it('keeps a policy without maxScreenedCommits byte-identical and bounds the scre
   await expect(host.queue.prepare({ head: git(bounded.projectRoot, 'rev-parse', 'HEAD'), branch: 'grunt/fixture', title: 'Synthetic release', body: 'Fixture', verificationIds: [randomUUID()] })).rejects.toThrow('maxScreenedCommits');
 });
 
+it('accepts policies without the legacy workerPort while preserving it when present', async () => {
+  const f = await fixture();
+  const { workerPort: _legacyPort, ...withoutLegacyPort } = f.policy;
+  expect(executionHostPolicy(withoutLegacyPort)).not.toHaveProperty('workerPort');
+  expect(executionHostPolicy(f.policy).workerPort).toBe(f.policy.workerPort);
+});
+
 it('tells the builder through release status why a release was refused, without leaking other errors', async () => {
   const f = await fixture({ history: 120, maxScreenedCommits: 100 }), host = await openExecutionHost(f.policy, { exec: f.exec, runner: f.runner });
   const publication = createPublicationFileChannel({ version: 1, projectRoot: f.projectRoot, channelDirectory: f.policy.channelDirectory });

@@ -5,7 +5,6 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
-  DAY_PATTERN,
   DECLARATIVE_APP_PROMPT_FILE,
   ID_PATTERN,
   admittedModels,
@@ -14,7 +13,8 @@ import {
   isDeclarativeAppAdapter,
   knownAdapters,
   safePublicHttpsOrigin,
-  safePublicHttpsUrl
+  safePublicHttpsUrl,
+  scoutRetired
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
@@ -71,7 +71,6 @@ import type { Completion, ModelRequest, Source, UsageCounts } from './source-con
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
 
@@ -81,12 +80,7 @@ const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | un
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 export function declarativeAppRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
-  if (adapter.status === 'inactive' || adapter.status === 'expiring') return true;
-  if (adapter.expires !== undefined) {
-    if (!DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires))) return true;
-    if (now >= Date.parse(adapter.expires) + DAY_MS) return true;
-  }
-  return false;
+  return scoutRetired(adapter, now);
 }
 
 export async function isDeclarativeAppBackedOff(id: string, directory = configRoot(), now = Date.now()): Promise<boolean> {

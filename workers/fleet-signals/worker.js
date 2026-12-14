@@ -1,6 +1,7 @@
 import registry from '../../registry/adapters.json';
+import apps from '../../registry/v5-apps.json';
 
-const allowed = new Set(registry.adapters.map(route => route.id));
+const allowed = new Set([...registry.adapters, ...apps.adapters].map(route => route.id));
 const windowMs = 15 * 60_000;
 const snapshotCacheControl = 'public, max-age=30';
 const maxBody = 32_768;
