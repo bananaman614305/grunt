@@ -105,3 +105,47 @@ it('bounds flight lifetime independently of staggered same-budget callers and re
   expect(await flights.run('grant', read)).toBe('recovered');
   expect(read).toHaveBeenCalledTimes(2);
 });
+
+it('recomputes the shared deadline when a longer-budget waiter cancels without restarting remaining callers', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  const signals: AbortSignal[] = [];
+  const read = vi.fn((signal: AbortSignal) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Promise<string>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
+    return Promise.resolve('recovered');
+  });
+
+  const shortFirst = flights.run('grant', read, undefined, 50);
+  const shortFirstRejected = expect(shortFirst).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(10);
+
+  const longAc = new AbortController();
+  const longerWaiter = flights.run('grant', read, longAc.signal, 500);
+  const longerCancelled = expect(longerWaiter).rejects.toThrow('maint cancelled');
+  await vi.advanceTimersByTimeAsync(10);
+
+  longAc.abort(new Error('maint cancelled'));
+  await longerCancelled;
+  await vi.advanceTimersByTimeAsync(10);
+
+  // Staggered same-budget caller at t=30ms must still inherit the original t=50ms deadline.
+  const shortSecond = flights.run('grant', read, undefined, 50);
+  const shortSecondRejected = expect(shortSecond).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(19);
+  expect(signals[0]?.aborted).toBe(false);
+
+  await vi.advanceTimersByTimeAsync(1);
+  await shortFirstRejected;
+  await shortSecondRejected;
+  expect(signals[0]?.aborted).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await flights.run('grant', read, undefined, 50)).toBe('recovered');
+  expect(read).toHaveBeenCalledTimes(2);
+});

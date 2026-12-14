@@ -1082,3 +1082,99 @@ it('does not let maintenance overwrite a newer upstream outage with an old unset
     } finally { await sources.close(); }
   } finally { vi.useRealTimers(); }
 });
+
+it('keeps the flight revision attached until cleanup releases the aborted flight slot', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    let releaseStalled!: (value: boolean) => void;
+    let calls = 0;
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => {
+        calls++;
+        if (calls === 1) return new Promise<boolean>(resolve => { releaseStalled = resolve; });
+        return Promise.resolve(true);
+      }),
+      complete: vi.fn<Source['complete']>(async () => {
+        throw new SourceError('upstream', 'live upstream outage');
+      })
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const models = sources.models();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await models).toEqual(['grunt']);
+
+      await expect(sources.complete({
+        model: 'beatapi',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
+
+      // Trigger cleanup of the timed-out probe and advance microtasks into the
+      // cleanup gap before MetadataFlights releases the slot, then join maintenance.
+      releaseStalled(false);
+      await Promise.resolve();
+      await Promise.resolve();
+      const maint = sources.check('beatapi', new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(await maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('recomputes the shared deadline on /v1/models after concurrent maintenance cancels and recovers on a fresh listing', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const signals: AbortSignal[] = [];
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(async signal => {
+        signals.push(signal!);
+        if (signals.length === 1) {
+          return await new Promise<boolean>((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+          });
+        }
+        return true;
+      }),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const firstModels = sources.models();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      const maintAc = new AbortController();
+      const maint = sources.check('beatapi', maintAc.signal);
+      await vi.advanceTimersByTimeAsync(500);
+
+      maintAc.abort(new SourceError('cancelled', 'cancelled by user'));
+      await expect(maint).rejects.toMatchObject({ code: 'cancelled' });
+      await vi.advanceTimersByTimeAsync(1500);
+
+      const secondModels = sources.models();
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(signals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await firstModels).toEqual(['grunt']);
+      expect(await secondModels).toEqual(['grunt']);
+      expect(signals[0]?.aborted).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await sources.models()).toEqual(['grunt', 'beatapi']);
+      expect(source.available).toHaveBeenCalledTimes(2);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});

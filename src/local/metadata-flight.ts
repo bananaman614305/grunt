@@ -1,10 +1,16 @@
 import { SourceError } from './source-contract.js';
 
+interface Waiter {
+  cappedDeadline: number;
+}
+
 interface Flight {
   controller: AbortController;
   result: Promise<unknown>;
-  waiters: number;
-  maxBudgetMs: number;
+  waiters: Set<Waiter>;
+  budgetDeadlines: Map<number, number>;
+  releaseListeners: Set<() => void>;
+  deadlineAt?: number | undefined;
   timer?: ReturnType<typeof setTimeout> | undefined;
   settled: boolean;
   timeoutError: () => SourceError;
@@ -16,19 +22,53 @@ export class MetadataFlights {
   private closed = false;
   constructor(private timeoutMs = 5000) {}
 
-  private armFlightDeadline(flight: Flight, budgetMs: number) {
+  private syncFlightDeadline(flight: Flight) {
+    if (flight.settled || flight.controller.signal.aborted || !flight.waiters.size) return;
+    let target = 0;
+    for (const waiter of flight.waiters) {
+      if (waiter.cappedDeadline > target) target = waiter.cappedDeadline;
+    }
+    if (target === flight.deadlineAt) return;
     clearTimeout(flight.timer);
-    if (flight.settled || flight.controller.signal.aborted) return;
-    flight.maxBudgetMs = budgetMs;
+    flight.deadlineAt = target;
+    const remaining = target - Date.now();
+    if (remaining <= 0) {
+      flight.controller.abort(flight.timeoutError());
+      return;
+    }
     flight.timer = setTimeout(() => {
       if (!flight.settled && !flight.controller.signal.aborted) {
         flight.controller.abort(flight.timeoutError());
       }
-    }, budgetMs);
+    }, remaining);
     flight.timer.unref();
   }
 
-  run<T>(key: string, read: (signal: AbortSignal) => Promise<T>, caller?: AbortSignal | null, timeoutMs = this.timeoutMs, timeoutError?: () => SourceError): Promise<T> {
+  private addWaiter(flight: Flight, timeoutMs: number): Waiter {
+    const now = Date.now();
+    let cappedDeadline = flight.budgetDeadlines.get(timeoutMs);
+    if (cappedDeadline === undefined) {
+      let cap = now + timeoutMs;
+      for (const [budget, deadline] of flight.budgetDeadlines) {
+        if (budget >= timeoutMs && deadline < cap) cap = deadline;
+      }
+      cappedDeadline = cap;
+      flight.budgetDeadlines.set(timeoutMs, cappedDeadline);
+    }
+    const waiter: Waiter = { cappedDeadline };
+    flight.waiters.add(waiter);
+    this.syncFlightDeadline(flight);
+    return waiter;
+  }
+
+  run<T>(
+    key: string,
+    read: (signal: AbortSignal) => Promise<T>,
+    caller?: AbortSignal | null,
+    timeoutMs = this.timeoutMs,
+    timeoutError?: () => SourceError,
+    onRelease?: () => void
+  ): Promise<T> {
     caller?.throwIfAborted();
     if (this.closed) return Promise.reject(new SourceError('cancelled', 'Metadata checks stopped'));
     let flight = this.flights.get(key);
@@ -37,36 +77,38 @@ export class MetadataFlights {
       flight = {
         controller,
         result: Promise.resolve(),
-        waiters: 0,
-        maxBudgetMs: timeoutMs,
+        waiters: new Set(),
+        budgetDeadlines: new Map(),
+        releaseListeners: new Set(),
         settled: false,
         timeoutError: timeoutError ?? (() => new SourceError('timeout', 'Metadata check timed out'))
       };
       const owned = flight;
-      const clearFlightDeadline = () => clearTimeout(owned.timer);
+      const clearFlightDeadline = () => {
+        clearTimeout(owned.timer);
+        owned.deadlineAt = undefined;
+      };
       controller.signal.addEventListener('abort', clearFlightDeadline, { once: true });
-      this.armFlightDeadline(owned, timeoutMs);
       owned.result = Promise.resolve().then(() => { controller.signal.throwIfAborted(); return read(controller.signal); });
       const settled = () => {
         clearFlightDeadline();
         controller.signal.removeEventListener('abort', clearFlightDeadline);
         owned.settled = true;
         if (this.flights.get(key) === owned) this.flights.delete(key);
+        for (const release of owned.releaseListeners) release();
+        owned.releaseListeners.clear();
       };
       // Keep an aborted, uncooperative read in its slot until it really settles.
       // A timeout must not repeatedly launch replacement network requests.
       void owned.result.then(settled, settled);
       this.flights.set(key, owned);
-    } else if (!flight.controller.signal.aborted && timeoutMs > flight.maxBudgetMs) {
-      // Allow a longer-budget caller (e.g. maintenance) to keep a shared flight alive
-      // without letting repeated callers with the same budget extend it indefinitely.
-      this.armFlightDeadline(flight, timeoutMs);
     }
     const shared = flight;
+    if (onRelease) shared.releaseListeners.add(onRelease);
     // An expired read can stay pending indefinitely. New callers must not
     // attach callbacks to it while it holds the slot.
     if (shared.controller.signal.aborted) return Promise.reject(shared.controller.signal.reason);
-    shared.waiters++;
+    const waiter = this.addWaiter(shared, timeoutMs);
     return new Promise<T>((resolve, reject) => {
       let done = false;
       const timer = setTimeout(() => {
@@ -80,9 +122,13 @@ export class MetadataFlights {
         clearTimeout(timer);
         caller?.removeEventListener('abort', cancelled);
         shared.controller.signal.removeEventListener('abort', stopped);
-        shared.waiters--;
-        if (!shared.waiters && !shared.settled) {
+        shared.waiters.delete(waiter);
+        if (!shared.waiters.size && !shared.settled) {
           shared.controller.abort(abortReason ?? new SourceError('cancelled', 'Metadata check has no waiters'));
+        } else {
+          // Recompute the shared deadline when a longer-budget waiter leaves
+          // without restarting the remaining callers' original deadline.
+          this.syncFlightDeadline(shared);
         }
         if (ok) resolve(value as T); else reject(value);
       };

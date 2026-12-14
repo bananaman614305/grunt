@@ -101,8 +101,12 @@ export class SourceAvailability {
     if (recordTimeout) this.recordTimeoutKeys.add(key);
 
     // An aborted/timed-out probe still holding its slot will reject synchronously in flights.run.
+    // Capture its original revision synchronously before awaiting, in case cleanup runs while rejecting.
     const existingAborted = this.flights.isAbortedPending(key);
     let state = this.activeFlights.get(key);
+    const abortedRevision = existingAborted
+      ? (this.unsettledRevisions.get(key)?.revision ?? state?.settledRevision ?? state?.snapshot?.revision)
+      : undefined;
     if (!existingAborted && !state) {
       let resolveApplied!: () => void;
       const applied = new Promise<void>(resolve => { resolveApplied = resolve; });
@@ -130,6 +134,7 @@ export class SourceAvailability {
 
     const parent = currentDiagnosticContext();
     const context = { requestId: randomUUID(), kind: 'diagnostic' as const, ...(parent?.sink ? { sink: parent.sink } : {}) };
+    let revToken: { revision: number } | undefined;
     try {
       const result = await this.flights.run(key, async flightSignal => {
         // Capture revision when the underlying flight actually starts so late waiters
@@ -160,7 +165,6 @@ export class SourceAvailability {
           stopWaiting = () => flightSignal.removeEventListener('abort', fail);
           flightSignal.addEventListener('abort', fail, { once: true });
         });
-        let revToken: { revision: number } | undefined;
         try {
           const outcome = await Promise.race([raw, aborted]);
           let applied = false;
@@ -200,12 +204,14 @@ export class SourceAvailability {
           // Hold the MetadataFlights slot until an uncooperative probe settles so
           // timed-out or cancelled retries cannot launch duplicate network calls.
           await settledRaw;
-          if (revToken && this.unsettledRevisions.get(key) === revToken) this.unsettledRevisions.delete(key);
         }
       }, options?.signal, timeoutMs, () => {
         const timeout = new SourceError('timeout', timeoutMessage);
         this.flightAbortReasons.add(timeout);
         return timeout;
+      }, () => {
+        // Keep the observation revision attached until MetadataFlights removes the slot.
+        if (revToken && this.unsettledRevisions.get(key) === revToken) this.unsettledRevisions.delete(key);
       });
       if (state && result.notifiedPositive) state.notifiedPositive = true;
       return result;
@@ -224,8 +230,8 @@ export class SourceAvailability {
       throw error;
     } finally {
       if (existingAborted) {
-        const retained = this.unsettledRevisions.get(key);
-        if (retained !== undefined && options?.onSettledRevision) options.onSettledRevision(retained.revision);
+        const revision = abortedRevision ?? this.unsettledRevisions.get(key)?.revision ?? state?.settledRevision ?? state?.snapshot?.revision;
+        if (revision !== undefined && options?.onSettledRevision) options.onSettledRevision(revision);
       } else if (state) {
         if (options?.onSettledRevision) {
           if (state.settledRevision !== undefined) options.onSettledRevision(state.settledRevision);
