@@ -138,7 +138,7 @@ export class FreeApi implements Source {
       closedMessage: 'Free API probe closed',
       errors: 'probe',
       jsonLimit: 'unbounded',
-      modelMismatch: () => new SourceError('upstream', `${this.id} returned a different model`),
+      mismatchMessage: 'returned a different model',
       expectedModel: this.options.expectedModel,
       verifyModel: this.options.verifyModel,
       verifyUsage: this.options.verifyUsage,

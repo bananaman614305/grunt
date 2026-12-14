@@ -2667,3 +2667,40 @@ it('rejects an oversized attested compatible reply without reading past the JSON
     expect(pulled).toBeLessThan(total);
   } finally { await source.close(); }
 });
+
+it.each(httpRoutes)('stops processing buffered SSE events once the %s route retires', async mode => {
+  let live = true;
+  let model = '';
+  const frames = () => [
+    ...['one ', 'two ', 'three'].map(content => ({ model, choices: [{ index: 0, delta: { content }, finish_reason: null }] })),
+    { model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+  ].map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n';
+  // Every event arrives in one read, so only a per-event check can stop the rest.
+  const { source, model: served } = await httpRoute(mode, async () => new Response(frames(), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), () => live);
+  model = served;
+  const progress = vi.fn(() => { live = false; });
+  try {
+    await expect(source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(2000), progress))
+      .rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    expect(progress).toHaveBeenCalledOnce();
+  } finally { await source.close(); }
+});
+
+it('rejects an attested compatible reply naming the wrong model before reading its policy error', async () => {
+  const entry = promoAdapter({
+    id: 'runcrate',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+    declarative: {
+      ...promoAdapter().declarative, baseUrl: 'https://api.runcrate.ai', zeroPriceCheck: 'none', stream: false,
+      compatibleApi: { modelAttestation: 'deepseek-v4.1', noConsent: true }
+    }
+  });
+  const source = new DeclarativeApi('runcrate', {
+    directory, adapter: () => entry, now: () => NOW,
+    loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
+    fetcher: async () => Response.json({ model: 'other-model', error: { code: 'content_policy_violation' }, choices: [{ finish_reason: 'stop', message: { content: 'hi' } }] })
+  });
+  try {
+    await expect(source.complete(sampleRequest('runcrate'), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: 502 } });
+  } finally { await source.close(); }
+});

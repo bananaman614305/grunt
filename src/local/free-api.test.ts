@@ -527,3 +527,33 @@ it('reports a response timeout after headers without diagnostics', async () => {
   expect(error).toMatchObject({ code: 'timeout', message: 'zro endpoint is unavailable' });
   expect(error.diagnostics).toBeUndefined();
 });
+
+it.each(['caller', 'shutdown', 'timeout'] as const)('returns no reply when the %s stops the attempt while a JSON body is still arriving', async phase => {
+  // The body ignores the abort signal, so only an abort-aware read can stop it.
+  const body = () => new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'late' } }] })));
+      controller.close();
+    }
+  }), { headers: { 'Content-Type': 'application/json' } });
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => body(), timeout: phase === 'timeout' ? 20 : 1000 });
+  const caller = new AbortController();
+  const pending = source.complete(request, caller.signal);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  if (phase === 'caller') caller.abort(new Error('caller cancellation fixture'));
+  if (phase === 'shutdown') await source.close();
+  if (phase === 'caller') await expect(pending).rejects.toThrow('caller cancellation fixture');
+  else await expect(pending).rejects.toMatchObject(phase === 'shutdown'
+    ? { code: 'cancelled', message: 'Free API probe closed' }
+    : { code: 'timeout', message: 'zro endpoint is unavailable' });
+});
+
+it.each([
+  ['a content_filter finish without a message', { choices: [{ finish_reason: 'content_filter' }] }, false, 'zro refused the request'],
+  ['a top-level policy error', { model: 'other', error: { code: 'content_policy_violation' } }, true, 'zro refused the prompt']
+] as const)('keeps the explicit refusal for %s', async (_label, reply, failingVerifier, message) => {
+  const verifyModel = failingVerifier ? vi.fn(() => { throw new Error('verifier must not decide a refusal'); }) : undefined;
+  const source = new FreeApi('zro', { loadGrant: async () => grant, ...(verifyModel ? { verifyModel } : {}), fetcher: async () => Response.json(reply) });
+  await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', message });
+});

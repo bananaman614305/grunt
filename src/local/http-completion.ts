@@ -6,7 +6,7 @@ import { emitStreamReasoning, emitStreamText, hasEmittedStreamText } from './att
 import { attachCredentialFingerprint } from './dead-key.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { createActivityTimeout, readBoundedJson } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson, readBoundedText } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
@@ -51,8 +51,11 @@ export interface HttpCompletionDecode {
   // Exact model the reply must name. A verifyModel check replaces it for streams.
   expectedModel?: string;
   verifyModel?: (model: unknown, response: Response) => boolean;
-  // The error for a JSON reply that names the wrong model.
+  // The error for a JSON reply that names the wrong model. When set, the model
+  // is checked first, before a policy error in the body is read.
   modelMismatch?: () => Error;
+  // The message for a wrong model when modelMismatch is not set.
+  mismatchMessage?: string;
   // Marks the reply as served free by this model.
   servedModel?: string;
   // Receives every SSE event.
@@ -99,6 +102,8 @@ export interface OpenAiHttpCompletion {
   errors: 'route' | 'probe';
   // Aborting this stops the attempt and rethrows its reason.
   retire?: AbortSignal;
+  // Runs before each SSE event is processed. It may abort `retire`.
+  beforeEvent?: () => void;
   // Gets each upstream failure with the attempt's signal and returns the
   // error to report. Cancellation still wins after it settles.
   recover?: (error: SourceError, signal: AbortSignal) => Promise<Error>;
@@ -157,10 +162,11 @@ function finishStream(reply: Completion, decode: HttpCompletionDecode): Completi
 }
 
 function decodeJson(body: Record<string, unknown>, response: Response, source: string, decode: HttpCompletionDecode): Completion {
-  const mismatch = decode.expectedModel !== undefined && body.model !== decode.expectedModel
+  const mismatch = () => decode.expectedModel !== undefined && body.model !== decode.expectedModel
     || decode.verifyModel !== undefined && !decode.verifyModel(body.model, response);
+  if (decode.modelMismatch && mismatch()) throw decode.modelMismatch();
   if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${source} refused the prompt`);
-  if (mismatch) throw decode.modelMismatch?.() ?? new SourceError('upstream', `${source} returned unexpected model`);
+  if (!decode.modelMismatch && mismatch()) throw new SourceError('upstream', `${source} ${decode.mismatchMessage ?? 'returned unexpected model'}`);
   observeServedModel(body.model);
   const usage = object(body.usage);
   decode.body?.(body);
@@ -168,8 +174,8 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
   if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
-  if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
+  if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
   const stamp = decode.servedModel ? { servedModel: decode.servedModel, free: true } : {};
@@ -204,7 +210,8 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
 
 async function readJson(response: Response, signal: AbortSignal, limit: HttpCompletionDecode['jsonLimit']) {
   if (limit !== 'unbounded') return readBoundedJson(response, signal, limit ?? COMPLETION_MAX_BYTES);
-  return object(await response.json());
+  // No size cap, but the read still stops when the attempt is cancelled.
+  return object(JSON.parse(await readBoundedText(response, signal, Infinity)));
 }
 
 export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void): Promise<Completion> {
@@ -263,6 +270,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         const usage = decode.usage;
         const reply = await readPromotionalStream(response, decode.expectedModel, signal, {
           ...decode.stream,
+          ...(spec.beforeEvent ? { beforeEvent: spec.beforeEvent } : {}),
           ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
           progress: () => { deadline.touch(); progress?.(); },
           ...(decode.clientStream ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
@@ -277,7 +285,9 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         signal.throwIfAborted();
         return finishStream(reply, decode);
       }
-      return decodeJson(await readJson(response, signal, decode.jsonLimit), response, source, decode);
+      const body = await readJson(response, signal, decode.jsonLimit);
+      signal.throwIfAborted();
+      return decodeJson(body, response, source, decode);
     } catch (error) {
       interrupted();
       let failure: unknown = error;
@@ -329,6 +339,7 @@ export function compatibleHttpCompletion(options: {
   expectedModel?: string | undefined;
   verifyModel?: ((model: unknown, response: Response) => boolean) | undefined;
   modelMismatch?: (() => Error) | undefined;
+  mismatchMessage?: string | undefined;
   verifyUsage?: ((usage: Record<string, unknown>) => boolean) | undefined;
   parseQuotaDelay?: OpenAiHttpCompletion['parseQuotaDelay'] | undefined;
   preserveFinish?: boolean | undefined;
@@ -368,6 +379,7 @@ export function compatibleHttpCompletion(options: {
       ...(options.expectedModel !== undefined ? { expectedModel: options.expectedModel } : {}),
       ...(options.verifyModel ? { verifyModel: options.verifyModel } : {}),
       ...(options.modelMismatch ? { modelMismatch: options.modelMismatch } : {}),
+      ...(options.mismatchMessage ? { mismatchMessage: options.mismatchMessage } : {}),
       ...(verifyUsage ? {
         event: record => { if (record.usage != null) checkUsage(record.usage); },
         usage: checkUsage

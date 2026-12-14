@@ -65,10 +65,8 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
-// How often an in-flight completion rechecks that its route is still offered,
-// and the shortest gap between rechecks driven by stream progress.
+// How often a stalled in-flight completion rechecks that its route is still offered.
 const RETIREMENT_CHECK_MS = 1000;
-const RETIREMENT_PROGRESS_CHECK_MS = 100;
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
@@ -1206,15 +1204,11 @@ export class DeclarativeApi implements Source {
       if (current && !declarativeRetired(current, this.now)) return;
       retire.abort(new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`));
     };
-    let checkedAt = -Infinity;
+    // Every SSE event is checked before it is processed; the timer covers a stalled stream.
     const timer = setInterval(check, RETIREMENT_CHECK_MS);
     timer.unref();
     try {
-      const reply = await executeOpenAiHttpCompletion({ ...spec, retire: retire.signal }, caller, this.shutdown.signal, () => {
-        const now = performance.now();
-        if (now - checkedAt >= RETIREMENT_PROGRESS_CHECK_MS) { checkedAt = now; check(); }
-        progress?.();
-      });
+      const reply = await executeOpenAiHttpCompletion({ ...spec, retire: retire.signal, beforeEvent: check }, caller, this.shutdown.signal, progress);
       check();
       if (retire.signal.aborted) throw retire.signal.reason;
       return reply;
