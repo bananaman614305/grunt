@@ -1266,6 +1266,84 @@ it('surfaces a broker upgrade error before reporting connected when the running 
         expect(maintProc.exitCode).toBeNull();
         expect(otherSockProc.exitCode).toBeNull();
         expect(await readFile(maintSignaled, 'utf8').catch(() => null)).toBeNull();
+
+        // Missing `lsof` must be detected and surface actionable install / manual restart guidance without mentioning service-manager logs.
+        const noLsofBin = join(directory, 'no-lsof-bin');
+        await mkdir(noLsofBin, { recursive: true, mode: 0o700 });
+        await symlink(process.execPath, join(noLsofBin, 'node'));
+        const noLsofErr = await execFileAsync(process.execPath, ['--input-type=module', '-e', inlineBody], {
+          cwd: directory,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${stubBin}:${noLsofBin}:${stagedBin}`,
+            HOME: maintHome,
+          },
+        }).then(() => undefined, (caught: unknown) => caught as { stderr?: string });
+        const noLsofStderr = String(noLsofErr?.stderr ?? '');
+        expect(noLsofStderr).toContain('lsof is unavailable');
+        expect(noLsofStderr).toContain('lsof');
+        expect(noLsofStderr).not.toContain('inspect service drop-ins or manager logs');
+
+        // Simulated macOS (`process.platform === "darwin"`) must never signal a 1.4.0 broker serving another profile through configured sockets.
+        const foreignHome = join(directory, 'mac-foreign-home');
+        const foreignChromeDir = join(foreignHome, '.trusty-squire', 'chrome-profile');
+        const foreignPkg = join(directory, 'mac-foreign-pkg', 'node_modules', '@trusty-squire', 'mcp');
+        const foreignWire = join(directory, 'mac-foreign-wire.sock');
+        const foreignMcp = join(directory, 'mac-foreign-mcp.sock');
+        const foreignSig = join(directory, 'mac-foreign-sig.txt');
+        const darwinPreload = join(directory, 'mock-darwin.mjs');
+        await mkdir(foreignChromeDir, { recursive: true, mode: 0o700 });
+        await chmod(foreignHome, 0o700);
+        await chmod(join(foreignHome, '.trusty-squire'), 0o700);
+        await chmod(foreignChromeDir, 0o700);
+        await mkdir(join(foreignPkg, 'dist'), { recursive: true });
+        await writeFile(darwinPreload, 'Object.defineProperty(process, "platform", { value: "darwin", configurable: true });\n');
+        await writeFile(join(foreignPkg, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.0', type: 'module' }));
+        await writeFile(join(foreignPkg, 'dist', 'bin.js'), [
+          'import { createServer } from "node:net";',
+          'import { writeFileSync } from "node:fs";',
+          `process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(foreignSig)}, "SIGTERM"); process.exit(66); });`,
+          'const s1 = createServer(s => { s.on("error", () => {}); });',
+          'const s2 = createServer(s => { s.on("error", () => {}); s.setEncoding("utf8"); let b = ""; s.on("data", c => { b += c; let i; while ((i = b.indexOf("\\n")) >= 0) { const ln = b.slice(0, i); b = b.slice(i + 1); try { const m = JSON.parse(ln); if (m.method === "initialize") s.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "trusty-squire", version: "1.4.0" } } }) + "\\n"); } catch {} } }); });',
+          `await new Promise(r => s1.listen(${JSON.stringify(foreignWire)}, r));`,
+          `await new Promise(r => s2.listen(${JSON.stringify(foreignMcp)}, r));`,
+          'setInterval(() => {}, 60000);',
+        ].join('\n'));
+        const macForeignProc = spawn(process.execPath, [join(foreignPkg, 'dist', 'bin.js'), 'broker'], {
+          stdio: 'ignore',
+          env: { ...process.env, HOME: foreignHome },
+        });
+        try {
+          for (let i = 0; i < 50; i++) {
+            if ((await discoveryMod.liveUnixSocket(foreignWire)) && (await discoveryMod.liveUnixSocket(foreignMcp))) break;
+            await new Promise(r => setTimeout(r, 50));
+          }
+          const macErr = await execFileAsync(
+            process.execPath,
+            ['--import', pathToFileURL(darwinPreload).href, '--input-type=module', '-e', inlineBody],
+            {
+              cwd: directory,
+              encoding: 'utf8',
+              env: {
+                ...process.env,
+                PATH: `${stubBin}:${stagedBin}:${process.env.PATH ?? ''}`,
+                HOME: maintHome,
+                TRUSTY_SQUIRE_BROKER_SOCKET: foreignWire,
+                TRUSTY_SQUIRE_MCP_SOCKET: foreignMcp,
+              },
+            }
+          ).then(() => undefined, (caught: unknown) => caught as { stderr?: string });
+          const macStderr = String(macErr?.stderr ?? '');
+          expect(macForeignProc.exitCode).toBeNull();
+          expect(await readFile(foreignSig, 'utf8').catch(() => null)).toBeNull();
+          expect(macStderr).toContain('Refusing to signal Trusty Squire v1.4.0 broker');
+          expect(macStderr).toContain('kill -TERM');
+        } finally {
+          macForeignProc.kill('SIGKILL');
+          await unlink(foreignWire).catch(() => {});
+          await unlink(foreignMcp).catch(() => {});
+        }
       } finally {
         maintProc.kill('SIGKILL');
         otherSockProc.kill('SIGKILL');

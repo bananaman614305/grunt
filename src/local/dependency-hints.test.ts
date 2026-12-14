@@ -329,6 +329,9 @@ describe('dependency-hints', () => {
       expect(SQUIRE_UPDATE_COMMAND).toContain('parseSquireBrokerArgv');
       expect(SQUIRE_UPDATE_COMMAND).toContain('versionFromBrokerEntry');
       expect(SQUIRE_UPDATE_COMMAND).toContain('processBirthIdentityState');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('lsof is unavailable');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('launchctl');
+      expect(SQUIRE_UPDATE_COMMAND).not.toContain('if (process.platform !== "linux") return true;');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('b.version === null');
       expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerAccountBinding(resolveNamedProfileDir(p))');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('!b.profileDir');
