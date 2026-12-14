@@ -1,7 +1,9 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice, servedModelCheck } from '../src/local/declarative-api.ts';
+import { createPublicHttpsFetcher } from '../src/local/declarative-api.ts';
+import { hasNonZeroMonetaryField } from '../src/local/http-completion.ts';
+import { isCatalogOfferZeroPrice, servedModelCheck } from '../src/local/model-catalog.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
 import { dispatchGate, effectiveModelScore } from '../src/model-gate.ts';
