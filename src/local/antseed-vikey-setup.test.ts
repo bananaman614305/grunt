@@ -155,11 +155,39 @@ it('rejects a symlinked ancestor before installing files outside the private sou
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
   await expect(readFile(join(outside, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
-it('removes a promoted installation and its native home when setup fails after promotion', async () => {
-  const f = fixture(), p = antseedVikeyPaths(directory);
+it('keeps an existing plugin entry and removes only the promoted runtime when setup fails after promotion', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory), entry = join(p.nativeHome, '.antseed/plugins/node_modules');
   // An existing entry where the plugin link belongs makes setup fail after the runtime is promoted.
-  await put(join(p.nativeHome, '.antseed/plugins/node_modules'), 'unexpected');
-  await chmod(p.home, 0o700); await chmod(p.nativeHome, 0o700); await chmod(join(p.nativeHome, '.antseed'), 0o700); await chmod(join(p.nativeHome, '.antseed/plugins'), 0o700);
+  await put(entry, 'existing plugin entry');
+  for (const path of [p.home, p.nativeHome, join(p.nativeHome, '.antseed'), join(p.nativeHome, '.antseed/plugins')]) await chmod(path, 0o700);
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
-  for (const path of [p.runtime, p.nativeHome, p.config, p.receipt]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(entry, 'utf8')).toBe('existing plugin entry');
+  for (const path of [p.runtime, p.state, p.config, p.receipt]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+it('never replaces an existing config and removes what the attempt created', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory);
+  await mkdir(p.state, { recursive: true, mode: 0o700 }); await chmod(p.home, 0o700);
+  await writeFile(p.config, 'existing config\n', { mode: 0o600 });
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  expect(await readFile(p.config, 'utf8')).toBe('existing config\n');
+  for (const path of [p.runtime, p.nativeHome, p.receipt]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+it('removes the promoted runtime even when the config path is a directory', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory);
+  await mkdir(p.config, { recursive: true, mode: 0o700 }); await chmod(p.home, 0o700); await chmod(p.state, 0o700);
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  expect((await lstat(p.config)).isDirectory()).toBe(true);
+  for (const path of [p.runtime, p.nativeHome, p.receipt]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+it('reports cancellation, not a missing systemd manager, when the preflight is aborted', async () => {
+  const f = fixture(), controller = new AbortController(); await recordDataSharingConsent(directory, ['antseed-vikey']);
+  const reason = new Error('setup cancelled');
+  f.command = vi.fn(async () => { controller.abort(reason); throw new Error('systemctl interrupted'); });
+  await expect(setupAntseedVikey({ directory, unitDirectory: join(directory, 'units'), signal: controller.signal, ...f })).rejects.toBe(reason);
+});
+it('reports cancellation while waiting for the buyer to become ready', async () => {
+  const f = fixture(), controller = new AbortController(); await recordDataSharingConsent(directory, ['antseed-vikey']);
+  const reason = new Error('setup cancelled');
+  f.verify.mockImplementation(async () => { setTimeout(() => controller.abort(reason), 10); return false; });
+  await expect(setupAntseedVikey({ directory, unitDirectory: join(directory, 'units'), signal: controller.signal, ...f })).rejects.toBe(reason);
 });

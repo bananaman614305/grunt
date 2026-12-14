@@ -6,7 +6,8 @@ import * as Perch from './perch.js';
 import type { PerchProcesses } from './perch-process.js';
 import { installPerch, setupPerch } from './perch-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { runSignupAttempt } from './signup-attempt.js';
+import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
+import { SetupOwnerAction } from './setup-failure.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 
 // Tiny deterministic package fixtures exercise the installer's real digest and
@@ -80,9 +81,35 @@ it('verifies active Starter before official native pairing and checks the exact 
   expect((await readdir(f.paths.work)).some(name => name.startsWith('login-'))).toBe(false);
 });
 
-it('stages native login inside a signup attempt and rolls back the published session when verification fails', async () => {
+// The native identity check refreshes the access token in whichever auth directory it runs against.
+function refreshOnIdentity(f: Awaited<ReturnType<typeof fixture>>) {
+  f.identity.mockReset().mockResolvedValueOnce(null).mockImplementation(async (_directory, _signal, _processes, authDirectory) => {
+    await writeFile(join(authDirectory ?? f.paths.auth, 'cli-auth-session.json'), 'refreshed native session', { mode: 0o600 });
+    return { email: 'person@example.test' };
+  });
+}
+
+it('keeps a native login staged through verification and publishes the session the native checks refreshed', async () => {
   const f = await fixture();
   await recordDataSharingConsent(directory, ['perch']);
+  refreshOnIdentity(f);
+  const result = await runSignupAttempt({
+    id: 'perch', directory,
+    acquire: async () => { await setupPerch(f.options); },
+    verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('perch', directory) })
+  });
+  expect(result.status).toBe('opened');
+  const authDirectory = f.command.mock.calls[0]![2].env.PERCH_CLI_AUTH_DIR!;
+  expect(authDirectory.startsWith(join(directory, '.signup-staging-'))).toBe(true);
+  for (const mock of [f.identity, f.configureMemory, f.verifyMemory]) expect(mock.mock.calls.at(-1)![3]).toBe(authDirectory);
+  expect(await readFile(f.paths.authFile, 'utf8')).toBe('refreshed native session');
+  expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ email: 'person@example.test' });
+});
+
+it('rolls back the published native session, including its refresh, when attempt verification fails', async () => {
+  const f = await fixture();
+  await recordDataSharingConsent(directory, ['perch']);
+  refreshOnIdentity(f);
   let published = '';
   const result = await runSignupAttempt({
     id: 'perch', directory,
@@ -90,12 +117,33 @@ it('stages native login inside a signup attempt and rolls back the published ses
     verify: async () => ({ ok: false, reason: 'key test failed' })
   });
   expect(result.status).toBe('failed');
-  const authDirectory = f.command.mock.calls[0]![2].env.PERCH_CLI_AUTH_DIR!;
-  expect(authDirectory).not.toBe(f.paths.auth);
-  expect(authDirectory.startsWith(join(directory, '.signup-staging-'))).toBe(true);
-  expect(published).toBe('synthetic CLI-owned private session');
+  expect(published).toBe('refreshed native session');
   await expect(stat(f.paths.authFile)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('revokes a stale Starter receipt without rollback when native reuse fails and the browser then refuses', async () => {
+  const f = await fixture();
+  await recordDataSharingConsent(directory, ['perch']);
+  await Perch.writePerchFreePlanReceipt(directory, plan('saved@example.test'));
+  f.identity.mockReset().mockResolvedValue(null);
+  f.squire.signup.mockRejectedValue(new Error('Starter is no longer active'));
+  const result = await runSignupAttempt({ id: 'perch', directory, acquire: async () => { await setupPerch(f.options); } });
+  expect(result.status).toBe('failed');
+  expect(f.squire.signup.mock.calls[0]![2]).toContain('saved@example.test');
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('keeps owner-action refusals and cancellation typed without exposing upstream text', async () => {
+  const f = await fixture();
+  f.squire.signup.mockRejectedValueOnce(new SetupOwnerAction('owner verification required', 'owner verification required'));
+  const refusal = await setupPerch(f.options).then(() => null, (error: unknown) => error);
+  expect(refusal).toBeInstanceOf(SetupOwnerAction);
+  expect((refusal as SetupOwnerAction).reason).toBe('owner verification required');
+  f.squire.signup.mockRejectedValueOnce(new DOMException('private upstream cancellation text', 'AbortError'));
+  const cancelled = await setupPerch(f.options).then(() => null, (error: unknown) => error as Error);
+  expect(cancelled?.name).toBe('AbortError');
+  expect(cancelled?.message).not.toContain('private upstream');
 });
 
 it('does not publish a staged native login over a session another process wrote during sign-in', async () => {
@@ -162,7 +210,9 @@ it('refuses a wrong post-pair native account instead of binding the prior free r
   await expect(setupPerch(f.options)).rejects.toThrow('active Starter verification');
   expect(f.squire.signup).toHaveBeenCalledTimes(2);
   expect(f.squire.signup.mock.calls[1]![2]).toContain('person@example.test');
-  expect(await readFile(f.paths.receipt)).toEqual(before);
+  // The failed native reuse revoked the stale receipt; it is never rebound to the other account.
+  expect(before.length).toBeGreaterThan(0);
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('requires final active-Starter and privacy confirmation after native pairing', async () => {
@@ -224,7 +274,7 @@ it('cancels pending browser work after native completion without closing another
     if (url.includes('/cli-auth/start')) await new Promise<void>(() => {});
   });
   const pending = setupPerch({ ...f.options, signal: controller.signal });
-  const rejected = expect(pending).rejects.toThrow('active Starter verification');
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Perch setup was cancelled' });
   await vi.waitFor(() => expect(f.squire.signup).toHaveBeenCalledTimes(2));
   controller.abort(new Error('private cancellation reason'));
   await rejected;
@@ -378,7 +428,7 @@ it('never writes a late receipt after cancellation while native memory configura
   let release!: (value: { email: string }) => void;
   f.configureMemory.mockImplementation(async () => await new Promise(resolve => { release = resolve; }));
   const pending = setupPerch({ ...f.options, signal: controller.signal });
-  const rejected = expect(pending).rejects.toThrow('active Starter verification');
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError', message: 'Perch setup was cancelled' });
   await vi.waitFor(() => expect(f.configureMemory).toHaveBeenCalledOnce());
   controller.abort(); await rejected;
   release({ email: 'person@example.test' });

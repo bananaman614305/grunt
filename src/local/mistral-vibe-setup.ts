@@ -181,8 +181,9 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
   const paths = mistralVibePaths(options.directory);
   // Inside a signup attempt a login writes an attempt-owned copy of the native
   // credential, published only while the live file is unchanged; standalone
-  // setup lets it write the live Vibe home.
-  const staged = mode === 'login' ? await currentAttemptTracker()?.stageCredentialFile(join(paths.home, '.env')) : undefined;
+  // setup lets it write the live Vibe home. Vibe updates its .env in place, so
+  // the copy starts from the live file to keep the user's other settings.
+  const staged = mode === 'login' ? await currentAttemptTracker()?.stageCredentialFile(join(paths.home, '.env'), { seed: true }) : undefined;
   const env = mistralVibeEnvironment(options.directory, staged && dirname(staged.path));
   const lifetime = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;

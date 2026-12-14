@@ -10,6 +10,7 @@ import { removeGroupWrite, removePrivateFile } from './private-file.js';
 import { abortable } from './http-transport.js';
 import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { currentAttemptTracker } from './signup-attempt.js';
+import type { StagedCredentialFile } from './signup-attempt.js';
 import { SetupRefusal } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
 
@@ -136,15 +137,17 @@ const freeGoal = (identity?: string) => `Use only the existing authorized person
 async function browser(options: PerchSetupOptions, url: string, goal: string, signal: AbortSignal) {
   await bounded(() => options.squire.signup('perch', url, goal), signal);
 }
-async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expectedEmail?: string) {
+/**
+ * Runs the official login. Inside a signup attempt the CLI writes an
+ * attempt-owned copy of its auth file, returned for the caller to verify and
+ * then publish; standalone setup lets it write the live auth directory.
+ */
+async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expectedEmail?: string): Promise<StagedCredentialFile | undefined> {
   const paths = Perch.perchPaths(options.directory), run = options.processes?.command ?? runPerchCommand;
-  // Inside a signup attempt the CLI writes an attempt-owned copy of its auth
-  // file, published only while the live file is unchanged; standalone setup
-  // lets it write the live auth directory.
   const staged = await currentAttemptTracker()?.stageCredentialFile(paths.authFile);
   const temporary = await Perch.createPerchWorkspace(options.directory, 'login-');
   const lifetime = new AbortController(), combined = AbortSignal.any([signal, lifetime.signal]);
-  let pairing: Promise<void> | undefined, pairingURL: string | undefined;
+  let pairing: Promise<void> | undefined, pairingURL: string | undefined, pairingFailed = false;
   try {
     for (const name of ['settings', 'state', 'grants', 'telemetry', 'nativeHome', 'consent', 'splash', 'background']) await mkdir(join(temporary, name), { mode: 0o700 });
     // The unmodified CLI executes platform opener commands. Squire owns the
@@ -165,21 +168,26 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
         pairingURL = url.href;
         const identity = expectedEmail ? ` with email ${JSON.stringify(expectedEmail)}` : '';
         pairing = browser(options, url.href, nativeBrowserAuth('perch').goal.replace('{identity}', () => identity), combined);
-        void pairing.catch(() => lifetime.abort());
+        void pairing.catch(() => { pairingFailed = true; lifetime.abort(setupFailure()); });
       }
+    }).catch(async (error: unknown) => {
+      // A failed pairing stops the CLI; report the pairing's own error.
+      if (pairingFailed) await pairing;
+      throw error;
     });
     if (result.code !== 0 || !pairing) throw setupFailure();
     await pairing;
     if (signal.aborted) throw setupFailure();
-    if (staged && !await staged.publish()) throw setupFailure();
-  } finally { lifetime.abort(); await rm(temporary, { recursive: true, force: true }); }
+    return staged;
+  } finally { lifetime.abort(setupFailure()); await rm(temporary, { recursive: true, force: true }); }
 }
+const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
 
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
 export async function setupPerch(options: PerchSetupOptions): Promise<'reused' | void> {
   if (!dataSharingAccepted('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
   const deadline = new AbortController(), signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
-  const timer = setTimeout(() => deadline.abort(), 600000);
+  const timer = setTimeout(() => deadline.abort(new DOMException('Perch setup timed out', 'TimeoutError')), 600000);
   const identify = options.identity ?? Perch.verifyPerchIdentity;
   const readMemory = options.verifyMemory ?? Perch.verifyPerchMemory;
   const configureMemory = options.configureMemory ?? Perch.configurePerchMemory;
@@ -214,14 +222,25 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     }
     if (saved && identity && !sameEmail(saved.email, identity.email)) throw setupFailure();
     const expected = identity?.email ?? saved?.email;
+    if (saved && !options.background) {
+      // Reuse failed, so the saved receipt no longer describes a working login.
+      // Revoke it now so a later refusal cannot leave it usable; rollback must
+      // not restore it. Its email still selects the account to match.
+      stage = 'stale receipt revocation';
+      await removePrivateFile(Perch.perchPaths(options.directory).receipt, { trackAttempt: false });
+    }
     stage = 'browser account check';
     await browser(options, 'https://chat.perchai.app/', freeGoal(expected), signal);
+    // A staged login stays staged, where native token refreshes also land,
+    // until every check passes; then its final bytes are published.
+    let staged: StagedCredentialFile | undefined, authDirectory: string | undefined;
     if (!identity) {
       stage = 'native login';
-      await nativeLogin(options, signal, expected);
-      await Perch.assertPerchPrivateAuth(options.directory);
+      staged = await nativeLogin(options, signal, expected);
+      authDirectory = staged && dirname(staged.path);
+      await Perch.assertPerchPrivateAuth(options.directory, authDirectory);
       stage = 'native identity after login';
-      identity = await bounded(() => identify(options.directory, signal, options.processes), signal);
+      identity = await bounded(() => identify(options.directory, signal, options.processes, authDirectory), signal);
       if (!identity || (expected && !sameEmail(expected, identity.email))) throw setupFailure();
       identity = { email: email(identity.email) };
       stage = 'browser settings check';
@@ -229,11 +248,15 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     }
     if (signal.aborted) throw setupFailure();
     stage = 'memory settings';
-    const configured = await bounded(() => configureMemory(options.directory, signal, options.processes), signal);
+    const configured = await bounded(() => configureMemory(options.directory, signal, options.processes, authDirectory), signal);
     if (!sameEmail(identity.email, email(configured.email))) throw setupFailure();
-    const memory = await bounded(() => readMemory(options.directory, signal, options.processes), signal);
+    const memory = await bounded(() => readMemory(options.directory, signal, options.processes, authDirectory), signal);
     if (!sameEmail(identity.email, email(memory.email))) throw setupFailure();
     if (signal.aborted) throw setupFailure();
+    if (staged) {
+      stage = 'native login publish';
+      if (!await staged.publish()) throw setupFailure();
+    }
     await Perch.writePerchFreePlanReceipt(options.directory, { version: 1, plan: 'Starter', email: identity.email, monthlyAllowancePT: 20000, dataProgramEnabled: true,
       memoryUseEnabled: true, memoryLearningEnabled: true, checkedAt: new Date().toISOString() });
     if (signal.aborted) throw setupFailure();
@@ -242,6 +265,9 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
   } catch (error) {
     // The stage names a fixed step; upstream error text never reaches the output.
     options.notify?.(`Perch: setup stopped at ${stage}`);
+    // Cancellation and typed refusals keep their type; their messages are fixed.
+    if (options.signal?.aborted || (isAbortError(error) && !deadline.signal.aborted)) throw new DOMException('Perch setup was cancelled', 'AbortError');
+    if (error instanceof SetupRefusal) throw error;
     if (error instanceof PerchPlanRequired) throw new SetupRefusal('Starter selection required', error.message);
     if (stage === 'startup isolation check') throw new SetupRefusal('startup isolation check failed', 'Perch needs an isolated workspace; inspect external startup configuration and rerun usegrunt setup');
     throw setupFailure();

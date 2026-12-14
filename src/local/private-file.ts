@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -419,6 +419,8 @@ export async function writeAtomicPrivateFileUnlocked(
     flush?: boolean | undefined;
     /** Flush the parent directory after the rename so the new name survives a crash. */
     syncDirectory?: boolean | undefined;
+    /** Create `path` only if it does not exist yet; an existing file fails with EEXIST and is left alone. */
+    exclusive?: boolean | undefined;
   } = {}
 ): Promise<boolean> {
   if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
@@ -427,7 +429,10 @@ export async function writeAtomicPrivateFileUnlocked(
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx', flush: options.flush === true });
     options.signal?.throwIfAborted();
     if (options.beforeRename && !await options.beforeRename()) return false;
-    await rename(temporary, path);
+    // A hard link publishes the complete file atomically but, unlike rename,
+    // never replaces an existing one.
+    if (options.exclusive) await link(temporary, path);
+    else await rename(temporary, path);
     options.onRenamed?.();
     if (options.syncDirectory) await syncDirectory(dirname(path));
     return true;

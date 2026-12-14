@@ -429,6 +429,25 @@ describe('SignupAttempt unified lifecycle owner', () => {
     await expect(access(receipt)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('refuses to stage over a live credential path that is not a regular file, without blocking on it', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['mistral-vibe']);
+    const file = join(dir, 'mistral-vibe', '.env');
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    execFileSync('mkfifo', ['-m', '600', file]);
+    let stageError: unknown;
+    const result = await runSignupAttempt({
+      id: 'mistral-vibe',
+      directory: dir,
+      acquire: async ({ tracker }) => {
+        stageError = await tracker.stageCredentialFile(file, { seed: true }).then(() => undefined, error => error as unknown);
+        throw stageError ?? new Error('staged a FIFO');
+      }
+    });
+    expect(result.status).toBe('failed');
+    expect(String(stageError)).toContain('Unsafe live credential file');
+  }, 10000);
+
   it('refuses to stage a file the active provider does not declare', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['perch']);

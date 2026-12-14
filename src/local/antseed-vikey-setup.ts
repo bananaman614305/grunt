@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { killProcessGroup } from './process-utils.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { AntseedVikey } from './antseed-vikey.js';
@@ -174,7 +174,14 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
   try { await lstat(paths.receipt); return await verifyInstallation(options.directory); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(); }
   try { await lstat(paths.runtime); throw failure(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(); }
-  const temporary = await mkdtemp(join(paths.home, '.install-')); await chmod(temporary, 0o700); let promoted = false;
+  const temporary = await mkdtemp(join(paths.home, '.install-')); await chmod(temporary, 0o700);
+  // Everything this attempt creates after promotion, removed newest first on failure.
+  const created: string[] = [];
+  const createDirectory = async (path: string) => {
+    const existed = await lstat(path).then(() => true, () => false);
+    await privateDirectory(path);
+    if (!existed) created.push(path);
+  };
   try {
     const runtime = join(temporary, 'runtime'); await privateDirectory(runtime);
     const lock = antseedLock(), manifest = (JSON.parse(lock) as { packages: Record<string, unknown> }).packages[''];
@@ -196,22 +203,24 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
       const stat = await lstat(join(runtime, relative)); if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o022)) throw failure();
       files[relative] = sha(await readFile(join(runtime, relative)));
     }
-    signal.throwIfAborted(); await rename(runtime, paths.runtime); promoted = true;
-    await privateDirectory(paths.nativeHome); await privateDirectory(paths.state);
-    const pluginRoot = join(paths.nativeHome, '.antseed', 'plugins'); await privateDirectory(pluginRoot);
-    await symlink(join(paths.runtime, 'node_modules'), join(pluginRoot, 'node_modules'));
-    await writePrivateFileAtomic(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
-    await writePrivateFileAtomic(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');
+    signal.throwIfAborted(); await rename(runtime, paths.runtime); created.push(paths.runtime);
+    await createDirectory(paths.nativeHome); await createDirectory(paths.state);
+    const pluginRoot = join(paths.nativeHome, '.antseed', 'plugins');
+    await createDirectory(join(paths.nativeHome, '.antseed')); await createDirectory(pluginRoot);
+    const pluginModules = join(pluginRoot, 'node_modules');
+    await symlink(join(paths.runtime, 'node_modules'), pluginModules); created.push(pluginModules);
+    // Atomic and exclusive: an existing config or receipt is never replaced.
+    const create = async (path: string, content: string) => {
+      await writeAtomicPrivateFileUnlocked(path, content, { exclusive: true, createDirectory: false }); created.push(path);
+    };
+    await create(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
+    await create(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');
     return await verifyInstallation(options.directory);
   } catch {
-    // This function never starts the service. A newly promoted but incomplete
-    // installation can be removed without touching protocol identity in state/.
-    if (promoted) {
-      await rm(paths.receipt, { force: true });
-      await rm(paths.config, { force: true });
-      await rm(paths.nativeHome, { recursive: true, force: true });
-      await rm(paths.runtime, { recursive: true, force: true });
-    }
+    // This function never starts the service. Remove only what this attempt
+    // created, so existing files and protocol identity in state/ stay intact.
+    // One failed removal does not stop the rest.
+    for (const path of created.reverse()) await rm(path, { recursive: true, force: true }).catch(() => {});
     signal.throwIfAborted();
     throw failure();
   }
@@ -237,7 +246,7 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
     if (!free) throw new Error('Antseed buyer port 8381 belongs to another process; existing services were preserved');
   }
   try { await run('systemctl', ['--user', 'show-environment'], { cwd: options.directory, env, signal }); }
-  catch { throw new Error('Antseed free buyer requires a running user systemd manager'); }
+  catch { signal.throwIfAborted(); throw new Error('Antseed free buyer requires a running user systemd manager'); }
   await installAntseedVikey({ ...options, signal });
   await unitDirectoryReady(unitDirectory);
   if (existing === undefined) await writeFile(unit, antseedBuyerUnit(options.directory), { mode: 0o600, flag: 'wx' });
@@ -252,7 +261,7 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
       // peer. Actual hello/context/tool qualification stays in the usual pipeline.
       if (await (options.verify?.() ?? buyer.available())) break;
       if (Date.now() >= deadline) throw new Error('Antseed buyer is installed but the pinned free peer is not ready');
-      await delay(1000, undefined, { signal }).catch(() => { throw failure(); });
+      await delay(1000, undefined, { signal }).catch(() => signal.throwIfAborted());
     }
   } finally { await buyer.close(); }
   options.notify?.('Pinned Antseed free buyer is installed; provider qualification decides pool eligibility');

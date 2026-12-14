@@ -6,7 +6,7 @@ import { installMistralVibe, setupMistralVibe } from './mistral-vibe-setup.js';
 import { mistralVibePaths, readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt } from './mistral-vibe.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { runSignupAttempt } from './signup-attempt.js';
+import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-vibe-setup-test-')); });
@@ -38,7 +38,9 @@ if(action==='check'){
    if(!fs.existsSync(path.join(live,'browser-approved')))return;
    clearInterval(timer);
    if(mode==='paid')process.exit(1);
-   fs.writeFileSync(path.join(home,'.env'),'MISTRAL_API_KEY=synthetic-native-key\\n',{mode:0o600});
+   // Like the pinned CLI, update the key in place and keep the file's other settings.
+   const env=path.join(home,'.env'),kept=fs.existsSync(env)?fs.readFileSync(env,'utf8').split('\\n').filter(line=>line&&!line.startsWith('MISTRAL_API_KEY=')):[];
+   fs.writeFileSync(env,[...kept,'MISTRAL_API_KEY=synthetic-native-key'].join('\\n')+'\\n',{mode:0o600});
    console.log(JSON.stringify({event:'ready',plan:'Free',hasPaidVibeEntitlement:false}));
   },10);
  }
@@ -215,4 +217,17 @@ it('does not publish a staged native login over a credential another process wro
   expect(result.status).toBe('failed');
   expect(await readFile(join(paths.home, '.env'), 'utf8')).toBe('MISTRAL_API_KEY=newer-native-key\n');
   await expect(readFile(paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('keeps unrelated native settings when re-pairing inside a signup attempt', async () => {
+  const paths = await installed();
+  await recordDataSharingConsent(directory, ['mistral-vibe']);
+  await writeFile(join(paths.home, '.env'), 'VIBE_THEME=dark\nMISTRAL_API_KEY=expired-native-key\n', { mode: 0o600 });
+  const result = await runSignupAttempt({
+    id: 'mistral-vibe', directory,
+    acquire: async () => { await setupMistralVibe({ directory, squire: approvePairing(paths), signal: AbortSignal.timeout(5000) }); },
+    verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('mistral-vibe', directory) })
+  });
+  expect(result.status).toBe('opened');
+  expect(await readFile(join(paths.home, '.env'), 'utf8')).toBe('VIBE_THEME=dark\nMISTRAL_API_KEY=synthetic-native-key\n');
 });

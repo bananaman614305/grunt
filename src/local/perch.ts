@@ -127,9 +127,10 @@ export async function verifyPerchCore(directory: string, signal = AbortSignal.ti
 export async function verifyPerchInstallation(directory: string, signal = AbortSignal.timeout(10000)) {
   await readPerchInstallReceipt(directory); await verifyPerchCore(directory, signal);
 }
-export async function assertPerchPrivateAuth(directory: string) {
-  const p = perchPaths(directory); await perchPrivateDirectory(p.auth);
-  const st = await lstat(p.authFile);
+/** `authDirectory` checks a staged native auth directory instead of the live one. */
+export async function assertPerchPrivateAuth(directory: string, authDirectory = perchPaths(directory).auth) {
+  await perchPrivateDirectory(authDirectory);
+  const st = await lstat(join(authDirectory, 'cli-auth-session.json'));
   if (!st.isFile() || st.isSymbolicLink() || !hasOwnerMode(st, 0o600) || st.size < 1 || st.size > 65536) throw eligibilityError();
 }
 
@@ -209,13 +210,13 @@ export async function verifyPerchWorkspace(directory: string) {
 }
 
 const defaultProcesses: PerchProcesses = { command: runPerchCommand, acp: openPerchACP, memory: runPerchMemorySettings };
-async function requestWorkspace(directory: string) {
+async function requestWorkspace(directory: string, authDirectory?: string) {
   const request = await createPerchWorkspace(directory);
   try {
     for (const name of ['workspace', 'settings', 'state', 'grants', 'telemetry', 'nativeHome', 'consent', 'splash', 'background']) await perchPrivateDirectory(join(request, name), true);
     await writeFile(join(request, 'settings', 'cli-settings.json'), JSON.stringify({ version: 1, language: 'en', chatMode: 'ask',
       personaId: 'saffron', permissionMode: 'plan', manualModelOptionId: PERCH_MODEL_OPTION_ID, cliLocalTools: false, roostChoice: 'standard' }), { flag: 'wx', mode: 0o600 });
-    return { request, workspace: join(request, 'workspace'), env: perchEnvironment(directory, request) };
+    return { request, workspace: join(request, 'workspace'), env: perchEnvironment(directory, request, authDirectory) };
   } catch (error) { await rm(request, { recursive: true, force: true }); throw error; }
 }
 function parseIdentity(result: { stdout: string; code: number | null }): { email: string } | null {
@@ -248,32 +249,36 @@ async function openSession(directory: string, request: Awaited<ReturnType<typeof
     return { acp, sessionId: session.sessionId, identity, hasProjectInstructions };
   } catch (error) { await acp.close(); throw error; }
 }
-/** Nonbillable official native interfaces; the authentication file remains entirely CLI-owned. */
-export async function verifyPerchIdentity(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses): Promise<{ email: string } | null> {
+/**
+ * Nonbillable official native interfaces; the authentication file remains
+ * entirely CLI-owned. `authDirectory` runs the CLI against a staged login,
+ * where a token refresh also lands.
+ */
+export async function verifyPerchIdentity(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses, authDirectory?: string): Promise<{ email: string } | null> {
   await verifyPerchInstallation(directory, signal);
-  try { await assertPerchPrivateAuth(directory); }
+  try { await assertPerchPrivateAuth(directory, authDirectory); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
-  const request = await requestWorkspace(directory);
+  const request = await requestWorkspace(directory, authDirectory);
   let session: Awaited<ReturnType<typeof openSession>> | undefined;
   try { session = await openSession(directory, request, signal, processes); return session.identity; }
   catch (error) { if (error instanceof SourceError && error.code === 'logged_out') return null; throw error; }
   finally { try { await session?.acp.close().catch(() => {}); } finally { await rm(request.request, { recursive: true, force: true }).catch(() => {}); } }
 }
-async function memorySettings(directory: string, signal: AbortSignal, processes: PerchProcesses, configure: boolean) {
-  await verifyPerchInstallation(directory, signal); await assertPerchPrivateAuth(directory);
-  const request = await requestWorkspace(directory);
+async function memorySettings(directory: string, signal: AbortSignal, processes: PerchProcesses, configure: boolean, authDirectory?: string) {
+  await verifyPerchInstallation(directory, signal); await assertPerchPrivateAuth(directory, authDirectory);
+  const request = await requestWorkspace(directory, authDirectory);
   try {
     await verifyPerchStartupIsolation(request.workspace);
     return await (processes.memory ?? runPerchMemorySettings)(perchPaths(directory).binary, { cwd: request.workspace, env: request.env, signal, timeoutMs: 30000, maxOutputBytes: 65536 }, configure);
   } finally { await rm(request.request, { recursive: true, force: true }).catch(() => {}); }
 }
 /** Read current native account memory switches without generating or modifying account preferences. */
-export async function verifyPerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses) {
-  return memorySettings(directory, signal, processes, false);
+export async function verifyPerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses, authDirectory?: string) {
+  return memorySettings(directory, signal, processes, false, authDirectory);
 }
 /** Setup-only: save both supported account memory switches On, then read them back. */
-export async function configurePerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses) {
-  return memorySettings(directory, signal, processes, true);
+export async function configurePerchMemory(directory: string, signal = AbortSignal.timeout(30000), processes: PerchProcesses = defaultProcesses, authDirectory?: string) {
+  return memorySettings(directory, signal, processes, true, authDirectory);
 }
 async function readSnapshot(request: string, sessionId: string, signal: AbortSignal) {
   const state = join(request, 'state');

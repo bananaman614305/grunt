@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, rm } from 'node:fs/promises';
+import { lstat, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
@@ -65,9 +65,11 @@ export interface SignupAttemptRollbackTracker {
    * returned attempt-owned path; `publish()` copies it over the live file only
    * while the live file still matches the version seen here, and the attempt
    * then owns that write for rollback. Native writes made straight to a live
-   * file are not attributed to the attempt and are never rolled back.
+   * file are not attributed to the attempt and are never rolled back. With
+   * `seed`, the staged path starts as a copy of the live file so a CLI that
+   * updates the file in place keeps its other settings.
    */
-  stageCredentialFile(livePath: string): Promise<StagedCredentialFile>;
+  stageCredentialFile(livePath: string, options?: { seed?: boolean }): Promise<StagedCredentialFile>;
   /** Snapshot and track a process environment variable update performed by this attempt. */
   trackEnv(key: string, value: string): void;
   /** Register an additional idempotent cleanup step (executed in LIFO order on rollback). */
@@ -338,37 +340,41 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
   const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
 
   const stagingDirectories: string[] = [];
-  // The staged output must be a regular file this user owns, opened without
-  // following symlinks, so publish never copies another file into place.
-  const readStagedCredential = async (stagedPath: string): Promise<Buffer | undefined> => {
+  // Credential files must be regular files this user owns, opened without
+  // following symlinks or blocking on a FIFO, so staging and publish never copy
+  // another file into place. `mask` lists permission bits that must be clear.
+  const readOwnedCredential = async (path: string, message: string, mask: number): Promise<Buffer | undefined> => {
     let file;
     try {
-      file = await openPrivateFile(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw new Error('Unsafe staged credential file', { cause: error });
+      throw new Error(message, { cause: error });
     }
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || !hasOwnerMode(stat, 0, 0)) throw new Error('Unsafe staged credential file');
+      if (!stat.isFile() || !hasOwnerMode(stat, 0, mask)) throw new Error(message);
       return await file.readFile();
     } finally {
       await file.close();
     }
   };
-  const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async livePath => {
+  const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async (livePath, options = {}) => {
     const target = resolve(livePath);
     if (!declared.has(target)) throw new Error('Only a provider-declared credential file can be staged');
-    const expectedHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(target));
+    // The same validated snapshot seeds the staged copy and sets the version publish compares against.
+    const live = await readOwnedCredential(target, 'Unsafe live credential file', 0o077);
+    const expectedHash = hashFileBuffer(live);
     // A dot-directory under the attempt directory is never tracked as a credential.
     const stagingRoot = join(attemptDirectory, `.signup-staging-${randomUUID()}`);
     await ensurePrivateDirectory(stagingRoot, { create: true, message: 'Unsafe signup staging directory' });
     stagingDirectories.push(stagingRoot);
     const stagedPath = join(stagingRoot, basename(target));
+    if (options.seed && live !== undefined) await writeFile(stagedPath, live, { mode: 0o600, flag: 'wx' });
     return {
       path: stagedPath,
       publish: async () => {
-        const staged = await readStagedCredential(stagedPath);
+        const staged = await readOwnedCredential(stagedPath, 'Unsafe staged credential file', 0);
         if (staged === undefined) return false;
         const published = await publishPrivateFileIfCurrent(target, expectedHash, staged);
         if (!published) return false;
