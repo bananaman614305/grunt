@@ -2,7 +2,7 @@ import { executeOpenAiHttpCompletion, hasNonZeroCostKeys, openAiHttpFailure } fr
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
-import { readBoundedJson } from './http-transport.js';
+import { readBoundedBytes, readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { isSquireEgressEndpoint } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -13,7 +13,9 @@ import { quotaRetryAfter, quotaDuration } from './quota-timing.js';
 import { claimsToolCallFinish, clampMaxTokens, endingOf, extractCatalogTokenLimits, messageText, withEnding, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import { credentialFingerprint } from './vault.js';
-import { observeAvailabilityFailure } from './provider-error.js';
+import { AccountBanError, AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, observeAvailabilityFailure } from './provider-error.js';
+import { attachCredentialFingerprint, isAuthRejectionText } from './dead-key.js';
+import { isAccountRefusalText } from './provider-refusal.js';
 import { asRecord, isRecord } from './plain-object.js';
 import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 
@@ -86,6 +88,29 @@ const ifmTool = (tool: ModelRequest['tools'][number]) => {
   return isRecord(fn) && isRecord(fn.parameters) ? { ...tool, function: { ...fn, parameters: ifmSchema(fn.parameters) } } : tool;
 };
 
+/**
+ * A failed catalog check, classified so setup records the right outcome: a rejected key is dead, a banned account is
+ * banned, and an account without credit is parked. HTTP 401 always means the key, so its body is not read.
+ */
+async function catalogFailure(response: Response, grant: FreeApiGrant, signal: AbortSignal): Promise<Error> {
+  const { status } = response;
+  if (status === 401 || status < 400 || status === 429 || status >= 500) {
+    return openAiHttpFailure(response, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
+  }
+  const text = await readBoundedBytes(response, signal, 4096, 'prefix').then(bytes => bytes.toString('utf8'), () => '');
+  const diagnostics = { httpStatus: status, transport: 'http' as const, httpMethod: 'GET' as const, endpointLabel: 'models' as const };
+  let failure: SourceError | undefined;
+  if (hasAccountBanSignal(text, status)) failure = new AccountBanError(diagnostics);
+  // IFM is used only on its free allowance, so a payment demand means the account has no credit for this route.
+  else if (status === 402 || hasAccountNoCreditSignal(text, status)) failure = new AccountParkingError('no_credit', diagnostics);
+  else if (status === 403 && !isAccountRefusalText(text) && isAuthRejectionText(text)) {
+    failure = new SourceError('logged_out', 'IFM returned HTTP 403', undefined, undefined, diagnostics);
+    failure.failureCause = 'auth_invalid';
+  }
+  if (failure) return attachCredentialFingerprint(failure, grant);
+  return openAiHttpFailure(response, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
+}
+
 const callKey = (calls: readonly ToolCall[]) => createHash('sha256').update(JSON.stringify(calls.map(call => [call.id, call.function.name, call.function.arguments]))).digest('hex');
 const textKey = (text: string) => createHash('sha256').update(text).digest('hex');
 
@@ -150,7 +175,7 @@ export class Ifm implements Source {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000), ...(caller ? [caller] : [])]);
     const catalog = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}/v1/models`, { redirect: 'error', signal, headers: { Authorization: `Bearer ${grant.token}` } });
     if (!catalog.ok) {
-      throw await openAiHttpFailure(catalog, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
+      throw await catalogFailure(catalog, grant, signal);
     }
     const body = await readBoundedJson(catalog, signal, 1024 * 1024);
     const offers = Array.isArray(body.data) ? body.data.map(row => asRecord(row) ?? {}).filter(row => row.id === IFM_MODEL) : [];

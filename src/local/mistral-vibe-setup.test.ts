@@ -7,6 +7,7 @@ import { mistralVibePaths, readMistralVibeFreePlanReceipt, writeMistralVibeFreeP
 import { planSteps } from './fixtures/key-only-goal.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
+import { serializePrivateFile } from './private-file.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-vibe-setup-test-')); });
@@ -205,6 +206,24 @@ it('keeps the Free receipt when setup is cancelled during the native identity ch
   expect(squire.signup).not.toHaveBeenCalled();
   await expect(readMistralVibeFreePlanReceipt(directory)).resolves.toMatchObject({ plan: 'Free' });
 }, 5000);
+
+it('does not start browser signup when cancelled while receipt cleanup waits for its lock', async () => {
+  const paths = await installed(), cancel = new AbortController();
+  // No native login file, so the reuse check fails and setup revokes the receipt.
+  await writeMistralVibeFreePlanReceipt(directory, receipt());
+  const squire = { signup: vi.fn(async () => {}) };
+  let release!: () => void, locked!: () => void;
+  const isLocked = new Promise<void>(resolve => { locked = resolve; });
+  const holder = serializePrivateFile(paths.receipt, async () => { locked(); await new Promise<void>(resolve => { release = resolve; }); });
+  await isLocked;
+  const setup = setupMistralVibe({ directory, squire, signal: cancel.signal });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  cancel.abort(new Error('cancelled during cleanup'));
+  release();
+  await holder;
+  await expect(setup).rejects.toThrow('cancelled during cleanup');
+  expect(squire.signup).not.toHaveBeenCalled();
+});
 
 const approvePairing = (paths: ReturnType<typeof mistralVibePaths>, beforeApproval?: () => Promise<void>) => ({ signup: vi.fn(async (_service: string, url: string) => {
   if (new URL(url).pathname !== '/codestral/cli/authenticate') return;

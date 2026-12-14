@@ -8,6 +8,7 @@ import { Ifm } from './ifm.js';
 import { setupIfm } from './ifm-setup.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 import { readDeadKeys } from './dead-key.js';
+import { readProviderRefusal } from './provider-refusal.js';
 
 let directory: string;
 const key = (extra = {}) => ({ service: 'ifm', label: 'Grunt Free', reference: 'vault://synthetic/key', allowed_hosts: ['api.ifm.ai'], field_names: ['value'], ...extra });
@@ -68,15 +69,26 @@ it('reuses an already verified route without vault access', async () => {
   expect(squire.call).not.toHaveBeenCalled();
 });
 
-it('records a stored key that IFM rejects as dead and passes the setup signal to verification', async () => {
+it.each([
+  ['a bare 401', 401, {}, { dead: true }],
+  ['an invalid-key 403', 403, { error: { message: 'Invalid API key provided' } }, { dead: true }],
+  ['a banned-account 403', 403, { error: { message: 'Your account has been banned' } }, { refusal: { account_banned: true, http_status: 403 } }],
+  ['a no-credit 402', 402, { error: { message: 'Payment required' } }, { refusal: { account_no_credit: true, http_status: 402 } }]
+] as const)('records %s from IFM verification and passes the setup signal to it', async (_name, status, body, expected) => {
   await recordDataSharingConsent(directory, ['ifm']);
-  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: { message: 'invalid key' } }, { status: 401 }));
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(body, { status }));
   vi.stubGlobal('fetch', fetcher);
   const available = vi.spyOn(Ifm.prototype, 'available');
   const signal = AbortSignal.timeout(5000);
   const { options } = fixture();
-  await expect(setupIfm({ ...options, signal })).rejects.toThrow('could not be verified');
+  await expect(setupIfm({ ...options, signal })).rejects.toThrow();
   expect(fetcher).toHaveBeenCalled();
   expect(available.mock.calls.every(([caller]) => caller === signal)).toBe(true);
-  expect(await readDeadKeys(directory, 'ifm')).toBeDefined();
+  if ('dead' in expected) {
+    expect(await readDeadKeys(directory, 'ifm')).toBeDefined();
+    expect(await readProviderRefusal(directory, 'ifm')).toBeUndefined();
+  } else {
+    expect(await readDeadKeys(directory, 'ifm')).toBeUndefined();
+    expect(await readProviderRefusal(directory, 'ifm')).toMatchObject(expected.refusal);
+  }
 });

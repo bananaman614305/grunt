@@ -253,6 +253,8 @@ export async function setupMistralVibe(options: MistralVibeSetupOptions) {
   }
   // A login file with loose permissions is for the person to repair, not a reason to sign up again.
   if (repair) throw repair;
+  // Receipt cleanup can wait on its lock; a cancel during that wait must not start browser signup.
+  options.signal?.throwIfAborted();
   options.notify?.('Mistral Vibe: signing in and pairing the native CLI');
   try {
     const browser = options.squire.signup('mistral-vibe', 'https://console.mistral.ai',
