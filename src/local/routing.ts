@@ -66,7 +66,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
-export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -115,24 +115,29 @@ export function requestLimitCheck(observation: SourceStatus, explicit: boolean) 
 }
 
 export function sourceBlock(source: Source, request: ModelRequest | undefined, checkInput: ReturnType<typeof requestLimitCheck>,
-  pending?: ReadonlySet<string>, router?: StickyRouter, sizeRefused = false, cooling?: () => boolean) {
+  pending?: ReadonlySet<string>, router?: StickyRouter, route?: { weighted: boolean; sizeRefused: boolean; cooling: () => boolean }) {
   if (source.accountParked?.()) return 'unavailable';
   const automatic = request?.model !== source.id;
   if (automatic) {
     const toolBlock = request && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
     if (toolBlock) return toolBlock;
-    if (router?.retired(source.id)) return 'retired';
   }
+  // Fixed chains skip retired routes before sizing. Weighted pools count request refusals first.
+  const retired = automatic && router?.retired(source.id);
+  if (retired && !route?.weighted) return 'retired';
   if (request) {
     const inputBlock = checkInput(source, request);
     if (inputBlock) return inputBlock;
-    if (sizeRefused) return 'request_too_large';
+    if (route?.sizeRefused) return 'request_too_large';
   }
   if (pending?.has(source.id)) return 'pending_setup';
   if (automatic) {
-    const held = cooling?.();
+    if (retired) return 'retired';
+    const trial = router?.trialBusy(source.id);
+    if (trial && route?.weighted) return 'trial_in_progress';
+    const held = route?.cooling();
     if (!held && source.localLimit?.()) return 'cooldown';
-    if (router?.trialBusy(source.id)) return 'trial_in_progress';
+    if (trial) return 'trial_in_progress';
     if (held) return 'cooldown';
   }
 }
@@ -459,9 +464,12 @@ export class StickyRouter {
     const vision = adapter.modalities.includes('image');
     if (!adapter.modalities.includes('text') || request && !textRequest && !vision) return 'input_unsupported';
     const blocked = sourceBlock(source, request && routeInput(adapter, request, textRequest), checkInput,
-      this.options.pending, this, sizeRefused, () => {
-        const workload = request ? routingWorkload(request) : activeRoutingWorkload();
-        return (this.cooldown(id, workload)?.until ?? 0) > this.now();
+      this.options.pending, this, {
+        weighted: !this.options.fixedChain, sizeRefused,
+        cooling: () => {
+          const workload = request ? routingWorkload(request) : activeRoutingWorkload();
+          return (this.cooldown(id, workload)?.until ?? 0) > this.now();
+        }
       });
     if (blocked) return blocked;
     if (!explicit && (this.gateMissUntil(id) || !this.gateEligible(adapter, registry))) return 'request_refused';

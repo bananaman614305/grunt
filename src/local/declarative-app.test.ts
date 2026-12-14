@@ -31,6 +31,7 @@ vi.mock('./freebuff-client.js', async original => ({
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, validateRegistry } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
+import { RegistrySync } from './registry.js';
 import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, withAppLock, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
@@ -418,15 +419,25 @@ it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upg
   }
 });
 
-it.skipIf(!realBwrap)('launches the admitted secondary model of a list-only app through automatic chat', async () => {
+it.skipIf(!realBwrap).each(['fresh', 'upgraded'])('launches the admitted secondary model through automatic chat (%s registry)', async cache => {
   const { adapter, directory, source } = await setupTransport({
     type: 'oneshot-exec', args: ['{{model}}', '{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
   }, '#!/usr/bin/env node\nconsole.log(process.argv[2])\n', realBwrap!);
   await source.close();
   const models = ['qoder-auto', 'deepseek-v4.1-flash-free'];
   delete adapter.model;
-  const validated = validateRegistry({ ...bundledRegistry, adapters: [{ ...adapter, models }] });
-  const registry = () => validated;
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const feed = validateRegistry({ ...bundledRegistry, published, adapters: [{ ...adapter, models }] });
+  if (cache === 'upgraded') {
+    const old = structuredClone(feed);
+    old.adapters[0]!.model = models[0]!;
+    await writeFile(join(directory, 'registry.json'), JSON.stringify({ registry: old, feed: 10, etag: '"same"' }), { mode: 0o600 });
+  }
+  const sync = new RegistrySync({ directory, fetcher: async (_, init) =>
+    new Headers(init?.headers).has('if-none-match') ? new Response(null, { status: 304 }) : Response.json(feed) });
+  if (cache === 'upgraded') expect(sync.current.adapters[0]?.model).toBe(models[0]);
+  await sync.sync();
+  const registry = () => sync.current;
   const provider = new DeclarativeApp(adapter.id, { directory, registry, backend: realBwrap! });
   const pool = new Sources([provider], { registry });
   try {
@@ -439,8 +450,8 @@ it.skipIf(!realBwrap)('launches the admitted secondary model of a list-only app 
     });
     expect(response.status).toBe(200);
     expect((await response.json()).choices[0].message.content).toBe(models[1]);
-    expect(validated.adapters[0]).not.toHaveProperty('model');
-  } finally { await pool.close(); }
+    expect(new RegistrySync({ directory }).current.adapters[0]).not.toHaveProperty('model');
+  } finally { await pool.close(); await sync.close(); }
 });
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {

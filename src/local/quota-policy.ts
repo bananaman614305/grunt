@@ -136,7 +136,7 @@ export function calendarQuotaDelay(id: string, now = Date.now(), policy?: QuotaP
 
 export function dailyQuotaErrorDelay(id: string, code: unknown, type: unknown, now: number, config?: DeclarativeOpenAiConfig) {
   const marker = config?.dailyQuotaError ?? (id === 'anyapi' ? 'free_daily_limit' : undefined);
-  if (marker && (code === marker || type === marker)) return calendarQuotaDelay(id, now, config?.quotaPolicy);
+  if (marker && (code === marker || type === marker)) return { retryAfter: calendarQuotaDelay(id, now, config?.quotaPolicy) };
 }
 
 export interface SellerQuota {

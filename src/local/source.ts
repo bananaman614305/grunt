@@ -106,7 +106,7 @@ export class Sources {
     // draws or dispatches; it only tracks retirement, model-gate policy, and back-off over the shared observations.
     if (!this.router) {
       this.chainRouter = this.createRouter({
-        registry,
+        registry, fixedChain: true,
         ...(localOptIns ? { localOptIns } : {})
       });
     }

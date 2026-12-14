@@ -669,14 +669,18 @@ it('classifies the live-captured MillionSeek upstream_stream_error SSE frame wit
   });
 });
 
-it.each(['http', 'stream'])('uses the active daily marker and preserves explicit retry hints over %s', async mode => {
+it.each([
+  ['http', 'utc-daily'], ['stream', 'utc-daily'], ['http', 'daily'], ['stream', 'daily']
+] as const)('uses the active daily marker and preserves explicit retry hints over %s (%s)', async (mode, refill) => {
   const registry = structuredClone(bundledRegistry);
   const marker = 'changed_daily_marker';
-  registry.declarativeMigrations!.millionseek!.dailyQuotaError = marker;
+  const config = registry.declarativeMigrations!.millionseek!;
+  config.dailyQuotaError = marker;
+  config.quotaPolicy = { refill, detail: 'Daily allowance', documentation: 'https://example.com/quota' };
   const active = resolveRegistryMigrations(validateRegistry(registry));
   const adapter = active.adapters.find(entry => entry.id === 'millionseek')!;
   for (const [code, hint, expected] of [
-    [marker, undefined, (Date.parse(reset) - clock) / 1000],
+    [marker, undefined, refill === 'daily' ? 60 : (Date.parse(reset) - clock) / 1000],
     [marker, 37, 37],
     ['daily_quota_exceeded', undefined, 60],
     ['daily_quota_exceeded', 37, 37]

@@ -545,6 +545,29 @@ const validDeclarativeApp: Adapter = {
   }
 };
 
+it('revalidates ambiguous cached app pins once and retains authored pins and publication immutability', async () => {
+  const path = await directory();
+  const models = ['first', 'second'];
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const app = { ...validDeclarativeApp, models };
+  const feed = validateRegistry({ ...bundledRegistry, published, adapters: [{ ...app, model: 'first' }] });
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: feed, feed: 10, etag: '"old"' }), { mode: 0o600 });
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ...feed, adapters: [{ ...app, hints: 'Changed login instructions.' }] }))
+    .mockResolvedValueOnce(Response.json(feed, { headers: { ETag: '"confirmed"' } }))
+    .mockResolvedValueOnce(Response.json({ ...feed, adapters: [app] }));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.sync();
+  expect(sync.current.adapters).toEqual(feed.adapters);
+  await sync.sync();
+  expect(fetcher.mock.calls[1]?.[1]?.headers).toEqual({});
+  expect(sync.current.adapters).toEqual(feed.adapters);
+  await sync.sync();
+  expect(fetcher.mock.calls[2]?.[1]?.headers).toEqual({ 'If-None-Match': '"confirmed"' });
+  expect(sync.current.adapters).toEqual(feed.adapters);
+  await sync.close();
+});
+
 it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-compatible future declarative types', async () => {
   expect(adapterErrors(validDeclarativeApp)).toEqual([]);
   expect(isDeclarativeAppAdapter(validDeclarativeApp)).toBe(true);

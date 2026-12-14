@@ -46,9 +46,9 @@ it('uses bounded structured Nous dates and ignores arbitrary messages and malfor
 
 it('uses calendar resets only for named daily allowances', () => {
   const now = Date.parse('2026-12-07T18:00:00Z');
-  expect(dailyQuotaErrorDelay('millionseek', 'daily_quota_exceeded', null, now, bundledRegistry.declarativeMigrations?.millionseek)).toBe(6 * 3600);
-  expect(dailyQuotaErrorDelay('kenari', null, 'free_quota_daily', now, bundledRegistry.declarativeMigrations?.kenari)).toBe(6 * 3600);
-  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now)).toBe(6 * 3600);
+  expect(dailyQuotaErrorDelay('millionseek', 'daily_quota_exceeded', null, now, bundledRegistry.declarativeMigrations?.millionseek)?.retryAfter).toBe(6 * 3600);
+  expect(dailyQuotaErrorDelay('kenari', null, 'free_quota_daily', now, bundledRegistry.declarativeMigrations?.kenari)?.retryAfter).toBe(6 * 3600);
+  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now)?.retryAfter).toBe(6 * 3600);
   expect(dailyQuotaErrorDelay('anyapi', 'upstream_rate_limit', undefined, now)).toBeUndefined();
   expect(dailyQuotaErrorDelay('inferall', 'billing_required', undefined, now)).toBeUndefined();
 });

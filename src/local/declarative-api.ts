@@ -844,7 +844,7 @@ export class DeclarativeApi implements Source {
       contextLimit: (status, body) => this.isContextLimitError(status, body),
       extraRetryDelay: (_status, body) => {
         const details = object(body.error);
-        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now, adapter.declarative);
+        return dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, this.now, adapter.declarative)?.retryAfter;
       }
     });
   }
