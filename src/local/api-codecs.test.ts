@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { decode, encode, events } from './api.js';
 import { wireCodec } from './api-codecs.js';
 
 const call = { id: 'lookup', type: 'function', function: { name: 'read', arguments: '{ "x": 1 }' } } as const;
@@ -47,4 +48,24 @@ it.each(fixtures)('frames buffered and live $api tool history and cutoff replies
     expect(frames.map(frame => frame.event)).toEqual(buffered.map(frame => frame.event));
     expect(actual).toEqual(expected);
   }
+});
+
+it('falls back to unnumbered Responses events for an unknown protocol', () => {
+  const value = encode({ text: 'hello' }, 'grunt', 'responses');
+  const frames = events(value, 'other');
+  expect(frames.map(frame => frame.event)).toEqual(events(value, 'responses').map(frame => frame.event));
+  expect(frames.at(-1)?.event).toBe('response.completed');
+  for (const frame of frames) expect(JSON.parse(frame.data)).not.toHaveProperty('sequence_number');
+});
+
+it('keeps inherited reasoning settings when rewriting image content', () => {
+  const body = Object.assign(Object.create({ reasoning_effort: 'high' }), {
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.test/photo' } }] }]
+  });
+  expect(decode(body, 'chat', undefined, { omitImages: true }).reasoningEffort).toBe('high');
+});
+
+it('rejects a relative working directory before converting the model to a string', () => {
+  const body = { cwd: 'relative', model: { toString: null }, messages: [question] };
+  expect(() => decode(body, 'chat')).toThrow('Working directory must be an absolute path');
 });

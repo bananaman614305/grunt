@@ -9,7 +9,7 @@ import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
-import { object, wireCodec } from './api-codecs.js';
+import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { InferenceEndpoint } from './api-codecs.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
@@ -120,8 +120,9 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const cwdSource = namedCwd !== undefined ? 'request' : fallback !== undefined ? 'fallback' : 'scratch';
   const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));
   if (!isAbsolute(cwd)) throw new Error('Working directory must be an absolute path');
+  const settings = decodeModelSettings(body, original, decoded);
   codec.validateToolChoice?.(body);
-  return { ...decoded, cwd, cwdSource, ...(sessionId ? { sessionId } : {}) };
+  return { ...decoded, ...settings, cwd, cwdSource, ...(sessionId ? { sessionId } : {}) };
 }
 const removedWorkers = (c: Context) => {
   c.header('Cache-Control', 'no-store');

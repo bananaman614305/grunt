@@ -14,7 +14,7 @@ const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 
 export type InferenceEndpoint = 'chat' | 'messages' | 'responses';
 type Namespaces = ReadonlyMap<string, { namespace: string; name: string }>;
-type DecodedBody = Omit<ModelRequest, 'cwd'> & { userMessages: string[]; responseNamespaces?: Namespaces };
+type DecodedBody = Omit<ModelRequest, 'cwd' | 'model' | 'reasoningEffort'> & { userMessages: string[]; responseNamespaces?: Namespaces };
 type Frame = { event?: string; data: string };
 interface LiveStream {
   responseId?: string;
@@ -25,7 +25,9 @@ interface LiveStream {
   finish(result: Completion): Frame[];
   fail(error: SourceError): Frame;
 }
-type EncodedValue = ReturnType<typeof chatValue | typeof messageValue | typeof responseValue>;
+// Messages omits object on the wire, but callers can read it on the encoded union.
+type EncodedValue = ReturnType<typeof chatValue | typeof responseValue>
+  | (ReturnType<typeof messageValue> & { object?: undefined });
 interface WireCodec {
   api: InferenceEndpoint;
   allowsSetupProbe?: boolean;
@@ -268,8 +270,6 @@ function decoded(body: Obj, messages: Message[], users: Obj[], tools: Tool[], an
     .map(m => userText(typeof m.content === 'string' ? m.content : wireUserTextBlocks(m.content)))
     .filter(t => t.length > 0);
   const tokens = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens;
-  const model = String(body.model ?? 'grunt');
-  const reasoningEffort = effectiveReasoningEffort({ model, messages, tools, reasoningEffort: decodeReasoningEffort(body) });
   const imageInput = messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const choice = object(body.tool_choice);
   const selectedName = choice.type === 'function' ? object(choice.function).name ?? choice.name : name;
@@ -278,11 +278,17 @@ function decoded(body: Obj, messages: Message[], users: Obj[], tools: Tool[], an
     : tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
   return {
-    model, messages, userMessages, tools, ...(expectedFunctionCall ? { expectedFunctionCall } : {}),
+    messages, userMessages, tools, ...(expectedFunctionCall ? { expectedFunctionCall } : {}),
     stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}),
-    ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}),
-    ...(reasoningEffort !== undefined ? { reasoningEffort } : {})
+    ...(typeof tokens === 'number' ? { maxTokens: tokens } : {})
   };
+}
+
+// Model conversion can throw, so resolve these settings after working directory validation.
+export function decodeModelSettings(body: Obj, original: Obj, { messages, tools }: DecodedBody) {
+  const model = String(body.model ?? 'grunt');
+  const reasoningEffort = effectiveReasoningEffort({ model, messages, tools, reasoningEffort: decodeReasoningEffort(original) });
+  return { model, ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) };
 }
 
 function decodeConversation(body: Obj, original: Obj, turn: (m: Obj) => Message[], required: boolean, name?: unknown) {
@@ -638,9 +644,9 @@ function responseValue(result: Completion, model: string, namespaces?: Namespace
   };
 }
 
-function responseFrames() {
+function responseFrames(numbered = true) {
   let sequence = 0;
-  const emit = (event: string, data: Obj) => frame(event, { ...data, sequence_number: sequence++ });
+  const emit = (event: string, data: Obj) => frame(event, numbered ? { ...data, sequence_number: sequence++ } : data);
   const start = (value: Obj) => ['response.created', 'response.in_progress'].map(event =>
     emit(event, { response: { ...value, status: 'in_progress', incomplete_details: null, output: [], usage: null } }));
   function itemFrames(item: Obj, output_index: number) {
@@ -675,6 +681,11 @@ function responseFrames() {
   return { start, itemFrames, finish, emit };
 }
 
+function responseEvents(value: Obj, numbered: boolean) {
+  const frames = responseFrames(numbered);
+  return [...frames.start(value), ...frames.finish(value)];
+}
+
 const responsesCodec: WireCodec = {
   api: 'responses',
   allowsCodexCwdMarker: true,
@@ -707,10 +718,7 @@ const responsesCodec: WireCodec = {
     const value = responseValue(result, model, namespaces);
     return { value, responseId: value.id };
   },
-  events(value) {
-    const frames = responseFrames();
-    return [...frames.start(value), ...frames.finish(value)];
-  },
+  events: value => responseEvents(value, true),
   openLiveStream(model, namespaces) {
     const id = randomUUID(), created = Math.floor(Date.now() / 1000);
     const value = (result: Completion) => responseValue(result, model, namespaces, id, created, true);
@@ -740,5 +748,7 @@ export function encode(result: Completion, model: string, api: string, namespace
   return wireCodec(api).encode(result, model, namespaces).value;
 }
 export function events(value: Obj, api: string, options: { includeUsage?: boolean } = {}): Frame[] {
-  return wireCodec(api).events(value, options);
+  const codec = wireCodec(api);
+  // Historically only events uses unnumbered Responses framing for unknown protocols.
+  return codec.api === api ? codec.events(value, options) : responseEvents(value, false);
 }
