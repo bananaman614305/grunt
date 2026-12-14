@@ -602,10 +602,11 @@ const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|in
 const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
 const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
 
-const policyPhraseVerbRe = /(?:refus(?:al|ed)|block(?:ed|ing)|reject(?:ed|ion)|deni(?:ed|al)|violat(?:ed|es|ion)|prohibit(?:ed|ion)|disallow(?:ed)?)/;
+const policyClauseVerbRe = /(?:refus(?:al|e|ed|es|ing)|block(?:ed|ing|s)?|reject(?:ed|ing|s|ion)?|den(?:y|ies|ied|ial)|violat(?:e|ed|es|ing|ion)|prohibit(?:ed|ing|s|ion)|disallow(?:ed)?|breach(?:e[ds]|ing)?|(?:does\s+not|doesn't|did\s+not|failed\s+to)\s+comply\s+with|non[- ]?complian(?:t|ce)|against)/;
+const policyPhraseTargetRe = /(?:prompt|content)[ _-]policy(?!\s+(?:doc|docs|documentation|guide|reference)\b)/;
 const explicitPolicyPhraseRe = new RegExp(
-  `\\b(?:(?:prompt|content)[ _-]policy[ _-]+(?:(?:was|is)[ _-]+)?${policyPhraseVerbRe.source}`
-  + `|${policyPhraseVerbRe.source}(?:[ _-]+(?:by|due[ _-]+to|under|for|of))?[ _-]+(?:(?:the|our|this|a)[ _-]+)?(?:prompt|content)[ _-]policy)\\b`,
+  `\\b(?:${policyPhraseTargetRe.source}[^\\n.;{}]{0,40}${policyClauseVerbRe.source}`
+  + `|${policyClauseVerbRe.source}[^\\n.;{}]{0,60}${policyPhraseTargetRe.source})\\b`,
   'i'
 );
 

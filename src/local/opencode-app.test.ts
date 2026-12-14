@@ -373,6 +373,16 @@ globalThis.fetch = async (url, init) => {
       status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-prompt-policy-so' }
     });
   }
+  if (mode === 'content-policy-violating') {
+    return new Response(JSON.stringify({ error: { message: 'Request rejected for violating our content policy (stream_options)' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-violating' }
+    });
+  }
+  if (mode === 'content-policy-comply') {
+    return new Response(JSON.stringify({ error: { message: 'Request blocked because it does not comply with our content policy; stream_options not supported' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-comply' }
+    });
+  }
   if (mode === 'oversized-so') {
     if (body.stream_options?.include_usage === true) {
       return new Response(new ReadableStream({
@@ -439,6 +449,20 @@ const ppBody = await ppRes.json();
 if (ppBody.error?.message !== 'Blocked by prompt policy: stream_options is unsupported') throw new Error('wrong prompt-policy refusal body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
+mode = 'content-policy-violating';
+const cpViolatingRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpViolatingRes.status !== 400) throw new Error('expected 400 for violating-content-policy refusal, got ' + cpViolatingRes.status);
+const cpViolatingBody = await cpViolatingRes.json();
+if (cpViolatingBody.error?.message !== 'Request rejected for violating our content policy (stream_options)') throw new Error('wrong violating-content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'content-policy-comply';
+const cpComplyRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (cpComplyRes.status !== 400) throw new Error('expected 400 for comply-content-policy refusal, got ' + cpComplyRes.status);
+const cpComplyBody = await cpComplyRes.json();
+if (cpComplyBody.error?.message !== 'Request blocked because it does not comply with our content policy; stream_options not supported') throw new Error('wrong comply-content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
 // 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
 mode = 'oversized-so';
 const retryRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
@@ -465,6 +489,8 @@ process.stdout.write(JSON.stringify(calls));
       { mode: 'plain-content-filter', hasStreamOptions: true },
       { mode: 'content-policy-so', hasStreamOptions: true },
       { mode: 'prompt-policy-so', hasStreamOptions: true },
+      { mode: 'content-policy-violating', hasStreamOptions: true },
+      { mode: 'content-policy-comply', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: false },
       { mode: 'large-json', hasStreamOptions: false }
@@ -479,6 +505,8 @@ process.stdout.write(JSON.stringify(calls));
       { status: 400, logId: 'log-plain-cf' },
       { status: 400, logId: 'log-content-policy-so' },
       { status: 400, logId: 'log-prompt-policy-so' },
+      { status: 400, logId: 'log-content-policy-violating' },
+      { status: 400, logId: 'log-content-policy-comply' },
       { status: 200, logId: 'log-so-200' },
       { status: 200, logId: 'log-large-json' }
     ]);
