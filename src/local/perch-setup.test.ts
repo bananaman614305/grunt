@@ -7,7 +7,8 @@ import type { PerchProcesses } from './perch-process.js';
 import { installPerch, setupPerch } from './perch-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
-import { SetupOwnerAction } from './setup-failure.js';
+import { SetupOwnerAction, SetupRefusal } from './setup-failure.js';
+import { execFileSync } from 'node:child_process';
 import { planSteps } from './fixtures/key-only-goal.js';
 
 // Tiny deterministic package fixtures exercise the installer's real digest and
@@ -146,6 +147,19 @@ it('stops instead of revoking a receipt that was replaced during the reuse check
   expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ email: 'newer@example.test' });
 });
 
+it('stops without blocking when the receipt becomes a FIFO before revocation', async () => {
+  const f = await fixture();
+  await Perch.writePerchFreePlanReceipt(directory, plan());
+  f.identity.mockReset().mockImplementation(async () => {
+    await rm(f.paths.receipt);
+    execFileSync('mkfifo', ['-m', '600', f.paths.receipt]);
+    return null;
+  });
+  await expect(setupPerch(f.options)).rejects.toThrow('active Starter verification');
+  expect(f.squire.signup).not.toHaveBeenCalled();
+  expect((await stat(f.paths.receipt)).isFIFO()).toBe(true);
+}, 10000);
+
 it.each([
   ['an owner-action refusal', () => new SetupOwnerAction('owner verification required', 'upstream raw private-native-token')],
   ['cancellation', () => new DOMException('upstream raw private-native-token', 'AbortError')]
@@ -169,6 +183,16 @@ it('keeps owner-action refusals and cancellation typed without exposing upstream
   expect(refusal).toBeInstanceOf(SetupOwnerAction);
   expect((refusal as SetupOwnerAction).reason).toBe('owner verification required');
   expect((refusal as SetupOwnerAction).message).not.toContain('private-native-token');
+  for (const [raw, type, reason] of [
+    [new SetupOwnerAction('private-native-token'), SetupOwnerAction, 'owner verification required'],
+    [new SetupRefusal('private-native-token', 'private-native-token'), SetupRefusal, 'Perch setup refused']
+  ] as const) {
+    f.squire.signup.mockRejectedValueOnce(raw);
+    const stopped = await setupPerch(f.options).then(() => null, (error: unknown) => error as SetupRefusal);
+    expect(stopped).toBeInstanceOf(type);
+    expect(stopped?.reason).toBe(reason);
+    expect(`${stopped?.reason} ${stopped?.message}`).not.toContain('private-native-token');
+  }
   f.squire.signup.mockRejectedValueOnce(new DOMException('private upstream cancellation text', 'AbortError'));
   const cancelled = await setupPerch(f.options).then(() => null, (error: unknown) => error as Error);
   expect(cancelled?.name).toBe('AbortError');

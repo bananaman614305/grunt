@@ -421,8 +421,11 @@ export async function writeAtomicPrivateFileUnlocked(
     createDirectory?: boolean | undefined;
     /** Runs after the temporary file is staged; returning false discards it without renaming. */
     beforeRename?: (() => Promise<boolean> | boolean) | undefined;
-    /** Runs synchronously right after the rename publishes the file. */
-    onRenamed?: (() => void) | undefined;
+    /**
+     * Runs synchronously right after the rename publishes the file, with the
+     * published file's identity (a rename or link keeps the inode).
+     */
+    onRenamed?: ((published: { dev: number; ino: number }) => void) | undefined;
     /** Flush the temporary file's data to disk before the rename. */
     flush?: boolean | undefined;
     /** Flush the parent directory after the rename so the new name survives a crash. */
@@ -435,13 +438,14 @@ export async function writeAtomicPrivateFileUnlocked(
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx', flush: options.flush === true });
+    const identity = options.onRenamed ? await lstat(temporary) : undefined;
     options.signal?.throwIfAborted();
     if (options.beforeRename && !await options.beforeRename()) return false;
     // A hard link publishes the complete file atomically but, unlike rename,
     // never replaces an existing one.
     if (options.exclusive) await link(temporary, path);
     else await rename(temporary, path);
-    options.onRenamed?.();
+    if (identity) options.onRenamed?.({ dev: identity.dev, ino: identity.ino });
     if (options.syncDirectory) await syncDirectory(dirname(path));
     return true;
   } finally {
@@ -546,6 +550,26 @@ export async function publishPrivateFileIfCurrent(
     });
     return published ? { prior } : false;
   }, { createDir: true });
+}
+
+/**
+ * Removes `path` only while it is still a regular file whose contents hash to
+ * `expectedHash`, rechecked under the shared per-file lock. The check opens the
+ * file without following symlinks or blocking on a FIFO. Not tracked by a
+ * signup attempt, so rollback never restores it. Returns false when the file
+ * changed or is not a regular file.
+ */
+export async function removePrivateFileIfCurrent(path: string, expectedHash: string): Promise<boolean> {
+  return serializePrivateFile(path, async () => {
+    let file;
+    try { file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+    catch { return false; }
+    try {
+      if (!(await file.stat()).isFile() || hashFileBuffer(await file.readFile()) !== expectedHash) return false;
+    } finally { await file.close(); }
+    await rm(path, { force: true });
+    return true;
+  }, { createDir: false });
 }
 
 /**

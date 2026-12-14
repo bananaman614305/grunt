@@ -6,7 +6,7 @@ import * as Perch from './perch.js';
 import { PerchPlanRequired, runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { removeGroupWrite, removePrivateFile, restorePrivateFileIfCurrent } from './private-file.js';
+import { removeGroupWrite, removePrivateFile, removePrivateFileIfCurrent } from './private-file.js';
 import { abortable } from './http-transport.js';
 import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { currentAttemptTracker } from './signup-attempt.js';
@@ -184,13 +184,17 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
 // Stops that must end setup as they are, never be retried through the browser.
 const isTypedStop = (error: unknown) => isAbortError(error) || error instanceof SetupRefusal || error instanceof PerchPlanRequired;
-/** Keeps a refusal's type and fixed reason; its message may carry upstream text and is replaced. */
+/**
+ * Keeps a refusal's type but never its upstream text: recognized reasons map
+ * to their fixed local form and anything else to a fixed fallback.
+ */
 function sanitizedRefusal(error: SetupRefusal): SetupRefusal {
   const ownerAction = classifyOwnerActionStop(error.reason);
   if (ownerAction === SIGNUP_CAPTCHA_REQUIRED) return new SignupCaptchaRequired();
   if (ownerAction || error instanceof SetupOwnerAction) return new SetupOwnerAction(ownerAction ?? 'owner verification required');
-  const reason = /^[\w .,()'-]{1,80}$/.test(error.reason) ? error.reason : 'setup refused';
-  return new SetupRefusal(reason, `Perch setup stopped: ${reason}`);
+  // Squire's own browser refusals carry only a validated error code.
+  const reason = /^(?:Squire browser request failed \([a-z_]{1,32}\)|Squire browser response was missing)$/.test(error.reason) ? error.reason : 'Perch setup refused';
+  return new SetupRefusal(reason, reason);
 }
 
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
@@ -243,7 +247,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       // not a tracked write, so rollback never restores it. Its email still
       // selects the account to match.
       stage = 'stale receipt revocation';
-      if (!await restorePrivateFileIfCurrent(Perch.perchPaths(options.directory).receipt, savedHash, undefined)) throw setupFailure();
+      if (!savedHash || !await removePrivateFileIfCurrent(Perch.perchPaths(options.directory).receipt, savedHash)) throw setupFailure();
     }
     stage = 'browser account check';
     await browser(options, 'https://chat.perchai.app/', freeGoal(expected), signal);

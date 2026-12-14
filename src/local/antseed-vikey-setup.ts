@@ -71,6 +71,7 @@ const command: AntseedSetupCommand = async (binary, args, options) => {
     options.signal.throwIfAborted(); if (code !== 0) throw failure();
   } finally { options.signal.removeEventListener('abort', abort); if (force) clearTimeout(force); kill('SIGKILL'); }
 };
+const sameFile = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) => a.dev === b.dev && a.ino === b.ino;
 async function safeAncestors(path: string) {
   let current = resolve(path);
   for (;;) {
@@ -213,11 +214,20 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     await createDirectory(join(paths.nativeHome, '.antseed')); await createDirectory(pluginRoot);
     const pluginModules = join(pluginRoot, 'node_modules'), pluginTarget = join(paths.runtime, 'node_modules');
     await symlink(pluginTarget, pluginModules);
-    created.push(async () => { if (await readlink(pluginModules) === pluginTarget) await rm(pluginModules); });
+    const link = await lstat(pluginModules);
+    created.push(async () => {
+      const current = await lstat(pluginModules);
+      if (current.isSymbolicLink() && sameFile(current, link) && await readlink(pluginModules) === pluginTarget) await rm(pluginModules);
+    });
     // Atomic and exclusive: an existing config or receipt is never replaced.
+    // Each published file is removed only while it is still that same file
+    // (dev/inode) with the same contents, so a replacement is left alone.
     const create = async (path: string, content: string) => {
       await writeAtomicPrivateFileUnlocked(path, content, { exclusive: true, createDirectory: false,
-        onRenamed: () => created.push(async () => { if ((await lstat(path)).isFile() && await readFile(path, 'utf8') === content) await rm(path); }) });
+        onRenamed: published => created.push(async () => {
+          const current = await lstat(path);
+          if (current.isFile() && sameFile(current, published) && await readFile(path, 'utf8') === content) await rm(path);
+        }) });
     };
     await create(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
     await create(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');

@@ -1,5 +1,6 @@
 import type * as fsPromises from 'node:fs/promises';
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, symlink, lstat, readlink } from 'node:fs/promises';
+import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -225,4 +226,22 @@ it('removes a config it published even when cleaning up its temporary file fails
   await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
   fsHooks.beforeRm = undefined;
   for (const path of [p.config, p.runtime, p.receipt, join(p.nativeHome, '.antseed')]) await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+it('leaves a config and plugin link another operation put in place of its own, even with identical contents', async () => {
+  const f = fixture(), p = antseedVikeyPaths(directory), link = join(p.nativeHome, '.antseed/plugins/node_modules');
+  let replaced = false;
+  fsHooks.beforeRm = path => {
+    if (replaced || !path.startsWith(`${p.config}.`) || !path.endsWith('.tmp')) return;
+    replaced = true;
+    // Right after the config is published: another operation swaps in its own
+    // copies of the config and plugin link, and writes the receipt first.
+    const identical = readFileSync(p.config);
+    writeFileSync(`${p.config}.other`, identical, { mode: 0o600 }); renameSync(`${p.config}.other`, p.config);
+    unlinkSync(link); symlinkSync(join(p.runtime, 'node_modules'), link);
+    writeFileSync(p.receipt, 'other operation receipt', { mode: 0o600 });
+  };
+  await expect(installAntseedVikey({ directory, ...f })).rejects.toThrow('setup did not complete');
+  expect(JSON.parse(await readFile(p.config, 'utf8'))).toEqual(antseedBuyerConfig());
+  expect((await lstat(link)).isSymbolicLink()).toBe(true);
+  expect(await readFile(p.receipt, 'utf8')).toBe('other operation receipt');
 });
