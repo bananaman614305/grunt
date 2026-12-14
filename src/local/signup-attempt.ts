@@ -330,14 +330,11 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
       let current: Buffer | undefined;
       try { current = await readPrivateFileSnapshotUnlocked(filePath); }
       catch (error) { logSetupDebug('read declared credential file', error); continue; }
+      // The observer's record holds the hash this attempt actually wrote; a
+      // later independent write must not become the attempt's write.
+      if (fileRecords.has(filePath)) continue;
       const writtenHash = hashFileBuffer(current);
-      const existing = fileRecords.get(filePath);
-      if (existing) {
-        existing.prior = prior;
-        existing.writtenHash = writtenHash;
-      } else if (writtenHash !== hashFileBuffer(prior)) {
-        fileRecords.set(filePath, { filePath, prior, writtenHash });
-      }
+      if (writtenHash !== hashFileBuffer(prior)) fileRecords.set(filePath, { filePath, prior, writtenHash });
     }
   };
 

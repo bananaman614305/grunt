@@ -270,6 +270,29 @@ describe('SignupAttempt unified lifecycle owner', () => {
       expect(await readFile(file, 'utf8')).toBe('newer-login');
     });
 
+    it.each(nativeLoginFiles)('keeps a newer %s login written independently before acquisition returns', async (id, parts) => {
+      const dir = await tempDir();
+      await recordDataSharingConsent(dir, [id]);
+      const file = join(dir, ...parts);
+      await writePaths.native(file, 'prior-login');
+      // Created outside the attempt's async context, like a concurrent setup.
+      let startIndependent!: () => void;
+      const independent = new Promise<void>(resolve => { startIndependent = resolve; })
+        .then(() => write(file, 'newer-login'));
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        acquire: async () => {
+          await writePrivateFileAtomic(file, 'attempt-login');
+          startIndependent();
+          await independent;
+        },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
+      });
+      expect(result.status).toBe('failed');
+      expect(await readFile(file, 'utf8')).toBe('newer-login');
+    });
+
     it('rolls back a top-level non-JSON file declared by a registered provider descriptor', async () => {
       const dir = await tempDir();
       const id = `declared-${writePath}`;
