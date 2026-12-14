@@ -1,6 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import { firstWorkingGrant } from './provider-grant.js';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { firstWorkingGrant, resolveProviderCredential } from './provider-grant.js';
 import { SourceError } from './source.js';
+import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
 
 const valid = { base_url: 'https://egress.example.test', token: 'synthetic-token' };
 
@@ -30,4 +34,23 @@ it('stops selecting keys when an availability check is cancelled', async () => {
     throw reason;
   }, controller.signal)).rejects.toBe(reason);
   expect(grant).toHaveBeenCalledTimes(1);
+});
+
+it('resolves an interrupted staged rotation to the vault key with the receipt bound to it', async () => {
+  const location = await mkdtemp(join(tmpdir(), 'grunt-provider-grant-'));
+  const origin = defaultProviderOrigin('runcrate');
+  const vaulted = { base_url: origin, token: 'sk-runcrate-still-in-vault' };
+  const staged = { base_url: origin, token: 'sk-runcrate-staged-replacement' };
+  await writeVaultEntry('runcrate', { api_key: vaulted.token, source: 'local' }, location);
+  await writeFile(join(location, 'runcrate.json'), JSON.stringify({
+    base_url: origin, credential_source: 'vault', free_account_verified: true, verified_at: '2026-12-01T00:00:00.000Z',
+    credential_sha256: credentialFingerprint(staged), previous_sha256: credentialFingerprint(vaulted)
+  }), { mode: 0o600 });
+  const config = { requiredTrue: ['free_account_verified'], allowPreviousCredential: true };
+  expect(await resolveProviderCredential('runcrate', location, { kind: 'receipt', config }, { env: {} })).toMatchObject({
+    grant: vaulted, origin, source: 'vault', fingerprint: credentialFingerprint(vaulted),
+    proof: { matched: 'previous', credential_sha256: credentialFingerprint(vaulted), fields: ['free_account_verified'] }
+  });
+  const env = { [vaultEnvKeyName('runcrate')]: vaulted.token };
+  expect(await resolveProviderCredential('runcrate', location, { kind: 'receipt', config }, { env })).toMatchObject({ source: 'env' });
 });

@@ -3,6 +3,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SourceError } from './source-contract.js';
+import { activeProviderCredential } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.js';
 
 const DIRECTORY = 'dead-keys';
@@ -173,21 +174,16 @@ export async function isDeadReference(
   return record.references.includes(reference);
 }
 
+/**
+ * The credential the provider would send right now, from the same reader that
+ * grant loading and rotation use.
+ */
 export async function readSavedGrantSnapshot(
   directory: string,
-  provider: string
+  provider: string,
+  env: NodeJS.ProcessEnv = process.env
 ): Promise<{ base_url: string; token: string } | undefined> {
-  if (isVaultProvider(provider)) {
-    const vaulted = await readVaultGrant(provider, directory).catch(() => undefined);
-    if (vaulted) return { base_url: vaulted.base_url, token: vaulted.token };
-  }
-  try {
-    const raw = JSON.parse(await readFile(join(directory, `${provider}.json`), 'utf8')) as { base_url?: unknown; token?: unknown } | null;
-    if (raw && typeof raw.base_url === 'string' && typeof raw.token === 'string' && raw.token.trim()) {
-      return { base_url: raw.base_url.replace(/\/$/, ''), token: raw.token };
-    }
-  } catch { /* No local grant file. */ }
-  return undefined;
+  return (await activeProviderCredential(provider, directory, { env }))?.grant;
 }
 
 /**
@@ -200,14 +196,15 @@ export async function recordCurrentKeyDead(
   directory: string,
   provider: string,
   error: unknown,
-  sentGrant?: { base_url: string; token: string } | string
+  sentGrant?: { base_url: string; token: string } | string,
+  env: NodeJS.ProcessEnv = process.env
 ): Promise<boolean> {
   if (!isKeyAuthRejection(error)) return false;
   const sent = getCredentialFingerprint(error) ?? sentGrant;
   if (sent === undefined) return false;
-  const current = await readSavedGrantSnapshot(directory, provider);
+  const current = await activeProviderCredential(provider, directory, { env });
   const sentFp = typeof sent === 'string' ? sent : credentialFingerprint(sent);
-  if (current && credentialFingerprint(current) !== sentFp) {
+  if (current && current.fingerprint !== sentFp) {
     // A newer replacement key was installed before this late rejection arrived.
     return false;
   }

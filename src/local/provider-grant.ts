@@ -3,7 +3,7 @@ import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
-import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, disabledAdapters, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
+import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, resolveRegistryMigrations, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
 import type { SquireGrantSource } from './setup-squire.js';
@@ -21,7 +21,7 @@ import {
   withNamedLock,
   writeVaultEntry
 } from './vault.js';
-import type { VaultEntrySource, VaultProvider } from './vault.js';
+import type { DirectVaultGrant, VaultEntrySource, VaultProvider } from './vault.js';
 
 export const providerGrantDirectory = () => configRoot();
 const SQUIRE_GRANT_LABEL = 'Grunt';
@@ -237,9 +237,7 @@ export async function readPrivateProviderGrant(
   location: string,
   env: NodeJS.ProcessEnv = process.env
 ): Promise<unknown> {
-  const id = name(provider);
-  const vaulted = await readVaultGrant(id, location, env);
-  return vaulted ? { base_url: vaulted.base_url, token: vaulted.token } : readGrantFile(id, location);
+  return savedRecord(await resolveProviderCredential(provider, location, 'private', { env }));
 }
 export async function writePrivateProviderGrant(provider: Provider, value: Record<string, unknown> | FreeApiGrant, location: string) {
   await writeGrantFile(name(provider), value, location);
@@ -266,12 +264,7 @@ export function declarativeGrantAllowed(grant: FreeApiGrant, baseUrl: string): b
 }
 
 export async function readDeclarativeProviderGrant(id: string, location: string): Promise<unknown> {
-  const valid = declarativeProviderName(id);
-  if (migratedAdapters.has(id) && isVaultProvider(id)) {
-    const vaulted = await readVaultGrant(id, location);
-    if (vaulted) return { base_url: vaulted.base_url, token: vaulted.token };
-  }
-  return readGrantFile(valid, location);
+  return savedRecord(await resolveProviderCredential(id, location, 'declarative'));
 }
 
 export async function writeDeclarativeProviderGrant(id: string, value: Record<string, unknown> | FreeApiGrant, location: string) {
@@ -294,26 +287,9 @@ export function validateGrantReceipt(id: string, config: DeclarativeGrantReceipt
 }
 
 export async function readGrantReceipt(id: VaultProvider, config: DeclarativeGrantReceipt, location: string, env?: NodeJS.ProcessEnv) {
-  const saved = await readGrantFile(declarativeProviderName(id), location) as Record<string, unknown>;
-  const vaulted = await readVaultGrant(id, location, env);
-  if (saved?.credential_source === 'vault') {
-    if (!vaulted || saved.token !== undefined || !isCredentialFingerprint(saved.credential_sha256)) {
-      throw new Error(`Invalid ${id} vault-backed verification receipt`);
-    }
-    const current = credentialFingerprint(vaulted);
-    if (config.allowPreviousCredential) {
-      if (saved.credential_sha256 !== current && saved.previous_sha256 !== current) {
-        throw new Error(`${id} free account verification is missing`);
-      }
-      return validateGrantReceipt(id, config, { ...saved, ...vaulted, credential_sha256: current }, true);
-    }
-    return validateGrantReceipt(id, config, { ...saved, ...vaulted }, true);
-  }
-  const grant = validateGrantReceipt(id, config, saved);
-  if (config.allowPreviousCredential && vaulted && credentialFingerprint(vaulted) !== grant.credential_sha256) {
-    throw new Error(`${id} free account verification does not match the current credential`);
-  }
-  return grant;
+  const { grant, proof } = await resolveProviderCredential(id, location, { kind: 'receipt', config }, { env });
+  return { ...grant, ...Object.fromEntries(proof!.fields.map(field => [field, true])),
+    verified_at: proof!.verified_at, credential_sha256: proof!.credential_sha256 };
 }
 
 export async function writeGrantReceipt(id: VaultProvider, config: DeclarativeGrantReceipt, value: unknown, location: string, options: {
@@ -338,13 +314,153 @@ export async function writeGrantReceipt(id: VaultProvider, config: DeclarativeGr
 }
 
 export async function readAccountGrant(id: VaultProvider, field: string, location: string, env?: NodeJS.ProcessEnv) {
-  const saved = await readGrantFile(declarativeProviderName(id), location) as Record<string, unknown>;
-  const account = accountIdentifier(saved?.[field]);
-  const grant = saved?.token === undefined ? await readVaultGrant(id, location, env) : saved;
-  return { ...validateProviderGrant(grant), [field]: account };
+  const { grant, account } = await resolveProviderCredential(id, location, { kind: 'account', field }, { env });
+  return { ...grant, [field]: account! };
 }
 
 export function accountIdentifier(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9]{32}$/.test(value)) throw new Error('Invalid account identifier');
   return value;
+}
+
+export type ProviderCredentialMode =
+  | 'private'
+  | 'declarative'
+  | { kind: 'receipt'; config: DeclarativeGrantReceipt }
+  | { kind: 'account'; field: string };
+
+export interface VerifiedGrantProof {
+  fields: string[];
+  verified_at: string;
+  // Always the fingerprint of the active credential.
+  credential_sha256: string;
+  // 'previous' when an interrupted staged rotation left the receipt bound to the prior key.
+  matched: 'current' | 'previous';
+}
+
+export interface ResolvedProviderCredential {
+  grant: FreeApiGrant;
+  origin: string;
+  source: 'env' | 'vault' | 'file';
+  fingerprint: string;
+  proof?: VerifiedGrantProof;
+  account?: string;
+  // The private grant file contents when the file was read.
+  saved?: unknown;
+}
+
+/**
+ * The one reader for a provider's active credential. Precedence per mode:
+ * private and migrated declarative use the env override or vault, else the
+ * grant file; receipt uses the vault only when the receipt says so; account
+ * uses an inline file token, else the env override or vault.
+ */
+export async function resolveProviderCredential(
+  id: string,
+  location: string,
+  mode: ProviderCredentialMode,
+  options: { env?: NodeJS.ProcessEnv | undefined } = {}
+): Promise<ResolvedProviderCredential> {
+  const env = options.env ?? process.env;
+  if (mode === 'private') return vaultThenFile(name(id as Provider), location, env);
+  const file = declarativeProviderName(id);
+  if (mode === 'declarative') {
+    return migratedAdapters.has(id) && isVaultProvider(id) ? vaultThenFile(id, location, env) : fromFile(file, location);
+  }
+  const saved = await readGrantFile(file, location) as Record<string, unknown>;
+  const vault = async () => isVaultProvider(id) ? readVaultGrant(id, location, env) : undefined;
+  if (mode.kind === 'account') {
+    const account = accountIdentifier(saved?.[mode.field]);
+    const resolved = saved?.token === undefined ? fromVault(await vault(), saved) : fromSaved(saved);
+    return { ...resolved, account };
+  }
+  return receiptCredential(id, mode.config, saved, await vault());
+}
+
+function receiptCredential(id: string, config: DeclarativeGrantReceipt, saved: Record<string, unknown>, vaulted: DirectVaultGrant | undefined) {
+  if (saved?.credential_source === 'vault') {
+    if (!vaulted || saved.token !== undefined || !isCredentialFingerprint(saved.credential_sha256)) {
+      throw new Error(`Invalid ${id} vault-backed verification receipt`);
+    }
+    const current = credentialFingerprint(vaulted);
+    let matched: VerifiedGrantProof['matched'] = 'current';
+    if (config.allowPreviousCredential && saved.credential_sha256 !== current) {
+      if (saved.previous_sha256 !== current) throw new Error(`${id} free account verification is missing`);
+      matched = 'previous';
+    }
+    const proof = validateGrantReceipt(id, config, {
+      ...saved, ...vaulted, ...(config.allowPreviousCredential ? { credential_sha256: current } : {})
+    }, true);
+    return { ...fromVault(vaulted, saved), proof: grantProof(config, proof, matched) };
+  }
+  const proof = validateGrantReceipt(id, config, saved);
+  if (config.allowPreviousCredential && vaulted && credentialFingerprint(vaulted) !== proof.credential_sha256) {
+    throw new Error(`${id} free account verification does not match the current credential`);
+  }
+  return { ...fromSaved(saved), proof: grantProof(config, proof, 'current') };
+}
+
+function grantProof(config: DeclarativeGrantReceipt, proof: { verified_at: unknown; credential_sha256: string }, matched: VerifiedGrantProof['matched']): VerifiedGrantProof {
+  return { fields: [...config.requiredTrue], verified_at: proof.verified_at as string, credential_sha256: proof.credential_sha256, matched };
+}
+
+async function vaultThenFile(id: string, location: string, env: NodeJS.ProcessEnv): Promise<ResolvedProviderCredential> {
+  const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env) : undefined;
+  return vaulted ? fromVault(vaulted) : fromFile(id, location);
+}
+
+async function fromFile(id: string, location: string): Promise<ResolvedProviderCredential> {
+  return fromSaved(await readGrantFile(id, location));
+}
+
+function fromSaved(saved: unknown): ResolvedProviderCredential {
+  return { ...describe(validateProviderGrant(saved), 'file'), saved };
+}
+
+function fromVault(vaulted: DirectVaultGrant | undefined, saved?: unknown): ResolvedProviderCredential {
+  const grant = validateProviderGrant(vaulted);
+  return { ...describe(grant, vaulted!.source === 'env' ? 'env' : 'vault'), ...(saved !== undefined ? { saved } : {}) };
+}
+
+function describe(grant: FreeApiGrant, source: ResolvedProviderCredential['source']) {
+  return { grant, origin: new URL(grant.base_url).origin, source, fingerprint: credentialFingerprint(grant) };
+}
+
+// Wrappers that predate the resolver return the raw grant file when it was the source.
+function savedRecord(resolved: ResolvedProviderCredential): unknown {
+  return resolved.source === 'file' ? resolved.saved : { base_url: resolved.grant.base_url, token: resolved.grant.token };
+}
+
+let compatibleConfigs: Map<string, { receipt?: DeclarativeGrantReceipt; accountPath?: { field: string } }> | undefined;
+function compatibleConfig(id: string) {
+  compatibleConfigs ??= new Map(resolveRegistryMigrations(bundledRegistry).adapters
+    .filter(isDeclarativeAdapter)
+    .map(adapter => [adapter.id, adapter.declarative.compatibleApi ?? {}]));
+  return compatibleConfigs.get(id);
+}
+
+/**
+ * The credential a provider would send right now, for callers that do not know
+ * which grant mode the provider uses (dead-key and refusal tracking). The mode
+ * comes from the bundled registry. Undefined when nothing is configured or the
+ * saved credential cannot be read safely.
+ */
+export async function activeProviderCredential(
+  id: string,
+  location: string,
+  options: { env?: NodeJS.ProcessEnv | undefined } = {}
+): Promise<ResolvedProviderCredential | undefined> {
+  try {
+    const config = compatibleConfig(id);
+    if (config?.receipt) return await resolveProviderCredential(id, location, { kind: 'receipt', config: config.receipt }, options);
+    if (config?.accountPath) return await resolveProviderCredential(id, location, { kind: 'account', field: config.accountPath.field }, options);
+    if (config) return await resolveProviderCredential(id, location, 'declarative', options);
+    try { name(id as Provider); } catch {
+      if (!ID_PATTERN.test(id)) return undefined;
+      return await vaultThenFile(id, location, options.env ?? process.env);
+    }
+    return await resolveProviderCredential(id, location, 'private', options);
+  } catch {
+    return undefined;
+  }
 }
