@@ -444,9 +444,10 @@ it('does not retry a 400 error that merely echoes stream_options in the request 
 it('ignores echoed prompt text in truncated 400s, handles malformed validation arrays and structured policy refusals without retry, retries string-valued error rejections, and parses escaped SSE usage keys', async () => {
   const seenUsage: unknown[] = [];
   const calls: Record<string, unknown>[] = [];
-  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'policy-code' | 'policy-type' | 'string-error' = 'truncated-echo';
+  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'string-error' = 'truncated-echo';
   const malformedCompleteContextBody = '{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"';
   const malformedCompleteJsonCtBody = 'malformed: context length exceeded (Unknown field: stream_options)';
+  const bomJsonBody = '\uFEFF{"error":{"param":"stream_options","message":"Unknown field: stream_options"}}';
   const encoder = new TextEncoder();
   const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
     const body = JSON.parse(String(init?.body));
@@ -475,6 +476,10 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     if (mode === 'malformed-complete-json-ct') {
       if (!body.stream_options) return Response.json({ choices: [{ message: { content: 'unexpected retry' } }] }, { status: 200 });
       return new Response(malformedCompleteJsonCtBody, { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    if (mode === 'bom-json') {
+      if (!body.stream_options) return Response.json({ choices: [{ message: { content: 'unexpected retry' } }] }, { status: 200 });
+      return new Response(bomJsonBody, { status: 400, headers: { 'content-type': 'application/json' } });
     }
     if (mode === 'policy-code') {
       return Response.json({ error: { code: 'content_policy', message: 'Unknown field: stream_options' } }, { status: 400 });
@@ -512,7 +517,8 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
 
     for (const [nextMode, expectedBody] of [
       ['malformed-complete-context', malformedCompleteContextBody],
-      ['malformed-complete-json-ct', malformedCompleteJsonCtBody]
+      ['malformed-complete-json-ct', malformedCompleteJsonCtBody],
+      ['bom-json', bomJsonBody]
     ] as const) {
       mode = nextMode;
       const before = calls.length;
@@ -521,7 +527,7 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
         body: JSON.stringify({ model: request.model, messages: request.messages, stream: true })
       });
       expect(res.status).toBe(400);
-      expect(await res.text()).toBe(expectedBody);
+      expect(Buffer.from(await res.arrayBuffer()).toString('utf8')).toBe(expectedBody);
       expect(calls.length - before).toBe(1);
     }
 
@@ -534,9 +540,9 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     await retried.text();
   }, fetcher);
 
-  expect(calls).toHaveLength(7);
-  for (let idx = 0; idx < 6; idx++) expect(calls[idx]).toMatchObject({ stream_options: { include_usage: true } });
-  expect(calls[6]).not.toHaveProperty('stream_options');
+  expect(calls).toHaveLength(8);
+  for (let idx = 0; idx < 7; idx++) expect(calls[idx]).toMatchObject({ stream_options: { include_usage: true } });
+  expect(calls[7]).not.toHaveProperty('stream_options');
   expect(seenUsage).toEqual([{ inputTokens: 77, outputTokens: 11 }]);
 
   for (const policyMode of ['policy-code', 'policy-type'] as const) {

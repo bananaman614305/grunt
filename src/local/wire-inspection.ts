@@ -506,11 +506,21 @@ function readPrefixChunk(
   });
 }
 
+export interface PeekResponsePrefixOptions {
+  signal?: AbortSignal | undefined;
+  ignoreBOM?: boolean | undefined;
+}
+
 /**
  * Buffers up to `maxBytes` of an HTTP response body for error classification
  * and exposes `toStream()` to replay the inspected prefix with the rest of the body.
  */
-export async function peekResponsePrefix(response: Response, maxBytes: number, signal?: AbortSignal): Promise<ResponsePrefix> {
+export async function peekResponsePrefix(
+  response: Response,
+  maxBytes: number,
+  options: PeekResponsePrefixOptions = {}
+): Promise<ResponsePrefix> {
+  const { signal, ignoreBOM = false } = options;
   const isJsonContentType = (response.headers.get('content-type') ?? '').toLowerCase().includes('json');
   if (!response.body) {
     return { text: '', json: undefined, complete: true, isJsonContentType, toStream: () => null, cancel: async () => {} };
@@ -542,7 +552,7 @@ export async function peekResponsePrefix(response: Response, maxBytes: number, s
     }
     if (offset >= combined.byteLength) break;
   }
-  const text = new TextDecoder('utf-8').decode(combined);
+  const text = new TextDecoder('utf-8', { ignoreBOM }).decode(combined);
   const complete = done && total <= maxBytes;
   let json: Record<string, unknown> | undefined;
   if (complete && text.trim()) {
@@ -603,13 +613,22 @@ function hasPromptPolicySignal(value: unknown): boolean {
     || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
 }
 
+// Preserve OpenCode's existing policy signal matches alongside provider-error's classifier.
+const openCodePolicySignalRe = /ContentFilterError|PolicyError|content[ _-]policy|content[ _-]filter|prompt[ _-]policy/i;
+
+function hasStreamOptionsPolicySignal(value: unknown): boolean {
+  if (hasPromptPolicySignal(value)) return true;
+  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+  return openCodePolicySignalRe.test(text);
+}
+
 function matchesStreamOptionsMessage(text: string): boolean {
   return streamOptionsBeforeRe.test(text) || streamOptionsAfterRe.test(text);
 }
 
 function isStructuredPolicyCode(value: string): boolean {
   const trimmed = value.trim();
-  return structuredPolicyCodeRe.test(trimmed) || hasPromptPolicySignal(trimmed);
+  return structuredPolicyCodeRe.test(trimmed) || hasStreamOptionsPolicySignal(trimmed);
 }
 
 /**
@@ -628,23 +647,23 @@ export function isStreamOptionsRejection(
     } else if (looksLikeJson) {
       return false;
     } else {
-      if (hasPromptPolicySignal(prefix.text)) return false;
+      if (hasStreamOptionsPolicySignal(prefix.text)) return false;
       return matchesStreamOptionsMessage(prefix.text);
     }
   } else {
     fields = extractJsonErrorFields(prefix.text);
     if (!fields.isJsonObject) {
       if (looksLikeJson) return false;
-      if (hasPromptPolicySignal(prefix.text)) return false;
+      if (hasStreamOptionsPolicySignal(prefix.text)) return false;
       return matchesStreamOptionsMessage(prefix.text);
     }
   }
   if (fields.malformed) return false;
   if (fields.types.some(isStructuredPolicyCode)) return false;
-  if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasPromptPolicySignal(d.msg)))) {
+  if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasStreamOptionsPolicySignal(d.msg)))) {
     return false;
   }
-  if (fields.messages.some(hasPromptPolicySignal)) return false;
+  if (fields.messages.some(hasStreamOptionsPolicySignal)) return false;
   if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
   for (const detail of fields.details) {
     const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));

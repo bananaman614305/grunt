@@ -1,13 +1,16 @@
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { ACP_NATIVE_TOOL_NAMES, parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
+import { ACP_NATIVE_TOOL_NAMES, openAcpClient, parseAcpUsage, parseAcpUsageEvent } from './acp-client.js';
 import { createLocalApp } from './api.js';
 import * as sandbox from './app-sandbox.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
@@ -355,6 +358,11 @@ globalThis.fetch = async (url, init) => {
       status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-policy' }
     });
   }
+  if (mode === 'plain-content-filter') {
+    return new Response('ContentFilterError: unsupported stream_options', {
+      status: 400, headers: { 'content-type': 'text/plain', 'x-opencode-log-id': 'log-plain-cf' }
+    });
+  }
   if (mode === 'oversized-so') {
     if (body.stream_options?.include_usage === true) {
       return new Response(new ReadableStream({
@@ -399,6 +407,13 @@ const policyBody = await policyRes.json();
 if (policyBody.error?.type !== 'ContentFilterError') throw new Error('missing policy error body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
+// 1b. Plain-text ContentFilterError mentioning stream_options must NOT retry.
+mode = 'plain-content-filter';
+const plainCfRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (plainCfRes.status !== 400) throw new Error('expected 400 for plain content filter, got ' + plainCfRes.status);
+if ((await plainCfRes.text()) !== 'ContentFilterError: unsupported stream_options') throw new Error('wrong plain content filter body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
 // 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
 mode = 'oversized-so';
 const retryRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
@@ -422,6 +437,7 @@ process.stdout.write(JSON.stringify(calls));
     const run = await promisify(execFile)(process.execPath, [driverPath], { encoding: 'utf8', timeout: 10000 });
     expect(JSON.parse(run.stdout)).toEqual([
       { mode: 'policy-400', hasStreamOptions: true },
+      { mode: 'plain-content-filter', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: false },
       { mode: 'large-json', hasStreamOptions: false }
@@ -433,6 +449,7 @@ process.stdout.write(JSON.stringify(calls));
     ]);
     expect(recorder.receipts).toEqual([
       { status: 400, logId: 'log-policy', errorType: 'ContentFilterError' },
+      { status: 400, logId: 'log-plain-cf' },
       { status: 200, logId: 'log-so-200' },
       { status: 200, logId: 'log-large-json' }
     ]);
@@ -1328,4 +1345,39 @@ it('readOpenCodeLogin rejects symlinks and non-0600 grants while reading safe na
   await writeFile(grantPath, JSON.stringify({ provider: { opencode: { options: { apiKey: 'free-key-2' } } } }), { mode: 0o600 });
   expect(await readOpenCodeLogin(dir)).toEqual({ opencode: { type: 'api', key: 'free-key-2' } });
   expect(await readOpenCodeEffectiveVersion(dir)).toBe(openCodeApiKeyVersion('free-key-2'));
+
+  if (process.getuid?.() !== 0) {
+    await chmod(grantPath, 0o200);
+    expect(await readOpenCodeLogin(dir)).toEqual({ opencode: { type: 'api', key: 'native-key-1' } });
+    expect(await readOpenCodeEffectiveVersion(dir)).toBe(openCodeApiKeyVersion('native-key-1'));
+  }
+});
+
+it('keeps Windows ACP termination bound to the child handle without calling process.kill on exited PIDs', async () => {
+  const originalPlatform = process.platform;
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  const processKillSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+  try {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 987654,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill: vi.fn(() => true),
+    }) as unknown as ChildProcess & EventEmitter;
+    const acp = await openAcpClient('mock-acp', [], {
+      source: 'opencode',
+      cwd: process.cwd(),
+      env: {},
+      signal: AbortSignal.timeout(5000),
+      spawnChild: () => child,
+    });
+    const pending = acp.request('initialize', { protocolVersion: 1 });
+    child.emit('close', 1);
+    await expect(pending).rejects.toThrow('ACP closed before completing the request');
+    expect(processKillSpy).not.toHaveBeenCalled();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+  } finally {
+    Object.defineProperty(process, 'platform', { value: originalPlatform, configurable: true });
+  }
 });

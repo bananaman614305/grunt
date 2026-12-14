@@ -83,6 +83,7 @@ async function readPrivateJsonc(path: string, requireOwner0600: boolean): Promis
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') return undefined;
+    if (requireOwner0600 && (code === 'EACCES' || code === 'EPERM')) return undefined;
     if (process.platform === 'win32' && error instanceof Error && error.message === 'Expected a regular file in the Grunt configuration directory') {
       return undefined;
     }

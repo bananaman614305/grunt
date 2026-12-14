@@ -200,7 +200,7 @@ async function main() {
       const sourceText = loaded.source.toString();
       let local = sourceText;
       if (fixture) {
-        local = local.replace('OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),', "OPENCODE_AUTH_CONTENT: '{}', OPENCODE_DISABLE_MODELS_FETCH: '1',")
+        local = local.replace('OPENCODE_AUTH_CONTENT: JSON.stringify(auth),', "OPENCODE_AUTH_CONTENT: '{}', OPENCODE_DISABLE_MODELS_FETCH: '1',")
           .replace('provider: { opencode: { whitelist: [model] } },', `provider: { opencode: { whitelist: [model], options: { baseURL: ${JSON.stringify(fixture.origin + '/v1')} } } },`);
         assert.ok(local.includes(fixture.origin) && local.includes('OPENCODE_DISABLE_MODELS_FETCH'), 'Capture endpoint was not installed');
       }

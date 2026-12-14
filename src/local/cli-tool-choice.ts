@@ -145,7 +145,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       });
       let inspected: ResponsePrefix | undefined;
       if (upstream.status === 400 && injectedStreamOptions) {
-        inspected = await peekResponsePrefix(upstream, maxErrorInspectBytes, active).catch(() => undefined);
+        inspected = await peekResponsePrefix(upstream, maxErrorInspectBytes, { signal: active, ignoreBOM: true }).catch(() => undefined);
         if (inspected && isStreamOptionsRejection(inspected)) {
           void inspected.cancel();
           inspected = undefined;
@@ -158,7 +158,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       }
       if (upstream.status === 200) liveness()?.accept();
       if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 429) {
-        inspected ??= await peekResponsePrefix(upstream, maxErrorInspectBytes, active).catch(() => undefined);
+        inspected ??= await peekResponsePrefix(upstream, maxErrorInspectBytes, { signal: active, ignoreBOM: true }).catch(() => undefined);
         if (inspected && hasPromptPolicySignal(inspected.json ?? inspected.text)) {
           refusal = new PromptPolicyRefusal(`${options.label} refused the prompt`);
         }
