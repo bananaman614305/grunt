@@ -54,6 +54,7 @@ const hermesBridge = String.raw`
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -97,13 +98,148 @@ def has_expected_portal():
     state = get_provider_auth_state("nous") or {}
     return str(state.get("portal_base_url", "")).rstrip("/") == portal
 
-def auth_file_version():
-    auth_path = os.path.join(os.environ.get("HERMES_HOME", ""), "auth.json")
-    try:
-        with open(auth_path, "rb") as handle:
-            return "nous:hermes:" + hashlib.sha256(handle.read()).hexdigest()
-    except OSError:
+def looks_like_url(text):
+    return text.startswith("http://") or text.startswith("https://")
+
+def extract_auth_bearer(headers):
+    if not headers:
         return None
+    items = headers.items() if hasattr(headers, "items") else headers
+    try:
+        for key, value in items:
+            if isinstance(key, str) and key.lower() == "authorization" and isinstance(value, str):
+                text = value.strip()
+                if text.lower().startswith("bearer "):
+                    token = text[7:].strip()
+                    if token:
+                        return token
+    except TypeError:
+        return None
+    return None
+
+def extract_bearer_value(value, seen=None):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or looks_like_url(text):
+            return None
+        if text.lower().startswith("bearer "):
+            text = text[7:].strip()
+        return text or None
+    if seen is None:
+        seen = set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
+    if isinstance(value, dict):
+        header_token = extract_auth_bearer(value)
+        if header_token:
+            return header_token
+        for key in ("bearer_token", "api_key", "token", "access_token", "agent_key", "bearer"):
+            found = extract_bearer_value(value.get(key), seen)
+            if found:
+                return found
+        return extract_bearer_value(value.get("headers"), seen)
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            found = extract_bearer_value(item, seen)
+            if found:
+                return found
+        return None
+    for attr in ("bearer_token", "api_key", "token", "access_token", "agent_key", "bearer", "headers"):
+        if hasattr(value, attr):
+            found = extract_bearer_value(getattr(value, attr), seen)
+            if found:
+                return found
+    return None
+
+def is_upstream_inference_url(url, session=None):
+    text = str(url or "")
+    if text == "http://localhost/v1/chat/completions":
+        return False
+    if text.startswith(portal + "/api/oauth/"):
+        return False
+    connector = getattr(session, "_connector", None) or getattr(session, "connector", None)
+    if connector is not None and isinstance(connector, UnixConnector):
+        return False
+    return text.startswith("http://") or text.startswith("https://")
+
+def bearer_digest(token):
+    return "nous:bearer:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def instrument_nous_adapter(adapter, on_bearer):
+    for method_name in ("get_credential", "get_retry_credential", "resolve_credentials", "prepare_request", "build_headers", "get_headers"):
+        orig = getattr(adapter, method_name, None)
+        if not callable(orig):
+            continue
+        if inspect.iscoroutinefunction(orig):
+            async def _async_wrap(*args, __orig=orig, **kwargs):
+                res = await __orig(*args, **kwargs)
+                token = extract_bearer_value(res)
+                if token:
+                    on_bearer(token)
+                return res
+            setattr(adapter, method_name, _async_wrap)
+        else:
+            def _sync_wrap(*args, __orig=orig, **kwargs):
+                res = __orig(*args, **kwargs)
+                if inspect.isawaitable(res):
+                    async def _await_wrap():
+                        awaited = await res
+                        token = extract_bearer_value(awaited)
+                        if token:
+                            on_bearer(token)
+                        return awaited
+                    return _await_wrap()
+                token = extract_bearer_value(res)
+                if token:
+                    on_bearer(token)
+                return res
+            setattr(adapter, method_name, _sync_wrap)
+
+class _TrackedResponseCM:
+    def __init__(self, cm, bearer, on_ok):
+        self._cm = cm
+        self._bearer = bearer
+        self._on_ok = on_ok
+    async def __aenter__(self):
+        resp = await self._cm.__aenter__()
+        if getattr(resp, "status", 500) < 300 and self._bearer:
+            self._on_ok(self._bearer)
+        return resp
+    async def __aexit__(self, *args):
+        return await self._cm.__aexit__(*args)
+
+def install_upstream_bearer_hook(session_cls, on_ok):
+    orig_internal = getattr(session_cls, "_request", None)
+    if callable(orig_internal):
+        async def _tracked_internal(self, method, str_or_url, *args, **kwargs):
+            resp = await orig_internal(self, method, str_or_url, *args, **kwargs)
+            if is_upstream_inference_url(str_or_url, self) and getattr(resp, "status", 500) < 300:
+                bearer = (
+                    extract_auth_bearer(kwargs.get("headers"))
+                    or extract_auth_bearer(getattr(self, "headers", None))
+                    or extract_auth_bearer(getattr(self, "_default_headers", None))
+                )
+                if bearer:
+                    on_ok(bearer)
+            return resp
+        setattr(session_cls, "_request", _tracked_internal)
+        return
+    for name in ("request", "post"):
+        orig = getattr(session_cls, name, None)
+        if not callable(orig):
+            continue
+        def _tracked_cm(self, *args, __orig=orig, __name=name, **kwargs):
+            url = args[1] if __name == "request" and len(args) > 1 else (args[0] if args else kwargs.get("url"))
+            cm = __orig(self, *args, **kwargs)
+            if is_upstream_inference_url(url, self):
+                bearer = extract_auth_bearer(kwargs.get("headers")) or extract_auth_bearer(getattr(self, "headers", None))
+                return _TrackedResponseCM(cm, bearer, on_ok)
+            return cm
+        setattr(session_cls, name, _tracked_cm)
 
 async def verify_account():
     if not has_expected_portal():
@@ -145,19 +281,23 @@ async def request():
     if not isinstance(payload.get("model"), str) or type(payload.get("stream")) is not bool:
         return {"status": 403}
     path = sys.argv[2]
-    runner = web.AppRunner(create_app(NousPortalAdapter()), access_log=None)
+    upstream_ok_bearer = [None]
+    adapter_bearer = [None]
+    adapter = NousPortalAdapter()
+    instrument_nous_adapter(adapter, lambda token: adapter_bearer.__setitem__(0, token))
+    install_upstream_bearer_hook(ClientSession, lambda token: upstream_ok_bearer.__setitem__(0, token))
+    runner = web.AppRunner(create_app(adapter), access_log=None)
     await runner.setup()
     try:
         await web.UnixSite(runner, path).start()
-        version_before = auth_file_version()
         async with ClientSession(connector=UnixConnector(path=path), timeout=ClientTimeout(total=None, sock_connect=30, sock_read=150)) as client:
             async with client.post("http://localhost/v1/chat/completions", data=data,
                                    headers={"Content-Type": "application/json"}, allow_redirects=False) as response:
                 result = {"status": response.status}
                 if response.ok:
-                    version_after = auth_file_version()
-                    if version_before and version_before == version_after:
-                        result["credentialVersion"] = version_before
+                    used_bearer = upstream_ok_bearer[0] or adapter_bearer[0]
+                    if used_bearer:
+                        result["credentialVersion"] = bearer_digest(used_bearer)
                 retry = response.headers.get("Retry-After")
                 if retry:
                     result["retryAfter"] = retry
@@ -214,6 +354,66 @@ export function nousHermesPaths(directory: string, env = process.env) {
   };
 }
 
+export function nousBearerVersion(token: string): string {
+  return `nous:bearer:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
+}
+
+function parseExpiryMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric > 1e12 ? numeric : numeric * 1000;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function pickEffectiveNousBearer(record: Record<string, unknown>, now = Date.now()): string | undefined {
+  const candidates: Array<{ token: string; expired: boolean }> = [];
+  for (const [tokenKey, expiryKey] of [
+    ['agent_key', 'agent_key_expires_at'],
+    ['access_token', 'expires_at'],
+    ['api_key', 'expires_at'],
+    ['token', 'expires_at']
+  ] as const) {
+    const raw = record[tokenKey];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const expiryMs = parseExpiryMs(record[expiryKey]);
+    candidates.push({ token: raw.trim(), expired: expiryMs !== undefined && expiryMs <= now });
+  }
+  return (candidates.find(entry => !entry.expired) ?? candidates[0])?.token;
+}
+
+function extractStoredNousBearer(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const root = raw as Record<string, unknown>;
+  const providers = root.providers && typeof root.providers === 'object' && !Array.isArray(root.providers)
+    ? root.providers as Record<string, unknown>
+    : undefined;
+  const providerNous = providers?.nous && typeof providers.nous === 'object' && !Array.isArray(providers.nous)
+    ? providers.nous as Record<string, unknown>
+    : undefined;
+  if (providerNous) {
+    const fromProvider = pickEffectiveNousBearer(providerNous);
+    if (fromProvider) return fromProvider;
+  }
+  const pool = root.credential_pool && typeof root.credential_pool === 'object' && !Array.isArray(root.credential_pool)
+    ? (root.credential_pool as Record<string, unknown>).nous
+    : undefined;
+  if (Array.isArray(pool)) {
+    for (const entry of pool) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const fromPool = pickEffectiveNousBearer(entry as Record<string, unknown>);
+        if (fromPool) return fromPool;
+      }
+    }
+  }
+  return pickEffectiveNousBearer(root);
+}
+
 export function nousCredentialPath(directory: string, env = process.env): string {
   return join(nousHermesPaths(directory, env).home, authFilename);
 }
@@ -229,12 +429,14 @@ export async function readNousCredentialVersion(directory: string, env = process
       return undefined;
     }
     const raw = await readPrivateFileSnapshotUnlocked(authPath);
-    return raw ? `nous:hermes:${createHash('sha256').update(raw).digest('hex')}` : undefined;
+    if (!raw) return undefined;
+    const bearer = extractStoredNousBearer(JSON.parse(raw.toString('utf8')));
+    return bearer ? nousBearerVersion(bearer) : undefined;
   } catch { return undefined; }
 }
 
 const hermesCredentialStorage = new AsyncLocalStorage<(version: string) => void>();
-const NOUS_HERMES_VERSION_PATTERN = /^nous:hermes:[a-f0-9]{64}$/;
+const NOUS_HERMES_VERSION_PATTERN = /^nous:bearer:[a-f0-9]{64}$/;
 
 export async function hasNousProfile(directory: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
   try {

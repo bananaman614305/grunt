@@ -62,9 +62,10 @@ it('runs the CLI with an explicit verified project in an isolated empty config, 
   const capture = JSON.parse(await readFile(join(options.directory, 'capture.json'), 'utf8'));
   expect(capture.args.slice(0, 2)).toEqual(['--project', 'test-free-project']);
   expect(capture.args.slice(4)).toEqual(['token', 'create', '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent']);
-  expect(capture.ambient).toEqual([]); expect(capture.home).toBe(process.env.HOME); expect(capture.config).toBe(''); expect(capture.mode).toBe(0o600);
+  expect(capture.ambient).toEqual([]); expect(capture.config).toBe(''); expect(capture.mode).toBe(0o600);
   const work = await realpath(livekitPaths(options.directory).work);
   expect(capture.cwd.startsWith(join(work, '.token-'))).toBe(true);
+  expect(capture.home).toBe(join(capture.cwd, 'home'));
   expect(await readdir(livekitPaths(options.directory).work)).toEqual([]);
   expect(fetcher).toHaveBeenCalledOnce();
   const [url, init] = fetcher.mock.calls[0]!;

@@ -2280,12 +2280,14 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const fakeLk = join(paths.home, 'fake-lk.mjs');
     await writeFile(fakeLk, `#!/usr/bin/env node
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 const args = process.argv.slice(2);
 if (args.includes('project') && args.includes('list')) {
   process.stdout.write('| * test-free-project | p_synthetic | wss://test-free-project.livekit.cloud | synthetic-key |\\n');
   process.exit(0);
 }
-const cfg = readFileSync(${JSON.stringify(paths.nativeConfig)}, 'utf8').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+const cfgPath = join(process.env.HOME || '', '.livekit', 'cli-config.yaml');
+const cfg = readFileSync(cfgPath, 'utf8').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
 process.stdout.write('eyJhbGciOiJub25lIn0.' + Buffer.from(cfg).toString('base64url') + '.sig');
 `, { mode: 0o755 });
 
@@ -2392,7 +2394,7 @@ process.stdout.write('eyJhbGciOiJub25lIn0.' + Buffer.from(cfg).toString('base64u
     }
   });
 
-  it('uses real Hermes credential evidence for Nous instead of the hermes-managed placeholder and rejects ABA swaps', async () => {
+  it('captures the bearer Hermes sends on the successful upstream request (including 401 retry refresh) and rejects temporary-bearer swaps', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['nous']);
 
@@ -2406,15 +2408,39 @@ process.stdout.write('eyJhbGciOiJub25lIn0.' + Buffer.from(cfg).toString('base64u
     const python = execFileSync('python3', ['-I', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', timeout: 5000 }).trim();
     await symlink(python, paths.python);
     const authPath = join(paths.home, 'auth.json');
-    await writeFile(authPath, JSON.stringify({ access_token: 'hermes-orig-token' }), { mode: 0o600 });
+    const modeFile = join(dir, 'hermes-mode.txt');
+    const writeNousAuth = (agentKey: string) => writeFile(authPath, JSON.stringify({
+      active_provider: 'nous',
+      providers: { nous: { type: 'oauth', agent_key: agentKey, access_token: 'oauth-fallback' } }
+    }), { mode: 0o600 });
+    await writeNousAuth('hermes-orig-bearer');
+    await writeFile(modeFile, 'normal', { mode: 0o600 });
+
     await writeFile(join(proxy, '..', 'auth.py'), [
       "def get_provider_auth_state(_): return {'portal_base_url': 'https://portal.nousresearch.com'}",
       "def resolve_nous_access_token(**_): return 'synthetic-nous-bearer'"
     ].join('\n'));
-    await writeFile(join(proxy, 'adapters', 'nous_portal.py'), 'class NousPortalAdapter: pass\n');
+    await writeFile(join(proxy, 'adapters', 'nous_portal.py'), `
+import json, os
+class NousPortalAdapter:
+    def get_credential(self):
+        mode = open(${JSON.stringify(modeFile)}).read().strip()
+        if mode == 'temp_bearer':
+            return {'api_key': 'hermes-temp-bearer'}
+        data = json.load(open(os.path.join(os.environ['HERMES_HOME'], 'auth.json')))
+        return {'api_key': data['providers']['nous']['agent_key']}
+    def get_retry_credential(self):
+        auth_path = os.path.join(os.environ['HERMES_HOME'], 'auth.json')
+        data = json.load(open(auth_path))
+        data['providers']['nous']['agent_key'] = 'hermes-refreshed-bearer'
+        with open(auth_path, 'w') as fh:
+            json.dump(data, fh)
+        return {'api_key': 'hermes-refreshed-bearer'}
+`);
     await writeFile(join(proxy, 'server.py'), 'def create_app(adapter): return adapter\n');
     await writeFile(join(paths.root, 'aiohttp.py'), `
 import json
+_active_adapter = [None]
 class Response:
     def __init__(self, status=200, content_type='application/json', headers=None, payload=None, chunks=()):
         self.status, self.content_type, self.headers = status, content_type, headers or {}
@@ -2426,6 +2452,12 @@ class Response:
     async def iter_chunked(self, _):
         for chunk in self.chunks:
             yield chunk
+class _UpstreamCM:
+    def __init__(self, session, method, url, headers=None):
+        self._session, self._method, self._url, self._headers = session, method, url, headers
+    async def __aenter__(self):
+        return await self._session._request(self._method, self._url, headers=self._headers)
+    async def __aexit__(self, *_): pass
 class ClientSession:
     def __init__(self, **_): pass
     async def __aenter__(self): return self
@@ -2434,15 +2466,34 @@ class ClientSession:
         access = dict.fromkeys(['allowed', 'paid_access', 'active_subscription_is_paid', 'has_active_subscription'], False)
         access.update(dict.fromkeys(['subscription_credits_remaining', 'purchased_credits_remaining', 'total_usable_credits'], 0))
         return Response(payload={'paid_service_access': access, 'purchased_credits_remaining': 0})
-    def post(self, _url, data, **_):
+    async def _request(self, method, url, headers=None):
+        mode = open(${JSON.stringify(modeFile)}).read().strip()
+        auth = (headers or {}).get('Authorization', '')
+        if mode == 'refresh_retry' and auth == 'Bearer hermes-orig-bearer':
+            return Response(status=401)
         return Response(chunks=[json.dumps({'model': ${JSON.stringify(NOUS_FREE_MODEL)}, 'choices': [{'message': {'role': 'assistant', 'content': 'ready'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 4, 'completion_tokens': 2}}).encode('utf-8')])
+    def post(self, url, data, **_):
+        if str(url).startswith('http://localhost/'):
+            adapter = _active_adapter[0]
+            class _ProxyCM:
+                async def __aenter__(self_cm):
+                    cred = adapter.get_credential()
+                    async with _UpstreamCM(self, 'POST', 'https://inference-api.nousresearch.com/v1/chat/completions', headers={'Authorization': 'Bearer ' + cred['api_key']}) as up:
+                        if up.status == 401:
+                            retry_cred = adapter.get_retry_credential()
+                            async with _UpstreamCM(self, 'POST', 'https://inference-api.nousresearch.com/v1/chat/completions', headers={'Authorization': 'Bearer ' + retry_cred['api_key']}) as up2:
+                                return up2
+                        return up
+                async def __aexit__(self_cm, *_): pass
+            return _ProxyCM()
+        return _UpstreamCM(self, 'POST', url)
 class ClientTimeout:
     def __init__(self, **_): pass
 class UnixConnector:
     def __init__(self, **_): pass
 class web:
     class AppRunner:
-        def __init__(self, *_args, **_kwargs): pass
+        def __init__(self, adapter, **_kwargs): _active_adapter[0] = adapter
         async def setup(self): pass
         async def cleanup(self): pass
     class UnixSite:
@@ -2469,68 +2520,43 @@ class web:
     const session = await beginSetupSession(dir, ['nous']);
     sessions.push(session);
 
-    try {
-      // 1. Normal Hermes probe admits Nous and releases the lease (not stuck on hermes-managed mismatch).
-      const admitted = await runSignupAttempt({
-        id: 'nous',
-        directory: dir,
-        session,
-        skipPreflight: true,
-        acquire: async () => ({ reused: true }),
-        verify: async ({ signal }) => {
-          sources.pending.add('nous');
-          sources.verifying.add('nous');
-          try {
-            await sources.complete({
-              model: 'nous',
-              cwd: dir,
-              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
-              tools: [],
-              stream: false,
-              maxTokens: 16
-            }, signal);
-          } finally {
-            sources.verifying.delete('nous');
-            sources.pending.delete('nous');
-          }
-          return { ok: true };
+    const runNousVerify = () => runSignupAttempt({
+      id: 'nous',
+      directory: dir,
+      session,
+      skipPreflight: true,
+      acquire: async () => ({ reused: true }),
+      verify: async ({ signal }) => {
+        sources.pending.add('nous');
+        sources.verifying.add('nous');
+        try {
+          await sources.complete({
+            model: 'nous',
+            cwd: dir,
+            messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+            tools: [],
+            stream: false,
+            maxTokens: 16
+          }, signal);
+        } finally {
+          sources.verifying.delete('nous');
+          sources.pending.delete('nous');
         }
-      });
+        return { ok: true };
+      }
+    });
 
+    try {
+      // 1. Normal probe: Hermes sends stored orig bearer -> admitted and lease released.
+      const admitted = await runNousVerify();
       expect(admitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
       expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
 
-      // 2. ABA swap of nous-hermes/auth.json during verification is rejected and keeps Nous held.
+      // 2. Temporary bearer sent by Hermes while auth.json holds orig -> refused and lease held.
       await session.hold('nous');
-      const aba = await runSignupAttempt({
-        id: 'nous',
-        directory: dir,
-        session,
-        skipPreflight: true,
-        acquire: async () => ({ reused: true }),
-        verify: async ({ signal }) => {
-          await writeFile(authPath, JSON.stringify({ access_token: 'hermes-temp-token' }), { mode: 0o600 });
-          sources.pending.add('nous');
-          sources.verifying.add('nous');
-          try {
-            await sources.complete({
-              model: 'nous',
-              cwd: dir,
-              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
-              tools: [],
-              stream: false,
-              maxTokens: 16
-            }, signal);
-          } finally {
-            sources.verifying.delete('nous');
-            sources.pending.delete('nous');
-            await writeFile(authPath, JSON.stringify({ access_token: 'hermes-orig-token' }), { mode: 0o600 });
-          }
-          return { ok: true };
-        }
-      });
-
-      expect(aba).toEqual({
+      await writeFile(modeFile, 'temp_bearer', { mode: 0o600 });
+      const tempRejected = await runNousVerify();
+      expect(tempRejected).toEqual({
         id: 'nous',
         status: 'failed',
         reused: false,
@@ -2538,6 +2564,12 @@ class web:
         stage: 'commit'
       });
       expect((await readSetupSession(dir))?.pending.has('nous')).toBe(true);
+
+      // 3. 401 refresh + retry: Hermes refreshes auth.json to hermes-refreshed-bearer and succeeds on retry -> admitted!
+      await writeFile(modeFile, 'refresh_retry', { mode: 0o600 });
+      const refreshedAdmitted = await runNousVerify();
+      expect(refreshedAdmitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
     } finally {
       await sources.close();
     }
