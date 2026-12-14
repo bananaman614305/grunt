@@ -1,11 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
-import { deadKeyMarkerPath, parseDeadKeyBuffer, readDeadKeyHash, withDeferredDeadKeyClear } from './dead-key.js';
+import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
+import { readFreePiToken } from './freepi.js';
 import { hashFileBuffer, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint } from './provider-grant.js';
@@ -328,6 +331,37 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
   return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, trackVault, trackFile, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
+function providerCredentialFiles(id: string, directory: string): string[] {
+  const files: string[] = [];
+  if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) files.push(join(directory, `${id}.json`));
+  if (id === 'opencode') {
+    files.push(join(directory, 'opencode-free.json'));
+    if (process.env.OPENCODE_CONFIG?.trim()) files.push(resolve(process.env.OPENCODE_CONFIG.trim()));
+  } else if (id === 'freepi') {
+    files.push(join(directory, 'freepi', 'credentials.json'));
+  } else if (id === 'livekit') {
+    files.push(join(directory, 'livekit', 'free-build.json'));
+    files.push(join(homedir(), '.livekit', 'cli-config.yaml'));
+  } else if (id === 'mistral-vibe') {
+    files.push(join(directory, 'mistral-vibe', 'free-plan.json'));
+    files.push(join(directory, 'mistral-vibe', '.env'));
+  } else if (id === 'perch') {
+    files.push(join(directory, 'perch', 'free-plan.json'));
+    files.push(join(directory, 'perch', 'auth', 'cli-auth-session.json'));
+  } else if (id === 'gemini') {
+    files.push(join(directory, 'gemini-verification.json'));
+  }
+  return [...new Set(files.map(filePath => resolve(filePath)))];
+}
+
+async function readNativeCredentialVersion(id: string, directory: string): Promise<string | undefined> {
+  if (id === 'freepi') {
+    const token = await readFreePiToken(directory).catch(() => undefined);
+    return token ? createHash('sha256').update(token).digest('hex') : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Single lifecycle owner for one provider signup attempt:
  * preflight -> optional lease claim -> acquire/reuse -> optional verify -> commit/release
@@ -505,13 +539,21 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     }
     if (acquired?.reused) reused = true;
 
-    // Snapshot the credential that is about to be verified and the exact
-    // on-disk rejection record version it would supersede once admitted.
+    // Snapshot the credential that is about to be verified (across vault,
+    // declarative/receipt files, and native provider credential readers) and
+    // the exact on-disk rejection record version it would supersede once admitted.
     const verifiedFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
+    const verifiedNativeVersion = await readNativeCredentialVersion(id, directory);
+    const verifiedOpencodeConfig = id === 'opencode' ? process.env.OPENCODE_CONFIG : undefined;
+    const credentialFiles = providerCredentialFiles(id, directory);
+    const verifiedFileHashes = new Map<string, string | undefined>();
+    for (const filePath of credentialFiles) {
+      verifiedFileHashes.set(filePath, hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath)));
+    }
     let deadKeyPath: string | undefined;
     try { deadKeyPath = deadKeyMarkerPath(directory, id); } catch { deadKeyPath = undefined; }
     const supersededDeadKeyHash = deadKeyPath
-      ? await readDeadKeyHash(directory, id).catch(() => undefined)
+      ? hashFileBuffer(await readPrivateFileSnapshotUnlocked(deadKeyPath))
       : undefined;
 
     // Stage 3: Verify
@@ -566,15 +608,8 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
     }
-    const lockFileTargets: string[] = [...tracker.trackedFilePaths()];
+    const lockFileTargets: string[] = [...tracker.trackedFilePaths(), ...credentialFiles];
     if (deadKeyPath) lockFileTargets.push(deadKeyPath);
-    if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) lockFileTargets.push(join(directory, `${id}.json`));
-    if (id === 'opencode') lockFileTargets.push(join(directory, 'opencode-free.json'));
-    else if (id === 'freepi') lockFileTargets.push(join(directory, 'freepi', 'credentials.json'));
-    else if (id === 'livekit') lockFileTargets.push(join(directory, 'livekit', 'free-build.json'));
-    else if (id === 'mistral-vibe') lockFileTargets.push(join(directory, 'mistral-vibe', 'free-plan.json'));
-    else if (id === 'perch') lockFileTargets.push(join(directory, 'perch', 'free-plan.json'));
-    else if (id === 'gemini') lockFileTargets.push(join(directory, 'gemini-verification.json'));
     // Hold the vault lock through publication for vault-backed providers even
     // when this attempt reused existing access without writing to the vault.
     const vaultDirSet = new Set(tracker.trackedVaultDirectories());
@@ -591,6 +626,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       return acquireVault(0);
     };
 
+    let leasePublished = false;
     const verifyAndAdmitLocked = async (
       publish?: () => Promise<boolean>
     ): Promise<{ ok: true } | { ok: false; cancelled?: true; reason: string }> => {
@@ -600,6 +636,21 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         }
         if (!(await tracker.writesStillCurrentUnlocked())) {
           return { ok: false, reason: 'credential changed during verification' };
+        }
+        if (id === 'opencode' && process.env.OPENCODE_CONFIG !== verifiedOpencodeConfig) {
+          return { ok: false, reason: 'credential changed during verification' };
+        }
+        for (const [filePath, expectedHash] of verifiedFileHashes) {
+          const currentHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath));
+          if (currentHash !== expectedHash) {
+            return { ok: false, reason: 'credential changed during verification' };
+          }
+        }
+        if (verifiedNativeVersion !== undefined) {
+          const currentNativeVersion = await readNativeCredentialVersion(id, directory);
+          if (currentNativeVersion !== verifiedNativeVersion) {
+            return { ok: false, reason: 'credential changed during verification' };
+          }
         }
         if (verifiedFingerprint !== undefined) {
           const currentFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
@@ -630,6 +681,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
               ? { ok: false, cancelled: true, reason: 'cancelled' }
               : { ok: false, reason: 'credential changed during verification' };
           }
+          leasePublished = true;
         }
         if (deadKeyPath && supersededDeadKeyHash !== undefined && (tracker.hasWrites() || deferredDeadKeyClearRequested)) {
           await rm(deadKeyPath, { force: true }).catch(() => {});
@@ -656,6 +708,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
               commitFailureReason = outcome.ok ? undefined : outcome.reason;
               return outcome.ok;
             } catch (error) {
+              if (leasePublished) return true;
               if (attemptSignal.aborted || isCancelledError(error)) {
                 commitOk = false;
                 commitCancelled = true;
@@ -666,6 +719,12 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
             }
           }
         });
+        if (leasePublished) {
+          // Lease publication is the cancellation cutoff: once state.json
+          // published the release, return the committed outcome without rollback.
+          await tracker.runCommitHooks().catch(() => {});
+          return { id, status: reused ? 'reused' : 'opened', reused, stage: 'commit' };
+        }
         if (commitCancelled || attemptSignal.aborted) {
           return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
         }
@@ -684,6 +743,10 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
           }
         }
       } catch (error) {
+        if (leasePublished) {
+          await tracker.runCommitHooks().catch(() => {});
+          return { id, status: reused ? 'reused' : 'opened', reused, stage: 'commit' };
+        }
         if (attemptSignal.aborted || session.signal.aborted || isCancelledError(error)) {
           return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
         }

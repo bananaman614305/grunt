@@ -12,7 +12,7 @@ import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writ
 import { recordDataSharingConsent } from './data-sharing.js';
 import { clearDeadKeysIfUnchanged, clearSupersededDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, readDeadKeyHash, readDeadKeys, recordDeadKey } from './dead-key.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { FreePi, FREEPI_BASE } from './freepi.js';
+import { FreePi, FREEPI_BASE, FREEPI_MODEL } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
 import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, writePrivateFileAtomic } from './private-file.js';
@@ -1702,5 +1702,150 @@ describe('SignupAttempt unified lifecycle owner', () => {
     await lockHolder;
     // Even after the lock releases, the lease must stay held.
     expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
+  });
+
+  it('refuses to admit a reused Free-Pi credential when its token changes after verification and before lease publication', async () => {
+    const dir = await tempDir();
+    const lockDir = await tempDir('grunt-freepi-lock-');
+    await recordDataSharingConsent(dir, ['freepi']);
+    const credsPath = join(dir, 'freepi', 'credentials.json');
+    const verifiedToken = `x.${Buffer.from(JSON.stringify({ sub: 'freepi-verified-acct' })).toString('base64url')}.v1`;
+    const replacementToken = `x.${Buffer.from(JSON.stringify({ sub: 'freepi-replacement-acct' })).toString('base64url')}.v2`;
+    await writePrivateFileAtomic(credsPath, JSON.stringify({ token: verifiedToken, issuer: FREEPI_BASE }));
+
+    const observedTokens: string[] = [];
+    const now = Date.parse('2026-11-20T12:00:00Z');
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/client-version') {
+        return Response.json({ latest: '0.6.30', min: '0.6.28', models: [{ id: FREEPI_MODEL, free: true, stats_id: 'deepseek/deepseek-v4.1-flash-1017' }] });
+      }
+      if (path === '/me/stats') {
+        return Response.json({
+          guest: false, lane: 'standard', refill_at: '2026-11-21T00:00:00Z',
+          remaining_usd_today: 1.125, remaining_credits_today: 15000,
+          credit_usd: 0, credit_credits: 0, bonus_credits: 0, bonus_wallet_credits: 0,
+          premium_credits: 0, premium_bought_credits: 0, premium_gifted_credits: 0
+        });
+      }
+      const auth = new Headers(init?.headers).get('authorization') ?? '';
+      observedTokens.push(auth);
+      return Response.json({
+        model: 'deepseek-ai/deepseek-v41-flash-1017',
+        choices: [{ message: { role: 'assistant', content: 'ready', tool_calls: null }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 }
+      });
+    });
+    const freepi = new FreePi({ directory: dir, lockDirectory: lockDir, fetcher, now: () => now });
+    const sources = new Sources([freepi]);
+    const baseSession = await beginSetupSession(dir, ['freepi']);
+    sessions.push(baseSession);
+
+    try {
+      const racingSession: SetupSession = {
+        ...baseSession,
+        release: async (id, opts) => {
+          // Another writer replaces Free-Pi's token after verification and before lease publication.
+          await writePrivateFileAtomic(credsPath, JSON.stringify({ token: replacementToken, issuer: FREEPI_BASE }));
+          return baseSession.release(id, opts);
+        }
+      };
+
+      const result = await runSignupAttempt({
+        id: 'freepi',
+        directory: dir,
+        session: racingSession,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('freepi');
+          sources.verifying.add('freepi');
+          try {
+            await sources.complete({
+              model: 'freepi',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16,
+              publicContext: true
+            }, signal);
+            return { ok: true };
+          } finally {
+            sources.verifying.delete('freepi');
+            sources.pending.delete('freepi');
+          }
+        }
+      });
+
+      expect(result).toEqual({
+        id: 'freepi',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect(observedTokens).toEqual([`Bearer ${verifiedToken}`]);
+      const lease = await readSetupSession(dir);
+      expect(lease?.pending.has('freepi')).toBe(true);
+      expect(lease?.verifying.has('freepi')).toBe(false);
+    } finally {
+      await sources.close();
+    }
+  });
+
+  it('returns the committed outcome and preserves the verified BeatAPI grant when cancelled after lease publication', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['beatapi']);
+    const grant = {
+      version: 1 as const,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop',
+      token: 'beatapi-post-publish-token',
+      upstream_origin: BEATAPI_ORIGIN,
+      model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(),
+      free_account_verified: true as const,
+      lifetime_paid: 0 as const,
+      payment_method_present: false as const,
+      auto_recharge: false as const,
+      credit_provenance: 'signup' as const,
+      baseline_balance: 2
+    };
+
+    const baseSession = await beginSetupSession(dir, ['beatapi']);
+    sessions.push(baseSession);
+    const controller = new AbortController();
+
+    const postPublishAbortSession: SetupSession = {
+      ...baseSession,
+      release: async (id, opts) => {
+        const admitted = await baseSession.release(id, opts);
+        // Abort fires AFTER state.json has already published the release.
+        controller.abort(new Error('late-cancel-after-publish'));
+        return admitted;
+      }
+    };
+
+    const result = await runSignupAttempt({
+      id: 'beatapi',
+      directory: dir,
+      session: postPublishAbortSession,
+      signal: controller.signal,
+      skipPreflight: true,
+      acquire: async () => {
+        await writeBeatAPIGrant(grant, dir);
+        return { status: 'acquired' };
+      },
+      verify: async () => ({ ok: true })
+    });
+
+    expect(result).toEqual({
+      id: 'beatapi',
+      status: 'opened',
+      reused: false,
+      stage: 'commit'
+    });
+    expect((await readBeatAPIGrant(dir)).token).toBe('beatapi-post-publish-token');
+    expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(false);
   });
 });

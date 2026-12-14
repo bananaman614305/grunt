@@ -210,9 +210,9 @@ export async function beginSetupSession(directory: string, ids: readonly string[
           await assertOwner();
           if (options?.signal?.aborted) return false;
           await rename(temporary, join(path, 'state.json'));
-          if (controller.signal.aborted || expires <= Date.now()) throw unavailable();
           expires = nextExpiry; initialized = true; armExpiry();
           transition?.apply();
+          if (controller.signal.aborted || expires <= Date.now()) throw unavailable();
           return true;
         };
         if (options?.commit) {
