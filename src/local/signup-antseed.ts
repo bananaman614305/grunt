@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readBoundedText } from './http-transport.js';
 import { object } from './selected-chat.js';
+import { logSetupDebug } from './setup-debug.js';
 import { withNamedLock } from './vault.js';
 
 export interface SignupOffer {
@@ -67,7 +68,8 @@ export class SignupAntseed {
   constructor(private readonly configDirectory: string) {}
 
   start() {
-    this.buyer ??= this.startBuyer().then(buyer => this.running = buyer).catch(() => {
+    this.buyer ??= this.startBuyer().then(buyer => this.running = buyer).catch(error => {
+      logSetupDebug('antseed buyer', error);
       this.running = null;
       return undefined;
     });
@@ -131,8 +133,9 @@ export class SignupAntseed {
         }
         await delay(750, undefined, { signal: deadline });
       }
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (!deadline.aborted) logSetupDebug('antseed offers', error);
     }
     signal.throwIfAborted();
     return [];
@@ -159,8 +162,9 @@ export class SignupAntseed {
             && offer.inputUsdPerMillion === 0 && offer.outputUsdPerMillion === 0 && (offer.cachedInputUsdPerMillion ?? 0) === 0);
         return verified ? [{ model, endpoint: endpoint + '/v1/chat/completions', headers: { 'x-antseed-pin-peer': peerId } }] : [];
       });
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      logSetupDebug('antseed offers', error);
     }
   }
 

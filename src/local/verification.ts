@@ -1,8 +1,9 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, realpath, link, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { lstat, mkdir, open, readdir, realpath, link, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 const hashPattern = /^[a-f0-9]{64}$/;
 const headPattern = /^[a-f0-9]{40}$/;
@@ -145,6 +146,36 @@ export function authenticVerificationReceipt(receipt: VerificationReceipt, key: 
   if (typeof receipt.signature !== 'string' || !hashPattern.test(receipt.signature) || key.byteLength < 32) return false;
   return timingSafeEqual(Buffer.from(receipt.signature, 'hex'), Buffer.from(createHmac('sha256', key).update(signingBody(receipt)).digest('hex'), 'hex'));
 }
+const ownedByUser = (st: { uid: number; mode: number }) => !(process.getuid && st.uid !== process.getuid()) && (st.mode & 0o077) === 0;
+
+/**
+ * Creates a verification channel or authority directory and fails unless it is
+ * a canonical absolute, owner-only, non-symlinked directory.
+ */
+export async function ensureVerificationDirectory(path: string, errors: { unsafe: () => Error; notCanonical?: () => Error }) {
+  if (!isAbsolute(path) || resolve(path) !== path) throw (errors.notCanonical ?? errors.unsafe)();
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const st = await lstat(path);
+  if (!st.isDirectory() || st.isSymbolicLink() || !ownedByUser(st) || await realpath(path) !== path) throw errors.unsafe();
+}
+
+/** Reads owner-only JSON within `limit` bytes and fails if it changes while being read. */
+export async function readVerificationJson(path: string, limit: number, errors: { unsafe: () => Error; changed?: () => Error }): Promise<unknown> {
+  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = await f.stat();
+    if (!st.isFile() || !ownedByUser(st) || st.size > limit) throw errors.unsafe();
+    const bytes = Buffer.alloc(limit + 1); const read = await f.read(bytes, 0, bytes.length, 0); const after = await f.stat();
+    if (read.bytesRead > limit || read.bytesRead !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) throw (errors.changed ?? errors.unsafe)();
+    return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8')) as unknown;
+  } finally { await f.close(); }
+}
+
+/** Replaces a JSON message in an existing private directory. */
+export function writeVerificationJson(path: string, value: unknown) {
+  return writeAtomicPrivateFileUnlocked(path, JSON.stringify(value) + '\n', { createDirectory: false });
+}
+
 export async function writeVerificationReceipt(directory: string, receipt: VerificationReceipt) {
   const target = join(directory, 'verification.json'), temporary = join(directory, `.verification-${randomUUID()}.tmp`);
   try { await writeFile(temporary, JSON.stringify(receipt) + '\n', { flag: 'wx', mode: 0o600 }); await link(temporary, target); }
@@ -154,7 +185,7 @@ export async function readVerificationReceipt(directory: string): Promise<Verifi
   const file = await open(join(directory, 'verification.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const st = await file.stat();
-    if (!st.isFile() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) || st.size > 1024 * 1024) throw new Error('Unsafe verification receipt.');
+    if (!st.isFile() || !ownedByUser(st) || st.size > 1024 * 1024) throw new Error('Unsafe verification receipt.');
     const v = object(JSON.parse(await file.readFile('utf8')));
     if (Object.keys(v).some(k => !['version', 'id', 'checkId', 'mode', 'planDigest', 'commandDigest', 'state', 'exitCode', 'completedAt', 'unchanged', 'before', 'after', 'environmentDigest', 'signature'].includes(k)) || v.version !== 1 || typeof v.id !== 'string' || v.id.length > 128 || typeof v.checkId !== 'string' || !idPattern.test(v.checkId) || !['scoped', 'release'].includes(String(v.mode)) || !['completed', 'failed'].includes(String(v.state))
       || typeof v.planDigest !== 'string' || !hashPattern.test(v.planDigest) || typeof v.commandDigest !== 'string' || !hashPattern.test(v.commandDigest) || typeof v.environmentDigest !== 'string' || !hashPattern.test(v.environmentDigest)

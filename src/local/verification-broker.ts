@@ -1,10 +1,12 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { cp, lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { authenticVerificationReceipt, captureVerificationState, readVerificationReceipt, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationReceipt } from './verification.js';
+import { authenticVerificationReceipt, captureVerificationState, ensureVerificationDirectory, readVerificationJson, readVerificationReceipt, sameVerificationState, signVerificationReceipt, verificationCommandDigest, verificationPlanDigest, verifyReleaseReceipts, writeVerificationJson, writeVerificationReceipt } from './verification.js';
+import { isProcessLeaseAlive, readProcessStartTicks } from './lease-lock.js';
+import { logSetupDebug } from './setup-debug.js';
 import type { VerificationPlan, VerificationReceipt, VerificationState } from './verification.js';
 import { measureWorkTiming, startWorkTiming } from './work-timing.js';
 import type { WorkTimingObserver } from './work-timing.js';
@@ -32,27 +34,9 @@ export function parseVerificationBrokerRequest(value: unknown): VerificationBrok
     || typeof v.expectedTreeDigest !== 'string' || !hash.test(v.expectedTreeDigest)) throw safeError();
   return v as unknown as VerificationBrokerRequest;
 }
-async function directory(path: string) {
-  if (!isAbsolute(path) || resolve(path) !== path) throw safeError();
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || await realpath(path) !== path) throw safeError();
-}
-async function readJSON(path: string, limit = 128 * 1024): Promise<unknown> {
-  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const st = await f.stat();
-    if (!st.isFile() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || st.size > limit) throw safeError();
-    const bytes = Buffer.alloc(limit + 1); const read = await f.read(bytes, 0, bytes.length, 0); const after = await f.stat();
-    if (read.bytesRead > limit || read.bytesRead !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) throw safeError();
-    return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8'));
-  } finally { await f.close(); }
-}
-async function atomic(path: string, value: unknown) {
-  const temporary = join(dirname(path), `.broker-${randomUUID()}.tmp`);
-  try { await writeFile(temporary, JSON.stringify(value) + '\n', { flag: 'wx', mode: 0o600 }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
-}
+const directory = (path: string) => ensureVerificationDirectory(path, { unsafe: safeError });
+const readJSON = (path: string, limit = 128 * 1024) => readVerificationJson(path, limit, { unsafe: safeError });
+const atomic = writeVerificationJson;
 async function keyFile(path: string) {
   try { const f = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600); try { await f.writeFile(randomBytes(32)); await f.sync(); } finally { await f.close(); } }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e; }
@@ -60,8 +44,8 @@ async function keyFile(path: string) {
   try { const st = await f.stat(); if (!st.isFile() || st.nlink !== 1 || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0 || st.size !== 32) throw safeError(); return new Uint8Array(await f.readFile()); }
   finally { await f.close(); }
 }
-async function startTicks(pid: number) { try { return (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ').slice(1).join(') ').split(' ')[19]; } catch { return undefined; } }
-async function ownerAlive(pid: number, ticks?: string) { try { process.kill(pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') return false; } return ticks === undefined || await startTicks(pid) === ticks; }
+const startTicks = readProcessStartTicks;
+const ownerAlive = (pid: number, ticks?: string) => isProcessLeaseAlive({ ownerPid: pid, token: '', ...(ticks ? { startTicks: ticks } : {}) });
 const gitEnv = () => ({ PATH: process.env.PATH, HOME: process.env.HOME, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
 async function git(args: string[], cwd?: string) { await execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { ...(cwd ? { cwd } : {}), env: gitEnv(), timeout: 60000, maxBuffer: 1024 * 1024 }); }
 async function snapshot(project: string, destination: string, before: VerificationState, artifacts: readonly string[]) {
@@ -189,7 +173,8 @@ export class VerificationBroker {
       await writeVerificationReceipt(path, receipt);
       const result: VerificationBrokerStatus = { ...base, completedAt: receipt.completedAt, state: passed ? 'completed' : 'failed', ...(passed ? {} : { code: unchanged ? 'execution_failed' as const : code }), receipt };
       await atomic(join(path, 'status.json'), { ...result, receipt: undefined }); return result;
-    } catch {
+    } catch (error) {
+      logSetupDebug(`verification ${request.id} ${code}`, error);
       const result: VerificationBrokerStatus = { ...base, completedAt: (this.options.now ?? Date.now)(), state: 'failed', code: signal.aborted ? 'interrupted' : code };
       await atomic(join(path, 'status.json'), result); return result;
     } finally { await rm(workspace, { recursive: true, force: true }); }
