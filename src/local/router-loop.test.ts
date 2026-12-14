@@ -21,17 +21,15 @@ import type { ModelRequest, Source } from './source.js';
 const dirs: string[] = [];
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 const directory = async () => { const dir = await mkdtemp(join(tmpdir(), 'grunt-router-loop-')); dirs.push(dir); return dir; };
-// Resolves when the recovery pass that trigger() started has finished, not after a fixed
-// sleep: close() aborts a pass in flight, so a short sleep under load cut passes short.
+// Triggers a recovery pass and resolves once it has finished, not after a fixed sleep: close()
+// aborts a pass in flight, so a short sleep under load cut passes short. Each pass opens one
+// setup session and closes it as the pass ends, so the session count marks completion.
 // The deadline only bounds a hung pass; it never stands in for the condition.
 const PASS_DEADLINE_MS = 15_000;
-async function finished(recovery: SourceRecovery) {
-  const running = (recovery as unknown as { running?: Promise<void> }).running;
-  expect(running, 'trigger() should have started a pass').toBeDefined();
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([running, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('recovery pass did not finish')), PASS_DEADLINE_MS); })]);
-  } finally { clearTimeout(timer); }
+async function triggerPass(recovery: SourceRecovery, run: { passes: { closed: number } }) {
+  const before = run.passes.closed;
+  recovery.trigger();
+  await expect.poll(() => run.passes.closed, { timeout: PASS_DEADLINE_MS, interval: 10 }).toBeGreaterThan(before);
 }
 // Every candidate below has its data-sharing consent recorded, as setup would.
 const consented = async (ids: string[]) => { const dir = await directory(); await recordDataSharingConsent(dir, ids.filter(id => requiresDataSharing(id))); return dir; };
@@ -130,14 +128,21 @@ function pass(ids: string[], opened: number, succeeds: (id: string) => boolean) 
     if (succeeds(id)) { open++; return { unavailable: [] }; }
     return { unavailable: [id] };
   });
-  return { order, setup, options: { candidates: async () => ids, open: async () => open, notify: () => {}, setup: setup as never } };
+  const passes = { closed: 0 };
+  const beginSession: typeof beginSetupSession = async (...args) => {
+    // A pass that cannot open a session (foreground setup owns signups) ends right away.
+    const session = await beginSetupSession(...args).catch((error: unknown) => { passes.closed++; throw error; });
+    const close = session.close.bind(session);
+    return Object.assign(session, { close: async () => { try { await close(); } finally { passes.closed++; } } });
+  };
+  return { order, setup, passes, options: { candidates: async () => ids, open: async () => open, notify: () => {}, setup: setup as never, beginSession } };
 }
 
 it(`stops at N = ${RESERVE_CODING_ROUTES} open routes when the registry lists more`, async () => {
   const ids = ['tokenharbor', 'runcrate', 'beatapi', 'zro', 'kenari', 'numes', 'goedel', 'darus', 'openference', 'aperture-ai', 'millionseek', 'livekit'];
   const run = pass(ids, 2, () => true);
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
-  recovery.trigger(); await finished(recovery); await recovery.close();
+  await triggerPass(recovery, run); await recovery.close();
   expect(run.order.map(entry => entry.id)).toEqual(ids.slice(0, RESERVE_CODING_ROUTES - 2));
 });
 
@@ -145,7 +150,7 @@ it('makes at most N signup attempts even when the coding pool starts empty', asy
   const ids = ['tokenharbor', 'runcrate', 'beatapi', 'zro', 'kenari', 'numes', 'goedel', 'darus', 'openference', 'aperture-ai', 'millionseek', 'livekit'];
   const run = pass(ids, 0, id => id === 'runcrate');
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
-  recovery.trigger(); await finished(recovery); await recovery.close();
+  await triggerPass(recovery, run); await recovery.close();
   expect(run.order).toEqual(ids.slice(0, RESERVE_CODING_ROUTES).map(id => ({ id })));
 });
 
@@ -153,9 +158,9 @@ it('moves last pass\'s failed signups to the end so they cannot starve the rest'
   const ids = ['tokenharbor', 'runcrate', 'beatapi', 'zro', 'kenari', 'numes', 'goedel', 'darus', 'openference', 'aperture-ai', 'millionseek', 'livekit'];
   const run = pass(ids, 0, () => false);
   const recovery = new SourceRecovery({ directory: await consented(ids), ...run.options });
-  recovery.trigger(); await finished(recovery);
+  await triggerPass(recovery, run);
   expect(run.order).toHaveLength(RESERVE_CODING_ROUTES);
-  recovery.trigger(); await finished(recovery);
+  await triggerPass(recovery, run);
   expect(run.order).toHaveLength(2 * RESERVE_CODING_ROUTES);
   expect(run.order.slice(RESERVE_CODING_ROUTES, RESERVE_CODING_ROUTES + 2).map(entry => entry.id)).toEqual(ids.slice(RESERVE_CODING_ROUTES, RESERVE_CODING_ROUTES + 2));
   await recovery.close();
@@ -167,7 +172,7 @@ it('skips the pass while foreground setup owns signups', async () => {
   const session = await beginSetupSession(dir, ['zro']);
   const recovery = new SourceRecovery({ directory: dir, ...run.options });
   try {
-    recovery.trigger(); await finished(recovery); await recovery.close();
+    await triggerPass(recovery, run); await recovery.close();
     expect(run.setup).not.toHaveBeenCalled();
   } finally { await session.close(); }
 });

@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { disabledAdapters } from "./registry.js";
+import { REGISTRY_URL } from "./local/registry.js";
 
 const html = readFileSync(new URL("../site/index.html", import.meta.url), "utf8");
 const cname = readFileSync(new URL("../site/CNAME", import.meta.url), "utf8");
@@ -67,7 +68,12 @@ describe("grunt.run landing page", () => {
     expect(existsSync(new URL("../site/_headers", import.meta.url))).toBe(false);
 
     // Structural workflow invariants rather than a copy of each shell line.
-    expect(workflowTriggers.push).toEqual(expect.arrayContaining(["site/**", "registry/adapters.json", "src/registry-publish.ts", ".github/workflows/site.yml"]));
+    // A change to any registry input or to the code that validates and publishes it redeploys the feed.
+    const registryInputs = readdirSync(new URL("../registry/", import.meta.url)).filter((file) => file.endsWith(".json")).map((file) => `registry/${file}`);
+    expect(registryInputs).toContain("registry/adapters.json");
+    expect(workflowTriggers.push).toEqual(expect.arrayContaining([
+      "site/**", ...registryInputs, "src/registry.ts", "src/registry-publish.ts", "src/quota-policy-schema.ts", "scripts/registry-pages.mjs", ".github/workflows/site.yml",
+    ]));
     expect(siteWorkflow).toMatch(/^  push:\n    branches: \[main\]$/m);
     expect(siteWorkflow).toMatch(/^  workflow_dispatch:$/m);
     expect(siteWorkflow).toMatch(/^permissions:\n  contents: read\n(?! )/m);
@@ -76,6 +82,12 @@ describe("grunt.run landing page", () => {
     const stepWith = (pattern: RegExp) => workflowSteps.findIndex((step) => pattern.test(step.run));
     const freeze = stepWith(/scripts\/registry-pages\.mjs freeze dist\/site/);
     const publish = stepWith(/src\/registry-publish\.ts registry\/adapters\.json --publish-v\d+ dist\/site\//);
+    // The publish step writes the feed clients read now, never over a frozen earlier feed.
+    const currentFeed = new URL(REGISTRY_URL).pathname.slice(1);
+    const currentVersion = currentFeed.match(/^v(\d+)\/registry\.json$/)?.[1];
+    expect(currentVersion).toBeDefined();
+    const published = [...siteWorkflow.matchAll(/src\/registry-publish\.ts registry\/adapters\.json --publish-v(\d+) (\S+)/g)].map((match) => ({ version: match[1], output: match[2] }));
+    expect(published).toEqual([{ version: currentVersion, output: `dist/site/${currentFeed}` }]);
     const check = names.indexOf("Check staged site");
     const deploy = names.indexOf("Deploy to Cloudflare Pages");
     expect(freeze).toBeGreaterThan(-1);

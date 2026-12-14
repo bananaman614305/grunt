@@ -17,12 +17,16 @@ afterEach(async () => {
 });
 const read = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object' } } };
 const ask = (content: string, tools = true): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: tools ? [read] : [], stream: false });
-const delayed = (ms: number, result = true) => vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, ms)); return result; });
 const hang = () => vi.fn(() => new Promise<boolean>(() => {}));
 function make(id: string, available: Source['available'] | undefined = undefined): Source {
   return { id, supportsFunctionTools: true, available: available ?? vi.fn(async () => true), complete: vi.fn(async () => ({ text: id })) };
 }
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
+// An admission check that stays pending until the test settles it, so no real timer decides the order.
+function deferredCheck(result: boolean) {
+  const settle = gate();
+  return { available: vi.fn(async () => { await settle.promise; return result; }), settle: settle.open };
+}
 const realSetImmediate = globalThis.setImmediate;
 const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
 // Advances the fake clock 1ms at a time, letting the router's real setImmediate turns run first, until
@@ -35,6 +39,13 @@ async function advanceUntil(done: () => boolean, maxMs = 2 * FIRST_DRAW_IDLE_WAI
     await vi.advanceTimersByTimeAsync(1);
   }
   return Date.now() - started;
+}
+// Advances the fake clock by `ms`, one millisecond and one real setImmediate turn at a time.
+async function advanceBy(ms: number) {
+  for (let i = 0; i < ms; i++) {
+    await new Promise(resolve => realSetImmediate(resolve));
+    await vi.advanceTimersByTimeAsync(1);
+  }
 }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>) {
   const router = new StickyRouter(items, {
@@ -56,12 +67,18 @@ async function busyMain(items: Source[]) {
 }
 
 it('spreads cold-cache subagents over idle sources instead of the busy ready one', async () => {
-  const items = [make('kilo'), make('livekit', delayed(50)), make('runcrate', delayed(80))];
+  const livekit = deferredCheck(true), runcrate = deferredCheck(true);
+  const items = [make('kilo'), make('livekit', livekit.available), make('runcrate', runcrate.available)];
   const { picked, hold, router, main } = await busyMain(items);
   const subagents = [1, 2].map(n => router.complete(ask(`subagent ${n}`), AbortSignal.timeout(10000)));
-  await vi.waitFor(() => expect(picked).toHaveLength(3), { timeout: 2000 });
-  await vi.waitFor(() => expect(new Set(picked.slice(1)).size).toBe(2), { timeout: 2000 });
-  expect(picked.slice(1)).not.toContain('kilo');
+  await vi.waitFor(() => { expect(livekit.available).toHaveBeenCalled(); expect(runcrate.available).toHaveBeenCalled(); });
+  // Both subagents wait for the pending checks instead of drawing the busy source.
+  expect(picked).toEqual(['kilo']);
+  livekit.settle();
+  await vi.waitFor(() => expect(picked).toHaveLength(2));
+  runcrate.settle();
+  await vi.waitFor(() => expect(picked).toHaveLength(3));
+  expect(picked.slice(1).sort()).toEqual(['livekit', 'runcrate']);
   hold.open();
   await Promise.all([main, ...subagents]);
 });
@@ -90,14 +107,19 @@ it('stops waiting after FIRST_DRAW_IDLE_WAIT_MS and shares the busy source', asy
 });
 
 it('shares the busy source as soon as every pending check has settled negatively', async () => {
-  const items = [make('kilo'), make('livekit', delayed(30, false)), make('runcrate', delayed(30, false))];
+  const livekit = deferredCheck(false), runcrate = deferredCheck(false);
+  const items = [make('kilo'), make('livekit', livekit.available), make('runcrate', runcrate.available)];
   const { picked, hold, router, main } = await busyMain(items);
   fakeClock();
   const sub = router.complete(ask('subagent'), AbortSignal.timeout(10000));
-  // The two checks fail after 30ms; sharing must not wait out the idle window.
+  // The subagent is still waiting on the pending checks after 100ms.
+  await advanceBy(100);
+  expect(picked).toEqual(['kilo']);
+  // Once both checks fail, sharing must not wait out the rest of the idle window.
+  livekit.settle(); runcrate.settle();
   const waited = await advanceUntil(() => picked.length === 2);
   expect(picked).toEqual(['kilo', 'kilo']);
-  expect(waited).toBeLessThan(FIRST_DRAW_IDLE_WAIT_MS);
+  expect(waited).toBeLessThan(FIRST_DRAW_IDLE_WAIT_MS - 100);
   vi.useRealTimers();
   hold.open();
   await Promise.all([main, sub]);

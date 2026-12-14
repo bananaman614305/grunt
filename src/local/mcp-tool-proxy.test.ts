@@ -463,15 +463,21 @@ describe('blocking MCP calls', () => {
   });
 
   it('preserves explicit cancellation and non-PTY timeouts without returning late quota errors', async () => {
+    // Each fixture CLI reports when it starts, so the abort always lands while it runs. Its quota error
+    // follows the abort, after the proxy has had the chance to settle the request with the abort reason.
+    const lateQuotaCli = (message: string, started: () => void) => async (_config: unknown, lifetime: AbortSignal) => {
+      started();
+      await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
+      await new Promise(resolve => setImmediate(resolve));
+      throw new SourceError('quota', message);
+    };
     for (const classifyDeadlineAbort of [false, true]) {
       const cancel = new AbortController();
       const cancelReason = new Error(`explicit cancel (${String(classifyDeadlineAbort)})`);
-      const pending = proxy.start(request, cancel.signal, 5000, async (_config, lifetime) => {
-        await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
-        await new Promise(resolve => setTimeout(resolve, 25));
-        throw new SourceError('quota', 'late quota error during teardown');
-      }, { classifyDeadlineAbort });
-      setTimeout(() => cancel.abort(cancelReason), 20);
+      const started = Promise.withResolvers<void>();
+      const pending = proxy.start(request, cancel.signal, 5000, lateQuotaCli('late quota error during teardown', started.resolve), { classifyDeadlineAbort });
+      await started.promise;
+      cancel.abort(cancelReason);
       await expect(pending).rejects.toBe(cancelReason);
     }
 
@@ -479,12 +485,10 @@ describe('blocking MCP calls', () => {
     // rather than substituting a late quota error.
     const timeoutController = new AbortController();
     const timeoutReason = new SourceError('timeout', 'request deadline');
-    const pendingNonPty = proxy.start(request, timeoutController.signal, 5000, async (_config, lifetime) => {
-      await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
-      await new Promise(resolve => setTimeout(resolve, 25));
-      throw new SourceError('quota', 'late non-pty quota error');
-    });
-    setTimeout(() => timeoutController.abort(timeoutReason), 20);
+    const started = Promise.withResolvers<void>();
+    const pendingNonPty = proxy.start(request, timeoutController.signal, 5000, lateQuotaCli('late non-pty quota error', started.resolve));
+    await started.promise;
+    timeoutController.abort(timeoutReason);
     await expect(pendingNonPty).rejects.toBe(timeoutReason);
   });
 });

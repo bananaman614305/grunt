@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -79,17 +80,46 @@ function expectSquireProgramMatchesPinnedPackage(program: string) {
     names: names!.split(',').map(name => name.split(':')[0]!.trim()).filter(Boolean)
   }));
   expect(imports.length).toBe([...program.matchAll(/import\(u\(/g)].length);
-  const missing = execFileSync(process.execPath, ['--input-type=module', '-e', `
-    const imports = ${JSON.stringify(imports)};
-    const missing = [];
-    for (const { path, names } of imports) {
-      const mod = await import(${JSON.stringify(pathToFileURL(join(repoRoot, 'node_modules', '@trusty-squire', 'mcp', 'dist')).href)} + '/' + path);
-      for (const name of names) if (!(name in mod)) missing.push(path + ' ' + name);
+  // Read the exports statically. Importing Squire modules would run their native SQLite loader,
+  // which rebuilds the addon in the shared workspace when the binding is missing.
+  const squireDist = join(realpathSync(join(repoRoot, 'node_modules', '@trusty-squire', 'mcp')), 'dist');
+  const missing = imports.flatMap(({ path, names }) => {
+    const exported = moduleExports(join(squireDist, path));
+    return names.filter(name => !exported.has(name)).map(name => `${path} ${name}`);
+  });
+  expect(imports.length).toBeGreaterThan(0);
+  expect(missing).toEqual([]);
+}
+
+// Collects the names an ES module exports, following `export * from` re-exports.
+function moduleExports(file: string, seen = new Set<string>()): Set<string> {
+  const names = new Set<string>();
+  if (seen.has(file)) return names;
+  seen.add(file);
+  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const exported = (node: ts.Node) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+  for (const statement of source.statements) {
+    if (ts.isExportDeclaration(statement)) {
+      if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+        for (const element of statement.exportClause.elements) names.add(element.name.text);
+      } else if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)) {
+        names.add(statement.exportClause.name.text);
+      } else if (statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+        for (const name of moduleExports(join(dirname(file), statement.moduleSpecifier.text), seen)) if (name !== 'default') names.add(name);
+      }
+    } else if (ts.isExportAssignment(statement)) {
+      names.add('default');
+    } else if (exported(statement)) {
+      if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
+        }
+      } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) {
+        names.add(statement.name.text);
+      }
     }
-    console.log(JSON.stringify(missing));
-    process.exit(0);
-  `], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, TRUSTY_SQUIRE_PROFILE: 'grunt' } });
-  expect(JSON.parse(missing.trim().split('\n').at(-1)!)).toEqual([]);
+  }
+  return names;
 }
 const tempDirs: string[] = [];
 

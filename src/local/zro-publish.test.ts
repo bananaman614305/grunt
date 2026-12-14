@@ -79,18 +79,20 @@ it.each([
 });
 
 it('keeps a loadable Zro key when two overlapping setup runs publish different replacements and both stop partway', async () => {
-  const { credentialFingerprint } = await import('./vault.js');
-  const { readFile } = await import('node:fs/promises');
-  const receiptNames = async (token: string) => (await readFile(join(directory, 'zro.json'), 'utf8')).includes(credentialFingerprint({ base_url: ZRO_ORIGIN, token }));
-  // Run A waits before its vault write until run B has written its transition receipt
-  // (or a short time passes, as when B is held off), then writes the vault and stops.
+  const verified = (token: string) => vi.mocked(globalThis.fetch).mock.calls
+    .some(([, init]) => new Headers(init?.headers).get('authorization') === `Bearer ${token}`);
+  // Run A waits before its vault write until run B has verified its own replacement, so both
+  // replacements are in flight at once; then A writes the vault and stops.
+  let overlapped = false;
   crash.keys['working-a'] = { stop: 'after', wait: async () => {
-    for (let i = 0; i < 30 && !await receiptNames('working-b'); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await expect.poll(() => verified('working-b'), { timeout: 10_000, interval: 10 }).toBe(true);
+    overlapped = true;
   } };
   crash.keys['working-b'] = { stop: 'before' };
   const runs = [squire('working-a'), squire('working-b')];
   const results = await Promise.allSettled(runs.map(run => setup(() => {}, ['zro'], { directory, squire: run, exportToVault: true })));
   expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+  expect(overlapped).toBe(true);
   const vault = (await readVaultEntry('zro', directory))?.api_key;
   expect(await daemonKey()).toBe(vault);
   await expect(new DeclarativeApi('zro', { directory }).available()).resolves.toBe(true);

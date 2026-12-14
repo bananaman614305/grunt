@@ -103,6 +103,7 @@ it('reports a saved signup backoff through the configured OpenCode source', asyn
 
 it('Reproduction w6-1: preserves classifiesAbortError and respectQuotaCooldown through the wrapper chain', async () => {
   let attempt = 0;
+  let entered = Promise.withResolvers<void>();
   const delegate: Source = {
     id: 'opencode',
     classifiesAbortError: true,
@@ -112,7 +113,9 @@ it('Reproduction w6-1: preserves classifiesAbortError and respectQuotaCooldown t
       attempt += 1;
       if (attempt === 1) throw new SourceError('quota', 'opencode quota exhausted', 120);
       if (attempt === 2) return { text: 'should not bypass cooldown' };
-      await new Promise<void>(resolve => signal.addEventListener('abort', () => setTimeout(resolve, 10), { once: true }));
+      entered.resolve();
+      // The terminal error arrives only after the router aborts the attempt.
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
       throw new SourceError('logged_out', 'session expired on terminal screen');
     }),
   };
@@ -125,18 +128,22 @@ it('Reproduction w6-1: preserves classifiesAbortError and respectQuotaCooldown t
   const sources = new Sources([wrapped], { registry: () => bundledRuntimeRegistry, now: () => now }, new Set(), 40);
   try {
     const namedRequest: ModelRequest = { ...request, model: 'opencode' };
-    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
-    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(10_000))).rejects.toMatchObject({ code: 'quota' });
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(10_000))).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
     expect(delegate.complete).toHaveBeenCalledTimes(1);
 
     now += 121_000;
     attempt = 2;
-    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'logged_out' });
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(10_000))).rejects.toMatchObject({ code: 'logged_out' });
 
+    // Cancel as soon as the source starts, in the same microtask run, before any stall timer can fire.
+    entered = Promise.withResolvers<void>();
     const cancel = new AbortController();
     const cancelReason = new Error('caller cancelled');
-    setTimeout(() => cancel.abort(cancelReason), 10);
-    await expect(sources.complete(namedRequest, cancel.signal)).rejects.toBe(cancelReason);
+    const cancelled = sources.complete(namedRequest, cancel.signal);
+    await entered.promise;
+    cancel.abort(cancelReason);
+    await expect(cancelled).rejects.toBe(cancelReason);
   } finally {
     await sources.close();
   }

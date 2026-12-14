@@ -856,9 +856,8 @@ it.skipIf(!realBwrap)('keeps post-USAGE_END step-finish fallback usage eligible 
   }
 }, 20000);
 
-it.skipIf(!realBwrap)('backfills the originating attempt when OpenCode emits fallback usage after tool publication, and handles string errors, truncated echoes, and escaped SSE keys', async () => {
-  const backend = realBwrap!;
-  // 1. Plugin-level checks: truncated echoed prompt (no retry), string-valued error (retries), escaped SSE usage key.
+it('handles truncated echoes, malformed 400 bodies, string errors, and escaped SSE usage keys in the OpenCode runtime plugin', async () => {
+  // Truncated echoed prompt (no retry), string-valued error (retries), escaped SSE usage key.
   const dir = await makeTemp('grunt-opencode-str-err-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
   const driverPath = join(dir, 'driver.mjs');
@@ -940,9 +939,11 @@ process.stdout.write(JSON.stringify(calls));
   expect(pluginRun.stderr.split('\n').map(parseAcpUsage).filter(Boolean)).toEqual([
     { inputTokens: 88, outputTokens: 12 }
   ]);
+});
 
-  // 2. End-to-end ACP event order: Turn 1 publishes tool call & writes attempt.finish before fallback arrives.
-
+it.skipIf(!realBwrap)('backfills the originating attempt when OpenCode emits fallback usage after tool publication', async () => {
+  const backend = realBwrap!;
+  // End-to-end ACP event order: Turn 1 publishes tool call & writes attempt.finish before fallback arrives.
   const configDir = await makeTemp('grunt-opencode-postpub-');
   const diagDir = await makeTemp('grunt-opencode-postpub-diag-');
   await chmod(diagDir, 0o700);

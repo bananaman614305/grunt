@@ -79,11 +79,17 @@ it.each([false, true])('an accepted source may answer after the acceptance deadl
 it('caller cancellation is not a source failure', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const failed = vi.fn();
+  const called = Promise.withResolvers<void>();
   const hang: Source = { id: 'kilo', reportsOutput: true, available: async () => true, failed,
-    complete: (_request, signal) => new Promise<Completion>((_, reject) => signal.addEventListener('abort', () => reject(new SourceError('cancelled', 'stopped')))) };
+    complete: (_request, signal) => new Promise<Completion>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new SourceError('cancelled', 'stopped')));
+      called.resolve();
+    }) };
   const after = next();
   const controller = new AbortController();
   const pending = chain([hang, after], false, 5000).complete(request, controller.signal);
+  // Cancel only once the source is running, so the cancellation reaches the source attempt.
+  await called.promise;
   controller.abort();
   await expect(pending).rejects.toThrow();
   expect(failed).not.toHaveBeenCalled();

@@ -16,13 +16,19 @@ import { inputLimitModel, SourceStatus } from './source-status.js';
 import { StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
-import type { Client } from '@libsql/client';
 import type * as LibsqlClient from '@libsql/client';
 
 // Lets a test make a sibling process's lock refuse one exact statement on the store's own
 // connection, fail the next connection attempts, and records each refused COMMIT. A statement left attached to the connection can be
 // finalized later by garbage collection, so an eventual commit alone does not prove it was never stuck.
-const libsql = vi.hoisted(() => ({ refuse: undefined as { sql: string, lock: () => () => void } | undefined, commitFailures: [] as string[], failConnects: 0 }));
+// It also counts the transactions the store begins, reports each failed COMMIT as it happens, and can
+// fail COMMIT with an injected error.
+const libsql = vi.hoisted(() => ({
+  refuse: undefined as { sql: string, lock: () => () => void } | undefined, commitFailures: [] as string[], failConnects: 0,
+  transactions: 0, commits: 0,
+  commitFailed: undefined as ((error: unknown) => void) | undefined,
+  commitFault: undefined as (() => unknown) | undefined,
+}));
 vi.mock('@libsql/client', async importOriginal => {
   const actual = await importOriginal<typeof LibsqlClient>();
   return { ...actual, createClient: (config: Parameters<typeof actual.createClient>[0]) => {
@@ -38,10 +44,21 @@ vi.mock('@libsql/client', async importOriginal => {
       try { return await execute(statement); } finally { unlock(); }
     }) as typeof client.execute;
     client.transaction = (async (mode?: Parameters<typeof transaction>[0]) => {
-      const tx = await transaction(mode), executeMultiple = tx.executeMultiple.bind(tx);
+      libsql.transactions++;
+      const tx = await transaction(mode), executeMultiple = tx.executeMultiple.bind(tx), commit = tx.commit.bind(tx);
       tx.executeMultiple = async (sql: string) => {
+        if (sql === 'COMMIT') libsql.commits++;
+        if (sql === 'COMMIT' && libsql.commitFault) throw libsql.commitFault();
         try { return await executeMultiple(sql); }
-        catch (error) { if (sql === 'COMMIT') libsql.commitFailures.push((error as Error).message); throw error; }
+        catch (error) {
+          if (sql === 'COMMIT') { libsql.commitFailures.push((error as Error).message); libsql.commitFailed?.(error); }
+          throw error;
+        }
+      };
+      // Observe either COMMIT path, so a fixture waiting on a failed COMMIT never waits on a test timeout.
+      tx.commit = async () => {
+        libsql.commits++;
+        try { return await commit(); } catch (error) { libsql.commitFailed?.(error); throw error; }
       };
       return tx;
     }) as typeof client.transaction;
@@ -58,7 +75,7 @@ const modelKey = (id: string) => inputLimitModel(id);
 function router(sources: Source[], status: SourceStatus, now: () => number) {
   const value = new StickyRouter(sources, { registry: () => admitListed({ ...legacyKiloRegistry, adapters: sources.map(s => ({ ...legacyKiloRegistry.adapters.find(a => a.id === s.id)!, weight: 1, fit: 'possible' as const })) }), observation: status, now, random: () => 0 }); routers.push(value); return value;
 }
-afterEach(async () => { await Promise.all(routers.splice(0).map(r => r.close())); await Promise.all(stores.splice(0).map(s => s.close())); await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); vi.restoreAllMocks(); });
+afterEach(async () => { Object.assign(libsql, { transactions: 0, commits: 0, commitFailed: undefined, commitFault: undefined }); await Promise.all(routers.splice(0).map(r => r.close())); await Promise.all(stores.splice(0).map(s => s.close())); await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); vi.restoreAllMocks(); });
 
 it('restores completed-call weights across restart without granting availability or readiness', async () => {
   let now = 10000; const path = await directory(), store = await open(path), status = new SourceStatus(['kilo'], () => now);
@@ -782,22 +799,15 @@ it('retries a real COMMIT reader lock without duplicating samples, then clears t
   const exited = once(child, 'exit');
   let busy!: (value: unknown) => void;
   const commitBlocked = new Promise<unknown>(resolve => { busy = resolve; });
-  const client = (history as unknown as { client: Client }).client, transaction = client.transaction.bind(client);
-  const begin = vi.spyOn(client, 'transaction').mockImplementation(async mode => {
-    const tx = await transaction(mode), executeMultiple = tx.executeMultiple.bind(tx), commit = tx.commit.bind(tx);
-    // Observe either implementation so this fixture also fails promptly on the
-    // old settling commit() API, rather than depending on a test timeout.
-    vi.spyOn(tx, 'commit').mockImplementation(async () => { try { await commit(); } catch (error) { busy(error); throw error; } });
-    vi.spyOn(tx, 'executeMultiple').mockImplementation(async sql => { try { await executeMultiple(sql); } catch (error) { busy(error); throw error; } });
-    return tx;
-  });
+  libsql.commitFailed = busy;
   try {
     await once(child.stdout, 'data');
+    libsql.transactions = 0;
     const outcome = history.record('kilo', 'interactive-text', true, 11000).then(value => ({ value }), error => ({ error }));
     expect(await commitBlocked).toMatchObject({ code: 'SQLITE_BUSY' });
     child.stdin.end(); await exited;
     const result = await outcome; if ('error' in result) throw result.error;
-    expect(begin).toHaveBeenCalledTimes(1); // Retrying COMMIT must keep ownership and never replay the SQL unit.
+    expect(libsql.transactions).toBe(1); // Retrying COMMIT must keep ownership and never replay the SQL unit.
     const snapshot = await history.snapshot(12000);
     expect(snapshot.performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
     expect(quota.until).toBeGreaterThan(11000);
@@ -828,21 +838,14 @@ it('bounds COMMIT reader retries and rolls back all uncommitted observations', a
 
 
 it('does not retry non-contention COMMIT failures or keep their uncommitted samples', async () => {
-  const history = await open(await directory()), client = (history as unknown as { client: Client }).client;
-  const transaction = client.transaction.bind(client), failure = Object.assign(new Error('synthetic disk failure'), { code: 'SQLITE_IOERR' });
-  let commits = 0;
-  const begin = vi.spyOn(client, 'transaction').mockImplementation(async mode => {
-    const tx = await transaction(mode), executeMultiple = tx.executeMultiple.bind(tx);
-    vi.spyOn(tx, 'executeMultiple').mockImplementation(async sql => {
-      if (sql === 'COMMIT') { commits++; throw failure; }
-      await executeMultiple(sql);
-    });
-    return tx;
-  });
+  const history = await open(await directory());
+  const failure = Object.assign(new Error('synthetic disk failure'), { code: 'SQLITE_IOERR' });
+  libsql.transactions = 0; libsql.commits = 0;
+  libsql.commitFault = () => failure;
   await expect(history.record('kilo', 'interactive-text', true, 10000)).rejects.toBe(failure);
-  expect(begin).toHaveBeenCalledTimes(1); expect(commits).toBe(1);
+  expect(libsql.transactions).toBe(1); expect(libsql.commits).toBe(1);
+  libsql.commitFault = undefined;
   expect((await history.snapshot(11000)).performance).toEqual([]);
-  begin.mockRestore();
   await history.record('kilo', 'interactive-text', true, 12000);
   expect((await history.snapshot(13000)).performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
 });

@@ -555,23 +555,58 @@ it('sanitizes cancellation reasons and times out a stalled inference fetch', asy
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
 });
 it('shares a single fixed deadline across preflight and active stream and records the verified credential version', async () => {
-  const { setTimeout: delay } = await import('node:timers/promises');
   const encoder = new TextEncoder();
-  const streamFetcher = vi.fn<typeof fetch>(async url => {
-    if (String(url).endsWith('/usage')) { await delay(30); return new Response(JSON.stringify(usage())); }
-    if (String(url).endsWith('/models')) return modelsReply();
-    const active = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const tick = setInterval(() => {
-          try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'a' } }] })}\n\n`)); }
-          catch { clearInterval(tick); }
-        }, 10);
-      }
-    });
-    return new Response(active, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  // The request deadline is a signal the test fires, so the test decides exactly when the deadline passes.
+  // The account checks' own timeouts never fire here, so only the request deadline can end the preflight.
+  const deadlines: AbortController[] = [];
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+    if (ms !== 60) return new AbortController().signal;
+    const deadline = new AbortController();
+    deadlines.push(deadline);
+    return deadline.signal;
   });
-  const timed = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: streamFetcher, timeout: 60 });
-  await expect(timed.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  const expire = () => deadlines.at(-1)!.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  try {
+    // Phase 1: the deadline passes while the account preflight is still waiting.
+    const preflightEntered = Promise.withResolvers<void>();
+    const preflightFetcher = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/usage')) {
+        preflightEntered.resolve();
+        await new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true }));
+      }
+      return modelsReply();
+    });
+    const inPreflight = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: preflightFetcher, timeout: 60 });
+    const preflightRun = inPreflight.complete(request(), new AbortController().signal);
+    await preflightEntered.promise;
+    expect(deadlines).toHaveLength(1);
+    expire();
+    await expect(preflightRun).rejects.toMatchObject({ code: 'timeout' });
+
+    // Phase 2: the same single deadline, started before preflight, still bounds a stream that keeps making progress.
+    deadlines.length = 0;
+    const releasePreflight = Promise.withResolvers<void>();
+    const streaming = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+    const streamFetcher = vi.fn<typeof fetch>(async url => {
+      if (String(url).endsWith('/usage')) { await releasePreflight.promise; return new Response(JSON.stringify(usage())); }
+      if (String(url).endsWith('/models')) return modelsReply();
+      const active = new ReadableStream<Uint8Array>({ start(controller) { streaming.resolve(controller); } });
+      return new Response(active, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    const timed = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: streamFetcher, timeout: 60 });
+    const streamRun = timed.complete(request(), new AbortController().signal);
+    await vi.waitFor(() => expect(streamFetcher).toHaveBeenCalled());
+    expect(deadlines).toHaveLength(1);
+    releasePreflight.resolve();
+    const stream = await streaming.promise;
+    for (let i = 0; i < 3; i++) stream.enqueue(encoder.encode(`data: ${JSON.stringify({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'a' } }] })}\n\n`));
+    // Neither the preflight nor stream progress started a new deadline.
+    expect(deadlines).toHaveLength(1);
+    expire();
+    await expect(streamRun).rejects.toMatchObject({ code: 'timeout' });
+  } finally {
+    timeoutSpy.mockRestore();
+  }
 
   const recorded: Array<{ id: string; version: string }> = [];
   const f = fixture();

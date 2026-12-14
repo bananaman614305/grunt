@@ -13,10 +13,10 @@ import { FreePi, FREEPI_CLIENT_MIN, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from '
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { collectUiSnapshot, withSummaries } from './ui-data.js';
-import type { UiSnapshot } from './ui-data.js';
+import type { UiRequestView, UiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, renderUiHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
-import { fmtNum } from './ui-format.js';
+import { fmtCompactTokens, fmtNum } from './ui-format.js';
 import { encodeQrMatrix, renderTerminalQr } from './ui-qr.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
@@ -1197,13 +1197,35 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
       })
     });
     expect(snap.totals).toMatchObject({ input: 1000, output: 300, reasoning: 200 });
+    // A finished request with the same split, so the request table renders one row.
+    const finished: UiRequestView = {
+      id: 'req_reasoning_0001', live: false, caller: null, endpoint: '/v1/chat/completions', state: 'done', outcome: 'passed',
+      selectedRoute: 'tokenharbor', startedAt: now - 1000, endedAt: now, durationMs: 1000, promptBytes: null, responseBytes: null,
+      queuePosition: null, errorText: null, tokens: { input: 1000, cachedInput: null, uncachedInput: null, output: 300, reasoning: 200 }, attempts: []
+    };
+    const shown: UiSnapshot = { ...snap, completed: [finished] };
+    const total = fmtNum(1300), doubled = fmtNum(1500), split = fmtCompactTokens(1000, 300, 200, fmtNum);
 
-    const dom = await renderClientDom(snap, now);
-    expect(dom.el('sumTok').textContent).toBe(fmtNum(1300));
-    expect(dom.el('chartReadout').textContent).toContain(`${fmtNum(1300)} tok (in ${fmtNum(1000)} · out ${fmtNum(300)}, incl. ${fmtNum(200)} rsn)`);
+    const dom = await renderClientDom(shown, now);
+    expect(dom.el('sumTok').textContent).toBe(total);
+    expect(dom.el('chartReadout').textContent).toContain(`${total} tok (in ${fmtNum(1000)} · out ${fmtNum(300)}, incl. ${fmtNum(200)} rsn)`);
+    // Chart bar.
     expect(dom.el('chartBars').children).toHaveLength(1);
-    expect(renderStaticSnapshotHtml(snap)).toContain(fmtNum(1300));
-    expect(renderStaticSnapshotHtml(snap)).not.toContain(fmtNum(1500));
+    expect(dom.el('chartBars').children[0]!.getAttribute('aria-label')).toMatch(new RegExp(`, ${total} tokens$`));
+    // Route row.
+    const routeRow = dom.el('routesTbody').children.find(row => row.textContent.includes('tokenharbor') || row.textContent.includes('TokenHarbor'));
+    expect(routeRow).toBeDefined();
+    expect(routeRow!.textContent).toContain(total + split);
+    expect(routeRow!.textContent).not.toContain(doubled);
+    // Request row.
+    expect(dom.el('requestsTbody').children).toHaveLength(1);
+    const requestRow = dom.el('requestsTbody').children[0]!;
+    expect(requestRow.textContent).toContain(total + split);
+    expect(requestRow.textContent).not.toContain(doubled);
+    // Static snapshot.
+    const staticHtml = renderStaticSnapshotHtml(shown);
+    expect(staticHtml).toContain(total);
+    expect(staticHtml).not.toContain(doubled);
   });
 
   it('leads with cache hit rate pill, guards low samples (<1000 measured tokens), and smart-selects the latest substantive chart hour', async () => {
