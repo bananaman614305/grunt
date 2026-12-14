@@ -1,10 +1,9 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { diagnosticFetch, observeAttemptDispatch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { MetadataFlights } from './metadata-flight.js';
 import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure } from './provider-error.js';
@@ -35,12 +34,8 @@ export async function readNvidiaGrant(directory = configDirectory(), env: NodeJS
 }
 // Store only the revocable, host-scoped Squire grant, never the NVIDIA API key.
 export async function writeNvidiaGrant(grant: NvidiaGrant, directory = configDirectory()) {
-  const value = validateGrant(grant), temporary = join(directory, `nvidia.${randomUUID()}.tmp`);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  try {
-    await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(directory, 'nvidia.json'));
-  } finally { await rm(temporary, { force: true }); }
+  const value = validateGrant(grant);
+  await writePrivateFileAtomic(join(directory, 'nvidia.json'), JSON.stringify(value));
 }
 export class Nvidia implements Source {
   readonly inferenceOnly = true;

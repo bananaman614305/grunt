@@ -126,15 +126,31 @@ export class SourceRecovery {
   private readonly abort = new AbortController();
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
+  private ownerActionRequired = new Set<string>();
   private resignupQueue = new Set<string>();
   private activeResignups = new Set<string>();
   private activeOpenings = new Set<string>();
   private syncEpoch = 0;
   constructor(private options: RecoveryOptions) {}
   queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
+  ownerActionPending(): readonly string[] { return [...this.ownerActionRequired]; }
+  clearOwnerAction(id?: string): void {
+    if (id !== undefined) {
+      this.ownerActionRequired.delete(id);
+      this.failed.delete(id);
+      this.failedSinceSync.delete(id);
+    } else {
+      for (const parked of this.ownerActionRequired) {
+        this.failed.delete(parked);
+        this.failedSinceSync.delete(parked);
+      }
+      this.ownerActionRequired.clear();
+    }
+    this.demandEmptyUntil = 0;
+  }
   private hasReadyResignup(): boolean {
     for (const id of this.resignupQueue) {
-      if (!this.failedSinceSync.has(id)) return true;
+      if (!this.failedSinceSync.has(id) && !this.ownerActionRequired.has(id)) return true;
     }
     return false;
   }
@@ -238,7 +254,11 @@ export class SourceRecovery {
     });
   }
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
-    const candidates = [...await this.options.candidates()].filter(id => this.options.signupWeight?.(id) !== 0 && (!skipFailedSinceSync || !this.failedSinceSync.has(id)));
+    const candidates = [...await this.options.candidates()].filter(id =>
+      !this.ownerActionRequired.has(id)
+      && this.options.signupWeight?.(id) !== 0
+      && (!skipFailedSinceSync || !this.failedSinceSync.has(id))
+    );
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
     return candidates.filter(id => dataSharingAccepted(id, extraPolicies) && (!skipFailedSinceSync || !this.options.eligible || this.options.eligible(id)));
   }
@@ -281,6 +301,7 @@ export class SourceRecovery {
           this.resignupQueue.delete(id);
           continue;
         }
+        if (this.ownerActionRequired.has(id)) continue;
         if (skipFailedSinceSync && this.failedSinceSync.has(id)) continue;
         queuedEligible.push(id);
       }
@@ -422,6 +443,10 @@ export class SourceRecovery {
             }
           }
           signal.throwIfAborted();
+          if (this.ownerActionRequired.has(id)) {
+            nextIndex++;
+            continue;
+          }
           if (!replaceKey && (this.options.signupWeight?.(id) === 0 || (this.options.eligible && !this.options.eligible(id)))) {
             nextIndex++;
             continue;
@@ -519,7 +544,9 @@ export class SourceRecovery {
               if (!succeeded) {
                 this.failed.add(id);
                 if (this.syncEpoch === attemptSyncEpoch) this.failedSinceSync.add(id);
+                if (typedResult.status === 'owner_action') this.ownerActionRequired.add(id);
               } else if (!signal.aborted) {
+                this.ownerActionRequired.delete(id);
                 this.resignupQueue.delete(id);
                 if (typedResult.status === 'reused') attempts--;
                 else {

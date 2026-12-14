@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -510,6 +511,29 @@ export async function readVaultGrant(
   return { base_url: entry.origin, token: entry.api_key, source: entry.source };
 }
 
+export interface VaultMutation {
+  provider: VaultProvider;
+  directory: string;
+  prior: VaultEntry | undefined;
+  written: VaultEntry | undefined;
+}
+
+export type VaultMutationObserver = (change: VaultMutation) => void;
+const vaultMutationStorage = new AsyncLocalStorage<VaultMutationObserver>();
+
+export function withVaultMutationObserver<T>(
+  observer: VaultMutationObserver,
+  work: () => Promise<T>
+): Promise<T> {
+  return vaultMutationStorage.run(observer, work);
+}
+
+function sameVaultEntryValue(a: VaultEntry | undefined, b: VaultEntry | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.api_key === b.api_key && a.origin === b.origin && a.source === b.source && a.updated_at === b.updated_at;
+}
+
 export async function writeVaultEntry(
   provider: VaultProvider,
   input: { api_key: string; origin?: string; source?: VaultEntrySource },
@@ -523,8 +547,11 @@ export async function writeVaultEntry(
   await serializeWrite(directory, async () => {
     await assertPrivateDirectory(directory, true);
     const store = (await readVaultStore(directory)) ?? { version: 1 as const, providers: {} };
-    store.providers[id] = { api_key, origin, source, updated_at };
+    const prior = store.providers[id] ? { ...store.providers[id]! } : undefined;
+    const written: VaultEntry = { api_key, origin, source, updated_at };
+    store.providers[id] = written;
     await persistVaultStore(store, directory);
+    vaultMutationStorage.getStore()?.({ provider: id, directory, prior, written: { ...written } });
   });
   return { provider: id, origin, source, updated_at };
 }
@@ -537,6 +564,38 @@ export async function deleteVaultEntry(
   return serializeWrite(directory, async () => {
     const store = await readVaultStore(directory);
     if (!store || !store.providers[id]) return false;
+    const prior = { ...store.providers[id]! };
+    delete store.providers[id];
+    await persistVaultStore(store, directory);
+    vaultMutationStorage.getStore()?.({ provider: id, directory, prior, written: undefined });
+    return true;
+  });
+}
+
+/**
+ * Atomically compares the current vault entry against `expectedWritten` under
+ * the vault's write lock and restores `prior` (or deletes the entry when absent)
+ * only if the expected write is still current.
+ */
+export async function restoreVaultEntryIfCurrent(
+  provider: VaultProvider,
+  expectedWritten: VaultEntry | undefined,
+  prior: VaultEntry | undefined,
+  directory = configRoot()
+): Promise<boolean> {
+  const id = assertVaultProvider(provider);
+  return serializeWrite(directory, async () => {
+    const store = await readVaultStore(directory);
+    const current = store?.providers[id];
+    if (!sameVaultEntryValue(current, expectedWritten)) return false;
+    if (prior) {
+      await assertPrivateDirectory(directory, true);
+      const next = store ?? { version: 1 as const, providers: {} };
+      next.providers[id] = { ...prior };
+      await persistVaultStore(next, directory);
+      return true;
+    }
+    if (!store?.providers[id]) return false;
     delete store.providers[id];
     await persistVaultStore(store, directory);
     return true;

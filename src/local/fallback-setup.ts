@@ -1,5 +1,6 @@
-import { mkdir, writeFile, access } from 'node:fs/promises';
+import { access } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writePrivateFileAtomic } from './private-file.js';
 import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
@@ -143,7 +144,8 @@ export async function setupFallbacks(options: {
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
   // Reuse a grant created by an earlier setup before probing the free model.
   const savedConfig = join(options.directory, 'opencode-free.json');
-  try { await access(savedConfig); process.env.OPENCODE_CONFIG = savedConfig; }
+  let hadSavedConfig = false;
+  try { await access(savedConfig); process.env.OPENCODE_CONFIG = savedConfig; hadSavedConfig = true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
@@ -219,7 +221,7 @@ export async function setupFallbacks(options: {
             ));
             try {
               await verify();
-              if (!installed) context.markReused();
+              if (!installed || hadSavedConfig) context.markReused();
             } catch (error) {
               context.signal.throwIfAborted();
               if (isAccountRefusal(error)) throw await recordProviderRefusal(options.directory, 'opencode', error);
@@ -246,16 +248,15 @@ export async function setupFallbacks(options: {
               const grant = await squire.credentials.grant(credential.reference);
               context.signal.throwIfAborted();
               const path = join(options.directory, 'opencode-free.json');
-              await mkdir(options.directory, { recursive: true, mode: 0o700 });
-              await context.tracker.trackFile(path, () => writeFile(
+              await context.tracker.trackFile(path, () => writePrivateFileAtomic(
                 path,
                 JSON.stringify({ provider: { opencode: { options: { baseURL: grant.base_url.replace(/\/$/, '') + '/zen/v1', apiKey: grant.token } } } }),
-                { mode: 0o600 }
+                { mode: 0o600, signal: context.signal }
               ));
               context.tracker.trackEnv('OPENCODE_CONFIG', path);
               context.signal.throwIfAborted();
               await verify();
-              if (!signedUpNow && !installed) context.markReused();
+              if (!signedUpNow) context.markReused();
             }
           }
         };

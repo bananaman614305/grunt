@@ -23,6 +23,9 @@ import { createSourceMaintenance } from './runtime-maintenance.js';
 import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute, isQuotaLow } from './recovery.js';
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
+import { setupFailureReason } from './setup-failure.js';
+import { activeProviderCredential } from './provider-grant.js';
+import { isDeadGrant } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
@@ -84,15 +87,20 @@ export function start(env = process.env) {
       setupReleased ||= foreground && !foregroundSession;
       foreground = foregroundSession;
       // Setup owns the Kilo route while it runs; afterwards keep the verified one.
-      anonymousKilo = session && !session.background && session.owned.has('kilo') ? session.anonymousKilo === true : await readKiloRoute(directory) === 'anonymous';
+      anonymousKilo = session?.owned.has('kilo')
+        ? (session.background
+          ? (session.kiloAccount ? false : await readKiloRoute(directory) === 'anonymous')
+          : session.anonymousKilo === true)
+        : await readKiloRoute(directory) === 'anonymous';
       sources.pending.clear();
       for (const id of session?.pending ?? []) if (sources.sources.some(source => source.id === id)) sources.pending.add(id);
       sources.verifying.clear();
       for (const id of session?.verifying ?? []) if (sources.pending.has(id)) sources.verifying.add(id);
       reconcile();
-      // Setup just finished: send its queued setup_completed event now.
+      // Setup just finished: clear parked owner-action holds and send queued setup_completed now.
       if (setupReleased && !foreground && !passive) {
         setupReleased = false;
+        recovery.clearOwnerAction();
         triggerRecovery();
         void telemetry.exchange();
       }
@@ -142,8 +150,37 @@ export function start(env = process.env) {
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
     openingChange: active => { opening = new Set(active); reconcile(); },
+    verifyAttempt: async ({ id, signal }) => {
+      const state = await refreshSession(true);
+      if (!sources.sources.some(source => source.id === id)) return { ok: true };
+      const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+      try {
+        await sources.complete({
+          model: id,
+          cwd: directory,
+          messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+          tools: [],
+          stream: false,
+          maxTokens: 16,
+          ...(id === 'freepi' ? { publicContext: true } : {})
+        }, probeSignal);
+        if (id === 'kilo' && state?.kiloAccount) {
+          const installed = await activeProviderCredential('kilo', directory).catch(() => undefined);
+          if (!installed || await isDeadGrant(directory, 'kilo', installed.grant)) {
+            return { ok: false, reason: 'key test failed' };
+          }
+        }
+        return { ok: true };
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof SourceError && error.code === 'quota') {
+          return { ok: false, reason: 'quota exhausted', preserveCredential: true };
+        }
+        return { ok: false, reason: setupFailureReason(error) };
+      }
+    },
     signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
-    settled: (id, reason) => sources.setSetupFailure(id, reason),
+    settled: (id, reason) => { sources.setSetupFailure(id, reason); void refreshSession(true); },
     notify: console.error });
   // Account acquisition is distinct from registry refresh, dispatch and daily
   // access maintenance. Read the explicit operator policy once at startup.

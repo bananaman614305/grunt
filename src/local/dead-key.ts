@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -221,7 +222,16 @@ export async function recordCurrentKeyDead(
   return true;
 }
 
-export async function clearDeadKeys(directory: string, provider: string): Promise<boolean> {
+const deferredDeadKeyClearStorage = new AsyncLocalStorage<(clear: () => Promise<boolean>) => void>();
+
+export function withDeferredDeadKeyClear<T>(
+  defer: (clear: () => Promise<boolean>) => void,
+  work: () => Promise<T>
+): Promise<T> {
+  return deferredDeadKeyClearStorage.run(defer, work);
+}
+
+async function clearDeadKeysNow(directory: string, provider: string): Promise<boolean> {
   try {
     await rm(markerPath(directory, provider));
     return true;
@@ -229,4 +239,13 @@ export async function clearDeadKeys(directory: string, provider: string): Promis
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
+}
+
+export async function clearDeadKeys(directory: string, provider: string): Promise<boolean> {
+  const defer = deferredDeadKeyClearStorage.getStore();
+  if (defer) {
+    defer(() => clearDeadKeysNow(directory, provider));
+    return true;
+  }
+  return clearDeadKeysNow(directory, provider);
 }

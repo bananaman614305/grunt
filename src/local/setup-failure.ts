@@ -15,20 +15,36 @@ export class SignupCaptchaRequired extends SetupOwnerAction {
   constructor() { super(SIGNUP_CAPTCHA_REQUIRED, SIGNUP_CAPTCHA_REQUIRED); }
 }
 
+export const OWNER_ACTION_REASONS: ReadonlySet<string> = new Set([
+  SIGNUP_CAPTCHA_REQUIRED,
+  'Squire sign-in required',
+  'human verification required',
+  'sign-in verification required',
+  'owner verification required',
+  'phone verification required',
+  'payment required',
+  'needs Nous login',
+  'approval required'
+]);
+
 /**
  * Classifies known browser/Squire owner-action stop messages into fixed,
  * sanitized reasons so they surface as `owner_action` rather than generic failures.
+ * Idempotent on canonical owner-action reasons.
  */
 export function classifyOwnerActionStop(message: string): string | undefined {
-  if (message === SIGNUP_CAPTCHA_REQUIRED || /\bcaptcha\b/i.test(message)) return SIGNUP_CAPTCHA_REQUIRED;
-  if (/(?:Squire login|Google sign-in) needs human verification|requires a complete SignupSession/i.test(message)) return 'Squire sign-in required';
-  if (/Provider human-verification did not pass|waiting for browser verification/i.test(message)) return 'human verification required';
-  if (/Google or GitHub sign-in needs verification/i.test(message)) return 'sign-in verification required';
-  if (/Provider requires verification/i.test(message)) return 'owner verification required';
-  if (/Provider requires phone/i.test(message)) return 'phone verification required';
-  if (/Provider requires payment/i.test(message)) return 'payment required';
-  if (/Nous login needs you/i.test(message)) return 'needs Nous login';
-  if (/requires? .*approval|\b(?:needs_approval|awaiting_approval)\b/i.test(message)) return 'approval required';
+  const trimmed = message.trim();
+  if (!trimmed) return undefined;
+  if (OWNER_ACTION_REASONS.has(trimmed)) return trimmed;
+  if (/\bcaptcha\b/i.test(trimmed)) return SIGNUP_CAPTCHA_REQUIRED;
+  if (/(?:Squire login|Google sign-in) needs human verification|Squire Google sign-in could not be verified|requires a complete SignupSession/i.test(trimmed)) return 'Squire sign-in required';
+  if (/Provider human-verification did not pass|waiting for browser verification/i.test(trimmed)) return 'human verification required';
+  if (/Google or GitHub sign-in needs verification|Google sign-in account does not match the signup email/i.test(trimmed)) return 'sign-in verification required';
+  if (/Provider requires verification/i.test(trimmed)) return 'owner verification required';
+  if (/Provider requires phone/i.test(trimmed)) return 'phone verification required';
+  if (/Provider requires payment/i.test(trimmed)) return 'payment required';
+  if (/Nous login needs you/i.test(trimmed)) return 'needs Nous login';
+  if (/requires? .*approval|\b(?:needs_approval|awaiting_approval)\b/i.test(trimmed)) return 'approval required';
   return undefined;
 }
 

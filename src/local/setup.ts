@@ -2,7 +2,6 @@ import { POLLINATIONS_STORE } from './pollinations-setup.js';
 import { BEATAPI_STORE } from './beatapi-setup.js';
 import { IFM_STORE } from './ifm-setup.js';
 import { join } from 'node:path';
-import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
@@ -56,7 +55,8 @@ import { connectSignupBrowser } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
-import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, setupFailureReason } from './setup-failure.js';
+import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
+import { removePrivateFile } from './private-file.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import type { SignupAttemptRollbackTracker } from './signup-attempt.js';
 import { SourceError } from './source-contract.js';
@@ -396,11 +396,11 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       } finally { await candidate.close(); }
       if (context?.staged) {
         await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
-        await trackFile(file, () => rm(file, { force: true }), tracker);
+        await trackFile(file, () => removePrivateFile(file), tracker);
         return;
       }
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
-      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await trackFile(file, () => rm(file, { force: true }), tracker);
+      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await trackFile(file, () => removePrivateFile(file), tracker);
       else await trackFile(file, () => writeDeclarativeProviderGrant(id, grant, directory), tracker);
       if (transientError) throw transientError;
       return;
@@ -433,7 +433,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       else if (!isQuota(error) && stale && !limited) {
         await locked(async () => {
           const current = await loadReceipt();
-          if (current && fingerprint(current) === stale) await trackFile(file, () => rm(file, { force: true }), tracker);
+          if (current && fingerprint(current) === stale) await trackFile(file, () => removePrivateFile(file), tracker);
         });
       }
       throw error;
@@ -574,7 +574,12 @@ export class BrowserSquire implements SetupSquire {
   private failureDetails = new Map<string, string>();
   // Only the browser receives the values of supplied facts, such as device codes.
   private signupFacts = new Map<string, Record<string, string>>();
-  private signupEmail?: Promise<string | undefined>;
+  private signupEmailResolved: { value: string | undefined } | undefined;
+  private signupEmailLookup: {
+    promise: Promise<string | undefined>;
+    controller: AbortController;
+    waiters: Set<AbortSignal>;
+  } | undefined;
   private pending = new Map<string, Promise<Run>>();
   private closed = false;
   private shutdown = new AbortController();
@@ -711,6 +716,54 @@ export class BrowserSquire implements SetupSquire {
     if (controller) controller.abort(new Error('Provider signup cancelled'));
     await this.pending.get(provider)?.catch(() => {});
   }
+  private raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Provider signup cancelled'));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => { reject(signal.reason ?? new Error('Provider signup cancelled')); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      work.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); }
+      );
+    });
+  }
+  private async resolveSignupEmail(signal: AbortSignal): Promise<string | undefined> {
+    signal.throwIfAborted();
+    if (this.signupEmailResolved) return this.signupEmailResolved.value;
+    let lookup = this.signupEmailLookup;
+    if (!lookup) {
+      const controller = new AbortController();
+      const chooserSignal = AbortSignal.any([this.signal, controller.signal]);
+      const waiters = new Set<AbortSignal>();
+      const created: NonNullable<typeof this.signupEmailLookup> = {
+        controller,
+        waiters,
+        promise: readSignupEmail(this.openSession!, chooserSignal).then(value => {
+          if (!chooserSignal.aborted) this.signupEmailResolved = { value };
+          return value;
+        }).finally(() => {
+          if (this.signupEmailLookup === created) this.signupEmailLookup = undefined;
+        })
+      };
+      created.promise.catch(() => {});
+      this.signupEmailLookup = created;
+      lookup = created;
+    }
+    lookup.waiters.add(signal);
+    const onAbort = () => {
+      lookup!.waiters.delete(signal);
+      if (lookup!.waiters.size === 0) {
+        lookup!.controller.abort(signal.reason ?? new Error('Provider signup cancelled'));
+      }
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await this.raceAbort(lookup.promise, signal);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      lookup.waiters.delete(signal);
+    }
+  }
   connect(): Promise<void> {
     return this.connection ??= this.connectOnce().catch(error => { this.connection = undefined; throw error; });
   }
@@ -732,7 +785,8 @@ export class BrowserSquire implements SetupSquire {
       this.signal.throwIfAborted();
       if (error instanceof SquireNativeCrashError) throw error;
       const raw = error instanceof Error ? error.message : String(error);
-      if (/needs human verification/i.test(raw)) throw error;
+      const ownerReason = classifyOwnerActionStop(raw);
+      if (ownerReason) throw new SetupOwnerAction(ownerReason, raw);
       const reason = connectionReason(redactVaultSecrets(raw));
       throw new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
     }
@@ -908,9 +962,16 @@ export class BrowserSquire implements SetupSquire {
     });
   }
   private async driveOnce(provider: string, url: string | undefined, goal: string | undefined, service: AbortSignal): Promise<Run> {
+    const currentRegistry = this.options.registry?.() ?? bundledRegistry;
+    const resolvedEntry = registryEntry(resolveRegistryMigrations(currentRegistry), provider, url);
+    const canonicalId = resolvedEntry?.id ?? provider;
     const dropped = (reason: string, options: { ownerAction?: true; detail?: string } = {}): Run => {
       this.failures.set(provider, reason);
       this.failureDetails.set(provider, options.detail ?? reason);
+      if (canonicalId !== provider) {
+        this.failures.set(canonicalId, reason);
+        this.failureDetails.set(canonicalId, options.detail ?? reason);
+      }
       return {
         run: { id: provider, state: 'dropped' },
         decision: 'drop',
@@ -919,8 +980,8 @@ export class BrowserSquire implements SetupSquire {
       };
     };
     if (!url) return dropped('No signup URL configured');
-    const registry = this.options.registry?.() ?? bundledRegistry;
-    const entry = registryEntry(resolveRegistryMigrations(registry), provider, url);
+    const registry = currentRegistry;
+    const entry = resolvedEntry;
     const compatible = isDeclarativeAdapter(entry) ? entry.declarative.compatibleApi : undefined;
     const expectsKey = (!goal || /\b(?:capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
       && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
@@ -960,7 +1021,7 @@ export class BrowserSquire implements SetupSquire {
     const release = await this.browserSlot(service, provider);
     const signal = AbortSignal.any([service, AbortSignal.timeout(goal ? 600000 : 120000)]);
     try {
-      await this.connect();
+      await this.raceAbort(this.connect(), signal);
       signal.throwIfAborted();
       const signupFacts = this.signupFacts.get(provider);
       const requestedEmail = signupFacts?.account_email ?? gruntEnv('SIGNUP_EMAIL');
@@ -968,7 +1029,7 @@ export class BrowserSquire implements SetupSquire {
       if (requestedEmail?.trim() && !configuredEmail) {
         throw new SetupRefusal('Signup email address is invalid', 'Signup email address is invalid');
       }
-      const email = configuredEmail ?? await (this.signupEmail ??= readSignupEmail(this.openSession!, this.signal));
+      const email = configuredEmail ?? await this.resolveSignupEmail(signal);
       signal.throwIfAborted();
       const recorded = new Set<string>();
       const browser = await this.openSession!({
@@ -1036,7 +1097,10 @@ export class BrowserSquire implements SetupSquire {
     } catch (error) {
       service.throwIfAborted();
       if (isAccountRefusal(error)) throw error;
-      return dropped(setupFailureReason(error));
+      const reason = setupFailureReason(error);
+      const ownerReason = isOwnerActionError(error) ? (classifyOwnerActionStop(reason) ?? reason) : classifyOwnerActionStop(reason);
+      if (ownerReason) return dropped(ownerReason, { ownerAction: true, detail: error instanceof Error ? error.message : reason });
+      return dropped(reason);
     } finally { release(); }
   }
   runs = {
@@ -1083,7 +1147,7 @@ export async function bootstrapKilo(
       try { directOrigin = validateDirectOrigin('kilo', validated.base_url); } catch { /* Squire egress grant. */ }
       if (directOrigin) {
         await trackVault('kilo', directory, () => writeVaultEntry('kilo', { api_key: validated.token, origin: directOrigin, source: 'squire' }, directory), tracker);
-        await trackFile(kiloGrantPath, () => rm(kiloGrantPath, { force: true }), tracker);
+        await trackFile(kiloGrantPath, () => removePrivateFile(kiloGrantPath), tracker);
       } else {
         await trackFile(kiloGrantPath, () => writePrivateProviderGrant('kilo', validated, directory), tracker);
         // Remove any dead local vault entry so the verified egress grant is read.
@@ -1300,12 +1364,12 @@ export async function setup(notify = console.log, providers: string[] = [], opti
             } finally { await candidate.close(); }
             if (context?.staged) {
               await trackVault('nvidia', location, () => writeVaultEntry('nvidia', { api_key: grant.token, origin: validateDirectOrigin('nvidia', grant.base_url), source: 'squire' }, location), tracker);
-              await trackFile(nvidiaGrantPath, () => rm(nvidiaGrantPath, { force: true }), tracker);
+              await trackFile(nvidiaGrantPath, () => removePrivateFile(nvidiaGrantPath), tracker);
               return;
             }
             const vaulted = await readVaultGrant('nvidia', location).catch(() => undefined);
             if (vaulted && vaulted.base_url === grant.base_url && vaulted.token === grant.token) {
-              await trackFile(nvidiaGrantPath, () => rm(nvidiaGrantPath, { force: true }), tracker);
+              await trackFile(nvidiaGrantPath, () => removePrivateFile(nvidiaGrantPath), tracker);
             } else {
               await trackFile(nvidiaGrantPath, () => writeNvidiaGrant(grant, location), tracker);
             }

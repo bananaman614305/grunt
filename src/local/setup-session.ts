@@ -11,8 +11,8 @@ const heartbeat = 15000;
 const claimName = /^\.setup-session-(\d+)-([a-f0-9-]{36})$/;
 const sourceId = /^[a-z][a-z0-9-]{0,63}$/;
 interface Claim { path: string; id: string; pid: number }
-interface State { version: 1; id: string; pid: number; expires: number; owned: string[]; pending: string[]; verifying: string[]; anonymousKilo?: true; background?: true }
-export interface SetupSessionState { owned: ReadonlySet<string>; pending: ReadonlySet<string>; verifying: ReadonlySet<string>; anonymousKilo?: true; background?: true }
+interface State { version: 1; id: string; pid: number; expires: number; owned: string[]; pending: string[]; verifying: string[]; anonymousKilo?: true; background?: true; kiloAccount?: true }
+export interface SetupSessionState { owned: ReadonlySet<string>; pending: ReadonlySet<string>; verifying: ReadonlySet<string>; anonymousKilo?: true; background?: true; kiloAccount?: true }
 export interface SetupSession {
   readonly signal: AbortSignal;
   claim?(id: string): Promise<void>;
@@ -108,7 +108,8 @@ export async function readSetupSession(directory: string): Promise<SetupSessionS
       owned: new Set(valid.flatMap(state => state.owned)), pending: new Set(valid.flatMap(state => state.pending)),
       verifying: new Set(valid.flatMap(state => state.verifying)),
       ...(valid.some(state => state.anonymousKilo === true && state.owned.includes('kilo')) ? { anonymousKilo: true as const } : {}),
-      ...(valid.every(state => state.background === true) ? { background: true as const } : {})
+      ...(valid.every(state => state.background === true) ? { background: true as const } : {}),
+      ...(valid.some(state => state.kiloAccount === true && state.owned.includes('kilo')) ? { kiloAccount: true as const } : {})
     };
   } catch { return; }
 }
@@ -163,7 +164,8 @@ export async function beginSetupSession(directory: string, ids: readonly string[
       try {
         const state: State = { version: 1, id, pid, expires: nextExpiry, owned: [...owned], pending: [...pending], verifying: [...verifying],
           ...(anonymousKilo ? { anonymousKilo: true } : {}),
-          ...(background ? { background: true } : {}) };
+          ...(background ? { background: true } : {}),
+          ...(background && kiloRouteExplicit && !anonymousKilo ? { kiloAccount: true } : {}) };
         await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
         // Slow IO must not resurrect a lease after its TTL or watchdog abort.
         await assertOwner();
@@ -203,8 +205,10 @@ export async function beginSetupSession(directory: string, ids: readonly string[
     hold: source => update(source, 'hold'),
     release: source => update(source, 'release'),
     async useKiloAccount() {
+      const changed = anonymousKilo || (background && !kiloRouteExplicit);
       kiloRouteExplicit = true;
-      if (anonymousKilo) { anonymousKilo = false; await persist(); }
+      if (anonymousKilo) anonymousKilo = false;
+      if (changed) await persist();
     },
     async close() {
       if (closed) return;
