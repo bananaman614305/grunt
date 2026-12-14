@@ -23,6 +23,8 @@ import { configurePi, connectHarness, detectHarnesses, HARNESSES, onPath, runHar
 import type { Harness } from './harnesses.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import { beginSetupSession, readKiloRoute } from './setup-session.js';
+import { runSignupAttempt } from './signup-attempt.js';
+import type { SignupAttemptResult, SignupAttemptVerifyResult } from './signup-attempt.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, launchAgent, replaceServiceEntry, serviceEnvironment, serviceEnvironmentTokens, systemdEnvironment, systemdQuote, xml } from './service-helpers.js';
 import { SetupTable } from './setup-table.js';
@@ -939,53 +941,103 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       return smoked;
     };
-    const onSettled = (id: string, available: boolean, reason?: string, checkLabel?: string): Promise<void> => {
-      if (!ids.includes(id)) return Promise.reject(new Error('Unexpected provider setup result'));
-      const existing = settled.get(id);
+    const verifyProvider = async (
+      id: string,
+      signal: AbortSignal,
+      checkLabel?: string
+    ): Promise<SignupAttemptVerifyResult> => {
+      let reason: string | undefined;
+      const probeUnavailable: string[] = [];
+      await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
+        signal.throwIfAborted();
+        await actions.checkServiceSources?.(probeUnavailable, notify, [id]);
+        if (!probeUnavailable.includes(id)) {
+          await actions.checkFallbackServices(
+            probeUnavailable,
+            port,
+            line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; },
+            [id],
+            { limit: 180000, interval: 2000, signal, retryPreparing: false }
+          );
+        }
+        signal.throwIfAborted();
+      }), checkLabel ? { tty: true, log: false } : false);
+      if (!probeUnavailable.includes(id)) return { ok: true };
+      return {
+        ok: false,
+        reason: reason ?? 'key test failed',
+        preserveCredential: reason === 'quota exhausted'
+      };
+    };
+    const applyAttemptOutcome = (result: SignupAttemptResult): Promise<void> => {
+      if (!ids.includes(result.id)) return Promise.reject(new Error('Unexpected provider setup result'));
+      const existing = settled.get(result.id);
       if (existing) return existing;
       const task = (async () => {
-        let passed = false;
-        if (available) {
-          try {
-            await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
-              session!.signal.throwIfAborted();
-              await session!.verify(id);
-              await actions.checkServiceSources?.(unavailable, notify, [id]);
-              if (!unavailable.includes(id)) await actions.checkFallbackServices(unavailable, port, line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; }, [id], { limit: 180000, interval: 2000, signal: session!.signal, retryPreparing: false });
-              session!.signal.throwIfAborted();
-              passed = !unavailable.includes(id);
-            }), checkLabel ? { tty: true, log: false } : false);
-          } catch { passed = false; }
-        }
-        if (passed) {
-          await session!.release(id);
+        if (result.status === 'reused' || result.status === 'opened') {
           readyCount++;
           passes++;
-          if (!firstReadyId) firstReadyId = id;
-          table.set('source', id, '✓ ready');
+          if (!firstReadyId) firstReadyId = result.id;
+          table.set('source', result.id, '✓ ready');
           if (!revised) {
             firstReady ??= applyHarnesses();
             await firstReady;
           }
         } else {
-          if (!unavailable.includes(id)) unavailable.push(id);
-          await session!.hold(id);
-          const why = reason ?? (available ? 'key test failed' : 'setup failed');
-          table.set('source', id, `skipped (${why})`);
+          if (!unavailable.includes(result.id)) unavailable.push(result.id);
+          const why = result.reason ?? (result.status === 'owner_action' ? 'owner action required' : result.status === 'cancelled' ? 'cancelled' : 'setup failed');
+          table.set('source', result.id, `skipped (${why})`);
         }
       })();
-      settled.set(id, task);
+      settled.set(result.id, task);
       return task;
     };
     squire?.onBrowserQueue?.((id, state) => {
       if (ids.includes(id) && !settled.has(id)) table.set('source', id, state === 'waiting' ? 'waiting' : 'connecting');
     });
     const provision = async (adapters: string[], kiloAccount = false) => {
-      const outcome = await actions.setupFallbacks({ directory: configRoot(), run: command, adapters, notify, onSettled, connect,
+      const handledByAttempt = new Set<string>();
+      const verifyUnverified = async (id: string, available: boolean, reason?: string) => {
+        if (handledByAttempt.has(id) || settled.has(id)) return;
+        handledByAttempt.add(id);
+        const result = await runSignupAttempt({
+          id,
+          directory: configRoot(),
+          session: session!,
+          signal: session!.signal,
+          skipPreflight: true,
+          acquire: async () => available
+            ? { status: 'acquired' }
+            : { status: 'failed', ...(reason ? { reason } : { reason: 'setup failed' }) },
+          verify: ({ signal }) => verifyProvider(id, signal)
+        });
+        await applyAttemptOutcome(result);
+      };
+      const outcome = await actions.setupFallbacks({
+        directory: configRoot(),
+        run: command,
+        adapters,
+        notify,
+        connect,
         registry: () => registry,
+        session: session!,
+        verifyAttempt: ({ id, signal }) => verifyProvider(id, signal),
+        onAttemptResult: result => {
+          handledByAttempt.add(result.id);
+          return applyAttemptOutcome(result);
+        },
+        // Compatibility hook for test stubs that invoke onSettled instead of running SignupAttempt.
+        onSettled: (id, available, reason) => verifyUnverified(id, available, reason),
         onStarted: (id: string) => { if (!settled.has(id)) table.set('source', id, 'connecting'); },
-        signal: session!.signal, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });
-      await parallelMap(adapters, id => onSettled(id, !outcome.unavailable.includes(id)));
+        signal: session!.signal,
+        ...(squire ? { squire } : {}),
+        ...(kiloAccount ? { kiloAccount } : {})
+      });
+      // Fallback for test stubs that return { unavailable } without invoking onAttemptResult or onSettled.
+      const unverified = adapters.filter(id => !handledByAttempt.has(id) && !settled.has(id));
+      if (unverified.length) {
+        await parallelMap(unverified, id => verifyUnverified(id, !outcome.unavailable.includes(id)));
+      }
     };
     if (!revised) {
       tableStarted = true;
@@ -1001,10 +1053,18 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       });
       if (ids.includes('kilo') && !skipAnonymous) {
         table.set('source', 'kilo', 'connecting');
-        await onSettled('kilo', true, undefined, 'Checking free provider (kilo)');
-        const anonymousKilo = () => { remaining.splice(remaining.indexOf('kilo'), 1); };
-        if (!unavailable.includes('kilo')) {
-          anonymousKilo();
+        const anonymousResult = await runSignupAttempt({
+          id: 'kilo',
+          directory: configRoot(),
+          session: session!,
+          signal: session!.signal,
+          skipPreflight: true,
+          acquire: async () => ({ reused: true }),
+          verify: ({ signal }) => verifyProvider('kilo', signal, 'Checking free provider (kilo)')
+        });
+        if (anonymousResult.status === 'reused' || anonymousResult.status === 'opened') {
+          await applyAttemptOutcome(anonymousResult);
+          remaining.splice(remaining.indexOf('kilo'), 1);
           await smoke();
         }
         else {
@@ -1012,7 +1072,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           table.set('source', 'kilo', 'waiting');
           const failed = unavailable.indexOf('kilo');
           if (failed !== -1) unavailable.splice(failed, 1);
-          else readyCount--;
           if (firstReadyId === 'kilo') firstReadyId = undefined;
           await session.hold('kilo');
           await session.useKiloAccount();

@@ -26,13 +26,13 @@ export function createSourceMaintenance(sources: Sources, options: RuntimeMainte
     check: async (id, signal) => {
       signal.throwIfAborted();
       const session = await refreshSession();
-      if (session && (!session.owned.size || session.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };
+      if (session && (!session.owned.size || session.background || session.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };
       const policies = extraPolicies();
       signal.throwIfAborted();
       if (!dataSharingAccepted(id, policies)) return { outcome: 'deferred', code: 'consent' };
       const current = await refreshSession();
       signal.throwIfAborted();
-      if (current && (!current.owned.size || current.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };
+      if (current && (!current.owned.size || current.background || current.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };
       return sources.check(id, signal);
     }, ...(options.notify ? { notify: options.notify } : {})
   });

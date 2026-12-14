@@ -80,10 +80,11 @@ export function start(env = process.env) {
     const result = sessionRead.then(async () => {
       sources.refreshPool();
       const session = await readSetupSession(directory);
-      setupReleased ||= foreground && !session?.owned.size;
-      foreground = Boolean(session?.owned.size);
+      const foregroundSession = Boolean(session && !session.background && session.owned.size);
+      setupReleased ||= foreground && !foregroundSession;
+      foreground = foregroundSession;
       // Setup owns the Kilo route while it runs; afterwards keep the verified one.
-      anonymousKilo = session?.owned.has('kilo') ? session.anonymousKilo === true : await readKiloRoute(directory) === 'anonymous';
+      anonymousKilo = session && !session.background && session.owned.has('kilo') ? session.anonymousKilo === true : await readKiloRoute(directory) === 'anonymous';
       sources.pending.clear();
       for (const id of session?.pending ?? []) if (sources.sources.some(source => source.id === id)) sources.pending.add(id);
       sources.verifying.clear();

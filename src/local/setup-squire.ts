@@ -63,6 +63,7 @@ export interface SquireRun {
   approval_url?: string;
   reason?: string;
   diagnostic?: SquireDiagnostic;
+  ownerAction?: true;
 }
 
 export type SquireCredentialExportResult =
@@ -79,19 +80,21 @@ export interface SetupSquire extends SquireGrantSource {
   };
   runs: {
     start(input: ProvisionInput): Promise<SquireRun>;
-    get(id: string): Promise<{ state: string; approval_url?: string; reason?: string; diagnostic?: SquireDiagnostic }>;
+    get(id: string): Promise<{ state: string; approval_url?: string; reason?: string; diagnostic?: SquireDiagnostic; ownerAction?: true }>;
     timeout?(id: string): Promise<void>;
   };
+  cancelSignup?(provider: string): Promise<void>;
 }
 
 export interface SquireBrowserCapabilities {
   call(name: string, args: Record<string, unknown>, connectionCheck?: boolean): Promise<Record<string, unknown>>;
-  signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void>;
+  signup(service: string, url: string, goal: string, facts?: Record<string, string>, signal?: AbortSignal): Promise<void>;
 }
 
 export type SquireSetupClient = SetupSquire & {
   call?: SquireBrowserCapabilities['call'];
   signup?: SquireBrowserCapabilities['signup'];
+  cancelSignup?(provider: string): Promise<void>;
 };
 
 export interface SquireApiKeyLookup {

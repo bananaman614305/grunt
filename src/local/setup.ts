@@ -56,7 +56,9 @@ import { connectSignupBrowser } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
-import { SIGNUP_CAPTCHA_REQUIRED, SetupRefusal, SignupCaptchaRequired, setupFailureReason } from './setup-failure.js';
+import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, setupFailureReason } from './setup-failure.js';
+import { currentAttemptTracker } from './signup-attempt.js';
+import type { SignupAttemptRollbackTracker } from './signup-attempt.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
@@ -114,19 +116,47 @@ export class SetupFailure extends SetupRefusal {
   constructor(reason: string) { super(reason, reason); }
 }
 
+function trackVault<T>(
+  provider: VaultProvider,
+  directory: string,
+  work: () => Promise<T>,
+  tracker?: SignupAttemptRollbackTracker
+): Promise<T> {
+  const active = tracker ?? currentAttemptTracker();
+  return active ? active.trackVault(provider, directory, work) : work();
+}
+
+function trackFile<T>(
+  filePath: string,
+  work: () => Promise<T>,
+  tracker?: SignupAttemptRollbackTracker
+): Promise<T> {
+  const active = tracker ?? currentAttemptTracker();
+  return active ? active.trackFile(filePath, work) : work();
+}
+
 // The provider's own HTTP 401 or 403 to a request with the saved key.
 const rejectedStatus = (error: unknown) => error instanceof SourceError && [401, 403].includes(error.diagnostics?.httpStatus ?? 0) ? error.diagnostics!.httpStatus : undefined;
 // A provider fault (HTTP 5xx, network error or timeout) says nothing about the key.
 const transientFailure = (error: unknown) => error instanceof Error && error.name === 'TimeoutError' || error instanceof SourceError && (error.code === 'timeout'
   || error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
 
-export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void } ) {
+export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } ) {
   const pending: string[] = [];
   const dropped: string[] = [];
+  const reused: string[] = [];
+  const ownerActions = new Map<string, string>();
+  const dropReasons = new Map<string, string>();
+  const tracker = options.tracker ?? currentAttemptTracker();
+  const markReused = (provider: string) => {
+    if (!reused.includes(provider)) reused.push(provider);
+    options.onAccessReused?.(provider);
+  };
   const drop = (provider: string, reason?: string, diagnostic?: SquireDiagnostic) => {
     const safe = [setupReason(reason), diagnostic && squireWords(diagnostic)].filter(Boolean).join('; ');
     options.notify(`${provider}: dropped; Squire cannot complete signup automatically${safe ? `: ${safe}` : ''}`);
     dropped.push(provider);
+    if (safe) dropReasons.set(provider, safe);
   };
   for (const provider of options.providers) {
     options.signal?.throwIfAborted();
@@ -142,11 +172,11 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
       options.signal?.throwIfAborted();
       if (isAccountRefusal(error)) throw await recordProviderRefusal(options.directory ?? configRoot(), provider, error);
     };
-    await assertProviderNotRefused(options.directory ?? configRoot(), provider);
+    if (!options.skipPreflight) await assertProviderNotRefused(options.directory ?? configRoot(), provider);
     try {
       if (await router.hasKey?.(provider)) {
         options.signal?.throwIfAborted();
-        options.onAccessReused?.(provider);
+        markReused(provider);
         options.notify(`${provider}: connected`);
         continue;
       }
@@ -167,6 +197,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             else await router.addGrant(provider, { base_url: vaulted.base_url, token: vaulted.token });
             options.signal?.throwIfAborted();
             await clearDeadKeys(directory, provider).catch(() => {});
+            markReused(provider);
             options.notify(`${provider}: connected through local Grunt vault`);
             continue;
           } catch (error) {
@@ -204,7 +235,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
         let materialized = false;
         let resolved: Awaited<ReturnType<typeof resolveSquireGrant>> | undefined;
         try {
-          resolved = await resolveSquireGrant(provider, credential.reference, squire, {
+          const resolveGrant = () => resolveSquireGrant(provider, credential.reference, squire, {
             directory,
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.background !== undefined ? { background: options.background } : {}),
@@ -212,6 +243,9 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             ...(options.stageExport ? { stageExport: true } : {}),
             notify: options.notify
           });
+          resolved = isVaultProvider(provider)
+            ? await trackVault(provider, directory, resolveGrant, tracker)
+            : await resolveGrant();
           if (!newlyCaptured && await isDeadGrant(directory, provider, resolved)) {
             options.notify(`${provider}: saved key is marked dead; skipping`);
             continue;
@@ -228,6 +262,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           else await router.addGrant(provider, { base_url: resolved.base_url, token: resolved.token });
           options.signal?.throwIfAborted();
           await clearDeadKeys(directory, provider).catch(() => {});
+          if (!newlyCaptured) markReused(provider);
           options.notify(resolved.transport === 'direct'
             ? `${provider}: connected through local Grunt vault`
             : `${provider}: connected through Squire grant`);
@@ -236,7 +271,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           if (materialized && isVaultProvider(provider)
             && !(error instanceof SourceError && error.code === 'quota')
             && !transientFailure(error)) {
-            await deleteVaultEntry(provider, directory).catch(() => {});
+            await trackVault(provider, directory, () => deleteVaultEntry(provider, directory), tracker).catch(() => {});
           }
           if (error instanceof GrantVerificationError) {
             options.signal?.throwIfAborted();
@@ -265,33 +300,54 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     const runProvision = async () => {
       const result = await squire.runs.start({ service: provider, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none', idempotency_key: `grunt-free-${provider}` });
       if (result.decision === 'reject') throw setupStopped(`Squire refused ${provider} signup; setup stopped`, result.reason);
-      if (result.decision === 'needs_approval' || result.decision === 'drop') { drop(provider, result.reason, result.diagnostic); return; }
+      if (result.decision === 'needs_approval' || result.ownerAction) {
+        const ownerReason = (result.reason ? classifyOwnerActionStop(result.reason) : undefined) ?? 'approval required';
+        ownerActions.set(provider, ownerReason);
+        drop(provider, result.reason ?? ownerReason, result.diagnostic);
+        return;
+      }
+      if (result.decision === 'drop') {
+        const ownerReason = result.reason ? classifyOwnerActionStop(result.reason) : undefined;
+        if (ownerReason) ownerActions.set(provider, ownerReason);
+        drop(provider, result.reason, result.diagnostic);
+        return;
+      }
       let state = result.run.state;
       let reason = result.reason;
       let diagnostic = result.diagnostic;
+      let runOwnerAction = false;
       const deadline = Date.now() + 120000;
       while (!['completed', 'failed', 'rejected', 'dropped'].includes(state) && Date.now() < deadline) {
         const run = await squire.runs.get(result.run.id); state = run.state; reason = run.reason ?? reason; diagnostic = run.diagnostic ?? diagnostic;
-        if (run.approval_url || state === 'awaiting_approval') { state = 'dropped'; break; }
+        if (run.ownerAction) runOwnerAction = true;
+        if (run.approval_url || state === 'awaiting_approval') { runOwnerAction = true; state = 'dropped'; break; }
         if (!['completed', 'dropped', 'failed', 'rejected'].includes(state)) await delay(1000);
       }
       if (!['completed', 'failed', 'rejected', 'dropped'].includes(state)) await squire.runs.timeout?.(result.run.id);
       if (state === 'failed' || state === 'rejected') throw setupStopped(`Squire could not provision ${provider}; setup stopped`, reason);
-      if (state !== 'completed') { drop(provider, reason, diagnostic); return; }
+      if (state !== 'completed') {
+        const ownerReason = (reason ? classifyOwnerActionStop(reason) : undefined) ?? (runOwnerAction ? 'approval required' : undefined);
+        if (ownerReason) ownerActions.set(provider, ownerReason);
+        drop(provider, reason ?? ownerReason, diagnostic);
+        return;
+      }
       if (!await connect(await matching(true), true)) { drop(provider, 'No working provider access was created'); return; }
     };
     if (squire.withStagedCapture) await squire.withStagedCapture(provider, runProvision);
     else await runProvision();
   }
-  return { pending, dropped };
+  return { pending, dropped, reused, ownerActions, dropReasons };
 }
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
   directory: string; registry: Registry; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
   onAccessReused?: (id: string) => void;
-}) {
+  tracker?: SignupAttemptRollbackTracker;
+  skipPreflight?: boolean;
+}): Promise<'reused' | void> {
   const { id } = adapter;
   const { directory, registry, signal } = options;
+  const tracker = options.tracker ?? currentAttemptTracker();
   const { receipt, billingChecks } = adapter.declarative.compatibleApi!;
   if (!isVaultProvider(id)) throw new Error(`Unsupported vault provider ${id}`);
   const source = new DeclarativeApi(id, { directory, adapter: () => adapter, registry: () => registry });
@@ -339,13 +395,13 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
         else if (!isQuota(error)) throw error;
       } finally { await candidate.close(); }
       if (context?.staged) {
-        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
-        await rm(file, { force: true });
+        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
+        await trackFile(file, () => rm(file, { force: true }), tracker);
         return;
       }
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
-      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await rm(file, { force: true });
-      else await writeDeclarativeProviderGrant(id, grant, directory);
+      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await trackFile(file, () => rm(file, { force: true }), tracker);
+      else await trackFile(file, () => writeDeclarativeProviderGrant(id, grant, directory), tracker);
       if (transientError) throw transientError;
       return;
     }
@@ -355,17 +411,17 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     const install = () => locked(async () => {
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
       if (!vaulted && context?.staged) {
-        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
+        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
       } else if (vaulted && fingerprint(vaulted) !== fingerprint(grant)) {
         if ((!context?.exported && !context?.staged) || vaulted.source === 'env') {
           throw new Error(`${id} key verified, but the local Grunt vault holds a different ${id} key; the installed key was kept. Rerun setup with vault export enabled and approve the Squire passkey export, or review it with usegrunt vault`);
         }
         const installed = await loadReceipt();
         const previous = installed && fingerprint(installed) === fingerprint(vaulted) ? vaulted : undefined;
-        await writeGrantReceipt(id, receipt, proof, directory, { replacement: previous ? { previous } : {} });
-        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
+        await trackFile(file, () => writeGrantReceipt(id, receipt, proof, directory, { replacement: previous ? { previous } : {} }), tracker);
+        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
       }
-      await writeGrantReceipt(id, receipt, proof, directory);
+      await trackFile(file, () => writeGrantReceipt(id, receipt, proof, directory), tracker);
       const saved = await loadReceipt();
       if (!saved || fingerprint(saved) !== fingerprint(grant)) throw new Error(`${id} key verified but the daemon cannot load it; review the ${id} entry with usegrunt vault`);
     });
@@ -377,7 +433,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       else if (!isQuota(error) && stale && !limited) {
         await locked(async () => {
           const current = await loadReceipt();
-          if (current && fingerprint(current) === stale) await rm(file, { force: true });
+          if (current && fingerprint(current) === stale) await trackFile(file, () => rm(file, { force: true }), tracker);
         });
       }
       throw error;
@@ -402,16 +458,18 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     if (transport === 'direct') {
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
       if (!vaulted || (vaulted.source !== 'env' && fingerprint(vaulted) !== fingerprint(grant))) {
-        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
+        await trackVault(id, directory, () => writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory), tracker);
       }
     }
-    await writeGrantReceipt(id, receipt, checked, directory);
+    await trackFile(file, () => writeGrantReceipt(id, receipt, checked, directory), tracker);
   } : undefined;
   try {
     const result = await setupProviders(squire, { hasKey, addGrant, ...(addVerifiedGrant ? { addVerifiedGrant } : {}) }, {
-      ...options, providers: [id], ...(staged ? { stageExport: true } : {})
+      ...options, providers: [id], ...(staged ? { stageExport: true } : {}), ...(tracker ? { tracker } : {})
     });
+    if (result.ownerActions.has(id)) throw new SetupOwnerAction(result.ownerActions.get(id)!);
     if (result.dropped.length) throw new Error(`${id} setup incomplete; rerun usegrunt setup`);
+    return result.reused.includes(id) ? ('reused' as const) : undefined;
   } finally { await source.close(); }
 }
 
@@ -612,11 +670,6 @@ export class BrowserSquire implements SetupSquire {
     }));
     return vault.call(name, args);
   }
-  private serviceSignal(provider: string) {
-    let controller = this.services.get(provider);
-    if (!controller) { controller = new AbortController(); this.services.set(provider, controller); }
-    return AbortSignal.any([this.signal, controller.signal]);
-  }
   private async browserSlot(signal: AbortSignal, provider?: string): Promise<() => void> {
     signal.throwIfAborted();
     const release = () => {
@@ -652,9 +705,10 @@ export class BrowserSquire implements SetupSquire {
     });
   }
   async cancelSignup(provider: string): Promise<void> {
-    let controller = this.services.get(provider);
-    if (!controller) { controller = new AbortController(); this.services.set(provider, controller); }
-    controller.abort(new Error('Provider signup cancelled'));
+    // Cancel only the currently active drive for this provider; never leave a
+    // pre-aborted controller behind that would poison a subsequent attempt.
+    const controller = this.services.get(provider);
+    if (controller) controller.abort(new Error('Provider signup cancelled'));
     await this.pending.get(provider)?.catch(() => {});
   }
   connect(): Promise<void> {
@@ -771,7 +825,7 @@ export class BrowserSquire implements SetupSquire {
     });
     if (exported.status === 'approval_pending') {
       if (options.waitForApproval === false) {
-        throw new Error(`Squire passkey approval required to export ${provider} key. Run: usegrunt vault export ${provider}`);
+        throw new SetupOwnerAction('approval required', `Squire passkey approval required to export ${provider} key. Run: usegrunt vault export ${provider}`);
       }
       await options.onApproval?.({ approvalId: exported.approval_id, approvalUrl: exported.approval_url });
       const deadline = Date.now() + (options.timeoutMs ?? 120000);
@@ -789,25 +843,31 @@ export class BrowserSquire implements SetupSquire {
     }
     const secret = extractCredentialSecret(exported.fields, provider);
     if (!secret) throw new Error(`Squire returned no usable API key field for ${provider}`);
-    if (!options.stage) await writeVaultEntry(provider, { api_key: secret, origin, source: 'squire' }, options.directory ?? configRoot());
+    const targetDirectory = options.directory ?? configRoot();
+    if (!options.stage) {
+      await trackVault(provider, targetDirectory, () => writeVaultEntry(provider, { api_key: secret, origin, source: 'squire' }, targetDirectory));
+    }
     return { base_url: origin, token: secret };
   }
 
-  async signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void> {
+  async signup(service: string, url: string, goal: string, facts?: Record<string, string>, signal?: AbortSignal): Promise<void> {
     if (facts) this.signupFacts.set(service, facts);
     try {
-      const result = await this.drive(service, url, goal);
+      const result = await this.drive(service, url, goal, signal);
       if (result.reason === SIGNUP_CAPTCHA_REQUIRED) throw new SignupCaptchaRequired();
+      if (result.ownerAction || result.decision === 'needs_approval') {
+        throw new SetupOwnerAction(result.reason ?? 'owner verification required');
+      }
       if (result.run.state !== 'completed') throw new SetupFailure(result.reason ?? 'browser could not continue');
     } finally { this.signupFacts.delete(service); }
   }
-  async captureGeminiKey(url: string, goal: string) {
+  async captureGeminiKey(url: string, goal: string, signal?: AbortSignal) {
     const provider = 'gemini';
     if (this.stageGeminiCapture) throw new SetupFailure('gemini: signup is already in progress');
     this.stageGeminiCapture = true;
     this.capturedInMemory.delete(provider);
     try {
-      await this.signup(provider, url, goal);
+      await this.signup(provider, url, goal, undefined, signal);
       const grant = this.capturedInMemory.get(provider);
       if (!grant) throw new SetupFailure(`${provider}: signup completed without capturing a key`);
       return grant;
@@ -816,33 +876,47 @@ export class BrowserSquire implements SetupSquire {
       this.stageGeminiCapture = false;
     }
   }
-  private async drive(provider: string, url?: string, goal?: string): Promise<Run> {
-    if (this.closed) throw new Error('Squire setup is closed');
-    const currentRegistry = this.options.registry?.() ?? bundledRegistry;
-    const resolvedUrl = url ?? registryEntry(currentRegistry, provider, undefined)?.signup ?? PROVIDERS[provider];
-    const id = registryEntry(currentRegistry, provider, resolvedUrl)?.id ?? provider;
-    if (isRegistryRetired(currentRegistry, id)) throw new Error(`${id}: free offer is retired`);
-    await assertProviderNotRefused(this.options.directory ?? configRoot(), id);
-    this.failures.delete(provider);
-    this.failureDetails.delete(provider);
+  private drive(provider: string, url?: string, goal?: string, attemptSignal?: AbortSignal): Promise<Run> {
+    if (this.closed) return Promise.reject(new Error('Squire setup is closed'));
+    if (attemptSignal?.aborted) return Promise.reject(attemptSignal.reason ?? new Error('Provider signup cancelled'));
     const existing = this.pending.get(provider);
     if (existing) return existing;
-    const pending = this.driveOnce(provider, resolvedUrl, goal);
-    this.pending.set(provider, pending);
-    try {
-      const result = await pending;
-      if (!this.serviceSignal(provider).aborted) this.options.signedUp?.(id, result.run.state === 'completed');
+    const controller = new AbortController();
+    this.services.set(provider, controller);
+    const serviceSignal = AbortSignal.any([
+      this.signal,
+      controller.signal,
+      ...(attemptSignal ? [attemptSignal] : [])
+    ]);
+    const pending = (async () => {
+      const currentRegistry = this.options.registry?.() ?? bundledRegistry;
+      const resolvedUrl = url ?? registryEntry(currentRegistry, provider, undefined)?.signup ?? PROVIDERS[provider];
+      const id = registryEntry(currentRegistry, provider, resolvedUrl)?.id ?? provider;
+      if (isRegistryRetired(currentRegistry, id)) throw new Error(`${id}: free offer is retired`);
+      await assertProviderNotRefused(this.options.directory ?? configRoot(), id);
+      serviceSignal.throwIfAborted();
+      this.failures.delete(provider);
+      this.failureDetails.delete(provider);
+      const result = await this.driveOnce(provider, resolvedUrl, goal, serviceSignal);
+      if (!serviceSignal.aborted) this.options.signedUp?.(id, result.run.state === 'completed');
       return result;
-    } finally {
+    })();
+    this.pending.set(provider, pending);
+    return pending.finally(() => {
       this.pending.delete(provider);
-    }
+      if (this.services.get(provider) === controller) this.services.delete(provider);
+    });
   }
-  private async driveOnce(provider: string, url: string | undefined, goal?: string): Promise<Run> {
-    const service = this.serviceSignal(provider);
-    const dropped = (reason: string): Run => {
+  private async driveOnce(provider: string, url: string | undefined, goal: string | undefined, service: AbortSignal): Promise<Run> {
+    const dropped = (reason: string, options: { ownerAction?: true; detail?: string } = {}): Run => {
       this.failures.set(provider, reason);
-      this.failureDetails.set(provider, reason);
-      return { run: { id: provider, state: 'dropped' }, decision: 'drop', reason };
+      this.failureDetails.set(provider, options.detail ?? reason);
+      return {
+        run: { id: provider, state: 'dropped' },
+        decision: 'drop',
+        reason,
+        ...(options.ownerAction ? { ownerAction: true as const } : {})
+      };
     };
     if (!url) return dropped('No signup URL configured');
     const registry = this.options.registry?.() ?? bundledRegistry;
@@ -915,13 +989,16 @@ export class BrowserSquire implements SetupSquire {
             }
             const stageInMemory = this.stagedProviders.has(provider) || this.stagedProviders.has(normalized)
               || (provider === 'gemini' && this.stageGeminiCapture);
-            const captured = await persistCapturedCredential({
+            const persist = () => persistCapturedCredential({
               provider, directory: this.directory, registry, fallbackUrl: url,
               credential: { kind: 'api_key', fields: record.fields, service: provider, url: record.origin },
               stageInMemory,
               ...(isVaultProvider(normalized) ? { stagedMeta: this.localVaultSummary(normalized, defaultProviderOrigin(normalized)) } : {}),
               storeInMemory: grant => { this.capturedInMemory.set(grant.provider, grant); },
             });
+            const captured = !stageInMemory && isVaultProvider(normalized)
+              ? await trackVault(normalized, this.directory, persist)
+              : await persist();
             if (!captured) throw new Error('The browser did not capture a provider key');
             this.metadata = undefined;
             this.grants.delete(localVaultReference(normalized));
@@ -946,7 +1023,11 @@ export class BrowserSquire implements SetupSquire {
             `${provider} signup is still ${phase}.${file ? ` Diagnostic file ${JSON.stringify(file)}` : ''}`) } : {}),
         });
         if (result.refused) throw await recordProviderRefusal(this.directory, entry?.id ?? provider, new Error('provider account banned'));
-        if (result.stopped) return dropped(result.stopped);
+        if (result.stopped) {
+          const ownerReason = classifyOwnerActionStop(result.stopped);
+          if (ownerReason) return dropped(ownerReason, { ownerAction: true, detail: result.stopped });
+          return dropped(result.stopped);
+        }
         if (result.captured && gruntEnv('SETUP_DEBUG') === '1') console.error(`grunt signup: ${provider} captured an API key`);
         return { run: { id: provider, state: 'completed' }, decision: 'silent' };
       } finally {
@@ -960,7 +1041,8 @@ export class BrowserSquire implements SetupSquire {
   }
   runs = {
     timeout: async (provider: string, url = PROVIDERS[provider]) => {
-      if (!this.serviceSignal(provider).aborted) {
+      const active = this.services.get(provider);
+      if (!this.signal.aborted && !active?.signal.aborted) {
         const id = registryEntry(this.options.registry?.() ?? bundledRegistry, provider, url)?.id ?? provider;
         this.options.signedUp?.(id, false);
       }
@@ -974,7 +1056,7 @@ export class BrowserSquire implements SetupSquire {
       try { return await this.drive(input.service as Provider); }
       finally { this.signupFacts.delete(input.service); }
     },
-    get: async (id: string) => { const result = await this.drive(id as Provider); return { state: result.run.state, ...(result.approval_url ? { approval_url: result.approval_url } : {}), ...(result.reason ? { reason: result.reason } : {}), ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) }; }
+    get: async (id: string) => { const result = await this.drive(id as Provider); return { state: result.run.state, ...(result.approval_url ? { approval_url: result.approval_url } : {}), ...(result.reason ? { reason: result.reason } : {}), ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}), ...(result.ownerAction ? { ownerAction: true as const } : {}) }; }
   };
   async close() {
     this.closed = true;
@@ -989,8 +1071,10 @@ export async function bootstrapKilo(
   squire: SetupSquire,
   directory: string,
   notify: (line: string) => void,
-  options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}
-) {
+  options: { fetcher?: typeof fetch; signal?: AbortSignal; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } = {}
+): Promise<'reused' | void> {
+  const tracker = options.tracker ?? currentAttemptTracker();
+  const kiloGrantPath = join(directory, 'kilo.json');
   const result = await setupProviders(squire, {
     addGrant: async (_provider, grant) => {
       const validated = validateProviderGrant(grant);
@@ -998,54 +1082,78 @@ export async function bootstrapKilo(
       let directOrigin: string | undefined;
       try { directOrigin = validateDirectOrigin('kilo', validated.base_url); } catch { /* Squire egress grant. */ }
       if (directOrigin) {
-        await writeVaultEntry('kilo', { api_key: validated.token, origin: directOrigin, source: 'squire' }, directory);
-        await rm(join(directory, 'kilo.json'), { force: true });
+        await trackVault('kilo', directory, () => writeVaultEntry('kilo', { api_key: validated.token, origin: directOrigin, source: 'squire' }, directory), tracker);
+        await trackFile(kiloGrantPath, () => rm(kiloGrantPath, { force: true }), tracker);
       } else {
-        await writePrivateProviderGrant('kilo', validated, directory);
+        await trackFile(kiloGrantPath, () => writePrivateProviderGrant('kilo', validated, directory), tracker);
         // Remove any dead local vault entry so the verified egress grant is read.
         const vaulted = await readVaultGrant('kilo', directory).catch(() => undefined);
         if (vaulted && await isDeadGrant(directory, 'kilo', vaulted)) {
-          await deleteVaultEntry('kilo', directory).catch(() => {});
+          await trackVault('kilo', directory, () => deleteVaultEntry('kilo', directory), tracker).catch(() => {});
         }
       }
       await clearDeadKeys(directory, 'kilo').catch(() => {});
     }
-  }, { providers: ['kilo'], notify, directory, ...(options.signal ? { signal: options.signal } : {}) });
+  }, {
+    providers: ['kilo'],
+    notify,
+    directory,
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.onAccessReused ? { onAccessReused: options.onAccessReused } : {}),
+    ...(tracker ? { tracker } : {}),
+    ...(options.skipPreflight ? { skipPreflight: true } : {})
+  });
+  if (result.ownerActions.has('kilo')) throw new SetupOwnerAction(result.ownerActions.get('kilo')!);
   if (result.dropped.length) throw new SetupFailure('no verified Kilo credential');
+  return result.reused.includes('kilo') ? ('reused' as const) : undefined;
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void } = {}) {
-  const retired = providers.find(provider => disabledAdapters.has(provider));
-  if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean; tracker?: SignupAttemptRollbackTracker } = {}) {
   const location = options.directory ?? configRoot();
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
-  const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
-  if (ended) throw new Error(`${ended}: free offer is retired. Run: usegrunt status`);
+  if (!options.skipPreflight) {
+    const retired = providers.find(provider => disabledAdapters.has(provider));
+    if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
+    const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
+    if (ended) throw new Error(`${ended}: free offer is retired. Run: usegrunt status`);
+  }
   const unsupported = providers.find(id => !isSupportedRuntimeAdapter(id, currentRegistry));
   if (unsupported) throw new Error('Choose a supported Grunt provider. Run: usegrunt --help');
-  // A provider that refused this account gets no new signup until the person
-  // clears the refusal with `usegrunt add <provider> --force`.
-  const refused: string[] = [];
-  for (const provider of providers) {
-    if (options.force) await clearProviderRefusal(location, provider);
-    else if (await readProviderRefusal(location, provider)) refused.push(provider);
+  if (options.force) {
+    for (const provider of providers) await clearProviderRefusal(location, provider);
+  } else if (!options.skipPreflight) {
+    // A provider that refused this account gets no new signup until the person
+    // clears the refusal with `usegrunt add <provider> --force`.
+    const refused: string[] = [];
+    for (const provider of providers) {
+      if (await readProviderRefusal(location, provider)) refused.push(provider);
+    }
+    if (refused.length) {
+      if (refused.length === providers.length) await assertProviderNotRefused(location, refused[0]!);
+      for (const provider of refused) notify(`${provider}: skipped; it refused this account. Run usegrunt add ${provider} --force to retry`);
+      providers = providers.filter(id => !refused.includes(id));
+    }
   }
-  if (refused.length) {
-    if (refused.length === providers.length) await assertProviderNotRefused(location, refused[0]!);
-    for (const provider of refused) notify(`${provider}: skipped; it refused this account. Run usegrunt add ${provider} --force to retry`);
-    providers = providers.filter(id => !refused.includes(id));
+  if (!options.skipPreflight) {
+    const extraPolicies = registryDataSharingPolicies(currentRegistry);
+    const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
+    if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
   }
-  const extraPolicies = registryDataSharingPolicies(currentRegistry);
-  const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
-  if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
+  const tracker = options.tracker ?? currentAttemptTracker();
   const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
   if (options.squire instanceof BrowserSquire && options.registry) options.squire.useRegistry(options.registry);
   const squire = options.squire ?? owned!;
   const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
   const signalOpt = options.signal ? { signal: options.signal } : {};
-  const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
+  const reusedIds = new Set<string>();
+  const emitReused = (id: string) => {
+    if (reusedIds.has(id)) return;
+    reusedIds.add(id);
+    options.onAccessReused?.(id);
+  };
+  const reuseOpt = options.onAccessReused ? { onAccessReused: emitReused } : {};
   const recordReuse = (id: string, result: unknown) => {
-    if (result === 'reused') options.onAccessReused?.(id);
+    if (result === 'reused') emitReused(id);
   };
   const consume = async (id: string, task: () => Promise<unknown>) => {
     if (!providers.includes(id)) return;
@@ -1170,12 +1278,15 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       await consume(entry.id, () => setupCompatibleApi(entry, squire, {
         directory: location, registry: currentRegistry, notify, signal: options.signal, ...reuseOpt,
         ...(options.background !== undefined ? { background: options.background } : {}),
-        ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
+        ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
+        ...(tracker ? { tracker } : {}),
+        ...(options.skipPreflight ? { skipPreflight: true } : {})
       }));
     }
     if (!providers.length) return {};
     await consume('nvidia', async () => {
       const source = new Nvidia({ directory: location });
+      const nvidiaGrantPath = join(location, 'nvidia.json');
       try {
         const result = await setupProviders(squire, {
           hasKey: async provider => provider === 'nvidia' && await source.available(),
@@ -1188,23 +1299,27 @@ export async function setup(notify = console.log, providers: string[] = [], opti
               }
             } finally { await candidate.close(); }
             if (context?.staged) {
-              await writeVaultEntry('nvidia', { api_key: grant.token, origin: validateDirectOrigin('nvidia', grant.base_url), source: 'squire' }, location);
-              await rm(join(location, 'nvidia.json'), { force: true });
+              await trackVault('nvidia', location, () => writeVaultEntry('nvidia', { api_key: grant.token, origin: validateDirectOrigin('nvidia', grant.base_url), source: 'squire' }, location), tracker);
+              await trackFile(nvidiaGrantPath, () => rm(nvidiaGrantPath, { force: true }), tracker);
               return;
             }
             const vaulted = await readVaultGrant('nvidia', location).catch(() => undefined);
             if (vaulted && vaulted.base_url === grant.base_url && vaulted.token === grant.token) {
-              await rm(join(location, 'nvidia.json'), { force: true });
+              await trackFile(nvidiaGrantPath, () => rm(nvidiaGrantPath, { force: true }), tracker);
             } else {
-              await writeNvidiaGrant(grant, location);
+              await trackFile(nvidiaGrantPath, () => writeNvidiaGrant(grant, location), tracker);
             }
           }
         }, {
           providers: ['nvidia'], notify, directory: location, ...signalOpt, ...reuseOpt,
           ...(options.background !== undefined ? { background: options.background } : {}),
-          ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
+          ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
+          ...(tracker ? { tracker } : {}),
+          ...(options.skipPreflight ? { skipPreflight: true } : {})
         });
+        if (result.ownerActions.has('nvidia')) throw new SetupOwnerAction(result.ownerActions.get('nvidia')!);
         if (result.dropped.length) throw new Error('NVIDIA setup incomplete; rerun usegrunt setup');
+        return result.reused.includes('nvidia') ? ('reused' as const) : undefined;
       } finally { await source.close(); }
     });
     if (providers.length) throw new Error(`Setup is unavailable for ${providers.join(', ')}. Run: usegrunt status`);

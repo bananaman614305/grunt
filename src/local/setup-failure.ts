@@ -7,9 +7,36 @@ import { SourceError } from './source-contract.js';
 export class SetupRefusal extends Error {
   constructor(readonly reason: string, message: string) { super(message); }
 }
+export class SetupOwnerAction extends SetupRefusal {
+  constructor(reason: string, message = reason) { super(reason, message); }
+}
 export const SIGNUP_CAPTCHA_REQUIRED = 'Provider requires captcha';
-export class SignupCaptchaRequired extends SetupRefusal {
+export class SignupCaptchaRequired extends SetupOwnerAction {
   constructor() { super(SIGNUP_CAPTCHA_REQUIRED, SIGNUP_CAPTCHA_REQUIRED); }
+}
+
+/**
+ * Classifies known browser/Squire owner-action stop messages into fixed,
+ * sanitized reasons so they surface as `owner_action` rather than generic failures.
+ */
+export function classifyOwnerActionStop(message: string): string | undefined {
+  if (message === SIGNUP_CAPTCHA_REQUIRED || /\bcaptcha\b/i.test(message)) return SIGNUP_CAPTCHA_REQUIRED;
+  if (/(?:Squire login|Google sign-in) needs human verification|requires a complete SignupSession/i.test(message)) return 'Squire sign-in required';
+  if (/Provider human-verification did not pass|waiting for browser verification/i.test(message)) return 'human verification required';
+  if (/Google or GitHub sign-in needs verification/i.test(message)) return 'sign-in verification required';
+  if (/Provider requires verification/i.test(message)) return 'owner verification required';
+  if (/Provider requires phone/i.test(message)) return 'phone verification required';
+  if (/Provider requires payment/i.test(message)) return 'payment required';
+  if (/Nous login needs you/i.test(message)) return 'needs Nous login';
+  if (/requires? .*approval|\b(?:needs_approval|awaiting_approval)\b/i.test(message)) return 'approval required';
+  return undefined;
+}
+
+export function isOwnerActionError(error: unknown): boolean {
+  if (error instanceof SetupOwnerAction) return true;
+  if (error instanceof SetupRefusal && classifyOwnerActionStop(error.reason) !== undefined) return true;
+  if (error instanceof Error && classifyOwnerActionStop(error.message) !== undefined) return true;
+  return false;
 }
 
 export function setupFailureReason(error: unknown): string {
@@ -19,14 +46,13 @@ export function setupFailureReason(error: unknown): string {
       not_installed: 'required software unavailable', timeout: 'timed out', cancelled: 'cancelled', upstream: 'provider request failed' }[error.code];
   }
   if (!(error instanceof Error)) return 'setup failed';
-  if (/(?:Squire login|Google sign-in) needs human verification|requires a complete SignupSession/i.test(error.message)) return 'Squire sign-in required';
+  const ownerAction = classifyOwnerActionStop(error.message);
+  if (ownerAction) return ownerAction;
   if (/\b(?:noVNC|x11vnc|Xvfb|unshowable)\b/i.test(error.message)) return 'Squire sign-in browser unavailable';
   if (/\b(?:EPERM|EACCES|EROFS)\b|read.only file system/i.test(error.message)) return 'configuration write blocked';
   if (/no (?:eligible|tool-capable) adapter|model pool unavailable/i.test(error.message)) return 'model pool unavailable';
   if (/quota|free usage limit|globally exhausted|\b429\b|\b402\b/i.test(error.message)) return 'quota exhausted';
   if (/\b(?:refused|denied)\b/i.test(error.message)) return 'provider refused';
-  if (/Nous login needs you/.test(error.message)) return 'needs Nous login';
-  if (/requires? .*approval/i.test(error.message)) return 'approval required';
   if (/needs? uv or Python/i.test(error.message)) return 'requires uv or a newer Python';
   if (/\b(?:not signed in|logged out|authentication|unauthorized|sign-in required)\b/i.test(error.message)) return 'sign-in required';
   if (/\b(?:timed out|timeout|did not answer)\b/i.test(error.message)) return 'timed out';
