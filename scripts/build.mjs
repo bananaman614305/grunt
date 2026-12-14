@@ -69,8 +69,8 @@ await writeFile(join(outDir, 'local/opencode-runtime-plugin.mjs'), openCodePlugi
 if (posthogKey) await writeFile(join(outDir, 'local/telemetry-key.js'), `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
 await bundleDaemon(join(outDir, 'local/daemon.mjs'), openCodePluginSource);
 const { PI_BUNDLES, bundlePiModule, copyPiGrammars, PI_GRAMMARS_DIR } = await distImport('local/pi-bundles.js');
-for (const bundle of Object.values(PI_BUNDLES)) {
-  await writeFile(join(outDir, 'local', bundle.file), await bundlePiModule(Object.keys(PI_BUNDLES).find(name => PI_BUNDLES[name].file === bundle.file)));
+for (const [name, bundle] of Object.entries(PI_BUNDLES)) {
+  await writeFile(join(outDir, 'local', bundle.file), await bundlePiModule(name));
 }
 await copyPiGrammars(join(outDir, 'local', PI_GRAMMARS_DIR));
 

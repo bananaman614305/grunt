@@ -1,11 +1,10 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
-import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
+import { openPrivateFile, syncDirectory, writeAtomicPrivateFileUnlocked } from './private-read.js';
+import { acquireProcessLease, isProcessLeaseAlive } from './lease-lock.js';
 import { SetupRefusal } from './setup-failure.js';
 import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource, stampPiModuleReferences } from './pi-bundles.js';
 
@@ -206,13 +205,6 @@ function generationId(files: Map<string, Buffer>) {
   return hash.digest('hex');
 }
 
-async function syncDirectory(path: string) {
-  // Windows cannot open a directory for fsync through Node's file API.
-  if (process.platform === 'win32') return;
-  const directory = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  try { await directory.sync(); } finally { await directory.close(); }
-}
-
 async function validGeneration(path: string, id: string, names: Iterable<string>) {
   if (!await piDirectory(join(path, PI_GRAMMARS_DIR), false)) return undefined;
   const priorInstallNames = [
@@ -265,45 +257,21 @@ async function removeEmptyDirectory(path: string) {
 }
 
 async function lockPiRuntime(root: string) {
-  const lockPath = join(root, '.install-lock');
-  const startTicks = await readProcessStartTicks(process.pid);
-  const next = { ownerPid: process.pid, token: randomUUID(), ...(startTicks ? { startTicks } : {}) };
-  const invalidLease = () => piFailure('invalid Pi runtime installer lock');
-  const readJson = async (path: string) => {
-    const data = await readPrivatePiFile(path, 'runtime installer lock');
-    return data && JSON.parse(data.toString());
-  };
-  const deadline = Date.now() + 30_000;
   const busy = 'Pi runtime installer is busy';
-  for (;;) {
-    try {
-      await linkExclusiveJson(lockPath, next);
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    if (Date.now() >= deadline) throw piFailure(busy);
-    const owner = await readJson(lockPath);
-    if (!owner) continue;
-    const previous = parseProcessLease(owner, invalidLease);
-    if (!await isProcessLeaseAlive(previous)) {
-      try {
-        await recoverProcessLease({
-          claimsDirectory: join(root, '.install-claims'), lockPath, previous, next, readJson, invalidLease,
-          ensureClaimsDir: async path => { await piDirectory(path, true); },
-          messages: { liveOwner: busy, liveRecovery: busy, recoveryLimit: 'Too many interrupted Pi installers', ownerChanged: busy }
-        });
-        break;
-      } catch (error) {
-        if (!(error instanceof Error && error.message === busy) && (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-    }
-    await delay(50);
-  }
-  return async () => {
-    const current = await readJson(lockPath);
-    if (current && parseProcessLease(current, invalidLease).token === next.token) await rm(lockPath);
-  };
+  return acquireProcessLease({
+    lockPath: join(root, '.install-lock'),
+    claimsDirectory: join(root, '.install-claims'),
+    ensureClaimsDir: async path => { await piDirectory(path, true); },
+    readJson: async path => {
+      const data = await readPrivatePiFile(path, 'runtime installer lock');
+      return data && JSON.parse(data.toString());
+    },
+    invalidLease: () => piFailure('invalid Pi runtime installer lock'),
+    messages: { liveOwner: busy, liveRecovery: busy, recoveryLimit: 'Too many interrupted Pi installers', ownerChanged: busy },
+    busyError: () => piFailure(busy),
+    retryDeadlineMs: Date.now() + 30_000,
+    retryIntervalMs: 50
+  });
 }
 
 // A Pi process may first need its audit module or a grammar long after startup.

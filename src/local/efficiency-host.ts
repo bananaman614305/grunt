@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,11 +13,14 @@ import { DEFAULT_MAX_SCREENED_COMMITS, HostRefusal, PublicationQueue, isUuid, pa
 import type { PublicationPolicy, PublicationRecord } from './publication.js';
 import { GithubPublicationTransport, readPublicationArtifacts } from './publication-github.js';
 import type { PublicationGithubExec } from './publication-github.js';
-import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
+import { acquireProcessLease, isProcessLeaseAlive, parseProcessLease } from './lease-lock.js';
 import type { ProcessLease } from './lease-lock.js';
 import { runtimeWorkTiming } from './work-timing-store.js';
 import type { WorkTimingObserver } from './work-timing.js';
-import { ensurePrivateDirectory, hasOwnerMode, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory } from './private-file.js';
+import { readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-read.js';
+import { runProcessGroup } from './process-utils.js';
+import { SAFE_GIT_ARGS, safeGitEnv } from './git.js';
 
 const HOME_SECRET_DIRS = ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'] as const;
 const protectedHostPaths = (policy: Pick<ExecutionHostPolicy, 'stateDirectory' | 'channelDirectory'>) => [
@@ -37,27 +39,12 @@ async function directory(path: string) {
   if (await realpath(path) !== path) throw failure();
 }
 async function read(path: string, limit = 128 * 1024): Promise<unknown> {
-  let file;
   try {
-    const before = await lstat(path);
-    if (!before.isFile() || before.isSymbolicLink()) throw failure();
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const initial = await file.stat();
-    if (!initial.isFile() || initial.nlink !== 1 || !hasOwnerMode(initial, 0, 0o077) || initial.size > limit) throw failure();
-    const bytes = Buffer.alloc(limit + 1);
-    let bytesRead = 0;
-    while (bytesRead < bytes.length) {
-      const result = await file.read(bytes, bytesRead, bytes.length - bytesRead, bytesRead);
-      if (!result.bytesRead) break;
-      bytesRead += result.bytesRead;
-    }
-    const after = await file.stat(), current = await lstat(path);
-    if (bytesRead !== initial.size || bytesRead > limit || !current.isFile() || current.isSymbolicLink()
-      || after.nlink !== 1 || current.nlink !== 1 || current.dev !== initial.dev || current.ino !== initial.ino || after.dev !== initial.dev || after.ino !== initial.ino
-      || after.size !== initial.size || after.mtimeMs !== initial.mtimeMs || after.ctimeMs !== initial.ctimeMs
-      || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) throw failure();
-    return JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')) as unknown;
-  } finally { await file?.close(); }
+    return await readPrivateJson(path, { maxBytes: limit, mode: 0, mask: 0o077, requireSingleLink: true, verifyUnchanged: true, rawOpenErrors: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+    throw failure();
+  }
 }
 async function atomic(path: string, value: unknown) {
   await writeAtomicPrivateFileUnlocked(path, JSON.stringify(value) + '\n', { mode: 0o600 });
@@ -157,37 +144,22 @@ export interface HostExec {
   (argv: readonly string[], options: { cwd?: string; input?: string; signal?: AbortSignal; environment?: NodeJS.ProcessEnv; timeoutMs?: number; descriptors?: number[]; /** Combined stdout and stderr budget; defaults to 1 MiB. */ maxOutputBytes?: number }): Promise<HostExecResult>;
 }
 /** All child process groups belong to this invocation; cancellation waits for exit and never kills the coding worker. */
-export const executionHostExec: HostExec = async (argv, options) => new Promise((resolveResult, reject) => {
-  options.signal?.throwIfAborted();
-  const child = spawn(argv[0]!, argv.slice(1), { ...(options.cwd ? { cwd: options.cwd } : {}), env: options.environment ?? process.env, detached: true, stdio: ['pipe', 'pipe', 'pipe', ...(options.descriptors ?? [])] });
-  const budget = options.maxOutputBytes ?? 1024 * 1024, chunks: Buffer[] = [];
-  let bytes = 0, exceeded = false, cancellation: Promise<void> | undefined;
-  const kill = () => {
-    if (cancellation) return;
-    try { process.kill(-child.pid!, 'SIGTERM'); } catch { /* parent may have exited while descendants remain */ }
-    cancellation = new Promise<void>(done => { setTimeout(() => {
-      try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* entire owned group already exited */ }
-      // Do not resolve on parent close: redirected descendants may still be alive until escalation.
-      setTimeout(done, 40);
-    }, 1500); });
-  };
-  const timer = setTimeout(kill, options.timeoutMs ?? 120000);
-  options.signal?.addEventListener('abort', kill, { once: true });
-  child.stdout!.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > budget) { exceeded = true; kill(); } else chunks.push(chunk); });
-  // Do not echo credential-bearing host errors into writable worker channels.
-  child.stderr!.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > budget) { exceeded = true; kill(); } });
-  const cleanup = () => { clearTimeout(timer); options.signal?.removeEventListener('abort', kill); };
-  child.on('error', error => { cleanup(); reject(error); });
-  child.on('close', async code => {
-    cleanup();
-    // A command cannot leave untracked background descendants running after its receipt.
-    if (!cancellation && child.pid) { try { process.kill(-child.pid, 0); kill(); } catch { /* group fully exited */ } }
-    if (cancellation) await cancellation;
-    if (exceeded) reject(new Error('Trusted host command output budget exceeded.'));
-    else resolveResult({ code: options.signal?.aborted ? 130 : code ?? 1, stdout: Buffer.concat(chunks).toString('utf8') });
+export const executionHostExec: HostExec = async (argv, options) => {
+  const result = await runProcessGroup(argv[0]!, argv.slice(1), {
+    cwd: options.cwd,
+    env: options.environment ?? process.env,
+    input: options.input ?? '',
+    signal: options.signal,
+    timeoutMs: options.timeoutMs ?? 120000,
+    maxOutputBytes: options.maxOutputBytes ?? 1024 * 1024,
+    // Do not echo credential-bearing host errors into writable worker channels.
+    maxStderrBytes: 0,
+    killGraceMs: 1500,
+    descriptors: options.descriptors
   });
-  child.stdin!.on('error', () => {}); child.stdin!.end(options.input);
-});
+  if (result.oversized) throw new Error('Trusted host command output budget exceeded.');
+  return { code: result.aborted ? 130 : result.code ?? 1, stdout: result.stdout };
+};
 export interface ExecutionHostDependencies {
   timing?: WorkTimingObserver;
   exec?: HostExec;
@@ -202,7 +174,7 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
   const minimalEnvironment = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
   const hostEnvironment: NodeJS.ProcessEnv = { ...minimalEnvironment, HOME: process.env.HOME, GH_HOST: 'github.com' };
   for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR']) if (process.env[key]) hostEnvironment[key] = process.env[key];
-  const gitEnvironment: NodeJS.ProcessEnv = { ...hostEnvironment, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' };
+  const gitEnvironment = safeGitEnv({ env: hostEnvironment, isolatedConfig: true, optionalLocks: false });
   let configParsed = false;
   const guardedConfig = async () => {
     const path = join(policy.projectRoot, '.git', 'config');
@@ -226,7 +198,7 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
     }
     finally { await file.close(); }
   };
-  const git = async (args: string[], signal?: AbortSignal, maxOutputBytes?: number) => { await guardedConfig(); return exec(['/usr/bin/git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], { cwd: policy.projectRoot, environment: gitEnvironment, ...(signal ? { signal } : {}), ...(maxOutputBytes ? { maxOutputBytes } : {}) }); };
+  const git = async (args: string[], signal?: AbortSignal, maxOutputBytes?: number) => { await guardedConfig(); return exec(['/usr/bin/git', ...SAFE_GIT_ARGS, ...args], { cwd: policy.projectRoot, environment: gitEnvironment, ...(signal ? { signal } : {}), ...(maxOutputBytes ? { maxOutputBytes } : {}) }); };
   const runner: VerificationBrokerRunner = dependencies.runner ?? (async request => {
     const argv = policy.sandboxArgv.map(arg => arg === '$WORKSPACE' ? request.workspaceRoot : arg === '$PROJECT' ? request.projectRoot : arg === '$COMMAND' ? request.command : arg);
     const handles = [];
@@ -428,29 +400,21 @@ const parseLease = (value: unknown): ProcessLease => parseProcessLease(value, fa
 /** A stale process lease is recoverable; interrupted request/evidence records are never rerun or discarded. */
 export async function acquireExecutionHostLease(stateDirectory: string) {
   await directory(stateDirectory);
-  const path = join(stateDirectory, 'host.lock'), ticks = await readProcessStartTicks(process.pid);
-  const next: ProcessLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
-  try { await linkExclusiveJson(path, next, '.lease-'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    await recoverProcessLease({
-      claimsDirectory: join(stateDirectory, 'host-lock-claims'),
-      lockPath: path,
-      previous: parseLease(await read(path)),
-      next,
-      ensureClaimsDir: directory,
-      readJson: read,
-      invalidLease: failure,
-      stagedPrefix: '.lease-',
-      messages: {
-        liveOwner: 'Execution host already has a live owner.',
-        liveRecovery: 'Another execution host is recovering the process lease.',
-        recoveryLimit: 'Execution host owner recovery limit exceeded.',
-        ownerChanged: 'Execution host owner changed during recovery.'
-      }
-    });
-  }
-  return async () => { const current = parseLease(await read(path)); if (current.token !== next.token) throw new Error('Execution host lease ownership changed.'); await rm(path); };
+  return acquireProcessLease({
+    lockPath: join(stateDirectory, 'host.lock'),
+    claimsDirectory: join(stateDirectory, 'host-lock-claims'),
+    ensureClaimsDir: directory,
+    readJson: read,
+    invalidLease: failure,
+    stagedPrefix: '.lease-',
+    messages: {
+      liveOwner: 'Execution host already has a live owner.',
+      liveRecovery: 'Another execution host is recovering the process lease.',
+      recoveryLimit: 'Execution host owner recovery limit exceeded.',
+      ownerChanged: 'Execution host owner changed during recovery.',
+      releaseChanged: 'Execution host lease ownership changed.'
+    }
+  });
 }
 
 export async function executionHostCommand(args: string[]) {

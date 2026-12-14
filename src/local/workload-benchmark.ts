@@ -1,12 +1,11 @@
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
+import { runSafeGit } from './git.js';
 import { createReplaySource } from './fallback-replay.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ReplayObservation, ReplayRuntime } from './fallback-replay.js';
@@ -286,9 +285,9 @@ export async function loadWorkloadRuntime(root: string, preferredFormat: 'source
   try {
     // A package installed inside a different Git repository does not inherit that
     // repository's commit identity. Linked Grunt worktrees remain supported.
-    const top = await promisify(execFile)('git', ['-c', 'core.hooksPath=/dev/null', 'rev-parse', '--show-toplevel'], { cwd: canonical, timeout: 5000 });
+    const top = await runSafeGit(['rev-parse', '--show-toplevel'], { cwd: canonical, timeoutMs: 5000, optionalLocks: false });
     if (await realpath(top.stdout.trim()) === canonical) {
-      const result = await promisify(execFile)('git', ['-c', 'core.hooksPath=/dev/null', 'rev-parse', 'HEAD'], { cwd: canonical, timeout: 5000 });
+      const result = await runSafeGit(['rev-parse', 'HEAD'], { cwd: canonical, timeoutMs: 5000, optionalLocks: false });
       if (/^[a-f0-9]{40}\s*$/.test(result.stdout)) commit = result.stdout.trim();
     }
   } catch { /* Installed packages have code digests without a Git identity. */ }

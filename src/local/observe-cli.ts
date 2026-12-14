@@ -1,8 +1,8 @@
 import { parseArgs } from 'node:util';
 import { gruntEnv } from '../brand.js';
-import { fetchObservation, installedPort, OBSERVATION_PATH, parsePort } from './daemon-client.js';
+import { fetchObservation, installedPort, parsePort } from './daemon-client.js';
 import { ResponseTooLarge } from './http-transport.js';
-import { OBSERVATION_LIMIT, observationLimit } from './observe.js';
+import { OBSERVATION_LIMIT, OBSERVATION_PATH, observationLimit } from './observe.js';
 import type { Observation } from './observe.js';
 
 const help = `Usage: usegrunt observe [--limit <N>] [--json] [--port <port>]

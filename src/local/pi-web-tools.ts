@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
-import ipaddr from 'ipaddr.js';
+import { isIP } from 'node:net';
+import { isPublicResolvedAddress } from './ip-safety.js';
 import { detectPiImageMime, resolveExistingPiPath } from './pi-file-utils.js';
 import { resolveGruntBaseUrl } from './pi-resume.js';
 import type { PiSessionContext, RuntimeEntry } from './pi-session-types.js';
@@ -44,13 +45,6 @@ function truncatePageText(text: string, maxChars: number) {
   return trimmed.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd() + suffix;
 }
 
-function isPublicIp(host: string) {
-  const address = ipaddr.process(host);
-  // ipaddr.js classifies the obsolete IPv4-compatible prefix as unicast.
-  return address.range() === 'unicast'
-    && !(address instanceof ipaddr.IPv6 && address.match(ipaddr.IPv6.parse('::'), 96));
-}
-
 function parsePublicHttpUrl(rawUrl: string) {
   let url;
   try {
@@ -63,7 +57,7 @@ function parsePublicHttpUrl(rawUrl: string) {
   const rawHost = url.hostname.startsWith('[') && url.hostname.endsWith(']')
     ? url.hostname.slice(1, -1)
     : url.hostname.replace(/\.+$/, '');
-  if (ipaddr.isValid(rawHost)) return isPublicIp(rawHost) ? url : null;
+  if (isIP(rawHost)) return isPublicResolvedAddress(rawHost) ? url : null;
   const host = rawHost.toLowerCase();
   if (!host || !host.includes('.')) return null;
   if (host === 'localhost' || host.endsWith('.localhost')
@@ -378,12 +372,18 @@ export function registerGruntWebTools(registerTool: (tool: object) => void) {
         return textResult(NO_VISION_MESSAGE);
       }
 
-      if (!response.ok) return textResult(NO_VISION_MESSAGE);
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        return textResult(NO_VISION_MESSAGE);
+      }
 
       let payload;
       try {
-        payload = await response.json();
-      } catch {
+        const raw = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, signal);
+        if (raw === null) return textResult(NO_VISION_MESSAGE);
+        payload = JSON.parse(raw);
+      } catch (error) {
+        if (signal?.aborted) throw error;
         return textResult(NO_VISION_MESSAGE);
       }
 

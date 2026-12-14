@@ -9,7 +9,8 @@ import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import { defaultHasCommand, missingBinaryMessage } from './dependency-hints.js';
 import { combine, configurePi, objectOrEmpty, piProfilePath } from './pi-setup.js';
-import { writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { writeAtomicPrivateFileUnlocked } from './private-read.js';
+import { killProcessGroup } from './process-utils.js';
 export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS,
   PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES,
   getPiSessionExtensionSource, configurePi, migrateManagedPiWorkingContext } from './pi-setup.js';
@@ -221,25 +222,33 @@ export async function runHarness(binary: string, args: string[], env: Record<str
   for (const [key, value] of Object.entries(env)) { if (value === undefined) delete merged[key]; else merged[key] = value; }
   let child: ReturnType<typeof spawn> | undefined;
   let closed: Promise<void> | undefined;
+  let didClose = false;
+  let onAbort: (() => void) | undefined;
   try {
     return await new Promise<string>((resolve, reject) => {
-      const running = spawn(binary, args, { cwd, env: merged, stdio: ['ignore', 'pipe', 'pipe'], signal });
+      // A CLI's own children can hold stdout and stderr open after it exits, so
+      // run it in its own process group and signal the whole group.
+      const running = spawn(binary, args, { cwd, env: merged, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
       child = running;
-      closed = new Promise<void>(done => running.once('close', () => done()));
+      closed = new Promise<void>(done => running.once('close', () => { didClose = true; done(); }));
+      onAbort = () => {
+        reject(new Error(`${binary} did not answer within ${Math.round(timeoutMs / 1000)} seconds`));
+        killProcessGroup(running.pid, 'SIGTERM');
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
       let stdout = '', stderr = '', limited = false;
       const outputWatcher = 'watchOutput' in options ? options.watchOutput : binary === 'opencode' ? watchOpenCodeOutput : undefined;
       const watch = (text: string) => {
         const issue = outputWatcher?.(text);
         if (limited || !issue) return;
         limited = true;
-        running.kill();
+        killProcessGroup(running.pid, 'SIGTERM');
         reject(issue === 'quota' ? new Error('quota exhausted: free usage limit reached') : new SourceError('upstream', `${binary} model request failed`));
       };
       running.stdout.on('data', (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-65536); watch(stdout); });
       running.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-65536); watch(stderr); });
-      running.once('error', error => reject(new Error(error.name === 'AbortError'
-        ? `${binary} did not answer within ${Math.round(timeoutMs / 1000)} seconds`
-        : missingBinaryMessage(binary, `Could not run ${binary}`))));
+      running.once('error', () => reject(new Error(missingBinaryMessage(binary, `Could not run ${binary}`))));
       running.once('close', code => {
         const reason = setupFailureReason(new Error(stdout + '\n' + stderr));
         const reported = reason !== 'setup failed' ? reason
@@ -256,13 +265,18 @@ export async function runHarness(binary: string, args: string[], env: Record<str
   } finally {
     // Abort and quota detection can reject before a CLI exits. OpenCode may
     // ignore SIGTERM; reap it before removing its temporary configuration.
-    if (child && closed) {
-      const running = child;
-      const timer = setTimeout(() => running.kill('SIGKILL'), 2000);
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    if (child?.pid && closed) {
+      const pid = child.pid;
+      const timer = setTimeout(() => killProcessGroup(pid, 'SIGKILL'), 2000);
       try {
-        if (running.exitCode === null && running.signalCode === null) running.kill();
+        if (!didClose) killProcessGroup(pid, 'SIGTERM');
         await closed;
       } finally { clearTimeout(timer); }
+      // Reap descendants the CLI left behind after its output closed.
+      if (process.platform !== 'win32') {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* Group already gone. */ }
+      }
     }
     if (!options.cwd) await rm(cwd, { recursive: true, force: true });
   }

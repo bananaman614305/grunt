@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
@@ -7,6 +6,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { runSafeGit } from './git.js';
 import { PI_READ_CONTINUATION_RE, resolveExistingPiPath } from './pi-file-utils.js';
 
 // The reread-loop session had a median of 197 KB of tool results. Leave room
@@ -313,10 +313,15 @@ function observations(messages: Message[], cwd: string) {
   return { observations: result, turn };
 }
 
-function gitDiffStat(cwd: string) {
-  return new Promise<string>(resolveStat => execFile('git', [
-    '--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv', '--stat=76', '--stat-count=6'
-  ], { cwd, timeout: 800, maxBuffer: 4096, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (error, stdout) => resolveStat(error ? '' : stdout.trim())));
+async function gitDiffStat(cwd: string) {
+  try {
+    const { stdout } = await runSafeGit(['diff', '--no-ext-diff', '--no-textconv', '--stat=76', '--stat-count=6'], {
+      cwd, timeoutMs: 800, maxBufferBytes: 4096, optionalLocks: false
+    });
+    return stdout.trim();
+  } catch {
+    return '';
+  }
 }
 
 function workingSet(cwd: string, diff: string, reads: ReadWindow[]) {

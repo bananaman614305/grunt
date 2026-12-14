@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { generateOutline } from './pi-outline.js';
 import { PI_OUTLINE_BANNER_LINE_RE, PI_OUTLINE_OMITTED_BANNER_LINE_RE, PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
 import type { PiToolHookEvents } from './pi-session-types.js';
-import { writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { writeAtomicPrivateFileUnlocked } from './private-read.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
 export const DEFAULT_READ_MAX_LINES = 2000;

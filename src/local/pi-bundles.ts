@@ -88,8 +88,6 @@ export async function bundlePiModule(name: PiBundleName): Promise<string> {
     absWorkingDir: packageDir,
     stdin: { contents: spec.entry, resolveDir: dirname(fileURLToPath(import.meta.url)) },
     bundle: true, write: false, metafile: true, platform: 'node', target: 'node22', format: 'esm', minify: true,
-    // esbuild resolves the unused SQLite lock code while bundling the atomic file writer.
-    ...(name === 'tools' ? { external: ['@libsql/client'] } : {}),
     banner: { js: `${spec.banner}\nimport { createRequire as gruntPiCreateRequire } from 'node:module';\nconst require = gruntPiCreateRequire(import.meta.url);` },
   });
   const dependencies = new Set(Object.keys(metafile.inputs).flatMap(path => path.match(/^(?:.*\/)?node_modules\/(?:@[^/]+\/)?[^/]+(?=\/)/)?.[0] ?? []));
