@@ -232,9 +232,9 @@ describe('dependency-hints', () => {
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
     expect(squireConnectCommand()).toBe(SQUIRE_CONNECT_COMMAND);
-    expect(squireConnectCommand()).toBe('npx @trusty-squire/mcp connect --profile-name=grunt');
+    expect(squireConnectCommand()).toBe('npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
     expect(squireUpdateCommand()).toBe(SQUIRE_UPDATE_COMMAND);
-    expect(squireUpdateCommand()).toBe('npx @trusty-squire/mcp@latest connect --profile-name=grunt');
+    expect(squireUpdateCommand()).toBe('npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
 
     expect(harnessInstallCommand('pi')).toBe('npm install --global @earendil-works/pi-coding-agent');
     expect(harnessInstallCommand('opencode')).toBe('npm install --global opencode-ai');

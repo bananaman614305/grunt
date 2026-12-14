@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -985,7 +985,11 @@ async function orderLocalCandidates(
   };
 
   if (isBundledDaemon(options) && options?.packagedDir === undefined) {
-    const preferred = ranked.filter(candidate => candidate.source !== 'packaged').sort(compareCandidates)[0];
+    const hasProfileModule = (candidate: LocalSquireCandidate) => existsSync(join(dirname(candidate.clientEntry), 'profile-env.js'));
+    const packagedProfileReady = ranked.some(candidate => candidate.source === 'packaged' && hasProfileModule(candidate));
+    const preferred = ranked
+      .filter(candidate => candidate.source !== 'packaged' && (!packagedProfileReady || hasProfileModule(candidate)))
+      .sort(compareCandidates)[0];
     const remaining = ranked.filter(candidate => candidate !== preferred).sort(compareCandidates);
     ranked.splice(0, ranked.length, ...(preferred ? [preferred, ...remaining] : remaining));
   } else {

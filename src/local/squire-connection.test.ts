@@ -1,6 +1,10 @@
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { createServer as createNetServer } from 'node:net';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DEFAULT_SQUIRE_PROFILE, connectSignupBrowser, resolveGruntSquireProfile } from './squire-connect.js';
 import { BrowserSquire } from './setup.js';
@@ -13,10 +17,15 @@ beforeEach(async () => {
   packageDir = join(directory, 'package');
   await mkdir(join(packageDir, 'dist'), { recursive: true });
   await chmod(directory, 0o700);
-  await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.0', type: 'module' }));
+  await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.1-rc.8', type: 'module' }));
   await writeFile(join(packageDir, 'dist', 'client.js'), 'export function openSession(opts) { return opts; }\n');
+  await writeFile(
+    join(packageDir, 'dist', 'profile-env.js'),
+    'export function resolveProfileFromEnv(env = process.env) { const v = (env.TRUSTY_SQUIRE_PROFILE ?? "").trim(); return !v || v === "default" ? undefined : v; }\nexport async function resolveProfileAccountId(p) { return p; }\n'
+  );
   vi.stubEnv('TRUSTY_SQUIRE_BROKER_SOCKET', '');
   vi.stubEnv('TRUSTY_SQUIRE_PROFILE', '');
+  vi.stubEnv('TRUSTY_SQUIRE_ACCOUNT_ID', '');
 });
 
 afterEach(async () => {
@@ -43,10 +52,10 @@ it('uses a connected machine broker without opening a Grunt browser profile', as
 });
 
 it.each([
-  { label: 'default grunt profile', configured: undefined, expectedEnv: 'grunt', expectedSessionProfile: 'grunt', expectsOpencodeTarget: false },
-  { label: 'custom TRUSTY_SQUIRE_PROFILE override', configured: '  testing  ', expectedEnv: 'testing', expectedSessionProfile: 'testing', expectsOpencodeTarget: false },
-  { label: 'explicit default profile opt-in', configured: 'default', expectedEnv: 'default', expectedSessionProfile: undefined, expectsOpencodeTarget: true },
-])('applies $label uniformly across connect, server, and openSession', async ({ configured, expectedEnv, expectedSessionProfile, expectsOpencodeTarget }) => {
+  { label: 'default grunt profile', configured: undefined, expectedEnv: 'grunt', expectedSessionProfile: 'grunt', expectedAccountId: undefined },
+  { label: 'custom TRUSTY_SQUIRE_PROFILE override', configured: '  testing  ', expectedEnv: 'testing', expectedSessionProfile: 'testing', expectedAccountId: undefined },
+  { label: 'explicit default profile opt-in', configured: 'default', expectedEnv: 'default', expectedSessionProfile: undefined, expectedAccountId: 'acc_personal' },
+])('applies $label uniformly across connect, server, and openSession', async ({ configured, expectedEnv, expectedSessionProfile, expectedAccountId }) => {
   expect(resolveGruntSquireProfile({ TRUSTY_SQUIRE_PROFILE: configured })).toBe(expectedEnv);
   const invocations = join(directory, 'invocations.jsonl');
   await writeFile(join(packageDir, 'dist', 'bin.js'), `
@@ -56,6 +65,8 @@ it.each([
     await appendFile(${JSON.stringify(invocations)}, JSON.stringify({
       argv: process.argv.slice(2),
       profile: process.env.TRUSTY_SQUIRE_PROFILE,
+      accountId: process.env.TRUSTY_SQUIRE_ACCOUNT_ID,
+      profileDir: process.env.TRUSTY_SQUIRE_PROFILE_DIR,
       identity: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY,
     }) + '\\n');
     if (process.argv[2] === 'connect') {
@@ -69,7 +80,11 @@ it.each([
       await server.connect(new StdioServerTransport());
     }
   `);
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    TRUSTY_SQUIRE_ACCOUNT_ID: 'acc_personal',
+    TRUSTY_SQUIRE_PROFILE_DIR: '/personal/chrome-profile',
+  };
   if (configured === undefined) delete env.TRUSTY_SQUIRE_PROFILE;
   else env.TRUSTY_SQUIRE_PROFILE = configured;
 
@@ -102,16 +117,26 @@ it.each([
   const recorded = (await readFile(invocations, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as {
     argv: string[];
     profile?: string;
+    accountId?: string;
+    profileDir?: string;
     identity?: string;
   });
   expect(recorded).toHaveLength(2);
-  expect(recorded[0]).toMatchObject({ profile: expectedEnv });
+  expect(recorded[0]).toMatchObject({
+    profile: expectedEnv,
+    ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
+  });
+  if (!expectedAccountId) {
+    expect(recorded[0]!.accountId).toBeUndefined();
+    expect(recorded[0]!.profileDir).toBeUndefined();
+  }
   expect(recorded[0]!.argv).toContain('connect');
   expect(recorded[0]!.argv).toContain('--json');
-  expect(recorded[0]!.argv.includes('--target=opencode')).toBe(expectsOpencodeTarget);
+  expect(recorded[0]!.argv).not.toContain('--target=opencode');
   expect(recorded[1]).toEqual({
     argv: ['server'],
     profile: expectedEnv,
+    ...(expectedAccountId ? { accountId: expectedAccountId, profileDir: '/personal/chrome-profile' } : {}),
     identity: 'grunt setup',
   });
 });
@@ -246,4 +271,322 @@ it('reaps a native connect process that ignores cancellation', async () => {
   controller.abort(new Error('sign-in cancelled'));
   await stopped;
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+});
+
+it('honors resolved profile over inherited TRUSTY_SQUIRE_ACCOUNT_ID and ambient TRUSTY_SQUIRE_PROFILE, rejects conflicting account pins, and preserves legacy and profile-pinned OpenCode configs byte-for-byte', async () => {
+  const realSquireDir = fileURLToPath(new URL('../../node_modules/@trusty-squire/mcp', import.meta.url));
+  const realSquireEntry = join(realSquireDir, 'dist', 'server.js');
+  const homeDir = join(directory, 'home');
+  const xdgConfig = join(homeDir, '.config');
+  const squireDir = join(homeDir, '.trusty-squire');
+  const profilesDir = join(squireDir, 'profiles');
+  const sessionsDir = join(xdgConfig, 'trusty-squire', 'sessions');
+  const opencodeDir = join(xdgConfig, 'opencode');
+  await mkdir(join(profilesDir, 'grunt'), { recursive: true, mode: 0o700 });
+  await mkdir(join(profilesDir, 'testing'), { recursive: true, mode: 0o700 });
+  await mkdir(join(squireDir, 'chrome-profile'), { recursive: true, mode: 0o700 });
+  await mkdir(sessionsDir, { recursive: true, mode: 0o700 });
+  await mkdir(opencodeDir, { recursive: true, mode: 0o700 });
+
+  // Local Squire API stub validating tokens and returning per-account credentials.
+  const apiServer = createServer((req, res) => {
+    const auth = req.headers.authorization ?? '';
+    res.setHeader('Content-Type', 'application/json');
+    if (auth === 'Bearer tok_grunt') {
+      res.end(JSON.stringify({ account_id: 'acc_grunt', registry_enabled: true, consent_operator_inbox_otp: true, revision: 1 }));
+      return;
+    }
+    if (auth === 'Bearer tok_personal') {
+      res.end(JSON.stringify({ account_id: 'acc_personal', registry_enabled: true, consent_operator_inbox_otp: true, revision: 1 }));
+      return;
+    }
+    res.statusCode = 401;
+    res.end(JSON.stringify({ error: 'unauthorized' }));
+  });
+  await new Promise<void>(resolve => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const apiPort = (apiServer.address() as { port: number }).port;
+  const apiBase = `http://127.0.0.1:${apiPort}`;
+
+  // Minimal Squire RPC broker socket recording the opened profile and accountId for each openSession call.
+  const rpcSocket = join(directory, 'rpc-broker.sock');
+  const openedSessions: { profile?: string; accountId?: string }[] = [];
+  const rpcServer = createNetServer(socket => {
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id: string; method: string; params?: Record<string, unknown> };
+        if (msg.method === 'connect') {
+          socket.write(JSON.stringify({
+            id: msg.id,
+            result: {
+              version: 1,
+              clientId: 'client_1',
+              capabilities: { rpcV1: true, multiSessionV1: true, clientSdkV1: true },
+            },
+          }) + '\n');
+        } else if (msg.method === 'open') {
+          const acc = msg.params?.account as { accountId?: string } | undefined;
+          openedSessions.push({
+            ...(typeof msg.params?.profile === 'string' ? { profile: msg.params.profile } : {}),
+            ...(acc?.accountId ? { accountId: acc.accountId } : {}),
+          });
+          socket.write(JSON.stringify({
+            id: msg.id,
+            result: { sessionId: 'sess_1', observation: { session_id: 'sess_1', url: 'https://example.com', elements: [] } },
+          }) + '\n');
+        } else if (msg.method === 'close') {
+          socket.write(JSON.stringify({ id: msg.id, result: { closed: true } }) + '\n');
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => rpcServer.listen(rpcSocket, () => resolve()));
+
+  // Minimal MCP socket recording the relay handshake identity (profile + accountId).
+  const mcpSocket = join(directory, 'mcp-broker.sock');
+  const relayHandshakes: string[] = [];
+  const mcpServer = createNetServer(socket => {
+    let firstLine = true;
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (firstLine) {
+          firstLine = false;
+          relayHandshakes.push(line);
+          if (line.startsWith('\u0000trusty-squire-relay/1 ')) {
+            const parsed = JSON.parse(line.slice('\u0000trusty-squire-relay/1 '.length)) as { profile?: string };
+            if (parsed.profile) {
+              socket.write(JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'notifications/trusty-squire/relay_profile',
+                params: { profile: parsed.profile },
+              }) + '\n');
+            }
+          }
+          continue;
+        }
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line) as { id?: number | string; method?: string };
+        if (frame.method === 'initialize') {
+          socket.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } },
+          }) + '\n');
+        } else if (frame.method === 'tools/call') {
+          socket.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { content: [], structuredContent: { credentials: [] } },
+          }) + '\n');
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => mcpServer.listen(mcpSocket, () => resolve()));
+
+  try {
+    // Bind `grunt` -> acc_grunt (with Google cookie marker so connect settles provisioned) and `testing` -> acc_testing.
+    await writeFile(join(profilesDir, 'grunt', 'trusty-squire-broker-account.json'), JSON.stringify({ version: 1, accountId: 'acc_grunt' }));
+    await mkdir(join(profilesDir, 'grunt', 'Default'), { recursive: true, mode: 0o700 });
+    const Database = createRequire(realSquireEntry)('better-sqlite3') as new (path: string) => {
+      exec(sql: string): void;
+      close(): void;
+    };
+    const cookiesDb = new Database(join(profilesDir, 'grunt', 'Default', 'Cookies'));
+    cookiesDb.exec(`
+      CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER);
+      INSERT INTO cookies VALUES ('.google.com', 'SID', 'live', X'', 99999999999999999);
+    `);
+    cookiesDb.close();
+
+    await writeFile(join(sessionsDir, 'acc_grunt.json'), JSON.stringify({
+      account_id: 'acc_grunt',
+      agent_session_token: 'tok_grunt',
+      machine_token: 'mt_grunt',
+      api_base_url: apiBase,
+      registry_base_url: apiBase,
+      agent_identity: 'grunt setup',
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+      paired_at: '2026-12-14T00:00:00.000Z',
+      saved_at: '2026-12-14T00:00:00.000Z',
+    }), { mode: 0o600 });
+    await writeFile(join(sessionsDir, 'acc_personal.json'), JSON.stringify({
+      account_id: 'acc_personal',
+      agent_session_token: 'tok_personal',
+      machine_token: 'mt_personal',
+      api_base_url: apiBase,
+      registry_base_url: apiBase,
+      agent_identity: 'opencode',
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+      paired_at: '2026-12-14T00:00:00.000Z',
+      saved_at: '2026-12-14T00:00:00.000Z',
+    }), { mode: 0o600 });
+    await writeFile(join(xdgConfig, 'trusty-squire', 'session.json'), await readFile(join(sessionsDir, 'acc_personal.json')), { mode: 0o600 });
+
+    const opencodePath = join(opencodeDir, 'opencode.json');
+    const legacyOpencode = '{\n  // user comment\n  "mcp": {\n    "trusty-squire": {\n      "type": "local",\n      "command": ["npx", "@trusty-squire/mcp", "server"]\n    }\n  }\n}\n';
+    const profileOnlyOpencode = '{\n  "mcp": {\n    "squire": {\n      "type": "local",\n      "command": ["npx", "@trusty-squire/mcp", "server"],\n      "environment": {\n        "TRUSTY_SQUIRE_PROFILE": "personal"\n      }\n    }\n  }\n}\n';
+
+    // Inherit personal TRUSTY_SQUIRE_ACCOUNT_ID in ambient process.env.
+    vi.stubEnv('TRUSTY_SQUIRE_ACCOUNT_ID', 'acc_personal');
+
+    for (const expectedOpencode of [legacyOpencode, profileOnlyOpencode]) {
+      await writeFile(opencodePath, expectedOpencode, { mode: 0o600 });
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        XDG_CONFIG_HOME: xdgConfig,
+        TRUSTY_SQUIRE_PROFILES_DIR: profilesDir,
+        TRUSTY_SQUIRE_API_BASE: apiBase,
+        TRUSTY_SQUIRE_MCP_SOCKET: mcpSocket,
+        TRUSTY_SQUIRE_ACCOUNT_ID: 'acc_personal',
+      };
+      delete env.TRUSTY_SQUIRE_BROKER_SOCKET;
+      delete env.TRUSTY_SQUIRE_PROFILE;
+
+      const conn = await connectSignupBrowser({
+        directory,
+        signal: new AbortController().signal,
+        noHuman: true,
+        options: { packagedDir: realSquireDir, bundled: false, autoUpdate: false, env },
+      });
+      expect(await readFile(opencodePath, 'utf8')).toBe(expectedOpencode);
+
+      const vault = await conn.openVault!();
+      try {
+        await vault.call('list_credentials', { fields: 'summary' });
+      } finally {
+        await vault.close();
+      }
+
+      const browser = await conn.openSession({ url: 'https://example.com', socketPath: rpcSocket });
+      await browser.close();
+
+      // Reject conflicting account pins before touching the broker.
+      const countBeforeConflict = openedSessions.length;
+      await expect(conn.openSession({
+        url: 'https://example.com',
+        socketPath: rpcSocket,
+        account: { accountId: 'acc_personal', agentSessionToken: 'tok_personal', apiBaseUrl: apiBase },
+      })).rejects.toThrow(/bound to account acc_grunt, not acc_personal/);
+      expect(openedSessions).toHaveLength(countBeforeConflict);
+    }
+
+    // Verify openSession used profile 'grunt' and account 'acc_grunt' (never acc_personal).
+    expect(openedSessions).toEqual([
+      { profile: 'grunt', accountId: 'acc_grunt' },
+      { profile: 'grunt', accountId: 'acc_grunt' },
+    ]);
+    // Verify relay handshakes pinned profile 'grunt' with NO inherited accountId.
+    const nonProbeHandshakes = relayHandshakes.filter(line => line.startsWith('\u0000trusty-squire-relay/1 ')).map(line =>
+      JSON.parse(line.slice('\u0000trusty-squire-relay/1 '.length)) as { profile?: string; accountId?: string }
+    );
+    expect(nonProbeHandshakes.length).toBeGreaterThanOrEqual(2);
+    for (const hs of nonProbeHandshakes) {
+      expect(hs.profile).toBe('grunt');
+      expect(hs.accountId).toBeUndefined();
+    }
+
+    // Separate run: ambient process.env.TRUSTY_SQUIRE_PROFILE = 'testing', while options.env selects 'default'.
+    vi.stubEnv('TRUSTY_SQUIRE_PROFILE', 'testing');
+    const defaultOptConn = await connectSignupBrowser({
+      directory,
+      signal: new AbortController().signal,
+      noHuman: true,
+      options: {
+        packagedDir: realSquireDir,
+        bundled: false,
+        autoUpdate: false,
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          XDG_CONFIG_HOME: xdgConfig,
+          TRUSTY_SQUIRE_PROFILES_DIR: profilesDir,
+          TRUSTY_SQUIRE_BROKER_SOCKET: rpcSocket,
+          TRUSTY_SQUIRE_MCP_SOCKET: mcpSocket,
+          TRUSTY_SQUIRE_PROFILE: 'default',
+          TRUSTY_SQUIRE_ACCOUNT_ID: '',
+        },
+      },
+    });
+    openedSessions.length = 0;
+    const defaultBrowser = await defaultOptConn.openSession({ url: 'https://example.com' });
+    await defaultBrowser.close();
+    expect(openedSessions).toEqual([{}]);
+  } finally {
+    await new Promise<void>(resolve => mcpServer.close(() => resolve()));
+    await new Promise<void>(resolve => rpcServer.close(() => resolve()));
+    await new Promise<void>(resolve => apiServer.close(() => resolve()));
+  }
+});
+
+it('surfaces a broker upgrade error before reporting connected when the running broker lacks the profile handshake', async () => {
+  const realSquireDir = fileURLToPath(new URL('../../node_modules/@trusty-squire/mcp', import.meta.url));
+  const legacyMcpSocket = join(directory, 'legacy-mcp.sock');
+  const legacyMcpServer = createNetServer(socket => {
+    let firstLine = true;
+    let buf = '';
+    socket.setEncoding('utf8');
+    socket.on('data', chunk => {
+      buf += chunk;
+      let idx: number;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        if (firstLine) {
+          firstLine = false;
+          // Legacy 1.4.0 broker treats the first line as a plain agentId and emits no relay_profile ack.
+          continue;
+        }
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line) as { id?: number | string; method?: string };
+        if (frame.method === 'initialize') {
+          socket.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'legacy', version: '1.4.0' } },
+          }) + '\n');
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => legacyMcpServer.listen(legacyMcpSocket, () => resolve()));
+
+  try {
+    const squire = new BrowserSquire({
+      directory,
+      squireOptions: {
+        packagedDir: realSquireDir,
+        bundled: false,
+        autoUpdate: false,
+        env: {
+          ...process.env,
+          HOME: join(directory, 'home'),
+          TRUSTY_SQUIRE_BROKER_SOCKET: join(directory, 'absent-rpc.sock'),
+          TRUSTY_SQUIRE_MCP_SOCKET: legacyMcpSocket,
+        },
+      },
+    });
+    try {
+      await expect(squire.connect()).rejects.toThrow(/does not support TRUSTY_SQUIRE_PROFILE=grunt.*@trusty-squire\/mcp@1\.4\.1-rc\.8 connect --profile-name=grunt/);
+    } finally {
+      await squire.close();
+    }
+  } finally {
+    await new Promise<void>(resolve => legacyMcpServer.close(() => resolve()));
+  }
 });

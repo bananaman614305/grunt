@@ -10,8 +10,8 @@ export interface DependencyEnv {
   env?: NodeJS.ProcessEnv;
 }
 
-export const SQUIRE_CONNECT_COMMAND = 'npx @trusty-squire/mcp connect --profile-name=grunt';
-export const SQUIRE_UPDATE_COMMAND = 'npx @trusty-squire/mcp@latest connect --profile-name=grunt';
+export const SQUIRE_CONNECT_COMMAND = 'npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt';
+export const SQUIRE_UPDATE_COMMAND = 'npx @trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt';
 
 const HARNESS_INSTALL_COMMANDS: Record<string, string> = {
   pi: 'npm install --global @earendil-works/pi-coding-agent',

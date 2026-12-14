@@ -50,6 +50,11 @@ async function writeFakeSquirePackage(
     options.clientBody ?? `export function openSession() {}\nexport const SDK_MARKER = ${JSON.stringify(marker)};\nexport const SDK_VERSION = ${JSON.stringify(version)};\n`,
     { mode: 0o600 }
   );
+  await writeFile(
+    join(distDir, 'profile-env.js'),
+    'export function resolveProfileFromEnv(env = process.env) { const v = (env.TRUSTY_SQUIRE_PROFILE ?? "").trim(); return !v || v === "default" ? undefined : v; }\nexport async function resolveProfileAccountId(p) { return p; }\n',
+    { mode: 0o600 }
+  );
   await writeFile(join(distDir, 'bin.js'), 'export default {};\n', { mode: 0o600 });
 }
 
@@ -386,6 +391,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     await mkdir(aliasDir, { recursive: true });
     await writeFile(join(root, 'hint-alias', 'package.json'), JSON.stringify({ name: SQUIRE_PACKAGE_NAME, version: '1.2.4' }));
     await symlink(join(managedDir, 'dist', 'client.js'), join(aliasDir, 'client.js'));
+    await symlink(join(managedDir, 'dist', 'profile-env.js'), join(aliasDir, 'profile-env.js'));
     await writeFile(join(aliasDir, 'bin.js'), 'throw new Error("hint executable must not win");\n');
     await writeFile(join(configDir, 'squire-client-path'), join(aliasDir, 'bin.js'), { mode: 0o600 });
 
@@ -437,6 +443,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
         version: packaged!.version
       }));
       await symlink(packaged!.clientEntry, join(hintedDist, 'client.js'));
+      await symlink(join(packaged!.packageDir, 'dist', 'profile-env.js'), join(hintedDist, 'profile-env.js'));
       hintedBin = join(hintedDist, 'bin.js');
       await writeFile(hintedBin, 'throw new Error("aliased hint executable must not replace packaged SDK");\n');
     }
@@ -494,6 +501,32 @@ describe('on-need @trusty-squire/mcp updates', () => {
       run: installer.run,
       now: () => 1_700_000_000_000
     })).rejects.toThrow('must support the native browser client');
+  });
+
+  it('skips an older pre-profile daemon SDK hint in favor of the bundled profile-capable SDK and refuses standalone pre-profile SDKs', async () => {
+    const preProfileHintDir = join(root, 'hinted-pre-profile-1.4.0');
+    await mkdir(join(preProfileHintDir, 'dist'), { recursive: true });
+    await writeFile(join(preProfileHintDir, 'package.json'), JSON.stringify({
+      name: SQUIRE_PACKAGE_NAME,
+      version: '1.4.0',
+      type: 'module'
+    }));
+    await writeFile(join(preProfileHintDir, 'dist', 'client.js'), 'export function openSession() {}\nexport const SDK_MARKER = "pre-profile-1.4.0";\n');
+    await writeFile(join(preProfileHintDir, 'dist', 'bin.js'), 'export default {};\n');
+    await writeFile(join(configDir, 'squire-client-path'), join(preProfileHintDir, 'dist', 'bin.js'), { mode: 0o600 });
+
+    // With implicit packaged 1.4.1-rc.8 available, bundled mode skips the pre-profile 1.4.0 hint and selects packaged.
+    const candidates = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    expect(candidates[0]?.source).toBe('packaged');
+    const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
+    expect(loaded.entry.source).toBe('packaged');
+
+    // Without a profile-capable fallback, loadSquireClient fails closed before connecting.
+    await expect(loadSquireClient(configDir, {
+      bundled: true,
+      packagedDir: null,
+      autoUpdate: false
+    })).rejects.toThrow('@trusty-squire/mcp@1.4.1-rc.8 connect --profile-name=grunt');
   });
 
   it('stops after an SDK import aborts the caller signal', async () => {
@@ -710,6 +743,7 @@ const distDir = join(pkgDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version, type: 'module' }));
 writeFileSync(join(distDir, 'bin.js'), 'export default {};\\n');
+writeFileSync(join(distDir, 'profile-env.js'), 'export function resolveProfileFromEnv() {}\\nexport async function resolveProfileAccountId(p) { return p; }\\n');
 writeFileSync(join(distDir, 'client.js'), 'export function openSession() {}\\nexport const SDK_MARKER = ' + JSON.stringify('win-managed-' + version) + ';\\nexport const SDK_VERSION = ' + JSON.stringify(version) + ';\\n');
 `,
       { mode: 0o600 }
