@@ -40,7 +40,10 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response('ok')));
   fixture.serviceEnvironment = '';
   fixture.copy.mockImplementation(async (source: string, destination: string) => writeFile(destination, basename(source)));
-  fixture.execFile.mockImplementation(async () => ({ stdout: fixture.serviceEnvironment, stderr: '' }));
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? '' : fixture.serviceEnvironment,
+    stderr: ''
+  }));
   fixture.controller = new AbortController();
   directory = await mkdtemp(join(tmpdir(), 'grunt-install-cancel-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', join(directory, 'grunt'));
@@ -203,7 +206,10 @@ it('adds a provider to the running daemon with the same unit and runtime', async
   const runtime = await stat(join(config, 'runtime/daemon.mjs'));
   fixture.spawn.mockClear(); fixture.copy.mockClear();
   fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
-    stdout: args.includes('ActiveState') ? 'active' : `GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`, stderr: ''
+    stdout: args.includes('ActiveState') ? 'active'
+      : args.includes('EnvironmentFiles') || args.includes('UnsetEnvironment') ? ''
+      : `GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`,
+    stderr: ''
   }));
   fixture.serve.mockReturnValue({ close: vi.fn() });
   vi.spyOn(AntseedVikey.prototype, 'available').mockResolvedValue(true);

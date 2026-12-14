@@ -1,16 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { acquireProcessLease } from './lease-lock.js';
 import { ensurePrivateDirectory, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { hashPattern as digest, headPattern, object as record, pathWithin, requestIdPattern, safeRelative } from './verification.js';
 
-export const isGitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
-export const isUuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+export const isGitSha = (value: unknown): value is string => typeof value === 'string' && headPattern.test(value);
+export const isUuid = (value: unknown): value is string => typeof value === 'string' && requestIdPattern.test(value);
 export const isGithubPagesUrl = (value: unknown): value is string => typeof value === 'string' && /^https:\/\/[a-zA-Z0-9.-]+\.github\.io\/[a-zA-Z0-9._/-]*$/.test(value);
 
-const digest = /^[a-f0-9]{64}$/;
 const branch = /^(?!\/)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}(?<!\/)(?<!\.lock)$/;
-const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 /** Review evidence recorded by the builder over the channel (the host runs no reviewer). Records written before that
  * carry extra reviewer fields; only `verdict` is read from them. */
@@ -110,10 +109,6 @@ export function publicationPolicy(value: PublicationPolicy): PublicationPolicy {
     || value.maxScreenedCommits !== undefined && (!Number.isSafeInteger(value.maxScreenedCommits) || value.maxScreenedCommits < 1 || value.maxScreenedCommits > 100000)) throw new Error('Invalid trusted publication policy.');
   return structuredClone(value);
 }
-export function safeRelative(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length < 4096 && !isAbsolute(value)
-    && !value.includes('\\') && !value.includes('\0') && value.split('/').every(x => x !== '.' && x !== '..' && x !== '' && x !== '.git');
-}
 function request(value: unknown, policy: PublicationPolicy): PublicationRequest {
   const v = record(value);
   if (Object.keys(v).some(x => !['head', 'branch', 'title', 'body', 'verificationIds'].includes(x))
@@ -160,8 +155,7 @@ export class PublicationQueue {
   static async open(options: PublicationOptions) {
     const policy = publicationPolicy(options.policy), project = await realpath(policy.projectRoot);
     if (project !== policy.projectRoot || !isAbsolute(options.directory)) throw new Error('Publication paths must be canonical and host supplied.');
-    const relativeState = relative(project, options.directory);
-    if (!relativeState || !(relativeState === '..' || relativeState.startsWith('../') || isAbsolute(relativeState))) throw new Error('Keep publication authority outside the project.');
+    if (pathWithin(project, options.directory)) throw new Error('Keep publication authority outside the project.');
     await privateDirectory(options.directory);
     if (await realpath(options.directory) !== options.directory) throw new Error('Publication authority must not traverse symlinks.');
     return new PublicationQueue({ ...options, policy });

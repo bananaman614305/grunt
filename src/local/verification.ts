@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runSafeGitSync } from './git.js';
-import { ensurePrivateDirectory, hasOwnerMode, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { canonicalJson as canonical } from '../model-gate.js';
 
 export const hashPattern = /^[a-f0-9]{64}$/;
@@ -15,6 +15,10 @@ export const pathWithin = (root: string, path: string) => {
   const rel = relative(root, path);
   return path === root || rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 };
+export function safeRelative(value: unknown, maxLength = 4095): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength && !isAbsolute(value)
+    && !value.includes('\\') && !value.includes('\0') && value.split('/').every(x => x !== '.' && x !== '..' && x !== '' && x !== '.git');
+}
 const digest = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex');
 export interface VerificationInput { checkId: string; mode: 'scoped' | 'release'; planId?: string; artifactPaths: string[] }
 export interface VerificationCheck { id: string; command: string; timeoutSeconds?: number; artifactPaths?: string[] }
@@ -32,7 +36,7 @@ export function parseVerificationInput(value: unknown): VerificationInput {
   if (Object.keys(v).some(k => !['checkId', 'mode', 'planId', 'artifactPaths'].includes(k)) || typeof v.checkId !== 'string' || !idPattern.test(v.checkId)
     || !['scoped', 'release'].includes(String(v.mode)) || v.planId !== undefined && (typeof v.planId !== 'string' || !idPattern.test(v.planId))) throw new Error('Verification needs a bounded check id, mode and optional trusted plan id.');
   const paths = v.artifactPaths ?? [];
-  if (!Array.isArray(paths) || paths.length > 32 || paths.some(p => typeof p !== 'string' || !p || p.length > 1024 || isAbsolute(p) || p.includes('\\') || p.includes('\0') || p.split('/').some(s => !s || s === '.' || s === '..' || s === '.git'))) throw new Error('Verification artifacts must be bounded project-relative paths without symlinks or traversal.');
+  if (!Array.isArray(paths) || paths.length > 32 || paths.some(p => !safeRelative(p, 1024))) throw new Error('Verification artifacts must be bounded project-relative paths without symlinks or traversal.');
   return { checkId: v.checkId, mode: v.mode as VerificationInput['mode'], ...(v.planId ? { planId: v.planId as string } : {}), artifactPaths: [...new Set(paths as string[])].sort() };
 }
 export function verificationPlanDigest(plan: VerificationPlan): string {
@@ -154,7 +158,6 @@ export function authenticVerificationReceipt(receipt: VerificationReceipt, key: 
   if (typeof receipt.signature !== 'string' || !hashPattern.test(receipt.signature) || key.byteLength < 32) return false;
   return timingSafeEqual(Buffer.from(receipt.signature, 'hex'), Buffer.from(createHmac('sha256', key).update(signingBody(receipt)).digest('hex'), 'hex'));
 }
-export const ownerOnly = (st: Parameters<typeof hasOwnerMode>[0]) => hasOwnerMode(st, 0, 0o077);
 
 /**
  * Creates a verification channel or authority directory and fails unless it is

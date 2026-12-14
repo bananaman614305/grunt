@@ -79,3 +79,22 @@ export function serviceEntryReplacement(contents: string, linux: boolean, previo
 export function systemdServiceProperty(read: (binary: string, args: string[]) => Promise<string>, property: string): Promise<string> {
   return read('systemctl', ['--user', 'show', `${SERVICE_NAME}.service`, '-p', property, '--value']);
 }
+
+export function parseUnsetEnvironment(unset: string): ReadonlySet<string> {
+  return new Set(serviceEnvironmentTokens(unset).map(value => value.split('=', 1)[0]!));
+}
+
+export async function readSystemdServiceEnvironment(
+  read: (binary: string, args: string[]) => Promise<string>
+): Promise<{ env: NodeJS.ProcessEnv; hasEnvironmentFiles: boolean; unsetKeys: ReadonlySet<string> }> {
+  const [envValue, files, unset] = await Promise.all([
+    systemdServiceProperty(read, 'Environment'),
+    systemdServiceProperty(read, 'EnvironmentFiles'),
+    systemdServiceProperty(read, 'UnsetEnvironment')
+  ]);
+  return {
+    env: serviceEnvironment(envValue),
+    hasEnvironmentFiles: Boolean(files.trim()),
+    unsetKeys: parseUnsetEnvironment(unset)
+  };
+}

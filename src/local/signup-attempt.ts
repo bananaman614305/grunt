@@ -7,6 +7,7 @@ import { gruntEnv } from '../brand.js';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
+import { AUTOMATIC_POOL_FILE } from './automatic-pool.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
@@ -20,7 +21,7 @@ import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, isPreservableAcquireFailure, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
-import { sanitizeSquireReason } from './setup-squire.js';
+import { redactUntrustedText } from './setup-squire.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { logRecoveredError } from './debug-log.js';
 import { SourceError } from './source-contract.js';
@@ -125,10 +126,11 @@ export function currentAttemptTracker(): SignupAttemptRollbackTracker | undefine
 
 function isCancelledError(error: unknown): boolean {
   if (error instanceof SourceError && error.code === 'cancelled') return true;
-  if (error instanceof Error && (error.name === 'AbortError' || /\b(?:cancelled|aborted)\b/i.test(error.message))) {
-    return error.name === 'AbortError' || error.message === 'Provider signup cancelled' || error.message === 'Provider setup session ended';
-  }
-  return false;
+  return error instanceof Error && (
+    error.name === 'AbortError'
+    || error.message === 'Provider signup cancelled'
+    || error.message === 'Provider setup session ended'
+  );
 }
 
 const EXCLUDED_STATE_FILES = new Set([
@@ -137,7 +139,7 @@ const EXCLUDED_STATE_FILES = new Set([
   'data-sharing-consent.json',
   'registry.json',
   'installed-sources.json',
-  'automatic-pool.json',
+  AUTOMATIC_POOL_FILE,
   'telemetry-setup.json',
   'installed-port.json',
   GRUNT_SIGNUP_SESSION_FILE
@@ -481,21 +483,21 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
   const resolveFailureReason = (error: unknown, explicitReason?: string): string => {
     if (explicitReason) {
       const ownerReason = classifyOwnerActionStop(explicitReason);
-      return ownerReason ?? (sanitizeSquireReason(explicitReason) || 'setup failed');
+      return ownerReason ?? (redactUntrustedText(explicitReason) || 'setup failed');
     }
     const squireReason = options.preferDirectFailureReason ? undefined : squire?.signupFailure?.(id);
     if (squireReason) {
       const ownerReason = classifyOwnerActionStop(squireReason);
-      return ownerReason ?? (sanitizeSquireReason(squireReason) || 'setup failed');
+      return ownerReason ?? (redactUntrustedText(squireReason) || 'setup failed');
     }
     const base = setupFailureReason(error);
-    return sanitizeSquireReason(base) || 'setup failed';
+    return redactUntrustedText(base) || 'setup failed';
   };
 
   const logDebugFailure = (reason: string) => {
     if (gruntEnv('SETUP_DEBUG') === '1') {
       const detail = squire?.signupFailureDetail?.(id);
-      const safeDetail = detail ? sanitizeSquireReason(detail) : undefined;
+      const safeDetail = detail ? redactUntrustedText(detail) : undefined;
       console.error(`grunt setup: ${id}: ${reason}${safeDetail ? ` (squire ${safeDetail})` : ''}`);
     }
   };
@@ -509,7 +511,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     if (opts.cancelBrowser) await cancelBrowserOnce();
     if (!opts.preserveCredential || status === 'cancelled') await tracker.rollback();
     await holdLease();
-    const safeReason = reason ? (sanitizeSquireReason(reason) || (status === 'cancelled' ? 'cancelled' : 'setup failed')) : undefined;
+    const safeReason = reason ? (redactUntrustedText(reason) || (status === 'cancelled' ? 'cancelled' : 'setup failed')) : undefined;
     if (status !== 'cancelled' && safeReason) logDebugFailure(safeReason);
     return { id, status, reused: false, ...(safeReason ? { reason: safeReason } : {}), stage };
   };

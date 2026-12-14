@@ -37,47 +37,65 @@ export function piPathFallbacks(path: string): string[] {
   ])];
 }
 
-export function resolveExistingPiPath(input: string, cwd: string, options: { literalFirst?: boolean } = {}): string {
-  if (options.literalFirst) {
-    const literal = resolve(isAbsolute(input) ? input : join(cwd, input));
-    if (existsSync(literal)) return literal;
-  }
+export function resolveExistingPiPath(input: string, cwd: string): string {
   const resolved = resolvePiPath(input, cwd);
   if (existsSync(resolved)) return resolved;
   return piPathFallbacks(resolved).find(candidate => existsSync(candidate)) ?? resolved;
 }
 
-export function detectPiImageMime(buffer: Buffer, options: { broadFormats?: boolean } = {}): string | null {
-  const broad = options.broadFormats === true;
-  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return broad || buffer[3] !== 0xf7 ? 'image/jpeg' : null;
-  }
-  const pngSignature = buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  if (broad && pngSignature) return 'image/png';
-  if (buffer.length >= 16 && pngSignature && buffer.subarray(12, 16).toString('ascii') === 'IHDR') {
-    let offset = 8;
-    while (offset + 8 <= buffer.length) {
-      const length = buffer.readUInt32BE(offset);
-      const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
-      if (type === 'acTL') return broad ? 'image/png' : null;
-      if (type === 'IDAT') return 'image/png';
-      const next = offset + 8 + length + 4;
-      if (next <= offset || next > buffer.length) return null;
-      offset = next;
-    }
-    return 'image/png';
-  }
+export function resolveLiteralOrPiPath(input: string, cwd: string): string {
+  const literal = resolve(isAbsolute(input) ? input : join(cwd, input));
+  if (existsSync(literal)) return literal;
+  return resolveExistingPiPath(input, cwd);
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const isJpegHeader = (buffer: Buffer) => buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+const hasPngSignature = (buffer: Buffer) => buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_SIGNATURE);
+
+function detectCommonImageMime(buffer: Buffer): 'image/gif' | 'image/webp' | null {
   const head6 = buffer.subarray(0, 6).toString('ascii');
   if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif';
   if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
-  if (!broad && buffer.length >= 26 && buffer.subarray(0, 2).toString('ascii') === 'BM') return 'image/bmp';
   return null;
+}
+
+function isStaticPng(buffer: Buffer): boolean {
+  if (buffer.length < 16 || !hasPngSignature(buffer) || buffer.subarray(12, 16).toString('ascii') !== 'IHDR') return false;
+  let offset = 8;
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    if (type === 'acTL') return false;
+    if (type === 'IDAT') return true;
+    const next = offset + 8 + length + 4;
+    if (next <= offset || next > buffer.length) return false;
+    offset = next;
+  }
+  return true;
+}
+
+/** Sniff image formats for Pi's read tool (excludes JPEG-LS and APNG, includes BMP). */
+export function detectPiReadImageMime(buffer: Buffer): string | null {
+  if (isJpegHeader(buffer)) return buffer[3] !== 0xf7 ? 'image/jpeg' : null;
+  if (isStaticPng(buffer)) return 'image/png';
+  const common = detectCommonImageMime(buffer);
+  if (common) return common;
+  if (buffer.length >= 26 && buffer.subarray(0, 2).toString('ascii') === 'BM') return 'image/bmp';
+  return null;
+}
+
+/** Sniff web image formats for Pi's look tool (JPEG, PNG/APNG, GIF, WebP). */
+export function detectPiWebImageMime(buffer: Buffer): string | null {
+  if (isJpegHeader(buffer)) return 'image/jpeg';
+  if (hasPngSignature(buffer)) return 'image/png';
+  return detectCommonImageMime(buffer);
 }
 
 export async function sniffPiImageMime(file: { read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }> }): Promise<string | null> {
   const buffer = Buffer.alloc(IMAGE_SNIFF_BYTES);
   const { bytesRead } = await file.read(buffer, 0, IMAGE_SNIFF_BYTES, 0);
-  return detectPiImageMime(buffer.subarray(0, bytesRead));
+  return detectPiReadImageMime(buffer.subarray(0, bytesRead));
 }
 
 export const PI_READ_MORE_BANNER = (remaining: number, offset: number) => `[${remaining} more lines in file. Use offset=${offset} to continue.]`;
@@ -85,5 +103,9 @@ export const PI_READ_WINDOW_BANNER = (first: number, last: number, total: number
   `[Showing lines ${first}-${last} of ${total}${reason}. Use offset=${last + 1} to continue.]`;
 export const PI_READ_BANNER_LINE_RE = /^\[(?:Showing lines \d+-\d+ of \d+(?: \([^\]]*\))?\. |\d+ more lines in file\. )Use offset=\d+ to continue\.\]$/;
 export const PI_READ_CONTINUATION_RE = new RegExp(`\\n\\n${PI_READ_BANNER_LINE_RE.source.slice(1, -1)}$`);
+export const PI_OUTLINE_BANNER = (filePath: string, totalLines: number) =>
+  `[Outline of ${filePath} (${totalLines} lines) — showing structure instead of full dump. Use read({ path: ${JSON.stringify(filePath)}, offset: <start>, limit: <count> }) to inspect lines, or full: true for the entire file.]`;
+export const PI_OUTLINE_OMITTED_BANNER = (omitted: number, filePath: string) =>
+  `[... ${omitted} more outline entries omitted; use read({ path: ${JSON.stringify(filePath)}, offset, limit }) to inspect specific sections.]`;
 export const PI_OUTLINE_BANNER_LINE_RE = /^\[Outline of .+ \(\d+ lines\) — .*\]$/;
 export const PI_OUTLINE_OMITTED_BANNER_LINE_RE = /^\[\.\.\. \d+ more outline entries omitted; .*\]$/;

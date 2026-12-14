@@ -10,7 +10,7 @@ import { runCommand, updateRuntime } from './update.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import type { UpdateRun, UpdateOptions } from './update.js';
 import { beginSetupSession } from './setup-session.js';
-import { PI_MODEL_COMPAT } from './harnesses.js';
+import { PI_MODEL_COMPAT } from './pi-setup.js';
 import { writeWindowsLauncher } from './windows-service.js';
 
 const cleanup = vi.hoisted(() => ({ fail: false }));

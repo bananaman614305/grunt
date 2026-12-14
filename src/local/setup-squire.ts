@@ -112,10 +112,6 @@ export function redactUntrustedText(value: string, options: UntrustedTextRedacti
     .trim();
 }
 
-export function sanitizeSquireReason(value: string): string {
-  return redactUntrustedText(value);
-}
-
 export interface SquireApiKeyLookup {
   service: string;
   label: string;

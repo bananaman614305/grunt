@@ -22,27 +22,34 @@ const publicModels = {
   zai: 'https://api.z.ai/api/paas/v4/models'
 };
 
+function isIncompleteCatalog(value) {
+  return Boolean(
+    value.incomplete === true
+    || value.complete === false
+    || value.has_more
+    || value.next
+    || value.nextPageToken
+    || value.next_page_token
+  );
+}
+
 function hasCompleteCatalog(catalogProbe) {
   if (!catalogProbe || typeof catalogProbe !== 'object' || catalogProbe.status !== 'ok') return false;
-  if (
-    catalogProbe.incomplete === true
-    || catalogProbe.complete === false
-    || catalogProbe.has_more
-    || catalogProbe.next
-    || catalogProbe.nextPageToken
-    || catalogProbe.next_page_token
-  ) {
-    return false;
-  }
+  if (isIncompleteCatalog(catalogProbe)) return false;
   return Array.isArray(catalogProbe.models)
     && catalogProbe.models.every(id => typeof id === 'string' && id.length > 0);
 }
 
+function adapterMigration(registry, adapter) {
+  const id = typeof adapter === 'string' ? adapter : adapter?.id;
+  return (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
+    ?? registry?.openAiMigrations?.[id]
+    ?? registry?.declarativeMigrations?.[id];
+}
+
 export function endpoint(registry, adapter) {
   const id = typeof adapter === 'string' ? adapter : adapter.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry.openAiMigrations?.[id]
-    ?? registry.declarativeMigrations?.[id];
+  const api = adapterMigration(registry, adapter);
   const path = api?.modelsEndpoint ?? api?.compatibleApi?.catalogAvailabilityPath;
   if (api?.baseUrl && path && !path.includes('{')) return new URL(path, api.baseUrl).href;
   return publicModels[id];
@@ -279,7 +286,6 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
   const nowMs = toTimestampMs(now);
   const nowIso = new Date(nowMs).toISOString();
 
-  // A successful signup or explicit gate-clear report clears the recorded gate.
   if (isGateClearedProbe(liveProbe)) {
     return { id: candidate.id, eligible: true, status: 'eligible', ...(savedGate ? { gateClearedAt: nowIso } : {}) };
   }
@@ -400,18 +406,11 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
 }
 
 function zeroPriceCheckMode(registry, adapter) {
-  const id = typeof adapter === 'string' ? adapter : adapter?.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry?.openAiMigrations?.[id]
-    ?? registry?.declarativeMigrations?.[id];
-  return api?.zeroPriceCheck;
+  return adapterMigration(registry, adapter)?.zeroPriceCheck;
 }
 
 function accountCoveredOffer(registry, adapter) {
-  const id = typeof adapter === 'string' ? adapter : adapter?.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry?.openAiMigrations?.[id]
-    ?? registry?.declarativeMigrations?.[id];
+  const api = adapterMigration(registry, adapter);
   const compat = api?.compatibleApi;
   if (api?.zeroPriceCheck !== 'none' || !compat?.billingChecks?.length) return undefined;
   return servedModelCheck(compat);
@@ -432,7 +431,7 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
   if (priorEvidence) return priorEvidence.endpoint;
   const known = endpoint(registry, { id });
   if (known) return known;
-  const migration = registry.openAiMigrations?.[id] ?? registry.declarativeMigrations?.[id];
+  const migration = adapterMigration(registry, id);
   if (migration?.baseUrl) return new URL('/v1/models', migration.baseUrl).href;
   return undefined;
 }
@@ -449,7 +448,7 @@ export function frontierOffer(row) {
 
 export function parseCatalogProbe(body, http = 200) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string')
-    || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) {
+    || isIncompleteCatalog(body)) {
     return { status: 'incomplete catalog' };
   }
   const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
@@ -813,7 +812,7 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 
 function effectiveAdapter(registry, adapter) {
   if (adapter.install !== `builtin:${adapter.id}`) return adapter;
-  const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
+  const migration = adapterMigration(registry, adapter.id);
   const catalogModel = migration?.catalog?.equals?.id;
   if ((!adapter.model && !adapter.models) || typeof catalogModel !== 'string') return adapter;
   const { models: _models, ...rest } = adapter;

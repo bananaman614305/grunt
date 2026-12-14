@@ -5,7 +5,7 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type * as Prompts from '@clack/prompts';
@@ -15,9 +15,10 @@ import { SetupTable } from './setup-table.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
-import { chooseSetupHarness, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest } from './wizard.js';
+import { chooseSetupHarness, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installBackgroundService, installService, smokeTest } from './wizard.js';
+import { AUTOMATIC_POOL_FILE } from './automatic-pool.js';
 import { createLocalApp } from './api.js';
-import { configurePi } from './harnesses.js';
+import { configurePi } from './pi-setup.js';
 import { Sources, SourceError } from './source.js';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
@@ -999,4 +1000,49 @@ it.each([true, false])('uses Pi directly without select prompt and auto-installs
   expect(statuses).toEqual([piOnPath ? 'ready' : 'installed']);
   if (piOnPath) expect(childProcess.spawn).not.toHaveBeenCalled();
   else expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+});
+
+it.skipIf(process.platform !== 'linux').each([
+  { label: 'EnvironmentFiles override', envFiles: '/etc/grunt.env (ignore_errors=no)', unsetEnv: '' },
+  { label: 'UnsetEnvironment=GRUNT_SOURCES', envFiles: '', unsetEnv: 'GRUNT_SOURCES' }
+])('installBackgroundService skips automatic-pool receipt when systemd sets $label', async ({ envFiles, unsetEnv }) => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-wizard-env-guard-'));
+  const config = join(dir, 'grunt');
+  const xdg = join(dir, 'xdg');
+  const bin = join(dir, 'bin');
+  await mkdir(config, { recursive: true, mode: 0o700 });
+  await mkdir(join(xdg, 'systemd', 'user'), { recursive: true, mode: 0o700 });
+  await mkdir(bin, { recursive: true, mode: 0o700 });
+  const entry = join(config, 'runtime', 'daemon.mjs');
+  await writeFile(
+    join(xdg, 'systemd', 'user', 'grunt.service'),
+    `[Service]\nExecStart="${process.execPath}" "${entry}"\nEnvironment="GRUNT_CONFIG_DIR=${config}"\nEnvironment="GRUNT_PORT=18792"\nEnvironment="GRUNT_SOURCES=opencode"\n`,
+    { mode: 0o600 }
+  );
+  await writeFile(
+    join(bin, 'systemctl'),
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+const prop = args[args.indexOf('-p') + 1];
+const map = {
+  Environment: ${JSON.stringify(`GRUNT_DAEMON=1 GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`)},
+  EnvironmentFiles: ${JSON.stringify(envFiles)},
+  UnsetEnvironment: ${JSON.stringify(unsetEnv)},
+  ActiveState: 'active'
+};
+process.stdout.write((map[prop] ?? '') + '\\n');
+`,
+    { mode: 0o755 }
+  );
+  vi.stubEnv('XDG_CONFIG_HOME', xdg);
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 404 })));
+
+  const port = await installBackgroundService(
+    entry,
+    { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_SOURCES: 'opencode' },
+    { selectedSources: ['opencode', 'zro'], registry: bundledRuntimeRegistry }
+  );
+  expect(port).toBe('18792');
+  await expect(stat(join(config, AUTOMATIC_POOL_FILE))).rejects.toMatchObject({ code: 'ENOENT' });
 });

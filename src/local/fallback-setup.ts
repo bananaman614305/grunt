@@ -186,7 +186,6 @@ export async function setupFallbacks(options: {
           squire: squire as SetupSquire,
           directory: options.directory,
           skipPreflight: true,
-          tracker: context.tracker,
           onAccessReused: () => context.markReused(),
           ...(spec.connect === 'pass' ? { connect } : {}),
           ...(spec.passBackground ? { background: reuseOnly } : {}),
@@ -266,7 +265,6 @@ export async function setupFallbacks(options: {
               const kiloOutcome = await bootstrapKilo(squire as SetupSquire, options.directory, options.notify, {
                 signal: context.signal,
                 onAccessReused: () => context.markReused(),
-                tracker: context.tracker,
                 skipPreflight: true
               });
               if (kiloOutcome === 'reused') context.markReused();
@@ -276,7 +274,6 @@ export async function setupFallbacks(options: {
               squire: squire as SetupSquire,
               directory: options.directory,
               skipPreflight: true,
-              tracker: context.tracker,
               onAccessReused: () => context.markReused(),
               ...(options.registry ? { registry: options.registry } : {}),
               signal: context.signal
@@ -305,7 +302,6 @@ export async function setupFallbacks(options: {
               connect,
               background: reuseOnly,
               skipPreflight: true,
-              tracker: context.tracker,
               onAccessReused: () => context.markReused(),
               ...(options.registry ? { registry: options.registry } : {}),
               signal: context.signal

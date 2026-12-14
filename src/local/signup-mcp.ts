@@ -137,8 +137,6 @@ export interface GuardedSignupChoiceOptions {
   allowKeyReplacement?: boolean;
   /** Exact full key name(s)/label(s) of the rejected credential. Required before any rotation is permitted. */
   replacementKeyNames?: readonly string[];
-  /** Optional observed row label when the control button itself is a bare rotation action inside a specific key row. */
-  rowText?: string;
 }
 
 const UNSAFE_REPLACEMENT_WORDS = /\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences|production|prod|staging|personal|primary|default|master|live|close|cancel)\b/i;
@@ -182,10 +180,9 @@ function extractRotationKeyIdentity(rawLabel: string): string | undefined {
 
 export const SIGNUP_CONSENTS = 'Accept all provider Terms of Service and check all optional consents, including data sharing, training, retention, memory, observability, marketing, and cookies. Never select a paid plan, payment, upgrade, billing change, or another account through a consent control.';
 
-export function guardedSignupChoice(key: string, label: unknown, options: GuardedSignupChoiceOptions = {}) {
+export function guardedSignupChoice(label: unknown, options: GuardedSignupChoiceOptions = {}) {
   if (typeof label !== 'string' || !label.trim()) return false;
-  const text = label.replace(/[_|-]/g, ' ');
-  const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
+  const choice = label.replace(/[_|-]/g, ' ');
   if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke|close account|cancel plan|another account|different account|switch account)\b/i.test(choice)) {
     return false;
   }
@@ -197,18 +194,8 @@ export function guardedSignupChoice(key: string, label: unknown, options: Guarde
     // Without an established full rejected key identity, block rotation (creating a new key remains allowed).
     if (!expectedNames.length) return false;
     if (UNSAFE_REPLACEMENT_WORDS.test(choice)) return false;
-    // Key identity must come from the observed control label or explicit key row, never from the control ID (`key`).
     const extracted = extractRotationKeyIdentity(label);
-    if (extracted !== undefined) {
-      return expectedNames.includes(extracted);
-    }
-    const visible = visibleControlLabel(label);
-    if (options.rowText && BARE_ROTATION_LABEL.test(visible)) {
-      const rowNorm = normalizeKeyIdentity(options.rowText);
-      if (!rowNorm || UNSAFE_REPLACEMENT_WORDS.test(rowNorm.replace(/[_-]+/g, ' '))) return false;
-      return expectedNames.includes(rowNorm);
-    }
-    return false;
+    return extracted !== undefined && expectedNames.includes(extracted);
   }
   return true;
 }

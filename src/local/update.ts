@@ -8,8 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
-import { bootoutService, isSafeServiceFile, SERVICE_NAME, serviceEnvironment, serviceEnvironmentTokens as environmentTokens, systemdServiceProperty } from './service-helpers.js';
-import { migrateManagedPiWorkingContext } from './harnesses.js';
+import { bootoutService, isSafeServiceFile, parseUnsetEnvironment, SERVICE_NAME, serviceEnvironment, systemdServiceProperty } from './service-helpers.js';
+import { migrateManagedPiWorkingContext } from './pi-setup.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { ResponseTooLarge, readBoundedBytes, readBoundedJson } from './http-transport.js';
@@ -119,12 +119,11 @@ async function serviceInfo(directory: string, platform: string, run: UpdateRun, 
     }
     // Environment files or explicit removals can override Environment. Refuse
     // an ambiguous endpoint rather than probing another project's port.
-    const removedSettings = environmentTokens(unset).map(value => value.split('=', 1)[0]!);
-    const removed = Object.fromEntries(removedSettings.map(name => [name, '1']));
-    if (files.trim() || removed.GRUNT_PORT || removed.GRUNT_CONFIG_DIR) throw failed('The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service');
+    const removed = parseUnsetEnvironment(unset);
+    if (files.trim() || removed.has('GRUNT_PORT') || removed.has('GRUNT_CONFIG_DIR')) throw failed('The installed Grunt port uses an unsupported environment override; its configuration was not changed. Inspect with: systemctl --user cat grunt.service');
     const selected = port(gruntEnv('PORT', effective));
     if (!['active', 'inactive', 'failed'].includes(state.trim())) throw failed('The Grunt service is changing state; retry the update after it settles. Run: systemctl --user status grunt.service && usegrunt update');
-    const selectionOverride = removed.GRUNT_SOURCES || removed.GRUNT_DAEMON;
+    const selectionOverride = removed.has('GRUNT_SOURCES') || removed.has('GRUNT_DAEMON');
     const automaticSources = !selectionOverride && gruntEnv('DAEMON', effective) === '1' ? gruntEnv('SOURCES', effective)?.split(',').map(id => id.trim()).filter(Boolean) : undefined;
     return { identity, port: selected, node, entry: managedEntry, active: state.trim() === 'active', ...(automaticSources ? { automaticSources } : {}),
       stop: () => run('systemctl', ['--user', 'stop', identity], { env, timeout: 210000 }).then(() => {}),
