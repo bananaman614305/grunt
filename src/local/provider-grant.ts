@@ -449,7 +449,8 @@ function compatibleConfig(id: string) {
 
 // Adapters with their own verification receipt format register their reader
 // here when their module loads, which happens before their source can run.
-type AdapterGrantReader = (location: string, env: NodeJS.ProcessEnv) => Promise<FreeApiGrant>;
+// Returns where the key came from as observed by the reader's own vault lookup.
+type AdapterGrantReader = (location: string, env: NodeJS.ProcessEnv) => Promise<{ grant: FreeApiGrant; source: ResolvedProviderCredential['source'] }>;
 const adapterGrantReaders = new Map<string, AdapterGrantReader>();
 export function registerAdapterGrantReader(id: string, reader: AdapterGrantReader): void {
   adapterGrantReaders.set(id, reader);
@@ -471,10 +472,8 @@ export async function activeProviderCredential(
   try {
     const adapterReader = adapterGrantReaders.get(id);
     if (adapterReader) {
-      const grant = validateProviderGrant(await adapterReader(location, env));
-      const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env) : undefined;
-      const fromKeyStore = vaulted && credentialFingerprint(vaulted) === credentialFingerprint(grant);
-      return describe(grant, !fromKeyStore ? 'file' : vaulted.source === 'env' ? 'env' : 'vault');
+      const { grant, source } = await adapterReader(location, env);
+      return describe(validateProviderGrant(grant), source);
     }
     const config = compatibleConfig(id);
     if (config?.receipt) return await resolveProviderCredential(id, location, { kind: 'receipt', config: config.receipt }, { env });
@@ -503,18 +502,23 @@ export async function installedCredentialFingerprint(
   location: string,
   options: { env?: NodeJS.ProcessEnv | undefined } = {}
 ): Promise<string | undefined> {
-  const active = await activeProviderCredential(id, location, options);
-  if (active) return active.fingerprint;
   const env = options.env ?? process.env;
+  const active = await activeProviderCredential(id, location, options);
+  const path = compatibleConfig(id)?.accountPath;
   try {
+    // Read after the active credential so a replacement written in between wins.
     const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env).catch(() => undefined) : undefined;
+    if (active) {
+      if (active.source === 'file' || !vaulted) return active.fingerprint;
+      const grant = validateProviderGrant(vaulted);
+      return credentialFingerprint(path && active.account ? accountScopedGrant(grant, active.account, path) : grant);
+    }
     const saved = ID_PATTERN.test(id) ? await readGrantFile(id, location).catch(() => undefined) as Record<string, unknown> | undefined : undefined;
-    const path = compatibleConfig(id)?.accountPath;
     // Account grants prefer an inline token, as resolveProviderCredential does.
     const grant = validateProviderGrant(path && saved?.token !== undefined ? saved : vaulted ?? saved);
     if (!path) return credentialFingerprint(grant);
     return credentialFingerprint(accountScopedGrant(grant, accountIdentifier(saved?.[path.field]), path));
   } catch {
-    return undefined;
+    return active?.fingerprint;
   }
 }

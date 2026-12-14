@@ -2,14 +2,14 @@ import { chmod, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, writeBeatAPIVaultReceipt } from './beatapi.js';
+import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, resolveBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
-import { DeclarativeApi } from './declarative-api.js';
+import { DeclarativeApi, bundledDeclarativeEntry } from './declarative-api.js';
 import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, writePollinationsVaultReceipt } from './pollinations.js';
-import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
+import { accountScopedGrant, activeProviderCredential, installedCredentialFingerprint, registerAdapterGrantReader } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
@@ -75,6 +75,14 @@ it.each(['inline', 'vault'] as const)('records a rejected %s Cloudflare key as d
   expect(await rejectThroughAdapter('cloudflare', path)).toEqual({ stale: false, dead: [expect.stringMatching(/^[a-f0-9]{64}$/)] });
 });
 
+it('records only the inline Cloudflare key, scoped to its account, when the vault holds a different key', async () => {
+  const path = await cloudflare('inline');
+  await writeVaultEntry('cloudflare', { api_key: 'cf-vault-key', source: 'local' }, path);
+  const accountPath = bundledDeclarativeEntry('cloudflare')!.declarative.compatibleApi!.accountPath!;
+  const inline = accountScopedGrant({ base_url: cloudflareOrigin, token: 'cf-key-1' }, account, accountPath);
+  expect(await rejectThroughAdapter('cloudflare', path)).toEqual({ stale: false, dead: [credentialFingerprint(inline)] });
+});
+
 it.each(['inline', 'vault'] as const)('keeps a replaced %s Cloudflare key from being marked dead by a late rejection', async stored => {
   const path = await cloudflare(stored);
   const replace = stored === 'inline'
@@ -123,4 +131,27 @@ it.each([
   const configured = await adapter(path).hasConfiguredAccess();
   expect(configured).toBe(receipt === 'matching');
   expect(await readSavedGrantSnapshot(path, id, {})).toEqual(configured ? { base_url: defaultProviderOrigin(id), token: `${id}-key-1` } : undefined);
+});
+
+it('treats a BeatAPI rejection as stale when the vault key is replaced right after the receipt reader reads it', async () => {
+  const path = await directory();
+  const old = { base_url: BEATAPI_ORIGIN, token: 'beatapi-key-1' };
+  await writeVaultEntry('beatapi', { api_key: old.token, source: 'local' }, path);
+  await receiptAdapters.beatapi.writeReceipt(old.token, path);
+  let reads = 0;
+  // The second read is refusal tracking's installed-key check after the rejection.
+  registerAdapterGrantReader('beatapi', async (location, env) => {
+    const resolved = await resolveBeatAPIGrant(location, env);
+    if (++reads === 2) await writeVaultEntry('beatapi', { api_key: 'beatapi-key-2', source: 'local' }, path);
+    return resolved;
+  });
+  try {
+    const source = new RefusalSource({ id: 'beatapi', available: async () => true, complete: async () => { throw rejection(); } }, path);
+    const error = await source.complete(request(path), AbortSignal.timeout(5000)).then(() => undefined, (failure: unknown) => failure);
+    expect(reads).toBe(2);
+    expect(isStaleAuthRejection(error)).toBe(true);
+    expect(await readDeadKeys(path, 'beatapi')).toBeUndefined();
+  } finally {
+    registerAdapterGrantReader('beatapi', resolveBeatAPIGrant);
+  }
 });

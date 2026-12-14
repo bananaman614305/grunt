@@ -68,10 +68,11 @@ function validateGrant(value: unknown): PollinationsGrant {
   return { ...access, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL, verified_at: grant.verified_at as string,
     free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true };
 }
-export async function readPollinationsGrant(
+// The grant plus where its key came from, from one read of the receipt and vault.
+export async function resolvePollinationsGrant(
   location = directory(),
   env: NodeJS.ProcessEnv = process.env
-): Promise<PollinationsGrant> {
+): Promise<{ grant: PollinationsGrant; source: 'env' | 'vault' | 'file' }> {
   let file;
   try {
     file = await openPrivateFile(pollinationsGrantPath(location), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -84,7 +85,7 @@ export async function readPollinationsGrant(
         || !vaulted || credentialFingerprint(vaulted) !== raw.credential_sha256) {
         throw rejected();
       }
-      return validateGrant({ ...raw, base_url: vaulted.base_url, token: vaulted.token });
+      return { grant: validateGrant({ ...raw, base_url: vaulted.base_url, token: vaulted.token }), source: vaulted.source === 'env' ? 'env' : 'vault' };
     }
     // Direct provider keys live exclusively in the local vault or env, never copied into pollinations.json.
     if (typeof raw.base_url !== 'string' || validateProviderEndpoint('pollinations', raw.base_url, { strictEgressLength: true }).transport !== 'egress') {
@@ -92,9 +93,15 @@ export async function readPollinationsGrant(
     }
     const saved = validateGrant(raw);
     if (vaulted) throw rejected();
-    return saved;
+    return { grant: saved, source: 'file' };
   } catch { throw rejected(); }
   finally { await file?.close(); }
+}
+export async function readPollinationsGrant(
+  location = directory(),
+  env: NodeJS.ProcessEnv = process.env
+): Promise<PollinationsGrant> {
+  return (await resolvePollinationsGrant(location, env)).grant;
 }
 async function persistPollinationsFile(payload: Record<string, unknown>, location: string): Promise<void> {
   const temporary = join(location, `.pollinations-${randomUUID()}.tmp`);
@@ -103,7 +110,7 @@ async function persistPollinationsFile(payload: Record<string, unknown>, locatio
   finally { await rm(temporary, { force: true }); }
 }
 // Refusal tracking reads the active Pollinations key through this receipt-aware reader.
-registerAdapterGrantReader('pollinations', readPollinationsGrant);
+registerAdapterGrantReader('pollinations', resolvePollinationsGrant);
 /**
  * Persists verification metadata and a SHA-256 credential fingerprint for a
  * direct Pollinations key stored in the local Grunt vault or environment,
