@@ -78,7 +78,8 @@ export class RegistrySync {
   current = bundledRuntimeRegistry;
   private etag: string | undefined;
   private etagFeed: 9 | 10 = 10;
-  private legacyFeed: 'canonical' | 'app-pins' | undefined;
+  private upgradeCanonical = false;
+  private recoverAppPins = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private pending: Promise<void> | undefined;
   private controller = new AbortController();
@@ -100,27 +101,30 @@ export class RegistrySync {
     if (incoming !== current) return false;
     const matches = (candidate: Registry) => isDeepStrictEqual({ ...candidate, published: '' }, { ...this.feed, published: '' });
     if (matches(registry)) return true;
-    if (!allowFeedMigration || !this.legacyFeed) return false;
+    if (!allowFeedMigration) return false;
+    if (this.upgradeCanonical && matches(previousCanonicalRegistry(registry))) return true;
+    if (!this.recoverAppPins) return false;
 
     // Older validators filled missing app pins before caching. Only an authoritative
     // refresh may undo that projection, and the rest of the publication must match.
     const projected = { ...registry, adapters: registry.adapters.map(adapter =>
       adapter.declarativeApp && !adapter.model && adapter.models?.[0] ? { ...adapter, model: adapter.models[0] } : adapter) };
-    if (matches(projected)) return true;
-    return this.legacyFeed === 'canonical' && (matches(previousCanonicalRegistry(registry)) || matches(previousCanonicalRegistry(projected)));
+    return matches(projected) || (this.upgradeCanonical && matches(previousCanonicalRegistry(projected)));
   }
   private loadCache() {
     const saved = readRegistryCache(this.options.directory);
     if (!saved || !this.accepts(saved.registry)) return;
     const { registry } = saved;
     if (!isDeepStrictEqual(registry, this.feed)) this.current = resolveRegistryMigrations(registry);
-    if (saved.appPinsConfirmed) this.legacyFeed = undefined;
-    else if (Date.parse(registry.published) > Date.parse(this.feed.published)) {
-      const ambiguous = registry.adapters.some(adapter => adapter.declarativeApp && adapter.model && adapter.model === adapter.models?.[0]);
-      this.legacyFeed = !this.options.url && saved.feed === 'canonical' ? 'canonical' : ambiguous ? 'app-pins' : undefined;
+    if (Date.parse(registry.published) > Date.parse(this.feed.published)) {
+      this.upgradeCanonical = !this.options.url && saved.feed === 'canonical';
+      this.recoverAppPins = !saved.appPinsConfirmed && registry.adapters.some(adapter =>
+        adapter.declarativeApp && adapter.model && adapter.model === adapter.models?.[0]);
+    } else if (saved.appPinsConfirmed) {
+      this.recoverAppPins = false;
     }
     this.feed = registry;
-    this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 9) && typeof saved.etag === 'string' ? saved.etag : undefined;
+    this.etag = !this.upgradeCanonical && !this.recoverAppPins && (this.options.url || saved.feed === 10 || saved.feed === 9) && typeof saved.etag === 'string' ? saved.etag : undefined;
     this.etagFeed = !this.options.url && saved.feed === 9 ? 9 : 10;
   }
   // Setup can install a newer feed while the daemon is running.
@@ -159,7 +163,9 @@ export class RegistrySync {
         }));
         this.feed = registry;
         this.current = current;
-        this.etag = etag; this.etagFeed = feed; this.legacyFeed = undefined;
+        this.etag = etag; this.etagFeed = feed;
+        this.upgradeCanonical = false;
+        this.recoverAppPins = false;
         this.options.changed?.(this.current);
       } else if (response.status !== 304) {
         await response.body?.cancel();

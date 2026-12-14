@@ -545,6 +545,32 @@ const validDeclarativeApp: Adapter = {
   }
 };
 
+it('upgrades a confirmed override cache to the default tool feed without dropping an authored pin', async () => {
+  const path = await directory();
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const app = { ...validDeclarativeApp, models: ['first', 'second'],
+    declarativeApp: { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const } };
+  const feed = validateRegistry({ ...bundledRegistry, published, adapters: [{ ...app, model: 'first' }] });
+  const canonical = previousCanonicalRegistry(feed);
+  const override = new RegistrySync({ directory: path, url: 'https://registry.test/override',
+    fetcher: async () => Response.json(canonical, { headers: { ETag: '"override"' } }) });
+  await override.sync();
+  await override.close();
+
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ...feed, adapters: [app] }))
+    .mockResolvedValueOnce(Response.json(feed));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  expect(sync.current.adapters).toEqual(canonical.adapters);
+  await sync.sync();
+  expect(fetcher.mock.calls[0]?.[1]?.headers).toEqual({});
+  expect(sync.current.adapters).toEqual(canonical.adapters);
+  await sync.sync();
+  expect(sync.current.adapters).toEqual(feed.adapters);
+  await sync.close();
+  expect(new RegistrySync({ directory: path }).current.adapters).toEqual(feed.adapters);
+});
+
 it.each(['running', 'restarted'])('keeps a confirmed app pin immutable in a %s registry sync', async mode => {
   const path = await directory();
   const models = ['first', 'second'];
