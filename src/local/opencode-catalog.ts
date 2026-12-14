@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readBoundedJson } from './http-transport.js';
-import { quotaObject as record } from './quota-timing.js';
+import { asRecord } from './plain-object.js';
 import { SourceError } from './source-contract.js';
+const record = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 
 function zeroRates(rate: Record<string, unknown>) {
   return rate.input === 0 && rate.output === 0 && (rate.cache_read ?? 0) === 0 && (rate.cache_write ?? 0) === 0;

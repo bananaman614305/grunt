@@ -234,18 +234,25 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
 /** Verify a card-free Free account in Squire, then let the native CLI own login. */
 export async function setupMistralVibe(options: MistralVibeSetupOptions) {
   const paths = await installMistralVibe(options.directory, options.signal);
+  let repair: Error | undefined;
   try {
     await readMistralVibeFreePlanReceipt(options.directory);
     const credential = await lstat(join(paths.home, '.env'));
-    if (!credential.isFile() || (credential.mode & 0o077) !== 0) throw new Error(`Native login needs repair. Run: ${privateFileFixCommand(join(paths.home, '.env'))} && usegrunt add mistral-vibe`);
-    await nativeLogin(options, 'check');
-    return 'reused' as const;
+    if (!credential.isFile() || (credential.mode & 0o077) !== 0) {
+      repair = new Error(`Native login needs repair. Run: ${privateFileFixCommand(join(paths.home, '.env'))} && usegrunt add mistral-vibe`);
+    } else {
+      await nativeLogin(options, 'check');
+      return 'reused' as const;
+    }
   } catch {
+    // Cancelling setup is not a failed identity check, so it keeps the saved receipt.
+    options.signal?.throwIfAborted();
     // A failed native identity check revokes the saved eligibility immediately.
     // A later browser refusal must not leave an old Free receipt usable.
     await removePrivateFile(paths.receipt, { trackAttempt: false });
-    options.signal?.throwIfAborted();
   }
+  // A login file with loose permissions is for the person to repair, not a reason to sign up again.
+  if (repair) throw repair;
   options.notify?.('Mistral Vibe: signing in and pairing the native CLI');
   try {
     const browser = options.squire.signup('mistral-vibe', 'https://console.mistral.ai',

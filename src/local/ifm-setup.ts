@@ -10,7 +10,7 @@ export const IFM_STORE = { service: IFM_SERVICE, label: 'Grunt Free', api_hosts:
 export function setupIfm(options: ApiKeySetupOptions) {
   return setupSquireApiKeyProvider(options, {
     lookup: { service: IFM_STORE.service, label: IFM_STORE.label, host: IFM_HOST, displayName: 'IFM', exactHost: true },
-    available: grant => new Ifm({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(),
+    available: grant => new Ifm({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(options.signal),
     approval: 'IFM requires its current data-sharing approval',
     reused: 'IFM: K2 Horizon route reused',
     unavailable: 'IFM K2 Horizon route could not be verified',

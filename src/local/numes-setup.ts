@@ -6,7 +6,7 @@ export function setupNumes(options: ApiKeySetupOptions) {
   return setupSquireApiKeyProvider(options, {
     lookup: { service: 'numes', label: 'Grunt Free', host: 'api.numes.ai', displayName: 'Numes',
       rejectMalformedMessage: 'Numes Grunt Free credential needs a single API key with api.numes.ai as its first host' },
-    available: grant => new Numes({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(),
+    available: grant => new Numes({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(options.signal),
     approval: 'Numes requires its current data-sharing approval. Run: usegrunt add numes',
     reused: 'Numes: verified free access reused',
     unavailable: 'Numes free routes are unavailable. Run: usegrunt add numes',

@@ -13,6 +13,8 @@ import { quotaRetryAfter, quotaDuration } from './quota-timing.js';
 import { claimsToolCallFinish, clampMaxTokens, endingOf, extractCatalogTokenLimits, messageText, withEnding, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import { credentialFingerprint } from './vault.js';
+import { observeAvailabilityFailure } from './provider-error.js';
+import { asRecord, isRecord } from './plain-object.js';
 import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 
 export const IFM_MODEL = 'IFM/K2-Horizon-375B-A23B';
@@ -39,7 +41,6 @@ export const IFM_GUARD_REQUESTS = 2;
 export const IFM_GUARD_WINDOW_MS = 1000;
 const MEMORY_LIMIT = 512;
 const day = 86400000;
-const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
 
 // IFM sends Go-style durations in its reset headers: "1s", "250ms", "1m30s", "24h0m0s".
@@ -57,7 +58,6 @@ export function ifmRetryAfter(headers: Headers, now: number): number | undefined
 }
 
 type Json = Record<string, unknown>;
-const isObject = (v: unknown): v is Json => v !== null && typeof v === 'object' && !Array.isArray(v);
 /**
  * IFM's chat template rejects, with HTTP 400, a tool schema whose "required" list is not backed by "properties": a
  * non-empty list with no properties outside a oneOf/anyOf variant, or a name that "properties" does not define.
@@ -65,25 +65,25 @@ const isObject = (v: unknown): v is Json => v !== null && typeof v === 'object' 
  * is sent the schema minus the unbacked names; Grunt still validates the model's call against the original.
  */
 export function ifmSchema(spec: unknown, inVariant = false): unknown {
-  if (!isObject(spec)) return spec;
+  if (!isRecord(spec)) return spec;
   const out: Json = { ...spec };
-  const properties = isObject(spec.properties) && Object.keys(spec.properties).length ? spec.properties : undefined;
+  const properties = isRecord(spec.properties) && Object.keys(spec.properties).length ? spec.properties : undefined;
   if ('required' in out) {
     if (!Array.isArray(out.required)) delete out.required;
     else if (!out.required.length) { /* An empty list is accepted as it is. */ }
     else if (properties) out.required = out.required.filter(name => typeof name === 'string' && Object.hasOwn(properties, name));
     else if (!inVariant || out.required.some(name => typeof name !== 'string')) delete out.required;
   }
-  if (isObject(out.properties)) out.properties = Object.fromEntries(Object.entries(out.properties).map(([key, child]) => [key, ifmSchema(child)]));
+  if (isRecord(out.properties)) out.properties = Object.fromEntries(Object.entries(out.properties).map(([key, child]) => [key, ifmSchema(child)]));
   if ('items' in out) out.items = ifmSchema(out.items);
   for (const key of ['oneOf', 'anyOf'] as const) if (Array.isArray(out[key])) out[key] = out[key].map(variant => ifmSchema(variant, true));
-  if (isObject(out.additionalProperties)) out.additionalProperties = ifmSchema(out.additionalProperties);
-  if (isObject(out.patternProperties)) out.patternProperties = Object.fromEntries(Object.entries(out.patternProperties).map(([key, child]) => [key, ifmSchema(child)]));
+  if (isRecord(out.additionalProperties)) out.additionalProperties = ifmSchema(out.additionalProperties);
+  if (isRecord(out.patternProperties)) out.patternProperties = Object.fromEntries(Object.entries(out.patternProperties).map(([key, child]) => [key, ifmSchema(child)]));
   return out;
 }
 const ifmTool = (tool: ModelRequest['tools'][number]) => {
   const fn = (tool as { function?: unknown }).function;
-  return isObject(fn) && isObject(fn.parameters) ? { ...tool, function: { ...fn, parameters: ifmSchema(fn.parameters) } } : tool;
+  return isRecord(fn) && isRecord(fn.parameters) ? { ...tool, function: { ...fn, parameters: ifmSchema(fn.parameters) } } : tool;
 };
 
 const callKey = (calls: readonly ToolCall[]) => createHash('sha256').update(JSON.stringify(calls.map(call => [call.id, call.function.name, call.function.arguments]))).digest('hex');
@@ -153,7 +153,7 @@ export class Ifm implements Source {
       throw await openAiHttpFailure(catalog, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
     }
     const body = await readBoundedJson(catalog, signal, 1024 * 1024);
-    const offers = Array.isArray(body.data) ? body.data.map(object).filter(row => row.id === IFM_MODEL) : [];
+    const offers = Array.isArray(body.data) ? body.data.map(row => asRecord(row) ?? {}).filter(row => row.id === IFM_MODEL) : [];
     if (offers.length !== 1 || offers[0]!.context_length !== IFM_DOCUMENTED_CONTEXT || offers[0]!.owned_by !== 'MBZUAI') return;
     const limits: ModelTokenLimits = { contextWindow: IFM_DOCUMENTED_CONTEXT, ...extractCatalogTokenLimits(offers[0]) };
     this.verified = { key, at: this.now, limits };
@@ -178,7 +178,14 @@ export class Ifm implements Source {
       });
     }
   }
-  async available() { try { return !!await this.checked(); } catch { return false; } }
+  async available(caller?: AbortSignal) {
+    try { return !!await this.checked(caller); }
+    catch (error) {
+      caller?.throwIfAborted();
+      observeAvailabilityFailure(error);
+      return false;
+    }
+  }
   async complete(request: ModelRequest, caller: AbortSignal, progress?: () => void): Promise<Completion> {
     caller.throwIfAborted();
     if (!['ifm', 'grunt'].includes(request.model) || request.imageInput || request.tools.some(t => t.type !== 'function')) throw new SourceError('refused', 'IFM requires its exact K2 Horizon text route');

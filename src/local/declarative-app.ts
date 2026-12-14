@@ -44,8 +44,9 @@ import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './ap
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { PtyMcpAppTransport, isPtyNativeToolRequest } from './declarative-app-pty.js';
-import { augmentAdapter, DEFAULT_PROVIDER_RUNTIME_HOOKS, replaysHistory, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
-import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
+import { augmentAdapter, DEFAULT_PROVIDER_RUNTIME_HOOKS, replaysHistory, runtimeCustomInstaller, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
+import { classifyCliError, getByDotPath, McpSessionManager } from './declarative-app-session.js';
+import { stripTerminalAnsi } from './process-utils.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
@@ -270,7 +271,9 @@ export class DeclarativeApp implements Source {
     }
     let state = await readAppState(this.id, this.directory);
     const paths = appSandboxPaths(this.id, this.directory);
-    const needsInstall = !state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
+    const customInstaller = runtimeCustomInstaller(adapter.declarativeApp.installer);
+    const fingerprint = installerFingerprint(adapter.declarativeApp.installer, customInstaller);
+    const needsInstall = !state || state.installerFingerprint !== fingerprint
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath));
     const requireInstallOnDemand = async () => {
       if (!await this.options.installOnDemand?.()) {
@@ -294,9 +297,10 @@ export class DeclarativeApp implements Source {
         ...(state ? { beforeFirstInstall: requireInstallOnDemand } : {}),
         directory: this.directory, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
         ...(this.options.backend ? { backend: this.options.backend } : {}),
+        customInstaller
       })).state;
     }
-    if (!state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
+    if (!state || state.installerFingerprint !== fingerprint
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath))) {
       throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
     }
@@ -889,6 +893,7 @@ export async function setupDeclarativeApp(
   const { paths, state: installedState } = await installDeclarativeApp(adapter.id, adapter.declarativeApp.installer, {
     directory,
     signal,
+    customInstaller: runtimeCustomInstaller(adapter.declarativeApp.installer),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
     ...(options.backend ? { backend: options.backend } : {})
   });

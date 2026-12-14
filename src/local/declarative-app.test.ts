@@ -41,7 +41,7 @@ import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { freebuffRuntimeHook, usesFreebuffClientRoute } from './declarative-app-freebuff.js';
 import { HERMES_FREE_MODEL, hermesRuntimeHook, restoreHermesWorkingDirectory, usesHermesNousRoute } from './declarative-app-hermes.js';
 import { loopbackHttpOrigin, LocalHttpApp } from './declarative-app-http.js';
-import { PtyMcpAppTransport } from './declarative-app-pty.js';
+import { classifyLivePersistedJsonScreen, PtyMcpAppTransport } from './declarative-app-pty.js';
 import { augmentAdapter, replaysHistory, runtimeMcpProxyOptions } from './declarative-app-runtime-hooks.js';
 import { classifyCliError, McpSessionManager } from './declarative-app-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -3296,6 +3296,22 @@ if (process.argv[2] === 'login') {
     squire: () => ({})
   });
   await source.close();
+});
+
+it('reads Freebuff login and refusal screens from the Freebuff runtime hook, not the generic PTY transport', () => {
+  const base = {
+    id: 'freebuff-cli', baselineLines: new Set<string>(), baselineHadReady: false, dispatched: true,
+    patterns: { loggedOut: 'log ?in again', refused: 'usage policy|did not send this message' }
+  };
+  const screens = {
+    expired: ['⚠ We found an API key but it appears to be invalid. Please log in again to continue.', 'logged_out'],
+    relay: ['Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).', 'refused']
+  } as const;
+  for (const [text, code] of Object.values(screens)) {
+    expect(classifyLivePersistedJsonScreen({ ...base, sample: text, statusText: text })).toMatchObject({ code });
+    expect(classifyLivePersistedJsonScreen({ ...base, sample: text, statusText: text, hooks: [hermesRuntimeHook, freebuffRuntimeHook] })).toMatchObject({ code });
+    expect(classifyLivePersistedJsonScreen({ ...base, sample: text, statusText: text, hooks: [hermesRuntimeHook] })).toBeUndefined();
+  }
 });
 
 it.skipIf(!realBwrap || !hasTmux)('fast-fails persisted-json pty-tui on real login modals without rejecting healthy 403 replies and preserves logged_out across text, native tool, and maintenance deadlines', async () => {

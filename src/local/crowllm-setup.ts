@@ -5,7 +5,7 @@ import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 export function setupCrowLLM(options: ApiKeySetupOptions) {
   return setupSquireApiKeyProvider(options, {
     lookup: { service: 'crowllm', label: 'Grunt Free', host: 'crowllm.com', displayName: 'CrowLLM' },
-    available: grant => new CrowLLM({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(),
+    available: grant => new CrowLLM({ directory: options.directory, ...(grant ? { loadGrant: async () => grant } : {}) }).available(options.signal),
     approval: 'CrowLLM requires its current data-sharing approval. Run: usegrunt add crowllm',
     reused: 'CrowLLM: verified zero-price GLM route reused',
     unavailable: 'CrowLLM zero-price GLM route could not be verified. Run: usegrunt add crowllm',

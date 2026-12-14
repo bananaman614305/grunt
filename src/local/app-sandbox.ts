@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { closeSync, constants, createReadStream, existsSync, openSync, watch } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -19,15 +19,6 @@ import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFil
 import { readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import { npmCliCandidates } from './isolated-npm.js';
 import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
-import {
-  FREEBUFF_ARCHIVE_ENTRIES,
-  FREEBUFF_BINARY,
-  FREEBUFF_NPM_REGISTRY_ORIGIN,
-  FREEBUFF_RELEASE_DOWNLOAD_ORIGIN,
-  extractFreebuffChecksum,
-  isStrictFreebuffReleaseVersion,
-  resolveFreebuffTargetKey
-} from './freebuff-client.js';
 import { SourceError } from './source-contract.js';
 import {
   bwrapInstallCommand,
@@ -955,7 +946,7 @@ export async function runSandboxedCommand(
   });
 }
 
-async function fetchPublicHttpsBytes(
+export async function fetchPublicHttpsBytes(
   urlString: string,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
@@ -1248,12 +1239,31 @@ export async function validateTarGzArchive(
   }
 }
 
-function isFreebuffNpmInstaller(installer: DeclarativeAppInstaller): boolean {
-  return installer.type === 'npm' && installer.package === 'freebuff';
+/** What a custom installer gets: an empty staging package and work directory, already sandbox-visible. */
+export interface CustomAppInstallContext {
+  readonly id: string;
+  readonly installer: DeclarativeAppInstaller;
+  readonly signal: AbortSignal;
+  readonly fetcher?: typeof fetch | undefined;
+  readonly backend: SandboxBackend;
+  readonly stagingPkg: string;
+  readonly stagingWork: string;
+  readonly visible: { pkg: string; work: string };
+  readonly installMounts: RuntimeMount[];
 }
 
-export function installerFingerprint(installer: DeclarativeAppInstaller): string {
-  if (isFreebuffNpmInstaller(installer)) return JSON.stringify({ ...installer, strategy: 'freebuff-pinned-binary-v1' });
+/** Replaces the generic npm, uv or archive install for one app. Provider hooks supply it. */
+export interface CustomAppInstaller {
+  /** Recorded in the install fingerprint, so changing the install scheme reinstalls existing copies. */
+  readonly strategy: string;
+  /** Whether the installer needs the host npm runtime mounted. */
+  readonly needsNpm?: boolean | undefined;
+  /** Installs into context.stagingPkg and returns the binary path relative to it. */
+  install(context: CustomAppInstallContext): Promise<string>;
+}
+
+export function installerFingerprint(installer: DeclarativeAppInstaller, custom?: CustomAppInstaller): string {
+  if (custom) return JSON.stringify({ ...installer, strategy: custom.strategy });
   return JSON.stringify(installer);
 }
 
@@ -1301,6 +1311,7 @@ export async function installDeclarativeApp(
   options: {
     directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string;
     beforeFirstInstall?: () => Promise<void>;
+    customInstaller?: CustomAppInstaller | undefined;
   }
 ): Promise<{ paths: AppSandboxPaths; state: DeclarativeAppState }> {
   const directory = options.directory ?? configRoot();
@@ -1309,7 +1320,8 @@ export async function installDeclarativeApp(
     const existing = await readAppState(id, directory);
     if (!existing) await options.beforeFirstInstall?.();
     const paths = await prepareAppDirectories(id, directory);
-    const fingerprint = installerFingerprint(installer);
+    const custom = options.customInstaller;
+    const fingerprint = installerFingerprint(installer, custom);
     if (existing && existing.installerFingerprint === fingerprint && await resolveInstalledBinary(paths.pkg, existing.binaryRelPath)) {
       return { paths, state: existing };
     }
@@ -1323,9 +1335,8 @@ export async function installDeclarativeApp(
     try {
       const backend = options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, stagingPkg, stagingWork);
-      const pinnedFreebuff = isFreebuffNpmInstaller(installer);
       const runtime = await collectHostRuntimeMounts({
-        needsNpm: installer.type === 'npm' && !pinnedFreebuff,
+        needsNpm: custom ? custom.needsNpm === true : installer.type === 'npm',
         needsUv: installer.type === 'uv'
       });
       const effectiveNodeBin = backend.kind === 'sandbox-exec' ? runtime.hostNodeBin : runtime.nodeBin;
@@ -1334,50 +1345,11 @@ export async function installDeclarativeApp(
       const installMounts = [...runtime.mounts];
 
       let binaryRelPath: string;
-      if (installer.type === 'npm' && installer.package === 'freebuff') {
-        if (!installer.version || !isStrictFreebuffReleaseVersion(installer.version)) {
-          throw new SourceError('refused', `${id} requires a pinned Freebuff release version`);
-        }
-        const targetKey = resolveFreebuffTargetKey();
-        if (!targetKey) {
-          throw new SourceError('not_installed', `${id} has no pinned binary for platform ${process.platform}-${process.arch}. Use another free route with: usegrunt status`);
-        }
-        const metaUrl = `${FREEBUFF_NPM_REGISTRY_ORIGIN}/freebuff/${encodeURIComponent(installer.version)}`;
-        const metaBytes = await fetchPublicHttpsBytes(metaUrl, options.signal, options.fetcher, 2 * 1024 * 1024);
-        let metaJson: unknown;
-        try { metaJson = JSON.parse(metaBytes.toString('utf8')); }
-        catch { throw new SourceError('refused', `${id} npm package metadata is not valid JSON`); }
-        const expectedChecksum = extractFreebuffChecksum(metaJson, installer.version, targetKey);
-        if (!expectedChecksum) {
-          throw new SourceError('refused', `${id} has no valid SHA-256 checksum for ${targetKey} (${installer.version})`);
-        }
-        const archiveUrl = `${FREEBUFF_RELEASE_DOWNLOAD_ORIGIN}/api/releases/download/${encodeURIComponent(installer.version)}/freebuff-${targetKey}.tar.gz`;
-        const bytes = await fetchPublicHttpsBytes(archiveUrl, options.signal, options.fetcher);
-        const actualChecksum = createHash('sha256').update(bytes).digest('hex');
-        if (actualChecksum !== expectedChecksum) {
-          throw new SourceError('refused', `${id} release archive SHA-256 mismatch for ${targetKey}`);
-        }
-        const archivePath = join(stagingWork, 'release.tar.gz');
-        await writeFile(archivePath, bytes, { mode: 0o600, flag: 'wx' });
-        await validateTarGzArchive(archivePath, options.signal, {
-          allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
-          requiredEntries: ['freebuff']
+      if (custom) {
+        binaryRelPath = await custom.install({
+          id, installer, signal: options.signal, fetcher: options.fetcher, backend,
+          stagingPkg, stagingWork, visible, installMounts
         });
-        const stagingBinDir = join(stagingPkg, 'bin');
-        await mkdir(stagingBinDir, { mode: 0o700 });
-        const spec: SandboxMountSpec = {
-          mode: 'install',
-          pkgDir: stagingPkg,
-          workDir: stagingWork,
-          extraRuntimeMounts: installMounts
-        };
-        const res = await runSandboxedCommand('tar', ['--no-same-owner', '--no-same-permissions', '-xzf', join(visible.work, 'release.tar.gz'), '-C', join(visible.pkg, 'bin')], spec, {
-          signal: options.signal, timeoutMs: 60000, maxOutputBytes: 1024 * 1024, backend
-        });
-        if (res.code !== 0) throw new SourceError('not_installed', `${id} archive extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add ${id}`);
-        const wasmPath = join(stagingBinDir, 'tree-sitter.wasm');
-        if (existsSync(wasmPath)) await chmod(wasmPath, 0o600);
-        binaryRelPath = FREEBUFF_BINARY;
       } else if (installer.type === 'npm') {
         if (!effectiveNpmCli || !runtime.hostNpmCliPath) throw new SourceError('not_installed', withRunHint(`${id} requires npm alongside Node.js.`, npmInstallCommand(), `usegrunt add ${id}`));
         // Put thin launchers for the exact mounted npm/npx ahead of system PATH so

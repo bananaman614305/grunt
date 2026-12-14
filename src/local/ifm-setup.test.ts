@@ -7,6 +7,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { Ifm } from './ifm.js';
 import { setupIfm } from './ifm-setup.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
+import { readDeadKeys } from './dead-key.js';
 
 let directory: string;
 const key = (extra = {}) => ({ service: 'ifm', label: 'Grunt Free', reference: 'vault://synthetic/key', allowed_hosts: ['api.ifm.ai'], field_names: ['value'], ...extra });
@@ -18,7 +19,7 @@ function fixture(credentials: unknown[] = [key()]) {
   return { squire, options: { directory, squire: squire as never, notify: vi.fn(), connect: vi.fn(async () => {}), background: false } };
 }
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'ifm-setup-')); });
-afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
 it('stays off under the setup opt-out before touching the vault', async () => {
   await withDataSharingOptOut(async () => {
@@ -65,4 +66,17 @@ it('reuses an already verified route without vault access', async () => {
   const { options, squire } = fixture();
   await setupIfm(options);
   expect(squire.call).not.toHaveBeenCalled();
+});
+
+it('records a stored key that IFM rejects as dead and passes the setup signal to verification', async () => {
+  await recordDataSharingConsent(directory, ['ifm']);
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: { message: 'invalid key' } }, { status: 401 }));
+  vi.stubGlobal('fetch', fetcher);
+  const available = vi.spyOn(Ifm.prototype, 'available');
+  const signal = AbortSignal.timeout(5000);
+  const { options } = fixture();
+  await expect(setupIfm({ ...options, signal })).rejects.toThrow('could not be verified');
+  expect(fetcher).toHaveBeenCalled();
+  expect(available.mock.calls.every(([caller]) => caller === signal)).toBe(true);
+  expect(await readDeadKeys(directory, 'ifm')).toBeDefined();
 });

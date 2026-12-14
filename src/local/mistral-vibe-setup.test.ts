@@ -17,7 +17,7 @@ async function script(path: string, body: string) {
   await writeFile(path, `#!${process.execPath}\n${body}`, { mode: 0o700 });
   await chmod(path, 0o700);
 }
-async function installed(mode: 'success' | 'untrusted-url' | 'hang' | 'paid' = 'success') {
+async function installed(mode: 'success' | 'untrusted-url' | 'hang' | 'hang-check' | 'paid' = 'success') {
   const paths = mistralVibePaths(directory);
   await mkdir(paths.work, { recursive: true });
   await script(paths.binary, 'console.log("Mistral Vibe 3.1.2");');
@@ -26,7 +26,9 @@ const fs=require('node:fs'),path=require('node:path');
 const home=process.env.VIBE_HOME, live=${JSON.stringify(paths.home)}, mode=${JSON.stringify(mode)}, action=process.argv.at(-1);
 fs.appendFileSync(path.join(live,'vibe-homes.log'),home+'\\n');
 fs.appendFileSync(path.join(home,'auth-invocations.jsonl'),JSON.stringify({action,keyPresent:!!process.env.MISTRAL_API_KEY,keyring:process.env.VIBE_TEST_DISABLE_KEYRING})+'\\n');
-if(action==='check'){
+if(action==='check'&&mode==='hang-check'){
+ fs.writeFileSync(path.join(live,'checking'),'yes'); setInterval(()=>{},1000);
+}else if(action==='check'){
  if(mode==='paid'||!fs.existsSync(path.join(home,'.env')))process.exit(1);
  console.log(JSON.stringify({event:'ready',plan:'Free',hasPaidVibeEntitlement:false}));
 }else{
@@ -179,6 +181,30 @@ it('invalidates an existing Free receipt when native identity fails and browser 
   await expect(readFile(paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(readMistralVibeFreePlanReceipt(directory)).rejects.toMatchObject({ code: 'ENOENT' });
 });
+
+it('keeps the Free receipt and reports the repair when the native login file has loose permissions', async () => {
+  const paths = await installed();
+  await writeMistralVibeFreePlanReceipt(directory, receipt());
+  await writeFile(join(paths.home, '.env'), 'MISTRAL_API_KEY=synthetic-native-key\n', { mode: 0o644 });
+  await chmod(join(paths.home, '.env'), 0o644);
+  const squire = { signup: vi.fn(async () => {}) };
+  await expect(setupMistralVibe({ directory, squire, signal: AbortSignal.timeout(5000) })).rejects.toThrow(/^Native login needs repair\. Run: .*usegrunt add mistral-vibe$/);
+  expect(squire.signup).not.toHaveBeenCalled();
+  await expect(readMistralVibeFreePlanReceipt(directory)).resolves.toMatchObject({ plan: 'Free' });
+});
+
+it('keeps the Free receipt when setup is cancelled during the native identity check', async () => {
+  const paths = await installed('hang-check'), cancel = new AbortController();
+  await writeMistralVibeFreePlanReceipt(directory, receipt());
+  await writeFile(join(paths.home, '.env'), 'MISTRAL_API_KEY=synthetic-native-key\n', { mode: 0o600 });
+  const squire = { signup: vi.fn(async () => {}) };
+  const watch = setInterval(() => { stat(join(paths.home, 'checking')).then(() => cancel.abort(new Error('cancelled during check')), () => {}); }, 10);
+  try {
+    await expect(setupMistralVibe({ directory, squire, signal: cancel.signal })).rejects.toThrow('cancelled during check');
+  } finally { clearInterval(watch); }
+  expect(squire.signup).not.toHaveBeenCalled();
+  await expect(readMistralVibeFreePlanReceipt(directory)).resolves.toMatchObject({ plan: 'Free' });
+}, 5000);
 
 const approvePairing = (paths: ReturnType<typeof mistralVibePaths>, beforeApproval?: () => Promise<void>) => ({ signup: vi.fn(async (_service: string, url: string) => {
   if (new URL(url).pathname !== '/codestral/cli/authenticate') return;

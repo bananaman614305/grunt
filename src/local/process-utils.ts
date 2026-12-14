@@ -12,6 +12,9 @@ export function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '');
 }
 
+/** Terminal output without ANSI codes or carriage returns. */
+export const stripTerminalAnsi = (value: string): string => stripAnsi(value).replaceAll('\r', '');
+
 export function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals = 'SIGKILL'): void {
   if (!pid) return;
   try {

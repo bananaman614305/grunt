@@ -19,6 +19,7 @@ import { DiagnosticsStore } from './diagnostics.js';
 import { RoutingHistory, generalHold, localRequestRefusal, toolHold } from './routing-history.js';
 import { ifmSchema } from './ifm.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
+import { withAvailabilityFailureCapture } from './provider-error.js';
 
 let directory: string;
 const grant = { base_url: 'https://api.ifm.ai', token: 'synthetic-key' };
@@ -80,6 +81,16 @@ it('refuses a catalog that lacks the exact model or its documented context', asy
     await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
     expect(posts(fetcher)).toHaveLength(0);
   }
+});
+
+it('reports a rejected key to the availability check and honours the caller signal', async () => {
+  await approved();
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: { message: 'invalid key' } }, { status: 401 }));
+  const check = await withAvailabilityFailureCapture(async slot => ({ available: await source(fetcher).available(AbortSignal.timeout(5000)), problem: slot.error }));
+  expect(check).toMatchObject({ available: false, problem: { code: 'logged_out', diagnostics: { httpStatus: 401 } } });
+  const cancel = new AbortController();
+  cancel.abort(new Error('caller cancelled'));
+  await expect(source(fetcher).available(cancel.signal)).rejects.toThrow('caller cancelled');
 });
 
 it('rejects a grant for any other host', async () => {
