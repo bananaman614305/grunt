@@ -123,18 +123,21 @@ it('never publishes a failed, interrupted, or throwing runner as success, withou
   const result = await f.broker.run(f.request); expect(result.state).toBe('failed'); expect(JSON.stringify(result)).not.toContain('fixture-secret');
   await expect(f.broker.verifiedReceipt(f.request.id)).rejects.toThrow();
 });
-it('keeps raw runner error text out of setup debug output', async () => {
+it.each([
+  { label: 'message', error: () => Object.assign(new Error('runner failed with key synthetic-runner-secret-1234'), { code: 'EPIPE' }), printed: 'Error code=EPIPE' },
+  { label: 'code', error: () => Object.assign(new Error('runner failed'), { code: 'synthetic-runner-secret-1234' }), printed: 'Error code=other' },
+  { label: 'name', error: () => Object.assign(new Error('runner failed'), { name: 'SyntheticRunnerSecretKey' }), printed: 'Error' }
+])('keeps a synthetic secret in the runner error $label out of setup debug output', async ({ error, printed }) => {
   vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
   const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
-    const f = await fixture(async () => { throw Object.assign(new Error('runner failed with key synthetic-runner-secret-1234 and gsk_syntheticprivatevalue1234567890'), { code: 'EPIPE' }); });
+    const f = await fixture(async () => { throw error(); });
     expect((await f.broker.run(f.request)).state).toBe('failed');
-    const printed = stderr.mock.calls.map(call => call.join(' ')).join('\n');
-    expect(printed).toContain(`verification ${f.request.id}`);
-    expect(printed).toContain('Error code=EPIPE');
-    expect(printed).not.toContain('synthetic-runner-secret');
-    expect(printed).not.toContain('runner failed');
-    expect(printed).not.toContain('gsk_');
+    const output = stderr.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(output).toContain(`verification ${f.request.id}`);
+    expect(output).toContain(`: ${printed}`);
+    expect(output.toLowerCase()).not.toContain('synthetic');
+    expect(output).not.toContain('runner failed');
   } finally { stderr.mockRestore(); vi.unstubAllEnvs(); }
 });
 it('records nonzero check exit codes as authenticated failures rather than release proof', async () => {

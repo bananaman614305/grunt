@@ -1,21 +1,30 @@
 import { gruntEnv } from '../brand.js';
 
-// Error text from providers, runners and native processes is untrusted and can
-// carry credentials, so only these structural fields are ever printed.
-const SAFE_NAME = /^[A-Z][A-Za-z]{0,63}$/;
-const SAFE_CODE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+// Error text, names and codes from providers, runners and native processes are
+// untrusted and can carry credentials, so only these known values are printed.
+const KNOWN_NAMES = new Set([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
+  'SourceError', 'SetupFailure', 'SetupRefusal', 'SetupOwnerAction', 'SignupCaptchaRequired',
+  'GrantVerificationError', 'ProviderRefusedError', 'ProviderConsentRequiredError', 'SquireNativeCrashError'
+]);
+const KNOWN_CODES = new Set([
+  'ENOENT', 'ENOTDIR', 'EISDIR', 'EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM', 'ELOOP', 'EBUSY', 'EAGAIN',
+  'EMFILE', 'ENOSPC', 'EROFS', 'EPIPE', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN',
+  'ABORT_ERR', 'SQLITE_BUSY',
+  'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'
+]);
 
 function describe(error: unknown): string {
-  if (!(error instanceof Error)) return typeof error;
-  const fields: string[] = [SAFE_NAME.test(error.name) ? error.name : 'Error'];
+  if (!(error instanceof Error)) return 'non-error value';
+  const name = KNOWN_NAMES.has(error.name) ? error.name : 'Error';
   const code: unknown = (error as { code?: unknown }).code;
-  if (typeof code === 'string' && SAFE_CODE.test(code)) fields.push(`code=${code}`);
-  return fields.join(' ');
+  if (code === undefined) return name;
+  return `${name} code=${typeof code === 'string' && KNOWN_CODES.has(code) ? code : 'other'}`;
 }
 
 /**
  * Notes an error that setup deliberately recovers from when GRUNT_SETUP_DEBUG=1.
- * Prints the stage plus the error's name and code, never its message.
+ * Prints the stage plus a known error name and code, never the error's own text.
  */
 export function logSetupDebug(stage: string, error: unknown): void {
   if (gruntEnv('SETUP_DEBUG') !== '1') return;
