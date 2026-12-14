@@ -63,6 +63,9 @@ export interface HttpCompletionDecode {
   usage?: (usage: Record<string, unknown>, stream: boolean) => void;
   preserveFinish?: boolean;
   strictJsonFinish?: boolean;
+  singleChoice?: boolean;
+  rejectEmptyToolFinish?: boolean;
+  classifyQuotaNotice?: boolean;
   toolCalls?: 'strict' | 'unique' | 'shape';
   requireText?: boolean;
   requireMessage?: boolean;
@@ -80,10 +83,11 @@ export interface OpenAiHttpCompletion {
   grant?: HttpCredential | undefined;
   credentialVersion?: string | false | undefined;
   headers: Record<string, string>;
-  body: string;
+  // Serialized JSON string (from buildOpenAiChatBody) or OpenAiChatBodyOptions (which carries extraBody without double-parsing).
+  body: string | OpenAiChatBodyOptions;
   stream: boolean;
   dispatch?: { model: string; account: 'configured' | 'vaulted'; maxOutputTokens?: number | undefined } | undefined;
-  timeoutMs: number;
+  timeoutMs?: number | undefined;
   closedMessage: string;
   // 'route' is the DeclarativeApi contract. 'probe' keeps the standalone
   // FreeApi messages: every dispatch failure is an unavailable endpoint, a
@@ -115,6 +119,7 @@ export interface OpenAiHttpFailureOptions {
   contextLimit?: ((status: number, body: Record<string, unknown>) => boolean) | undefined;
   extraRetryDelay?: ((status: number, body: Record<string, unknown>) => number | undefined) | undefined;
   handleUpstreamBusy?: boolean | undefined;
+  readErrorBody?: boolean | undefined;
   paymentAsRefusal?: boolean | undefined;
 }
 
@@ -134,8 +139,9 @@ export async function openAiHttpFailure(
     retry = await options.parseQuotaDelay(response, retry);
   } else if (
     options.body !== undefined
+    || options.readErrorBody
     || (response.status >= 400 && response.status < 500)
-    || (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503)
+    || (options.handleUpstreamBusy && response.status === 503)
   ) {
     const body = options.body ?? await readQuotaError(response);
     if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
@@ -151,7 +157,7 @@ export async function openAiHttpFailure(
         failureReason: response.status === 413 ? 'request_size' : 'request_context'
       });
     }
-    if (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503) {
+    if (options.handleUpstreamBusy && response.status === 503) {
       const delay = upstreamBusyDelay(response.headers, body, now);
       if (delay !== undefined) {
         return rateLimit(new SourceError('quota', `${source} upstream is busy`, delay, undefined, {
@@ -211,11 +217,11 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   decode.body?.(body);
   decode.usage?.(usage, false);
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
-  if (decode.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
+  if ((decode.strictJsonFinish || decode.singleChoice) && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
-  if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
+  if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
   const stamp = decode.servedModel ? { servedModel: decode.servedModel, free: true } : {};
   if (lengthLimited(choice.finish_reason)) {
@@ -226,7 +232,8 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   if (rawCalls !== undefined && !validToolCalls(rawCalls, decode.toolCalls)) throw new Error('Invalid completion');
   const calls = rawCalls ?? [];
   const content = message.content;
-  if ((typeof content !== 'string' || decode.requireText && !content) && !calls.length && !claimsToolCallFinish(choice.finish_reason)) {
+  if ((typeof content !== 'string' || decode.requireText && !content) && !calls.length
+    && (decode.rejectEmptyToolFinish || !claimsToolCallFinish(choice.finish_reason))) {
     throw new Error('Empty completion');
   }
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
@@ -285,8 +292,9 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
       const version = spec.credentialVersion === false ? undefined
         : spec.credentialVersion ?? (spec.grant ? credentialFingerprint(spec.grant) : undefined);
       if (version) recordVerifiedCredential(source, version);
+      const body = typeof spec.body === 'string' ? spec.body : buildOpenAiChatBody(spec.body);
       response = await diagnosticFetch(spec.fetcher, source, 'chat.completions', spec.stream)(spec.url, {
-        method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
+        method: 'POST', redirect: 'error', signal, headers: spec.headers, body
       });
     } catch (error) {
       stopped();
@@ -317,6 +325,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         const usage = decode.usage;
         const reply = await readPromotionalStream(response, decode.expectedModel, signal, {
           ...decode.stream,
+          ...(decode.classifyQuotaNotice !== undefined ? { classifyQuotaNotice: decode.classifyQuotaNotice } : {}),
           ...(spec.beforeEvent ? { beforeEvent: spec.beforeEvent } : {}),
           ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
           progress: () => { deadline.touch(); progress?.(); },
@@ -366,7 +375,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   }
 }
 
-export function buildOpenAiChatBody(options: {
+export interface OpenAiChatBodyOptions {
   model: string;
   messages: ModelRequest['messages'];
   tools?: readonly Tool[] | undefined;
@@ -377,7 +386,9 @@ export function buildOpenAiChatBody(options: {
   reasoning?: UpstreamReasoningCapabilities | undefined;
   effort?: ReturnType<typeof effectiveReasoningEffort> | undefined;
   extraBody?: Record<string, unknown> | undefined;
-}): string {
+}
+
+export function buildOpenAiChatBody(options: OpenAiChatBodyOptions): string {
   return JSON.stringify({
     model: options.model,
     messages: options.messages,

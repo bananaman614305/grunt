@@ -3128,6 +3128,15 @@ it('classifies missing sandbox binary ENOENT on LocalHttpApp.start as not_instal
   await expect(abortSource.available(aborted.signal)).rejects.toThrow('caller cancelled');
   await abortSource.close();
 
+  const midAbort = new AbortController();
+  const midAbortSource = new DeclarativeApp(adapter.id, {
+    directory: dir,
+    adapter: () => adapter,
+    prepare: async () => { midAbort.abort(new Error('aborted mid-prepare')); return {}; }
+  });
+  await expect(midAbortSource.available(midAbort.signal)).rejects.toThrow('aborted mid-prepare');
+  await midAbortSource.close();
+
   const quotaSource = new DeclarativeApp(adapter.id, {
     directory: dir,
     adapter: () => adapter,
@@ -3147,4 +3156,67 @@ it('classifies missing sandbox binary ENOENT on LocalHttpApp.start as not_instal
     return slot.error;
   });
   expect(observed).toMatchObject({ code: 'logged_out' });
+});
+
+it.skipIf(!realBwrap)('enforces local-http choice, empty tool-call finish, SSE finish, and ordinary billing prose rules', async () => {
+  const billingProse = "Add credits to continue\nRequests with this api key can't be completed right now: the account has no available credit balance or active plan.";
+  const script = `#!/usr/bin/env node
+const http = require('node:http');
+const port = Number(process.argv[2]);
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', chunk => body += chunk);
+  req.on('end', () => {
+    const { messages } = JSON.parse(body || '{}');
+    const prompt = messages?.at(-1)?.content;
+    if (prompt === 'multi-choice') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [
+        { finish_reason: 'stop', message: { content: 'first' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ] }));
+    }
+    if (prompt === 'empty-tools') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [{ finish_reason: 'tool_calls', message: { content: '' } }] }));
+    }
+    if (prompt === 'bad-sse-finish') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return res.end('data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'mystery' }] }) + '\\n\\ndata: [DONE]\\n\\n');
+    }
+    if (prompt === 'billing-sse') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return res.end(
+        'data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: { role: 'assistant', content: ${JSON.stringify(billingProse)} }, finish_reason: null }] }) + '\\n\\n'
+        + 'data: ' + JSON.stringify({ model: 'fixture-model', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + '\\n\\ndata: [DONE]\\n\\n'
+      );
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ model: 'fixture-model', choices: [{ finish_reason: 'stop', message: { content: ${JSON.stringify(billingProse)} } }] }));
+  });
+});
+server.listen(port, '127.0.0.1', () => process.stdout.write('READY:' + port + '\\n'));
+`;
+  const { source } = await setupTransport({
+    type: 'local-http',
+    args: ['{{port}}'],
+    portPattern: 'READY:(\\d+)',
+    apiPath: '/v1/chat/completions',
+    startupTimeoutMs: 5000
+  }, script, realBwrap!);
+  try {
+    const req = (content: string, stream = false) => ({
+      model: 'phase-two-fixture', cwd: process.cwd(), stream, tools: [],
+      messages: [{ role: 'user' as const, content }]
+    });
+    await expect(source.complete(req('multi-choice'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    await expect(source.complete(req('empty-tools'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    await expect(source.complete(req('bad-sse-finish', true), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    const jsonReply = await source.complete(req('billing-json'), AbortSignal.timeout(5000));
+    expect(jsonReply.text).toBe(billingProse);
+    const sseReply = await source.complete(req('billing-sse', true), AbortSignal.timeout(5000));
+    expect(sseReply.text).toBe(billingProse);
+  } finally {
+    await source.close();
+  }
 });

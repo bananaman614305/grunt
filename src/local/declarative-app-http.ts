@@ -187,7 +187,6 @@ export class LocalHttpApp {
         headers: { 'Content-Type': 'application/json' },
         body,
         stream: request.stream,
-        timeoutMs: 180000,
         closedMessage: `${id} source closed`,
         errors: 'route',
         retire: server.stopped,
@@ -206,11 +205,13 @@ export class LocalHttpApp {
           body: payload => {
             if (payload.error) throw options.classify(JSON.stringify(payload.error));
           },
+          singleChoice: true,
+          rejectEmptyToolFinish: true,
+          classifyQuotaNotice: false,
           requireMessage: true,
           requireText: true,
           jsonLimit: COMPLETION_MAX_BYTES,
           toolCalls: 'strict',
-          stream: { strictToolArgs: false, allowAnyFinishReason: true },
           clientStream: request.stream,
           finish: reply => {
             validateReturnedToolCalls(reply.calls, validators, {

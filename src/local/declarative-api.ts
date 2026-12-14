@@ -840,6 +840,7 @@ export class DeclarativeApi implements Source {
             ? new ModelNotFound(this.id, model)
             : undefined
       } : {}),
+      readErrorBody: true,
       contextLimit: (status, body) => this.isContextLimitError(status, body),
       extraRetryDelay: (_status, body) => {
         const details = object(body.error);
@@ -1183,9 +1184,12 @@ export class DeclarativeApi implements Source {
       if (current && !declarativeRetired(current, this.now)) return;
       retire.abort(new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`));
     };
-    let timer: NodeJS.Timeout | undefined;
+    let expiryTimer: NodeJS.Timeout | undefined;
+    let scheduledExpires: string | undefined;
     const scheduleExpiry = () => {
-      clearTimeout(timer);
+      clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+      scheduledExpires = undefined;
       if (retire.signal.aborted) return;
       const current = this.entry();
       if (!current || declarativeRetired(current, this.now)) {
@@ -1193,11 +1197,20 @@ export class DeclarativeApi implements Source {
         return;
       }
       if (current.expires === undefined) return;
+      scheduledExpires = current.expires;
       const remaining = Date.parse(current.expires) + DAY_MS - this.now;
-      timer = setTimeout(scheduleExpiry, Math.min(2_147_483_647, Math.max(1, remaining)));
-      timer.unref();
+      expiryTimer = setTimeout(scheduleExpiry, Math.min(2_147_483_647, Math.max(1, remaining)));
+      expiryTimer.unref();
     };
     scheduleExpiry();
+    // Poll registry state for withdrawn/changed entries while a stream is stalled.
+    const registryTimer = setInterval(() => {
+      check();
+      if (retire.signal.aborted) return;
+      const current = this.entry();
+      if (current && current.expires !== scheduledExpires) scheduleExpiry();
+    }, 1000);
+    registryTimer.unref();
     try {
       const reply = await executeOpenAiHttpCompletion({ ...spec, retire: retire.signal, beforeEvent: check }, caller, this.shutdown.signal, progress);
       check();
@@ -1207,7 +1220,8 @@ export class DeclarativeApi implements Source {
       this.cached = undefined;
       throw error;
     } finally {
-      clearTimeout(timer);
+      clearTimeout(expiryTimer);
+      clearInterval(registryTimer);
     }
   }
 
@@ -1402,11 +1416,17 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
   if (await source.available(signal)) { notify(`${name}: saved access reused`); return 'reused' as const; }
   const key = await readVaultGrant(id, directory, env);
   if (!key) throw new Error(`${name} needs its API token: run usegrunt vault set ${id}`);
-  const read = async (path: string) => {
+  const read = async (path: string, allowAccessDenied = false) => {
     try {
       const timeout = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30000)]);
       const response = await fetcher(`${key.base_url}${path}`, { headers: { Authorization: `Bearer ${key.token}` }, redirect: 'error', signal: timeout });
-      if (response.status !== 200) { await response.body?.cancel(); return {}; }
+      if (allowAccessDenied && (response.status === 401 || response.status === 403 || response.status === 404)) {
+        await response.body?.cancel();
+        return {};
+      }
+      if (!response.ok) {
+        throw await openAiHttpFailure(response, id, { endpoint: 'models', handleUpstreamBusy: true, readErrorBody: true });
+      }
       return await readBoundedJson(response, timeout, MODELS_MAX_BYTES);
     } catch (error) { signal?.throwIfAborted(); throw error; }
   };
@@ -1425,7 +1445,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
   const query = new URLSearchParams({ [config.catalogQuery]: config.catalogSearch });
   for (const account of ids) {
     signal?.throwIfAborted();
-    const response = await read(`${config.prefix}/${account}${config.suffix}${config.catalogPath}?${query}`);
+    const response = await read(`${config.prefix}/${account}${config.suffix}${config.catalogPath}?${query}`, true);
     if (response.success !== true || !Array.isArray(response.result) || !response.result.some(row => object(row).name === model)) continue;
     signal?.throwIfAborted();
     await writeDeclarativeProviderGrant(id, { [config.field]: account }, directory);

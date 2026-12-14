@@ -304,8 +304,11 @@ export class DeclarativeApp implements Source {
 
   async available(caller?: AbortSignal): Promise<boolean> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000), ...(caller ? [caller] : [])]);
-    try { await this.ready(signal, { probing: true }); return true; }
-    catch (error) {
+    try {
+      await this.ready(signal, { probing: true });
+      caller?.throwIfAborted();
+      return true;
+    } catch (error) {
       caller?.throwIfAborted();
       if (error instanceof SourceError && error.code === 'quota') throw error;
       observeAvailabilityFailure(error);
@@ -1030,12 +1033,12 @@ export async function setupDeclarativeApp(
           const confirmation = AbortSignal.any([
             loginSignal, AbortSignal.timeout(auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS)
           ]);
-          let pollMs = 50;
+          let pollMs = 250;
           while (!confirmation.aborted) {
             authed = await checkAppAuth(adapter, directory, state.binaryRelPath, confirmation, backend);
             if (authed) break;
             await delay(pollMs, undefined, { signal: confirmation }).catch(() => {});
-            pollMs = Math.min(250, pollMs + 50);
+            pollMs = Math.min(1000, pollMs * 2);
           }
           loginSignal.throwIfAborted();
         } finally {

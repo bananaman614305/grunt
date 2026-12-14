@@ -2548,12 +2548,35 @@ it.each(httpRoutes)('cancels an in-flight %s request when the source closes', as
   await expect(pending).rejects.toMatchObject({ code: 'cancelled', message: `${source.id} source closed` });
 });
 
+it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body when the route retires', async mode => {
+  let live = true;
+  let model = '';
+  const cancelled = vi.fn();
+  let firstChunk!: () => void;
+  const streaming = new Promise<void>(resolve => { firstChunk = resolve; });
+  const { source, model: served } = await httpRoute(mode, async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] })}\n\n`));
+    },
+    cancel: cancelled
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), () => live);
+  model = served;
+  try {
+    // The route retires after the last chunk, so only the stalled-stream registry check can see it.
+    const pending = source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(5000), firstChunk);
+    await streaming;
+    live = false;
+    await expect(pending).rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    expect(cancelled).toHaveBeenCalled();
+  } finally { await source.close(); }
+});
+
 it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body when the offer expires mid-request', async mode => {
   let model = '';
   const cancelled = vi.fn();
   let firstChunk!: () => void;
   const streaming = new Promise<void>(resolve => { firstChunk = resolve; });
-  const base = Date.parse('2026-12-31T23:59:59.950Z');
+  const base = Date.parse('2026-12-31T23:59:59.940Z');
   const startedAt = performance.now();
   const { source, model: served } = await httpRoute(mode, async () => new Response(new ReadableStream<Uint8Array>({
     start(controller) {
@@ -2566,6 +2589,8 @@ it.each(httpRoutes)('stops an in-flight %s stream and cancels the upstream body 
     const pending = source.complete({ ...sampleRequest(source.id), stream: true }, AbortSignal.timeout(5000), firstChunk);
     await streaming;
     await expect(pending).rejects.toMatchObject({ code: 'refused', message: `${source.id} declarative free offer expired or retired; select another free route` });
+    // Expiry fires promptly via the exact deadline timer rather than waiting for a 1000ms poll.
+    expect(performance.now() - startedAt).toBeLessThan(500);
     expect(cancelled).toHaveBeenCalled();
   } finally { await source.close(); }
 });
@@ -2613,19 +2638,36 @@ async function catalogRoute(mode: typeof httpRoutes[number], chat: (model: strin
   }) };
 }
 
-it.each(httpRoutes)('re-picks another live catalog model after a model_not_found HTTP 400 on the %s route', async mode => {
-  let rejected: string | undefined;
-  const { source, dispatched } = await catalogRoute(mode, model => {
-    rejected ??= model;
-    return model === rejected
-      ? Response.json({ error: { code: 'model_not_found', message: 'no such model' } }, { status: 400 })
-      : Response.json({ model, choices: [{ finish_reason: 'stop', message: { content: `answered by ${model}` } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
-  });
+it.each(httpRoutes.flatMap(mode => [400, 502].map(status => ({ mode, status }))))(
+  're-picks another live catalog model after a model_not_found HTTP $status on the $mode route',
+  async ({ mode, status }) => {
+    let rejected: string | undefined;
+    const { source, dispatched } = await catalogRoute(mode, model => {
+      rejected ??= model;
+      return model === rejected
+        ? Response.json({ error: { code: 'model_not_found', message: 'no such model' } }, { status })
+        : Response.json({ model, choices: [{ finish_reason: 'stop', message: { content: `answered by ${model}` } }], usage: { prompt_tokens: 3, completion_tokens: 2 } });
+    });
+    try {
+      const reply = await source.complete(sampleRequest(source.id), AbortSignal.timeout(2000));
+      expect(dispatched).toHaveLength(2);
+      expect(dispatched[1]).not.toBe(dispatched[0]);
+      expect(reply.text).toBe(`answered by ${dispatched[1]}`);
+    } finally { await source.close(); }
+  }
+);
+
+it.each(httpRoutes)('classifies a policy refusal on HTTP 500 on the %s route', async mode => {
+  const { source } = await catalogRoute(mode, () => Response.json(
+    { error: { code: 'content_policy', message: 'prompt refused' } },
+    { status: 500 }
+  ));
   try {
-    const reply = await source.complete(sampleRequest(source.id), AbortSignal.timeout(2000));
-    expect(dispatched).toHaveLength(2);
-    expect(dispatched[1]).not.toBe(dispatched[0]);
-    expect(reply.text).toBe(`answered by ${dispatched[1]}`);
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'refused',
+      replay: 'unsafe',
+      diagnostics: { httpStatus: 500, failureReason: 'refusal' }
+    });
   } finally { await source.close(); }
 });
 

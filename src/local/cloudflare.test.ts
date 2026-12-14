@@ -157,3 +157,24 @@ it('fails setup without a local vault token or a token that reaches Gemma', asyn
   await expect(setupCloudflare({ directory: await directory(), env, fetcher: none, notify: () => {} })).rejects.toThrow('cannot reach Cloudflare Workers AI Gemma 4');
   await expect(setupCloudflare({ directory: await directory(), env: {}, fetcher: none, notify: () => {} })).rejects.toThrow('usegrunt vault set cloudflare');
 });
+
+it('preserves HTTP 503 status and retry info during discovery while skipping inaccessible accounts', async () => {
+  const unavailable = await setupCloudflare({
+    directory: await directory(),
+    env: { GRUNT_VAULT_CLOUDFLARE_KEY: key },
+    fetcher: async () => new Response('busy', { status: 503, headers: { 'Retry-After': '19' } }),
+    notify: () => {}
+  }).catch(error => error);
+  expect(unavailable).toMatchObject({ retryAfter: 19, diagnostics: { httpStatus: 503 } });
+
+  const deniedAccount = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const path = await directory();
+  const fetcher = vi.fn<typeof fetch>(async input => {
+    const url = String(input);
+    if (url.endsWith('/accounts')) return Response.json({ success: true, result: [{ id: deniedAccount }, { id: account }] });
+    if (url.includes(deniedAccount)) return Response.json({ success: false }, { status: 403 });
+    return Response.json(gemma);
+  });
+  await setupCloudflare({ directory: path, env: { GRUNT_VAULT_CLOUDFLARE_KEY: key }, fetcher, notify: () => {} });
+  expect(JSON.parse(await readFile(join(path, 'cloudflare.json'), 'utf8'))).toEqual({ account_id: account });
+});

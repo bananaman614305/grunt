@@ -38,12 +38,12 @@ export interface ActivityTimeout {
 export function createActivityTimeout(
   caller: AbortSignal,
   shutdown: AbortSignal,
-  timeoutMs: number
+  timeoutMs?: number
 ): ActivityTimeout {
   if (caller.aborted || shutdown.aborted) {
     return { signal: caller.aborted ? caller : shutdown, touch() {}, clear() {} };
   }
-  if (providerLiveness()) {
+  if (timeoutMs === undefined || providerLiveness()) {
     return { signal: AbortSignal.any([caller, shutdown]), touch() {}, clear() {} };
   }
   const controller = new AbortController();
