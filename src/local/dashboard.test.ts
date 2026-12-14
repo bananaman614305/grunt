@@ -113,11 +113,35 @@ it('prints one structured snapshot, honors explicit ports, and never starts watc
   await expect(statusCommand(['--port', '123abc'], { input, output, fetcher: stub })).rejects.toThrow('Invalid Grunt port');
   await expect(statusCommand(['--watch', '--json'], { input, output, fetcher: stub })).rejects.toThrow('one snapshot');
 });
+it('keeps a legacy cooldown transient when observation arrives after it expires', async () => {
+  const output = new Output();
+  output.isTTY = false;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  const retryAt = now + 500;
+  await statusCommand(['--watch', '--port', '8792'], {
+    env: {}, output, fetcher: async url => {
+      if (String(url).includes('/v1/observe')) {
+        clock.mockReturnValue(retryAt + 1);
+        return Response.json({ version: 1, inFlight: [], routes: [] });
+      }
+      return Response.json({
+        version: 1, updatedAt: now, activeRequests: 0,
+        sources: [{ id: 'fixture', state: 'limited', active: 0, retryAt }]
+      });
+    }
+  });
+  expect(clock()).toBeGreaterThan(retryAt);
+  expect(output.write.mock.calls[0]?.[0]).toContain('transient error');
+});
 it('cleans up raw mode, screen, handlers and paused stdin when the user quits', async () => {
-  const output = new Output(), input = new Input(), stub = fetcher();
+  const output = new Output(), input = new Input();
+  const stub: typeof fetch = async url => Response.json(String(url).includes('/v1/observe')
+    ? { version: 1, inFlight: [{ kind: 'user', state: 'routing', attempts: [{}] }], routes: [] }
+    : snapshot());
   const before = process.listenerCount('SIGINT');
   const dashboard = startDashboard({ port: 8792, input, output, fetcher: stub, interactive: true, env: { NO_COLOR: '1' } });
   await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
+  expect(output.write.mock.calls.some(([line]) => line.includes('switching provider'))).toBe(true);
   input.emit('data', '\u001b'); input.emit('data', '[B'); input.emit('data', '\r');
   expect(output.write.mock.calls.some(([line]) => line.includes('OpenCode'))).toBe(true);
   input.emit('data', 'q'); await dashboard.done;

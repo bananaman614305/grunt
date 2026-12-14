@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
+import { createUiApp } from './ui-server.js';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch } from './diagnostics.js';
 import { admitListed } from './fixtures/admitted-models.js';
@@ -62,14 +63,50 @@ it('runs the real CLI status entry point without starting setup or probing model
   expect(paths).toEqual(['GET /v1/status']);
 });
 
+it.each([
+  { label: 'short cooldown', state: 'limited', retryIn: 15_000, expected: 'transient_error' },
+  { label: 'long cooldown', state: 'limited', retryIn: 600_000, expected: 'globally_exhausted' },
+  { label: 'connecting', state: 'connecting', expected: 'idle' },
+  { label: 'unknown', state: 'unknown', expected: 'idle' },
+  { label: 'legacy available route with a stale probe', state: 'available', expected: 'idle', routableCount: 1 },
+  { label: 'active failover', state: 'connecting', switching: true, expected: 'switching' },
+  { label: 'detailed state only', state: 'ready', detailed: true, expected: 'switching' },
+  { label: 'conflicting states', state: 'ready', detailed: true, poolState: 'idle', expected: 'switching' }
+])('agrees with the dashboard for $label status', async ({ state, retryIn, switching, detailed, poolState, expected, routableCount }) => {
+  const now = Date.now();
+  const { port } = await daemon({
+    version: 1, updatedAt: now, activeRequests: switching ? 1 : 0, poolState,
+    pool: detailed ? { state: 'switching', detail: 'Switching.', readyCount: 1, exhaustedCount: 0, unconfiguredCount: 0, errorCount: 0 } : undefined,
+    sources: [{ id: 'fixture', state, active: 0, routable: state === 'ready', retryAt: retryIn ? now + retryIn : undefined }]
+  }, 200, {
+    observe: {
+      version: 1, daemon: {}, routes: [], completed: [],
+      inFlight: switching ? [{ kind: 'user', state: 'routing', tokens: {}, attempts: [{ tokens: {} }] }] : []
+    }
+  });
+  const { app, closeHubs } = createUiApp({ daemonPort: port, uiPort: () => 8789 });
+  onTestFinished(closeHubs);
+  const response = await app.request('http://127.0.0.1:8789/api/snapshot', { headers: { Host: '127.0.0.1:8789' } });
+  expect(response.status).toBe(200);
+  const { stdout } = await cli(['status', '--port', String(port)]);
+  const snapshot = await response.json();
+  if (routableCount !== undefined) expect(snapshot.routableCount).toBe(routableCount);
+  expect({ cli: stdout.split('\n')[0], dashboard: snapshot.poolState }).toEqual({
+    cli: `Grunt status · ${expected.replaceAll('_', ' ')}`, dashboard: expected
+  });
+});
+
 it('prints a single plain snapshot for a piped watch command', async () => {
   const { port, paths } = await daemon({ version: 1, updatedAt: Date.now(), activeRequests: 1,
-    sources: [{ id: 'kilo', state: 'answering', active: 1, model: 'particle-ai/particle-1:free' }] });
+    sources: [{ id: 'kilo', state: 'answering', active: 1, model: 'particle-ai/particle-1:free' }] }, 200, {
+    observe: { version: 1, inFlight: [{ kind: 'user', state: 'routing', attempts: [{}] }], routes: [] }
+  });
   const { stdout } = await cli(['status', '--watch', '--port', String(port)]);
   expect(stdout.toLowerCase()).toContain('kilo');
   expect(stdout.toLowerCase()).toContain('answering');
+  expect(stdout).toContain('switching provider');
   expect(stdout).not.toContain('\u001b');
-  expect(paths).toEqual(['GET /v1/status']);
+  expect(paths).toEqual(['GET /v1/status', 'GET /v1/observe?limit=0']);
 });
 
 it('lists a route only after provider dispatch while a real loopback request is pending', async () => {
