@@ -975,20 +975,22 @@ async function orderLocalCandidates(
   options?: SquireResolutionOptions
 ): Promise<LocalSquireCandidate[]> {
   const ranked = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
-  const preferBundledLocal = isBundledDaemon(options) && options?.packagedDir === undefined;
-  ranked.sort((a, b) => {
-    if (preferBundledLocal) {
-      const aImplicitPackaged = a.source === 'packaged' ? 1 : 0;
-      const bImplicitPackaged = b.source === 'packaged' ? 1 : 0;
-      if (aImplicitPackaged !== bImplicitPackaged) return aImplicitPackaged - bImplicitPackaged;
-    }
+  const compareCandidates = (a: LocalSquireCandidate, b: LocalSquireCandidate) => {
     if (a.parsedVersion && b.parsedVersion) {
       const cmp = compareSemver(b.parsedVersion, a.parsedVersion);
       if (cmp !== 0) return cmp;
     } else if (a.parsedVersion) return -1;
     else if (b.parsedVersion) return 1;
     return sourcePriority(b.source) - sourcePriority(a.source);
-  });
+  };
+
+  if (isBundledDaemon(options) && options?.packagedDir === undefined) {
+    const preferred = ranked.filter(candidate => candidate.source !== 'packaged').sort(compareCandidates)[0];
+    const remaining = ranked.filter(candidate => candidate !== preferred).sort(compareCandidates);
+    ranked.splice(0, ranked.length, ...(preferred ? [preferred, ...remaining] : remaining));
+  } else {
+    ranked.sort(compareCandidates);
+  }
 
   const unique: LocalSquireCandidate[] = [];
   const seen = new Set<string>();

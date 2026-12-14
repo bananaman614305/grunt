@@ -419,6 +419,50 @@ describe('on-need @trusty-squire/mcp updates', () => {
     expect(loaded.entry.source).toBe('managed');
   });
 
+  it.each(['older hint', 'hint alias to packaged client'])('keeps packaged SDK ahead of fallback candidates after the bundled primary (%s)', async hintKind => {
+    const baseline = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    const packaged = baseline.find(candidate => candidate.source === 'packaged');
+    expect(packaged).toBeDefined();
+
+    let hintedBin: string;
+    if (hintKind === 'older hint') {
+      const hintedDir = join(root, 'hinted-1.2.0');
+      await writeFakeSquirePackage(hintedDir, '1.2.0', { marker: 'old-hint' });
+      hintedBin = join(hintedDir, 'dist', 'bin.js');
+    } else {
+      const hintedDist = join(root, 'hinted-alias', 'dist');
+      await mkdir(hintedDist, { recursive: true });
+      await writeFile(join(root, 'hinted-alias', 'package.json'), JSON.stringify({
+        name: SQUIRE_PACKAGE_NAME,
+        version: packaged!.version
+      }));
+      await symlink(packaged!.clientEntry, join(hintedDist, 'client.js'));
+      hintedBin = join(hintedDist, 'bin.js');
+      await writeFile(hintedBin, 'throw new Error("aliased hint executable must not replace packaged SDK");\n');
+    }
+    await writeFile(join(configDir, 'squire-client-path'), hintedBin, { mode: 0o600 });
+
+    const installer = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
+        clientBody: 'throw new Error("broken managed client");\n'
+      });
+    });
+    await resolveSquireCandidates(configDir, {
+      bundled: true,
+      fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.9.0' })),
+      run: installer.run,
+      now: () => 1_700_000_000_000
+    });
+
+    const candidates = await resolveSquireCandidates(configDir, { bundled: true, autoUpdate: false });
+    expect(candidates[0]?.source).toBe('managed');
+    expect(candidates[1]?.source).toBe('packaged');
+    expect(candidates[1]?.binPath).toBe(packaged!.binPath);
+    const loaded = await loadSquireClient(configDir, { bundled: true, autoUpdate: false });
+    expect(loaded.entry.source).toBe('packaged');
+    expect(loaded.entry.binPath).toBe(packaged!.binPath);
+  });
+
   it('discovers the default packaged SDK alongside a broken managed candidate in bundled mode', async () => {
     const installer = createFakeInstaller(async (prefix, version) => {
       await writeFakeSquirePackage(join(prefix, 'node_modules', '@trusty-squire', 'mcp'), version, {
