@@ -544,6 +544,7 @@ export async function listVaultEntries(
 const API_KEY_FIELD_NAMES = new Set(['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken']);
 
 export function isApiKeyFieldName(field: string, provider: string): boolean {
+  if (typeof field !== 'string') return false;
   const prefix = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
   const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
   const stripped = prefix && normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;

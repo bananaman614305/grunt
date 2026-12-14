@@ -1,4 +1,3 @@
-import { isApiKeyFieldName } from './vault.js';
 import type { VaultProvider } from './vault.js';
 import { isDeadReference } from './dead-key.js';
 
@@ -125,7 +124,8 @@ export async function listSquireApiKeyCredentials(
     && (item.auth_strategy == null || item.auth_strategy === 'api_key')
     && Array.isArray(item.field_names)
     && item.field_names.length === 1
-    && isApiKeyFieldName(item.field_names[0]!, lookup.service);
+    && typeof item.field_names[0] === 'string'
+    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]);
   const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
     item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
   );
