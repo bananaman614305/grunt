@@ -28,12 +28,42 @@ import type { Completion, ModelRequest } from './source-contract.js';
 
 export const DEFAULT_TUI_TIMEOUT_MS = 30000;
 
-// Specific provider modal/status patterns safe to match while a persisted-json TUI is still
-// running so ordinary conversation prose ("not logged in", "daily limit", "403") never
-// aborts a healthy delayed transcript while real modals and policy blocks still fail fast.
-const LIVE_QUOTA_MODAL_PATTERN = /\b0\/\d+\s+hours?\s+remaining\b|\bno (?:free )?hours? (?:left|remaining)\b|\bout of free time\b|\b(?:reached|exceeded|hit)\s+(?:your\s+|the\s+)?daily limit\b|\bdaily limit (?:reached|exceeded)\b/i;
-const LIVE_LOGGED_OUT_MODAL_PATTERN = /\bpress enter to login\b|\bplease log ?in again\b|(?:we )?found an? api key but it(?:'s| appears to be) invalid|^\s*(?:│\s*)?(?:⚠\s*)?(?:error:\s*)?(?:you are )?not logged in[.!]?(?:\s*│)?\s*$/im;
-const LIVE_REFUSED_STATUS_PATTERN = /\b(?:blocked by|breaks|violat\w*|against)\s+(?:the\s+|our\s+)?usage policy\b|\brelaying requests\b|\bdid not send this message\b/i;
+const MODAL_LINE_START = String.raw`^\s*(?:│\s*)?`;
+const MODAL_LINE_END = String.raw`(?:\s*│)?\s*$`;
+const EXPLICIT_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*|error:\\s+)`;
+const OPTIONAL_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*)?(?:error:\\s*)?`;
+const WRAPPED_GAP = String.raw`(?:\s*│?\s*\n\s*│?\s*|\s+)`;
+
+// Match full provider modals or explicit status/error lines while a persisted-json TUI is
+// running so delayed replies containing phrases like "relaying requests", "please log in
+// again to refresh the session", "not logged in", "daily limit", or "HTTP 403" complete
+// cleanly while genuine modals and policy blocks still fail fast.
+const LIVE_QUOTA_MODAL_PATTERN = new RegExp(
+  [
+    `${OPTIONAL_STATUS_START}0\\/\\d+\\s+hours?\\s+remaining[.!]?${MODAL_LINE_END}`,
+    `${EXPLICIT_STATUS_START}(?:you have )?no (?:free )?hours? (?:left|remaining)[.!]?${MODAL_LINE_END}`,
+    `${EXPLICIT_STATUS_START}(?:you are )?out of free time[.!]?${MODAL_LINE_END}`,
+    `${EXPLICIT_STATUS_START}(?:you(?:'ve| have)\\s+)?(?:reached|exceeded|hit)\\s+(?:your\\s+|the\\s+)?daily limit[.!]?${MODAL_LINE_END}`,
+    `${EXPLICIT_STATUS_START}daily limit (?:reached|exceeded)[.!]?${MODAL_LINE_END}`
+  ].join('|'),
+  'im'
+);
+const LIVE_LOGGED_OUT_MODAL_PATTERN = new RegExp(
+  [
+    `${MODAL_LINE_START}press enter to login(?:\\.{3})?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}(?:we${WRAPPED_GAP})?found${WRAPPED_GAP}an?${WRAPPED_GAP}api${WRAPPED_GAP}key${WRAPPED_GAP}but${WRAPPED_GAP}it(?:'s|${WRAPPED_GAP}appears${WRAPPED_GAP}to${WRAPPED_GAP}be)${WRAPPED_GAP}invalid\\.${WRAPPED_GAP}please${WRAPPED_GAP}log${WRAPPED_GAP}?in${WRAPPED_GAP}again(?:${WRAPPED_GAP}to${WRAPPED_GAP}continue)?\\.?${MODAL_LINE_END}`,
+    `${EXPLICIT_STATUS_START}(?:you are )?(?:not logged in|please log ?in again(?:\\s+to continue)?)[.!]?${MODAL_LINE_END}`
+  ].join('|'),
+  'im'
+);
+const LIVE_REFUSED_STATUS_PATTERN = new RegExp(
+  [
+    `${OPTIONAL_STATUS_START}(?:(?:your |this )?(?:request|message|prompt)\\s+(?:was\\s+)?)?(?:blocked by|breaks|violat\\w*|against)\\s+(?:the\\s+|our\\s+)?usage policy(?:\\s*\\([^)\\n]+\\))?[.!]?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}freebuff${WRAPPED_GAP}did${WRAPPED_GAP}not${WRAPPED_GAP}send${WRAPPED_GAP}this${WRAPPED_GAP}message\\b[\\s\\S]{0,160}\\busage${WRAPPED_GAP}policy\\b`
+  ].join('|'),
+  'im'
+);
+const EXPLICIT_STATUS_LINE_PATTERN = /^\s*(?:│\s*)?(?:⚠|error:|free mode is only available through the freebuff cli)/i;
 
 export type {
   PreparedProviderTurn,
@@ -169,10 +199,13 @@ export async function runTui(
   // errorPath, process exit, or deadline teardown so healthy replies are never misclassified.
   const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
     const statusText = stripConversationText(sample);
-    if (hasPromptPolicySignal(statusText)) return new PromptPolicyRefusal(`${id} refused the prompt`);
-    for (const hook of hooks) {
-      const classified = hook.classifyCliError?.(id, statusText);
-      if (classified) return classified;
+    const statusLines = statusText.split('\n').filter(line => EXPLICIT_STATUS_LINE_PATTERN.test(line)).join('\n');
+    if (statusLines) {
+      if (hasPromptPolicySignal(statusLines)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+      for (const hook of hooks) {
+        const classified = hook.classifyCliError?.(id, statusLines);
+        if (classified) return classified;
+      }
     }
     const patterns = transport.errors;
     if (!patterns) return undefined;

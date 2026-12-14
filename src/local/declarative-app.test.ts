@@ -3366,9 +3366,35 @@ process.stdin.on('data', chunk => {
     }, 250);
     return;
   }
+  if (prompt === 'EXPLAIN_RELAYING') {
+    process.stdout.write('\\n> ' + prompt + '\\nThe reverse proxy is relaying requests to the upstream service.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'The reverse proxy is relaying requests to the upstream service.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_LOGIN_AGAIN') {
+    process.stdout.write('\\n> ' + prompt + '\\nPlease log in again to refresh the session.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Please log in again to refresh the session.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
   if (prompt === 'LIVE_POLICY_REFUSAL') {
     setTimeout(() => {
       process.stdout.write('\\nRequest blocked by usage policy\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_FREEBUFF_RELAY_REFUSAL') {
+    setTimeout(() => {
+      process.stdout.write('\\nFreebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).\\n');
     }, 80);
     return;
   }
@@ -3406,12 +3432,15 @@ process.stdin.on('data', chunk => {
   }, fixture, realBwrap!, 120000, undefined, { mcpToolProxy: { type: 'freebuff-client' } });
   const readTool = [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
   try {
-    // 1) Delayed healthy replies mentioning "HTTP 403 Forbidden", "not logged in", or "daily limit"
+    // 1) Delayed healthy replies mentioning provider-like prose ("HTTP 403 Forbidden",
+    // "not logged in", "daily limit", "relaying requests", "please log in again to refresh")
     // must succeed without false-positiving as refused, logged_out, or quota.
     for (const [prompt, expected] of [
       ['EXPLAIN_403', 'HTTP 403 Forbidden'],
       ['EXPLAIN_NOT_LOGGED_IN', 'not logged in'],
-      ['EXPLAIN_DAILY_LIMIT', 'daily limit']
+      ['EXPLAIN_DAILY_LIMIT', 'daily limit'],
+      ['EXPLAIN_RELAYING', 'relaying requests'],
+      ['EXPLAIN_LOGIN_AGAIN', 'Please log in again to refresh the session']
     ] as const) {
       const explained = await source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
@@ -3420,13 +3449,15 @@ process.stdin.on('data', chunk => {
       expect(explained.text, prompt).toContain(expected);
     }
 
-    // 1b) Live provider policy refusal ("Request blocked by usage policy") fast-fails as refused.
-    const refusalStarted = performance.now();
-    await expect(source.complete(
-      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'LIVE_POLICY_REFUSAL' }] },
-      AbortSignal.timeout(15000)
-    )).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
-    expect(performance.now() - refusalStarted).toBeLessThan(8000);
+    // 1b) Genuine live provider refusal banners fast-fail as refused (unsafe replay).
+    for (const prompt of ['LIVE_POLICY_REFUSAL', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
+      const refusalStarted = performance.now();
+      await expect(source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(15000)
+      ), prompt).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(performance.now() - refusalStarted, prompt).toBeLessThan(8000);
+    }
 
     // 2) Healthy prompt mentioning "not logged in" succeeds when echoed on screen.
     const normal = await source.complete(
