@@ -11,7 +11,7 @@ import { abortable, readBoundedBytes, ResponseTooLarge } from './http-transport.
 import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import type { StagedCredentialFile } from './signup-attempt.js';
-import { classifyOwnerActionStop, SetupOwnerAction, SetupRefusal, SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired } from './setup-failure.js';
+import { classifyOwnerActionStop, isSquireUpgradeOrProfileError, SetupOwnerAction, SetupRefusal, SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
 import { isolatedNpmArgs } from './isolated-npm.js';
 
@@ -176,19 +176,12 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
 // Stops that must end setup as they are, never be retried through the browser.
 const isTypedStop = (error: unknown) => isAbortError(error) || error instanceof SetupRefusal || error instanceof PerchPlanRequired;
-const SQUIRE_REFUSAL_REASONS: Readonly<Record<string, string>> = {
-  broker_upgrade_required: 'Squire unavailable',
-  broker_execution_failed: 'Squire unavailable',
-  profile_unbound: 'Squire unavailable',
-  invalid_profile: 'Squire unavailable',
-  profile_mismatch: 'Squire unavailable',
-  account_session_missing: 'Squire sign-in required',
-  account_mismatch: 'Squire sign-in required'
-};
 function squireRefusalReason(reason: string): string | undefined {
   if (reason === 'Squire browser response was missing') return reason;
   const code = /^Squire browser request failed \(([a-z_]{1,32})\)$/.exec(reason)?.[1];
-  return code && Object.hasOwn(SQUIRE_REFUSAL_REASONS, code) ? SQUIRE_REFUSAL_REASONS[code] : undefined;
+  if (!code) return undefined;
+  if (code === 'account_session_missing' || code === 'account_mismatch') return 'Squire sign-in required';
+  return code === 'broker_execution_failed' || isSquireUpgradeOrProfileError({ code }) ? 'Squire unavailable' : undefined;
 }
 
 function sanitizedRefusal(error: SetupRefusal): SetupRefusal {

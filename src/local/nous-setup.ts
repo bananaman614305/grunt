@@ -12,6 +12,7 @@ import { gruntEnv } from '../brand.js';
 import { executable } from './multiplexer.js';
 import { checkNousProfile, nousHermesPaths } from './nous.js';
 import { privateDirFixCommand, uvAndGitInstallGuidance, withRunHint } from './dependency-hints.js';
+import { SetupOwnerAction } from './setup-failure.js';
 
 const hermesRevision = 'd2184961137dce23c92dc587040ce652be6dcb61';
 const exec = promisify(execFile);
@@ -29,7 +30,6 @@ interface NousSetupOptions {
   spawnLogin?: () => ChildProcessByStdio<null, Readable, null>;
 }
 
-// setupFailureReason maps this message to 'needs Nous login'.
 export const NOUS_LOGIN_NEEDED = 'Nous login needs you';
 
 export function nousApprovalURL(line: string): URL | undefined {
@@ -127,11 +127,11 @@ export async function setupNous({ directory, background, signal: caller, notify,
     let approval: Promise<void> | undefined;
     let settle: NodeJS.Timeout | undefined;
     const approve = (link: URL) => (async () => {
-      if (!squire) throw new Error(NOUS_LOGIN_NEEDED);
+      if (!squire) throw new SetupOwnerAction('needs Nous login', NOUS_LOGIN_NEEDED);
       await connect?.();
       signal.throwIfAborted();
       try { await squire.signup('nous', link.href, nativeBrowserAuth('nous').goal.replace('{url}', () => link.href)); }
-      catch { signal.throwIfAborted(); throw new Error(NOUS_LOGIN_NEEDED); }
+      catch { signal.throwIfAborted(); throw new SetupOwnerAction('needs Nous login', NOUS_LOGIN_NEEDED); }
     })();
     const linked = new Promise<never>((_resolve, reject) => {
       lines.on('line', line => {
@@ -152,7 +152,7 @@ export async function setupNous({ directory, background, signal: caller, notify,
         login.once('close', resolve);
       })]);
       if (exit !== 0 || !await checkNousProfile(directory, signal)) {
-        throw new Error(approval ? NOUS_LOGIN_NEEDED : 'Nous Free plan could not be verified after device approval');
+        throw approval ? new SetupOwnerAction('needs Nous login', NOUS_LOGIN_NEEDED) : new Error('Nous Free plan could not be verified after device approval');
       }
     } finally {
       lines.close();
