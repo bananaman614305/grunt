@@ -211,7 +211,8 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
 async function readJson(response: Response, signal: AbortSignal, limit: HttpCompletionDecode['jsonLimit']) {
   if (limit !== 'unbounded') return readBoundedJson(response, signal, limit ?? COMPLETION_MAX_BYTES);
   // No size cap, but the read still stops when the attempt is cancelled.
-  return object(JSON.parse(await readBoundedText(response, signal, Infinity)));
+  // Like Response.json(), skip one leading UTF-8 byte order mark.
+  return object(JSON.parse((await readBoundedText(response, signal, Infinity)).replace(/^\uFEFF/u, '')));
 }
 
 export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void): Promise<Completion> {

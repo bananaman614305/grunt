@@ -557,3 +557,9 @@ it.each([
   const source = new FreeApi('zro', { loadGrant: async () => grant, ...(verifyModel ? { verifyModel } : {}), fetcher: async () => Response.json(reply) });
   await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', message });
 });
+
+it('accepts a JSON reply that starts with a UTF-8 byte order mark', async () => {
+  const body = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'hi' } }] }))]);
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async () => new Response(body, { headers: { 'Content-Type': 'application/json' } }) });
+  await expect(source.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'hi' });
+});
