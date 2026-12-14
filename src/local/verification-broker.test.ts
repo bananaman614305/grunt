@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHmac, randomUUID } from 'node:crypto';
+import type * as crypto from 'node:crypto';
 import { constants } from 'node:fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { VerificationBroker, parseVerificationBrokerRequest } from './verification-broker.js';
@@ -20,7 +21,7 @@ vi.mock('node:fs/promises', async importOriginal => {
 });
 
 vi.mock('node:crypto', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:crypto')>();
+  const actual = await importOriginal<typeof crypto>();
   return { ...actual, createHmac: vi.fn(actual.createHmac) };
 });
 
