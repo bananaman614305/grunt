@@ -618,3 +618,563 @@ it('marks vanilla-blocked routes non-routable in status and readyCount while kee
     expect(status.sources[0]).toMatchObject({ id: 'kenari', routable: true, toolRoutable: true });
   } finally { await scoredPool.close(); }
 });
+
+it('shares stalled availability across routed requests, /v1/models, and reserve counts while keeping maintenance proof checks isolated and completion authorization fresh', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  let releaseProof!: (reply: Completion) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(async () => true).mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'routed reply' })).mockImplementationOnce(() => new Promise<Completion>(resolve => { releaseProof = resolve; }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  try {
+    const routed = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(kilo);
+    const maintenanceFirst = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.complete).toHaveBeenCalledOnce());
+    const maintenanceConcurrent = await sources.check('kilo', new AbortController().signal);
+    expect(maintenanceConcurrent).toEqual({ outcome: 'deferred', code: 'busy' });
+    expect(kilo.available).toHaveBeenCalledOnce();
+    expect(kilo.complete).toHaveBeenCalledOnce();
+
+    releaseProof({ text: 'maintenance proof' });
+    expect(await maintenanceFirst).toMatchObject({ outcome: 'passed', evidence: 'reply' });
+
+    vi.mocked(kilo.complete).mockResolvedValueOnce({ text: 'routed reply' });
+    releaseAvailability(true);
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'kilo']);
+    expect(await reserve).toBe(true);
+    expect((await routed).status).toBe(200);
+    expect(kilo.available).toHaveBeenCalledOnce();
+
+    // Positive metadata still never bypasses fresh completion-time authorization.
+    expect(await sources.available(kilo)).toBe(true);
+    vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('refused', 'consent revoked'));
+    const refused = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'kilo', messages: [{ role: 'user', content: 'hello again' }] })
+    });
+    expect(refused.status).toBe(424);
+    await expect(refused.json()).resolves.toMatchObject({ error: { code: 'refused' } });
+  } finally { await sources.close(); }
+});
+
+it.each(['models_timeout', 'cancelled_reserve'] as const)(
+  'keeps an unsettled %s read in-slot without blocking a healthy route on completion',
+  async mode => {
+    let releaseAvailability!: (available: boolean) => void;
+    const kilo: Source = {
+      id: 'kilo',
+      supportsFunctionTools: true,
+      availabilityTimeoutMs: mode === 'models_timeout' ? 15 : 5000,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'healthy answer' }))
+    };
+    const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+    const sources = new Sources([kilo], { registry: () => kiloOnly });
+    const app = createLocalApp(sources);
+    try {
+      if (mode === 'models_timeout') {
+        const models = await app.request('http://127.0.0.1:8788/v1/models');
+        expect(models.status).toBe(200);
+        expect((await models.json() as { data: { id: string }[] }).data.map(entry => entry.id)).toEqual(['grunt']);
+      } else {
+        const caller = new AbortController();
+        const reserve = sources.available(kilo, caller.signal);
+        await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+        caller.abort(new Error('reserve cancelled'));
+        await expect(reserve).rejects.toThrow('reserve cancelled');
+      }
+
+      const reply = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'route through completion guards' }] })
+      });
+      expect(reply.status).toBe(200);
+      expect(kilo.available).toHaveBeenCalledOnce();
+      expect(kilo.complete).toHaveBeenCalledOnce();
+      releaseAvailability(true);
+    } finally { await sources.close(); }
+  }
+);
+
+it('shares one metadata read across /v1/models, reserve counting, and metadata-only idle maintenance while preserving ObservationGuard', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  try {
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(kilo);
+    const maintenance = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+    expect(kilo.complete).not.toHaveBeenCalled();
+
+    releaseAvailability(true);
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'kilo']);
+    expect(await reserve).toBe(true);
+    expect(await maintenance).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect(kilo.available).toHaveBeenCalledOnce();
+
+    // If a live request fails while the shared metadata-only check is in flight, ObservationGuard preserves the failure.
+    let releaseLate!: (available: boolean) => void;
+    vi.mocked(kilo.available).mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseLate = resolve; }));
+    const guardedMaintenance = sources.check('kilo', new AbortController().signal);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledTimes(2));
+    vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('upstream', 'live outage'));
+    await expect(sources.complete({ ...request, model: 'kilo' }, new AbortController().signal)).rejects.toThrow('live outage');
+    releaseLate(true);
+    expect(await guardedMaintenance).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+    expect(sources.status().sources[0]).toMatchObject({ state: 'error', errorCode: 'upstream' });
+  } finally { await sources.close(); }
+});
+
+it('cancels a waiting request with HTTP 503 instead of route exhaustion when the pool closes during stalled admission', async () => {
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(() => {})),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'should not dispatch' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  const app = createLocalApp(sources);
+  const waiting = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'waiting during shutdown' }] })
+  });
+  await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+  await sources.close();
+
+  const response = await waiting;
+  expect(response.status).toBe(503);
+  await expect(response.json()).resolves.toMatchObject({ error: { code: 'cancelled' } });
+  expect(kilo.complete).not.toHaveBeenCalled();
+});
+
+it('shares one read across /v1/models, reserve counting, and metadata-only maintenance for delegating healthCheck adapters', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  const available = vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; }));
+  const delegating: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available,
+    healthCheck() { return this.available(); },
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+  const sources = new Sources([delegating], { registry: () => beatapiOnly });
+  const app = createLocalApp(sources);
+  try {
+    // Maintenance starts first via healthCheck() -> available(), then models() and reserve join the same flight.
+    const maintenance = sources.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(available).toHaveBeenCalledOnce());
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(delegating);
+    expect(available).toHaveBeenCalledOnce();
+    expect(delegating.complete).not.toHaveBeenCalled();
+
+    releaseAvailability(true);
+    expect(await maintenance).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'beatapi']);
+    expect(await reserve).toBe(true);
+    expect(available).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
+});
+
+it('does not let a late shared waiter overwrite newer reply readiness and emits one low-quota notification per shared read', async () => {
+  let releaseStale!: (available: boolean) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseStale = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'fresh success' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  try {
+    const reserve = sources.available(kilo);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+
+    // Succeed on a named request while the reserve read is still stalled.
+    await expect(sources.complete({ ...request, model: 'kilo' }, new AbortController().signal)).resolves.toEqual({ text: 'fresh success' });
+    expect(sources.status().sources[0]).toMatchObject({ state: 'ready' });
+
+    // A late waiter joining the old flight before it settles must not overwrite the newer ready state.
+    const models = sources.models();
+    releaseStale(false);
+    expect(await reserve).toBe(false);
+    expect(await models).toEqual(['grunt']);
+    expect(sources.status().sources[0]).toMatchObject({ state: 'ready' });
+  } finally { await sources.close(); }
+
+  // Three concurrent waiters sharing one positive low-quota read emit exactly one low_quota notification.
+  let releaseLow!: (available: boolean) => void;
+  const lowQuotaCalls: string[] = [];
+  const lowSource: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    quotaObserved: () => ({ unit: 'tokens', limit: 1000, remaining: 100, observedAt: Date.now(), source: 'provider_header' }),
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseLow = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+  };
+  const lowPool = new Sources([lowSource], { registry: () => kiloOnly });
+  lowPool.setDemandPressure(event => { if (event.reason === 'low_quota') lowQuotaCalls.push(event.source.id); });
+  try {
+    const caller = new AbortController();
+    const first = lowPool.available(lowSource, caller.signal);
+    const second = lowPool.models();
+    const third = lowPool.available(lowSource);
+    await vi.waitFor(() => expect(lowSource.available).toHaveBeenCalledOnce());
+    caller.abort(new Error('first cancelled'));
+    await expect(first).rejects.toThrow('first cancelled');
+
+    releaseLow(true);
+    expect(await second).toEqual(['grunt', 'kilo']);
+    expect(await third).toBe(true);
+    expect(lowQuotaCalls).toEqual(['kilo']);
+    expect(lowSource.available).toHaveBeenCalledOnce();
+  } finally { await lowPool.close(); }
+});
+
+it('preserves live upstream failures across joined maintenance, avoids busy on shared negative reads, and emits one low_quota with maintenance', async () => {
+  const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+
+  // 1. Maintenance joining an older reserve read after a live upstream failure preserves upstream.
+  let releaseReserve!: (available: boolean) => void;
+  const upstreamSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseReserve = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => { throw new SourceError('upstream', 'live failure'); })
+  };
+  const poolA = new Sources([upstreamSource], { registry: () => beatapiOnly });
+  try {
+    const reserve = poolA.available(upstreamSource);
+    await vi.waitFor(() => expect(upstreamSource.available).toHaveBeenCalledOnce());
+    await expect(poolA.complete({ ...request, model: 'beatapi' }, new AbortController().signal)).rejects.toThrow('live failure');
+    const maint = poolA.check('beatapi', new AbortController().signal);
+    releaseReserve(false);
+    expect(await reserve).toBe(false);
+    expect(await maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+    expect(poolA.status().sources[0]).toMatchObject({ state: 'error', errorCode: 'upstream' });
+  } finally { await poolA.close(); }
+
+  // 2. Shared negative read does not cause maintenance to treat the flight's own update as newer/busy.
+  let releaseNeg!: (available: boolean) => void;
+  const negSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseNeg = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const poolB = new Sources([negSource], { registry: () => beatapiOnly });
+  try {
+    const reserve = poolB.available(negSource);
+    const maint = poolB.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(negSource.available).toHaveBeenCalledOnce());
+    releaseNeg(false);
+    expect(await reserve).toBe(false);
+    expect(await maint).toEqual({ outcome: 'failed', code: 'not_installed' });
+  } finally { await poolB.close(); }
+
+  // 3. Shared positive read across models(), reserve, and metadata-only maintenance emits exactly one low_quota notification.
+  let releasePos!: (available: boolean) => void;
+  const lowEvents: string[] = [];
+  const lowSource: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    quotaObserved: () => ({ unit: 'tokens', limit: 1000, remaining: 100, observedAt: Date.now(), source: 'provider_header' }),
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releasePos = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const poolC = new Sources([lowSource], { registry: () => beatapiOnly });
+  poolC.setDemandPressure(event => { if (event.reason === 'low_quota') lowEvents.push(event.source.id); });
+  try {
+    const models = poolC.models();
+    const reserve = poolC.available(lowSource);
+    const maint = poolC.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(lowSource.available).toHaveBeenCalledOnce());
+    releasePos(true);
+    expect(await models).toEqual(['grunt', 'beatapi']);
+    expect(await reserve).toBe(true);
+    expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect(lowEvents).toEqual(['beatapi']);
+  } finally { await poolC.close(); }
+});
+
+it('preserves the maintenance deadline above 5s while letting shorter metadata callers time out independently', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), 5200);
+      })),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const maint = sources.check('beatapi', new AbortController().signal);
+      const shortProbe = sources.available(source);
+      const shortTimedOut = expect(shortProbe).rejects.toMatchObject({ code: 'timeout' });
+
+      await vi.advanceTimersByTimeAsync(5001);
+      await shortTimedOut;
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+      expect(source.available).toHaveBeenCalledOnce();
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('aborts stalled /v1/models read at its original deadline despite staggered calls and recovers on a fresh probe', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const signals: AbortSignal[] = [];
+    const source: Source = {
+      id: 'beatapi',
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(async signal => {
+        signals.push(signal!);
+        if (signals.length === 1) {
+          return await new Promise<boolean>((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+          });
+        }
+        return true;
+      }),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const first = sources.models();
+      await vi.advanceTimersByTimeAsync(3000);
+      const second = sources.models();
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(await first).toEqual(['grunt']);
+      expect(await second).toEqual(['grunt']);
+      expect(signals[0]?.aborted).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await sources.models()).toEqual(['grunt', 'beatapi']);
+      expect(source.available).toHaveBeenCalledTimes(2);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('does not let a foreground admission timeout invalidate an active longer maintenance read', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => {
+        setTimeout(() => resolve(true), 5500);
+      })),
+      complete: vi.fn<Source['complete']>((_req, signal) => new Promise((_resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const maint = sources.check('beatapi', new AbortController().signal);
+      const routedAc = new AbortController();
+      const routed = sources.complete({
+        model: 'grunt',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, routedAc.signal);
+      const routedCancelled = expect(routed).rejects.toMatchObject({ code: 'cancelled' });
+
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBeUndefined();
+      routedAc.abort(new SourceError('cancelled', 'caller left after slow admission'));
+      await routedCancelled;
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(await maint).toEqual({ outcome: 'passed', evidence: 'metadata' });
+      const status = sources.status().sources.find(s => s.id === 'beatapi');
+      expect(status?.state).toBe('available');
+      expect(status?.routable).toBe(true);
+      expect(status?.errorCode).toBeUndefined();
+      expect(source.available).toHaveBeenCalledOnce();
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('does not let maintenance overwrite a newer upstream outage with an old unsettled probe timeout', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    let releaseStalled!: (value: boolean) => void;
+    let calls = 0;
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => {
+        calls++;
+        if (calls === 1) return new Promise<boolean>(resolve => { releaseStalled = resolve; });
+        return Promise.resolve(true);
+      }),
+      complete: vi.fn<Source['complete']>(async () => {
+        throw new SourceError('upstream', 'live upstream outage');
+      })
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const models = sources.models();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await models).toEqual(['grunt']);
+
+      await expect(sources.complete({
+        model: 'beatapi',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+
+      const maint = await sources.check('beatapi', new AbortController().signal);
+      expect(maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+
+      releaseStalled(false);
+      await vi.advanceTimersByTimeAsync(0);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('keeps the flight revision attached until cleanup releases the aborted flight slot', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    let releaseStalled!: (value: boolean) => void;
+    let calls = 0;
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(() => {
+        calls++;
+        if (calls === 1) return new Promise<boolean>(resolve => { releaseStalled = resolve; });
+        return Promise.resolve(true);
+      }),
+      complete: vi.fn<Source['complete']>(async () => {
+        throw new SourceError('upstream', 'live upstream outage');
+      })
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const models = sources.models();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await models).toEqual(['grunt']);
+
+      await expect(sources.complete({
+        model: 'beatapi',
+        messages: [{ role: 'user', content: 'hi' }],
+        cwd: '/tmp',
+        tools: [],
+        stream: false
+      }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
+
+      // Trigger cleanup of the timed-out probe and advance microtasks into the
+      // cleanup gap before MetadataFlights releases the slot, then join maintenance.
+      releaseStalled(false);
+      await Promise.resolve();
+      await Promise.resolve();
+      const maint = sources.check('beatapi', new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(await maint).toMatchObject({ outcome: 'deferred', code: 'upstream' });
+      expect(sources.status().sources.find(s => s.id === 'beatapi')?.errorCode).toBe('upstream');
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});
+
+it('recomputes the shared deadline on /v1/models after concurrent maintenance cancels and recovers on a fresh listing', async () => {
+  vi.useFakeTimers();
+  try {
+    const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+    const signals: AbortSignal[] = [];
+    const source: Source = {
+      id: 'beatapi',
+      metadataOnlyMaintenance: true,
+      supportsFunctionTools: true,
+      available: vi.fn<Source['available']>(async signal => {
+        signals.push(signal!);
+        if (signals.length === 1) {
+          return await new Promise<boolean>((_resolve, reject) => {
+            signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+          });
+        }
+        return true;
+      }),
+      complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+    };
+    const sources = new Sources([source], { registry: () => beatapiOnly });
+    try {
+      const firstModels = sources.models();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      const maintAc = new AbortController();
+      const maint = sources.check('beatapi', maintAc.signal);
+      await vi.advanceTimersByTimeAsync(500);
+
+      maintAc.abort(new SourceError('cancelled', 'cancelled by user'));
+      await expect(maint).rejects.toMatchObject({ code: 'cancelled' });
+      await vi.advanceTimersByTimeAsync(1500);
+
+      const secondModels = sources.models();
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(signals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await firstModels).toEqual(['grunt']);
+      expect(await secondModels).toEqual(['grunt']);
+      expect(signals[0]?.aborted).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await sources.models()).toEqual(['grunt', 'beatapi']);
+      expect(source.available).toHaveBeenCalledTimes(2);
+    } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); }
+});

@@ -73,3 +73,124 @@ it('releases rejected reads instead of retaining failed access evidence', async 
   await expect(flights.run('grant', read)).rejects.toBeUndefined();
   expect(await flights.run('grant', read)).toBe('fresh'); expect(read).toHaveBeenCalledTimes(2);
 });
+
+it('bounds flight lifetime independently of staggered same-budget callers and recovers on a fresh probe', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  const signals: AbortSignal[] = [];
+  const read = vi.fn((signal: AbortSignal) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Promise<string>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
+    return Promise.resolve('recovered');
+  });
+
+  const first = flights.run('grant', read);
+  const firstRejected = expect(first).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(30);
+
+  const second = flights.run('grant', read);
+  const secondRejected = expect(second).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(20);
+
+  await firstRejected;
+  await secondRejected;
+  expect(signals[0]?.aborted).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await flights.run('grant', read)).toBe('recovered');
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('recomputes the shared deadline when a longer-budget waiter cancels without restarting remaining callers', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  const signals: AbortSignal[] = [];
+  const read = vi.fn((signal: AbortSignal) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Promise<string>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
+    return Promise.resolve('recovered');
+  });
+
+  const shortFirst = flights.run('grant', read, undefined, 50);
+  const shortFirstRejected = expect(shortFirst).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(10);
+
+  const longAc = new AbortController();
+  const longerWaiter = flights.run('grant', read, longAc.signal, 500);
+  const longerCancelled = expect(longerWaiter).rejects.toThrow('maint cancelled');
+  await vi.advanceTimersByTimeAsync(10);
+
+  longAc.abort(new Error('maint cancelled'));
+  await longerCancelled;
+  await vi.advanceTimersByTimeAsync(10);
+
+  // Staggered same-budget caller at t=30ms must still inherit the original t=50ms deadline.
+  const shortSecond = flights.run('grant', read, undefined, 50);
+  const shortSecondRejected = expect(shortSecond).rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(19);
+  expect(signals[0]?.aborted).toBe(false);
+
+  await vi.advanceTimersByTimeAsync(1);
+  await shortFirstRejected;
+  await shortSecondRejected;
+  expect(signals[0]?.aborted).toBe(true);
+  expect(read).toHaveBeenCalledOnce();
+
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await flights.run('grant', read, undefined, 50)).toBe('recovered');
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('registers onRelease only once when creating a flight instead of retaining a callback per retry on a hung probe', async () => {
+  vi.useFakeTimers();
+  const flights = new MetadataFlights(50);
+  let releaseHung!: (value: string) => void;
+  let releaseCallbacks = 0;
+  const read = vi.fn(() => new Promise<string>(resolve => { releaseHung = resolve; }));
+
+  const first = expect(flights.run('grant', read, undefined, 50, undefined, () => { releaseCallbacks++; }))
+    .rejects.toMatchObject({ code: 'timeout' });
+  await vi.advanceTimersByTimeAsync(50);
+  await first;
+
+  for (let i = 0; i < 80; i++) {
+    await expect(flights.run('grant', read, undefined, 50, undefined, () => { releaseCallbacks++; }))
+      .rejects.toMatchObject({ code: 'timeout' });
+  }
+  expect(read).toHaveBeenCalledOnce();
+
+  releaseHung('late');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(releaseCallbacks).toBe(1);
+});
+
+it('settles a joining waiter when deadline recalculation aborts the flight synchronously after a clock stall', async () => {
+  vi.useFakeTimers();
+  const start = new Date('2026-12-14T00:00:00.000Z').getTime();
+  vi.setSystemTime(start);
+  const flights = new MetadataFlights(50);
+  const read = vi.fn(() => new Promise<string>(() => {}));
+
+  const first = flights.run('grant', read, undefined, 50);
+  const firstRejected = expect(first).rejects.toMatchObject({ code: 'timeout' });
+  await Promise.resolve();
+
+  // Simulate an event-loop stall past the deadline before timers fire.
+  vi.setSystemTime(start + 60);
+  const second = flights.run('grant', read, undefined, 50);
+  const secondRejected = expect(second).rejects.toMatchObject({ code: 'timeout' });
+
+  // Both waiters reject via microtasks without waiting on second's 50ms timer.
+  await firstRejected;
+  await secondRejected;
+  expect(read).toHaveBeenCalledOnce();
+});

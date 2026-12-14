@@ -4,16 +4,11 @@ import { bundledRegistry, findBundledOpenAiRoute } from '../registry.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
-import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
-import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
-import { readPromotionalStream } from './promotional-api.js';
-import { httpRetryDelay, quotaBodyDelay, quotaObject, readQuotaError } from './quota-timing.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
-import { createActivityTimeout } from './http-transport.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, ModelTokenLimits, Source, UpstreamReasoningCapabilities } from './source-contract.js';
+import { observeAvailabilityFailure } from './provider-error.js';
+import { compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-completion.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
-import { attachCredentialFingerprint } from './dead-key.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
 // receipts, quota checks and data-sharing consent before enabling a route.
@@ -76,10 +71,6 @@ export async function readFreeApiGrant(
     return validateGrant(JSON.parse(await file.readFile('utf8')));
   } finally { await file.close(); }
 }
-const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-const finishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call'] as const satisfies readonly Completion['finishReason'][];
-const validCalls = (value: unknown): value is ToolCall[] => Array.isArray(value) && value.every(call => call && typeof call.id === 'string'
-  && call.type === 'function' && typeof call.function?.name === 'string' && typeof call.function?.arguments === 'string');
 
 export class FreeApi implements Source {
   readonly inferenceOnly = true;
@@ -123,11 +114,7 @@ export class FreeApi implements Source {
       missing.failureCause = 'unconfigured';
       throw missing;
     }
-    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
-    const signal = deadline.signal;
-    const wantStream = this.options.allowStream !== false;
     const { model: defaultModel, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
-    const model = selectedModel ?? defaultModel;
     const effectiveLimits: ModelTokenLimits | undefined =
       limits || this.options.contextWindow !== undefined || this.options.maxOutputTokens !== undefined
         ? {
@@ -136,156 +123,29 @@ export class FreeApi implements Source {
             ...limits
           }
         : undefined;
-    const messages = this.options.reasoning?.history ? request.messages : stripReasoningHistory(request.messages);
-    const { tools, toolChoice } = upstreamToolSelection(request, this.options.namedToolChoiceAsRequired);
-    const maxTokens = clampMaxTokens({ messages, tools, maxTokens: request.maxTokens }, effectiveLimits);
-    let streamingResponse = false;
-    try {
-      let response: Response;
-      try {
-        observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: maxTokens });
-        response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', wantStream)(`${grant.base_url}${path}`, {
-          method: 'POST', redirect: 'error', signal,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-          body: JSON.stringify({ model, messages,
-            tools: tools.length ? tools : undefined,
-            ...(toolChoice ? { tool_choice: toolChoice } : {}),
-            stream: wantStream,
-            ...(wantStream ? { stream_options: { include_usage: true } } : {}),
-            max_tokens: maxTokens,
-            ...upstreamReasoningParams(this.options.reasoning, effectiveReasoningEffort(request)) })
-        });
-      } catch (error) {
-        caller.throwIfAborted();
-        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
-        const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
-        throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${this.id} endpoint is unavailable`, undefined, undefined, {
-          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
-          ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {})
-        });
-      }
-      if (!response.ok) {
-        let retry = httpRetryDelay(response.headers, response.status);
-        let accountBanned = false;
-        let accountNoCredit = false;
-        let consentRequired = false;
-        if (response.status === 429 && this.options.parseQuotaDelay) {
-          retry = await this.options.parseQuotaDelay(response, retry);
-        } else if (response.status >= 400 && response.status < 500) {
-          const body = await readQuotaError(response);
-          accountBanned = hasAccountBanSignal(body, response.status);
-          accountNoCredit = hasAccountNoCreditSignal(body, response.status);
-          consentRequired = hasProviderConsentRequirement(body);
-          if (hasPromptPolicySignal(body)) {
-            throw new PromptPolicyRefusal(`${this.id} refused the prompt`, {
-              httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', failureReason: 'refusal'
-            });
-          }
-          if (response.status === 402 || response.status === 429) retry ??= quotaBodyDelay(body);
-        } else await response.body?.cancel();
-        throw attachCredentialFingerprint(classifyHttpFailure({
-          source: this.id,
-          status: response.status,
-          accountBanned,
-          accountNoCredit,
-          consentRequired,
-          ...(retry === undefined ? {} : { retryAfter: retry }),
-          httpMethod: 'POST',
-          endpointLabel: 'chat.completions'
-        }), grant);
-      }
-      const verifyModel = this.options.verifyModel;
-      const verifyUsage = this.options.verifyUsage;
-      const preserveFinish = this.options.preserveFinish ?? false;
-      const checkUsage = (usage: unknown) => {
-        if (verifyUsage && !verifyUsage(quotaObject(usage))) {
-          throw new SourceError('upstream', `${this.id} returned unverified usage`, undefined, undefined, {
-            failureReason: 'completion_billing', transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions'
-          });
-        }
-      };
-      try {
-        if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
-          streamingResponse = true;
-          deadline.touch();
-          const reply = await readPromotionalStream(response, this.options.expectedModel, signal, {
-            ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
-            ...(verifyUsage ? {
-              event: chunk => { if (chunk.usage != null) checkUsage(chunk.usage); },
-              result: checkUsage
-            } : {}),
-            strictToolArgs: false,
-            allowAnyFinishReason: true,
-            progress: () => { deadline.touch(); output?.(); },
-            ...(request.stream && this.options.emitClientStream !== false ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
-            failure: () => {},
-            cleanup: () => {}
-          });
-          signal.throwIfAborted();
-          if (reply.finishReason === 'length') return reply;
-          if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
-          const ended = endingOf(reply);
-          const rawFinish = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
-          const finishReason = rawFinish === 'stop' && reply.calls?.length ? 'tool_calls' : rawFinish;
-          const result: Completion = {
-            text: reply.text,
-            ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
-            ...(reply.calls?.length ? { calls: reply.calls } : {}),
-            ...(finishReason ? { finishReason } : {}),
-            ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }),
-            ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }),
-            ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens })
-          };
-          return ended ? withEnding(result, ended) : result;
-        }
-        const body = await response.json() as { error?: unknown; model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
-        signal.throwIfAborted();
-        if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
-        if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
-          throw new SourceError('upstream', `${this.id} returned a different model`);
-        }
-        if (verifyModel && !verifyModel(body.model, response)) {
-          throw new SourceError('upstream', `${this.id} returned a different model`);
-        }
-        observeServedModel(body.model);
-        checkUsage(body.usage);
-        const choice = body.choices?.[0], message = choice?.message;
-        const rawFinish = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
-        if (message?.refusal || choice?.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the request`);
-        if (classifyCompletionQuotaNotice(message?.content) === 'quota') throw completionQuotaError(response.status);
-        const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
-        if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason, reasoning ? { reasoning } : undefined);
-        const calls = message?.tool_calls;
-        const claimedToolFinish = claimsToolCallFinish(choice?.finish_reason);
-        const validOrAbsentCalls = calls === undefined || calls === null || validCalls(calls);
-        const hasCalls = validCalls(calls) && calls.length > 0;
-        if (!message || !validOrAbsentCalls || (!hasCalls && typeof message.content !== 'string' && !claimedToolFinish)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
-        const finishReason = rawFinish === 'stop' && hasCalls ? 'tool_calls' : rawFinish;
-        const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
-        const cachedInputTokens = extractCachedInputTokens(body.usage, inputTokens);
-        return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(hasCalls ? { calls } : {}),
-          ...(finishReason ? { finishReason } : {}),
-          ...(inputTokens === undefined ? {} : { inputTokens }),
-          ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-          ...(outputTokens === undefined ? {} : { outputTokens }) },
-        completionEnding(choice?.finish_reason, body.usage, hasCalls));
-      } catch (error) {
-        caller.throwIfAborted();
-        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
-        if (signal.aborted) {
-          if (streamingResponse) {
-            throw new SourceError('timeout', `${this.id} stream timed out`, undefined, undefined, {
-              transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'deadline'
-            });
-          }
-          throw new SourceError('timeout', `${this.id} endpoint is unavailable`);
-        }
-        if (error instanceof SourceError) throw error;
-        throw new SourceError('upstream', `${this.id} returned an invalid completion`);
-      }
-    } finally {
-      deadline.clear();
-    }
+    return executeOpenAiHttpCompletion(compatibleHttpCompletion({
+      source: this.id,
+      grant,
+      path,
+      model: selectedModel ?? defaultModel,
+      request,
+      limits: effectiveLimits,
+      reasoning: this.options.reasoning,
+      namedToolChoiceAsRequired: this.options.namedToolChoiceAsRequired,
+      allowStream: this.options.allowStream !== false,
+      fetcher: this.options.fetcher ?? fetch,
+      timeoutMs: this.options.timeout ?? 180000,
+      closedMessage: 'Free API probe closed',
+      errors: 'probe',
+      jsonLimit: 'unbounded',
+      mismatchMessage: 'returned a different model',
+      expectedModel: this.options.expectedModel,
+      verifyModel: this.options.verifyModel,
+      verifyUsage: this.options.verifyUsage,
+      parseQuotaDelay: this.options.parseQuotaDelay,
+      preserveFinish: this.options.preserveFinish,
+      emitClientStream: this.options.emitClientStream
+    }), caller, this.shutdown.signal, output);
   }
   async close() { this.shutdown.abort(); }
 }
