@@ -354,12 +354,15 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const openedUrls: string[] = [];
     const openSession = vi.fn(async (input: OpenClientSessionOptions) => {
       openedUrls.push(input.url);
-      return {
-        currentPage: async () => ({ ok: true, result: { contextId: 'c', pageId: 'p', docGen: 1, url: input.url, origin: new URL(input.url).origin } }),
-        pages: async () => ({ ok: true, result: [] }),
-        observe: async () => ({ ok: true, result: { elements: [], notices: [{ text: 'Verifying that you are human' }] } }),
-        close: async () => {}
-      } as unknown as SquireClientSession;
+      if (input.url.includes('AccountChooser')) {
+        return {
+          currentPage: async () => ({ ok: true, result: { contextId: 'c', pageId: 'p', docGen: 1, url: input.url, origin: 'https://accounts.google.com' } }),
+          pages: async () => ({ ok: true, result: [] }),
+          observe: async () => ({ ok: true, result: { elements: [] } }),
+          close: async () => {}
+        } as unknown as SquireClientSession;
+      }
+      throw new Error('reached provider page');
     });
     const squire = new BrowserSquire({
       directory: dir,
