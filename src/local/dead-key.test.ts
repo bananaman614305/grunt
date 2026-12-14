@@ -2,7 +2,14 @@ import { chmod, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { readDeadKeys, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
+import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, writeBeatAPIVaultReceipt } from './beatapi.js';
+import { recordDataSharingConsent } from './data-sharing.js';
+import { isStaleAuthRejection, readDeadKeys, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
+import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, writePollinationsVaultReceipt } from './pollinations.js';
+import { RefusalSource } from './provider-refusal.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
 
@@ -35,12 +42,82 @@ it.each(['loose permissions', 'symlink'] as const)('does not trust a grant file 
   expect((await readDeadKeys(path, 'acme'))?.fingerprints).toEqual([credentialFingerprint(sent)]);
 });
 
-it('treats an inline account token as active over the vault key, as account grant loading does', async () => {
+const request = (cwd: string) => ({ model: 'grunt', messages: [{ role: 'user' as const, content: 'hi' }], tools: [], cwd, stream: false });
+const unauthorized = () => new Response(JSON.stringify({ error: { message: 'invalid api key' } }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+
+async function rejectThroughAdapter(id: string, path: string, beforeResponse: () => Promise<void> = async () => {}) {
+  const fetcher = async () => { await beforeResponse(); return unauthorized(); };
+  const source = new RefusalSource(new DeclarativeApi(id, { registry: historicalRegistry, directory: path, fetcher }), path);
+  const error = await source.complete(request(path), AbortSignal.timeout(5000)).then(() => undefined, (failure: unknown) => failure);
+  expect(error).toBeInstanceOf(SourceError);
+  return { stale: isStaleAuthRejection(error), dead: (await readDeadKeys(path, id))?.fingerprints ?? [] };
+}
+
+const account = '6e97e79c389234e4c8aa7837ee3e2a94';
+const cloudflareOrigin = defaultProviderOrigin('cloudflare');
+async function cloudflare(stored: 'inline' | 'vault') {
   const path = await directory();
-  const inline = { base_url: defaultProviderOrigin('cloudflare'), token: 'cf-inline-token' };
-  await writeFile(join(path, 'cloudflare.json'), JSON.stringify({ ...inline, account_id: 'a'.repeat(32) }), { mode: 0o600 });
-  await writeVaultEntry('cloudflare', { api_key: 'cf-vault-token', source: 'local' }, path);
-  expect(await readSavedGrantSnapshot(path, 'cloudflare', {})).toEqual(inline);
-  expect(await recordCurrentKeyDead(path, 'cloudflare', rejection(), { ...inline, token: 'cf-vault-token' }, {})).toBe(false);
-  expect(await recordCurrentKeyDead(path, 'cloudflare', rejection(), inline, {})).toBe(true);
+  await recordDataSharingConsent(path, ['cloudflare']);
+  if (stored === 'inline') {
+    await writeCloudflareGrant({ base_url: cloudflareOrigin, token: 'cf-key-1', account_id: account }, path);
+  } else {
+    await writeVaultEntry('cloudflare', { api_key: 'cf-key-1', source: 'local' }, path);
+    await writeFile(join(path, 'cloudflare.json'), JSON.stringify({ account_id: account }), { mode: 0o600 });
+  }
+  return path;
+}
+
+it.each(['inline', 'vault'] as const)('records a rejected %s Cloudflare key as dead through the adapter', async stored => {
+  const path = await cloudflare(stored);
+  expect(await rejectThroughAdapter('cloudflare', path)).toEqual({ stale: false, dead: [expect.stringMatching(/^[a-f0-9]{64}$/)] });
+});
+
+it.each(['inline', 'vault'] as const)('keeps a replaced %s Cloudflare key from being marked dead by a late rejection', async stored => {
+  const path = await cloudflare(stored);
+  const replace = stored === 'inline'
+    ? () => writeCloudflareGrant({ base_url: cloudflareOrigin, token: 'cf-key-2', account_id: account }, path)
+    : async () => { await writeVaultEntry('cloudflare', { api_key: 'cf-key-2', source: 'local' }, path); };
+  expect(await rejectThroughAdapter('cloudflare', path, replace)).toEqual({ stale: true, dead: [] });
+});
+
+it('treats a late Zro rejection as stale when the replacement key awaits its receipt', async () => {
+  const path = await directory();
+  await recordDataSharingConsent(path, ['zro']);
+  const origin = defaultProviderOrigin('zro');
+  await writeVaultEntry('zro', { api_key: 'zro-key-1', source: 'local' }, path);
+  await writeZroGrant({ base_url: origin, token: 'zro-key-1' }, path, {});
+  const replace = async () => { await writeVaultEntry('zro', { api_key: 'zro-key-2', source: 'local' }, path); };
+  expect(await rejectThroughAdapter('zro', path, replace)).toEqual({ stale: true, dead: [] });
+  // The replacement is still not dispatched until its receipt matches.
+  expect(await readSavedGrantSnapshot(path, 'zro', {})).toBeUndefined();
+});
+
+const receiptAdapters = {
+  beatapi: {
+    adapter: (path: string) => new BeatAPI({ directory: path }),
+    writeReceipt: (token: string, path: string) => writeBeatAPIVaultReceipt({
+      version: 1, base_url: BEATAPI_ORIGIN, token, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: new Date().toISOString(),
+      free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false, credit_provenance: 'signup', baseline_balance: 2
+    }, path)
+  },
+  pollinations: {
+    adapter: (path: string) => new Pollinations({ directory: path }),
+    writeReceipt: (token: string, path: string) => writePollinationsVaultReceipt({
+      base_url: POLLINATIONS_ORIGIN, token, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL,
+      verified_at: new Date().toISOString(), free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true
+    }, path)
+  }
+} as const;
+
+it.each([
+  ['beatapi', 'missing'], ['beatapi', 'mismatched'], ['beatapi', 'matching'],
+  ['pollinations', 'missing'], ['pollinations', 'mismatched'], ['pollinations', 'matching']
+] as const)('agrees with the %s adapter about a vault key with a %s receipt', async (id, receipt) => {
+  const path = await directory();
+  const { adapter, writeReceipt } = receiptAdapters[id];
+  await writeVaultEntry(id, { api_key: `${id}-key-1`, source: 'local' }, path);
+  if (receipt !== 'missing') await writeReceipt(receipt === 'matching' ? `${id}-key-1` : `${id}-other-key`, path);
+  const configured = await adapter(path).hasConfiguredAccess();
+  expect(configured).toBe(receipt === 'matching');
+  expect(await readSavedGrantSnapshot(path, id, {})).toEqual(configured ? { base_url: defaultProviderOrigin(id), token: `${id}-key-1` } : undefined);
 });

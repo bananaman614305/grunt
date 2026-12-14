@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, resolveRegistryMigrations, safePublicHttpsOrigin } from '../registry.js';
-import type { DeclarativeGrantReceipt } from '../registry.js';
+import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
 import type { SquireGrantSource } from './setup-squire.js';
 export { listSquireApiKeyCredentials } from './setup-squire.js';
@@ -327,7 +327,8 @@ export type ProviderCredentialMode =
   | 'private'
   | 'declarative'
   | { kind: 'receipt'; config: DeclarativeGrantReceipt }
-  | { kind: 'account'; field: string };
+  // With `path`, the grant and fingerprint are scoped to the account URL that requests use.
+  | { kind: 'account'; field: string; path?: Pick<DeclarativeAccountPath, 'prefix' | 'suffix'> };
 
 export interface VerifiedGrantProof {
   fields: string[];
@@ -372,7 +373,9 @@ export async function resolveProviderCredential(
   if (mode.kind === 'account') {
     const account = accountIdentifier(saved?.[mode.field]);
     const resolved = saved?.token === undefined ? fromVault(await vault(), saved) : fromSaved(saved);
-    return { ...resolved, account };
+    if (!mode.path) return { ...resolved, account };
+    const grant = accountScopedGrant(resolved.grant, account, mode.path);
+    return { ...resolved, ...describe(grant, resolved.source), account };
   }
   return receiptCredential(id, mode.config, saved, await vault());
 }
@@ -431,7 +434,12 @@ function savedRecord(resolved: ResolvedProviderCredential): unknown {
   return resolved.source === 'file' ? resolved.saved : { base_url: resolved.grant.base_url, token: resolved.grant.token };
 }
 
-let compatibleConfigs: Map<string, { receipt?: DeclarativeGrantReceipt; accountPath?: { field: string } }> | undefined;
+// Matches how account-path adapters build their request base URL.
+export function accountScopedGrant(grant: FreeApiGrant, account: string, path: Pick<DeclarativeAccountPath, 'prefix' | 'suffix'>): FreeApiGrant {
+  return { base_url: `${grant.base_url}${path.prefix}/${account}${path.suffix}`, token: grant.token };
+}
+
+let compatibleConfigs: Map<string, { receipt?: DeclarativeGrantReceipt; accountPath?: DeclarativeAccountPath }> | undefined;
 function compatibleConfig(id: string) {
   compatibleConfigs ??= new Map(resolveRegistryMigrations(bundledRegistry).adapters
     .filter(isDeclarativeAdapter)
@@ -439,27 +447,72 @@ function compatibleConfig(id: string) {
   return compatibleConfigs.get(id);
 }
 
+// Adapters with their own verification receipt format. Loaded lazily because
+// these modules import refusal tracking, which imports this module.
+const adapterGrantReaders: Record<string, () => Promise<(location: string, env: NodeJS.ProcessEnv) => Promise<FreeApiGrant>>> = {
+  beatapi: async () => (await import('./beatapi.js')).readBeatAPIGrant,
+  pollinations: async () => (await import('./pollinations.js')).readPollinationsGrant
+};
+
 /**
  * The credential a provider would send right now, for callers that do not know
  * which grant mode the provider uses (dead-key and refusal tracking). The mode
- * comes from the bundled registry. Undefined when nothing is configured or the
- * saved credential cannot be read safely.
+ * comes from the bundled registry, or the adapter's own receipt reader.
+ * Undefined when the adapter would not dispatch: nothing configured, a missing
+ * or mismatched verification receipt, or a file that cannot be read safely.
  */
 export async function activeProviderCredential(
   id: string,
   location: string,
   options: { env?: NodeJS.ProcessEnv | undefined } = {}
 ): Promise<ResolvedProviderCredential | undefined> {
+  const env = options.env ?? process.env;
   try {
+    const adapterReader = adapterGrantReaders[id];
+    if (adapterReader) {
+      const grant = validateProviderGrant(await (await adapterReader())(location, env));
+      const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env) : undefined;
+      const fromKeyStore = vaulted && credentialFingerprint(vaulted) === credentialFingerprint(grant);
+      return describe(grant, !fromKeyStore ? 'file' : vaulted.source === 'env' ? 'env' : 'vault');
+    }
     const config = compatibleConfig(id);
-    if (config?.receipt) return await resolveProviderCredential(id, location, { kind: 'receipt', config: config.receipt }, options);
-    if (config?.accountPath) return await resolveProviderCredential(id, location, { kind: 'account', field: config.accountPath.field }, options);
-    if (config) return await resolveProviderCredential(id, location, 'declarative', options);
+    if (config?.receipt) return await resolveProviderCredential(id, location, { kind: 'receipt', config: config.receipt }, { env });
+    if (config?.accountPath) {
+      return await resolveProviderCredential(id, location, { kind: 'account', field: config.accountPath.field, path: config.accountPath }, { env });
+    }
+    if (config) return await resolveProviderCredential(id, location, 'declarative', { env });
     try { name(id as Provider); } catch {
       if (!ID_PATTERN.test(id)) return undefined;
-      return await vaultThenFile(id, location, options.env ?? process.env);
+      return await vaultThenFile(id, location, env);
     }
-    return await resolveProviderCredential(id, location, 'private', options);
+    return await resolveProviderCredential(id, location, 'private', { env });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fingerprint of the key installed for a provider, even when its verification
+ * receipt is still pending and the adapter would not dispatch it yet. Late auth
+ * rejections compare against this so a replacement key keeps the old one from
+ * being treated as current.
+ */
+export async function installedCredentialFingerprint(
+  id: string,
+  location: string,
+  options: { env?: NodeJS.ProcessEnv | undefined } = {}
+): Promise<string | undefined> {
+  const active = await activeProviderCredential(id, location, options);
+  if (active) return active.fingerprint;
+  const env = options.env ?? process.env;
+  try {
+    const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env).catch(() => undefined) : undefined;
+    const saved = ID_PATTERN.test(id) ? await readGrantFile(id, location).catch(() => undefined) as Record<string, unknown> | undefined : undefined;
+    const path = compatibleConfig(id)?.accountPath;
+    // Account grants prefer an inline token, as resolveProviderCredential does.
+    const grant = validateProviderGrant(path && saved?.token !== undefined ? saved : vaulted ?? saved);
+    if (!path) return credentialFingerprint(grant);
+    return credentialFingerprint(accountScopedGrant(grant, accountIdentifier(saved?.[path.field]), path));
   } catch {
     return undefined;
   }

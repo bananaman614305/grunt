@@ -3,7 +3,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SourceError } from './source-contract.js';
-import { activeProviderCredential } from './provider-grant.js';
+import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.js';
 
 const DIRECTORY = 'dead-keys';
@@ -202,9 +202,9 @@ export async function recordCurrentKeyDead(
   if (!isKeyAuthRejection(error)) return false;
   const sent = getCredentialFingerprint(error) ?? sentGrant;
   if (sent === undefined) return false;
-  const current = await activeProviderCredential(provider, directory, { env });
+  const current = await installedCredentialFingerprint(provider, directory, { env });
   const sentFp = typeof sent === 'string' ? sent : credentialFingerprint(sent);
-  if (current && current.fingerprint !== sentFp) {
+  if (current && current !== sentFp) {
     // A newer replacement key was installed before this late rejection arrived.
     return false;
   }
