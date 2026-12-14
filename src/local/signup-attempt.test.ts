@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { serve } from '@hono/node-server';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +23,7 @@ import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
 import { openCodeApp } from './opencode-app.js';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
 import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
+import { registerProviderCredentialDescriptor } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
@@ -209,21 +210,82 @@ describe('SignupAttempt unified lifecycle owner', () => {
     }
   });
 
-  it.each([
+  const nativeLoginFiles = [
     ['perch', ['perch', 'auth', 'cli-auth-session.json']],
     ['mistral-vibe', ['mistral-vibe', '.env']]
-  ])('rolls back the %s native login file written during a failed attempt', async (id, parts) => {
-    const dir = await tempDir();
-    await recordDataSharingConsent(dir, [id]);
-    const file = join(dir, ...parts);
-    const result = await runSignupAttempt({
-      id,
-      directory: dir,
-      acquire: async () => { await writePrivateFileAtomic(file, 'attempt-login'); },
-      verify: async () => ({ ok: false, reason: 'key test failed' })
+  ] as const;
+  const writePaths = {
+    'private-file': (file: string, content: string) => writePrivateFileAtomic(file, content),
+    native: async (file: string, content: string) => {
+      await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+      await writeFile(file, content, { mode: 0o600 });
+    }
+  };
+  describe.each(Object.keys(writePaths) as (keyof typeof writePaths)[])('through the %s write path', writePath => {
+    const write = writePaths[writePath];
+    it.each(nativeLoginFiles)('rolls back a new %s native login file after a failed attempt', async (id, parts) => {
+      const dir = await tempDir();
+      await recordDataSharingConsent(dir, [id]);
+      const file = join(dir, ...parts);
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        acquire: async () => { await write(file, 'attempt-login'); },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
+      });
+      expect(result.status).toBe('failed');
+      await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
     });
-    expect(result.status).toBe('failed');
-    await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    it.each(nativeLoginFiles)('restores the prior %s native login file after a failed attempt', async (id, parts) => {
+      const dir = await tempDir();
+      await recordDataSharingConsent(dir, [id]);
+      const file = join(dir, ...parts);
+      await writePaths.native(file, 'prior-login');
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        acquire: async () => { await write(file, 'attempt-login'); },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
+      });
+      expect(result.status).toBe('failed');
+      expect(await readFile(file, 'utf8')).toBe('prior-login');
+    });
+
+    it.each(nativeLoginFiles)('keeps a %s native login file that changed again after the attempt wrote it', async (id, parts) => {
+      const dir = await tempDir();
+      await recordDataSharingConsent(dir, [id]);
+      const file = join(dir, ...parts);
+      await writePaths.native(file, 'prior-login');
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        acquire: async () => { await write(file, 'attempt-login'); },
+        verify: async () => {
+          await writePaths.native(file, 'newer-login');
+          return { ok: false, reason: 'key test failed' };
+        }
+      });
+      expect(result.status).toBe('failed');
+      expect(await readFile(file, 'utf8')).toBe('newer-login');
+    });
+
+    it('rolls back a top-level non-JSON file declared by a registered provider descriptor', async () => {
+      const dir = await tempDir();
+      const id = `declared-${writePath}`;
+      await recordDataSharingConsent(dir, [id]);
+      registerProviderCredentialDescriptor(id, { files: directory => [join(directory, `${id}.env`)] });
+      const file = join(dir, `${id}.env`);
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        skipPreflight: true,
+        acquire: async () => { await write(file, 'TOKEN=attempt'); },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
+      });
+      expect(result.status).toBe('failed');
+      await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
   });
 
   it('rejects a gemini free-account receipt that changes during verification', async () => {

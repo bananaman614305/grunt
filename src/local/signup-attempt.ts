@@ -19,6 +19,7 @@ import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
+import { logSetupDebug } from './setup-debug.js';
 import { SourceError } from './source-contract.js';
 import { isVaultProvider, readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultLock, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
@@ -209,19 +210,20 @@ function credentialDescriptor(id: string): ProviderCredentialDescriptor | undefi
   return registeredProviderCredentialDescriptors().get(id) ?? BUILT_IN_CREDENTIAL_DESCRIPTORS[id];
 }
 
-function describedCredentialFiles(directory: string): Set<string> {
-  const descriptors = [...Object.values(BUILT_IN_CREDENTIAL_DESCRIPTORS), ...registeredProviderCredentialDescriptors().values()];
-  return new Set(descriptors.flatMap(descriptor => descriptor.files?.(directory) ?? []).map(filePath => resolve(filePath)));
+function declaredCredentialFiles(id: string, directory: string): Set<string> {
+  return new Set((credentialDescriptor(id)?.files?.(directory) ?? []).map(filePath => resolve(filePath)));
 }
 
 /**
  * Only track credential, grant, receipt, and provider config writes owned by
  * this attempt — never refusal records, dead-key records, diagnostics, session
- * leases, or registry/consent metadata.
+ * leases, or registry/consent metadata. Files the active provider declares are
+ * always tracked.
  */
-function isTrackedCredentialFile(filePath: string, directory: string): boolean {
+function isTrackedCredentialFile(filePath: string, directory: string, declared: ReadonlySet<string>): boolean {
   const root = resolve(directory);
   const target = resolve(filePath);
+  if (declared.has(target)) return true;
   const rel = relative(root, target);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
   const parts = rel.split(sep);
@@ -233,8 +235,7 @@ function isTrackedCredentialFile(filePath: string, directory: string): boolean {
     return first.endsWith('.json');
   }
   const leaf = parts.at(-1)!;
-  if (leaf.endsWith('.json') && (TRACKED_NESTED_FILES.has(leaf) || leaf.includes('receipt'))) return true;
-  return describedCredentialFiles(root).has(target);
+  return leaf.endsWith('.json') && (TRACKED_NESTED_FILES.has(leaf) || leaf.includes('receipt'));
 }
 
 interface TrackedVaultRecord {
@@ -260,6 +261,8 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   recordVaultMutation(change: VaultMutation): void;
   recordFileMutation(change: PrivateFileMutation): void;
   hasWrites(): boolean;
+  snapshotDeclaredFiles(): Promise<void>;
+  recordDeclaredFileWrites(): Promise<void>;
   trackedFilePaths(): string[];
   trackedVaultDirectories(): string[];
   writesStillCurrentUnlocked(): Promise<boolean>;
@@ -267,7 +270,7 @@ interface InternalRollbackTracker extends SignupAttemptRollbackTracker {
   rollback(): Promise<void>;
 }
 
-function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbackTracker {
+function createAttemptRollbackTracker(attemptDirectory: string, declared: ReadonlySet<string>): InternalRollbackTracker {
   const vaultRecords = new Map<string, TrackedVaultRecord>();
   const fileRecords = new Map<string, TrackedFileRecord>();
   const envRecords = new Map<string, TrackedEnvRecord>();
@@ -293,7 +296,7 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
   };
 
   const recordFileMutation = (change: PrivateFileMutation) => {
-    if (!isTrackedCredentialFile(change.path, attemptDirectory)) return;
+    if (!isTrackedCredentialFile(change.path, attemptDirectory, declared)) return;
     const canonical = resolve(change.path);
     const existing = fileRecords.get(canonical);
     if (!existing) {
@@ -311,6 +314,32 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     withVaultMutationObserver(recordVaultMutation, () => withPrivateFileObserver(recordFileMutation, work));
 
   const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
+
+  // Native CLIs write the active provider's declared files directly, outside
+  // the private-file observer. Snapshot them before acquisition and record any
+  // change afterwards, so rollback restores them only while still current.
+  const declaredSnapshots = new Map<string, Buffer | undefined>();
+  const snapshotDeclaredFiles = async () => {
+    for (const filePath of declared) {
+      try { declaredSnapshots.set(filePath, await readPrivateFileSnapshotUnlocked(filePath)); }
+      catch (error) { logSetupDebug(`snapshot ${filePath}`, error); }
+    }
+  };
+  const recordDeclaredFileWrites = async () => {
+    for (const [filePath, prior] of declaredSnapshots) {
+      let current: Buffer | undefined;
+      try { current = await readPrivateFileSnapshotUnlocked(filePath); }
+      catch (error) { logSetupDebug(`read ${filePath}`, error); continue; }
+      const writtenHash = hashFileBuffer(current);
+      const existing = fileRecords.get(filePath);
+      if (existing) {
+        existing.prior = prior;
+        existing.writtenHash = writtenHash;
+      } else if (writtenHash !== hashFileBuffer(prior)) {
+        fileRecords.set(filePath, { filePath, prior, writtenHash });
+      }
+    }
+  };
 
   const hasWrites = () => vaultRecords.size > 0 || fileRecords.size > 0 || envRecords.size > 0;
   const trackedFilePaths = () => [...fileRecords.keys()];
@@ -384,7 +413,7 @@ function createAttemptRollbackTracker(attemptDirectory: string): InternalRollbac
     }
   };
 
-  return { recordVaultMutation, recordFileMutation, hasWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
+  return { recordVaultMutation, recordFileMutation, hasWrites, snapshotDeclaredFiles, recordDeclaredFileWrites, trackedFilePaths, trackedVaultDirectories, writesStillCurrentUnlocked, observe, trackEnv, registerRollback, onCommit, runCommitHooks, rollback };
 }
 
 function providerCredentialFiles(id: string, directory: string): string[] {
@@ -465,7 +494,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     await session.hold(id).catch(() => {});
   };
 
-  const tracker = createAttemptRollbackTracker(directory);
+  const tracker = createAttemptRollbackTracker(directory, declaredCredentialFiles(id, directory));
 
   const resolveFailureReason = (error: unknown, explicitReason?: string): string => {
     if (explicitReason) {
@@ -554,6 +583,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     let reused = false;
     let deferredDeadKeyClearRequested = false;
     let acquired: SignupAttemptAcquireResult | void;
+    await tracker.snapshotDeclaredFiles();
     try {
       acquired = await attemptTrackerStorage.run(tracker, () =>
         tracker.observe(() =>
@@ -569,6 +599,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         )
       );
     } catch (error) {
+      await tracker.recordDeclaredFileWrites();
       if (attemptSignal.aborted || isCancelledError(error)) {
         return await cleanupAndFinish('cancelled', 'acquire', 'cancelled', { cancelBrowser: true });
       }
@@ -584,6 +615,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
       });
     }
 
+    await tracker.recordDeclaredFileWrites();
     if (attemptSignal.aborted) {
       return await cleanupAndFinish('cancelled', 'verify', 'cancelled', { cancelBrowser: true });
     }
