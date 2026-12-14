@@ -3,6 +3,7 @@ import { promisify } from 'node:util';
 import { gruntEnv } from '../brand.js';
 import { beginSetupSession } from './setup-session.js';
 import { setupFallbacks } from './fallback-setup.js';
+import type { SignupAttemptOptions, SignupAttemptResult } from './signup-attempt.js';
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { BrowserSquire } from './setup.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
@@ -97,6 +98,7 @@ export interface RecoveryOptions {
     signedUp?: (id: string, ok: boolean) => void;
   }) => RecoverySquire;
   beginSession?: typeof beginSetupSession;
+  verifyAttempt?: SignupAttemptOptions['verify'];
   // The synced registry; signup hints follow it.
   registry?: () => Registry;
   // Each finished background signup, for the registry's route feedback.
@@ -124,15 +126,23 @@ export class SourceRecovery {
   private readonly abort = new AbortController();
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
+  private ownerActionRequired = new Set<string>();
   private resignupQueue = new Set<string>();
   private activeResignups = new Set<string>();
   private activeOpenings = new Set<string>();
   private syncEpoch = 0;
   constructor(private options: RecoveryOptions) {}
   queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
+  ownerActionPending(): readonly string[] { return [...this.ownerActionRequired]; }
+  clearOwnerAction(id: string): void {
+    if (!this.ownerActionRequired.delete(id)) return;
+    this.failed.delete(id);
+    this.failedSinceSync.delete(id);
+    this.demandEmptyUntil = 0;
+  }
   private hasReadyResignup(): boolean {
     for (const id of this.resignupQueue) {
-      if (!this.failedSinceSync.has(id)) return true;
+      if (!this.failedSinceSync.has(id) && !this.ownerActionRequired.has(id)) return true;
     }
     return false;
   }
@@ -236,7 +246,11 @@ export class SourceRecovery {
     });
   }
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
-    const candidates = [...await this.options.candidates()].filter(id => this.options.signupWeight?.(id) !== 0 && (!skipFailedSinceSync || !this.failedSinceSync.has(id)));
+    const candidates = [...await this.options.candidates()].filter(id =>
+      !this.ownerActionRequired.has(id)
+      && this.options.signupWeight?.(id) !== 0
+      && (!skipFailedSinceSync || !this.failedSinceSync.has(id))
+    );
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
     return candidates.filter(id => dataSharingAccepted(id, extraPolicies) && (!skipFailedSinceSync || !this.options.eligible || this.options.eligible(id)));
   }
@@ -255,7 +269,7 @@ export class SourceRecovery {
         if (this.resignupQueue.has(id)) this.failedSinceSync.add(id);
       }
     };
-    const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, []).catch(() => undefined);
+    const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, [], { background: true }).catch(() => undefined);
     if (!session) {
       deferPendingResignups();
       if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
@@ -279,6 +293,7 @@ export class SourceRecovery {
           this.resignupQueue.delete(id);
           continue;
         }
+        if (this.ownerActionRequired.has(id)) continue;
         if (skipFailedSinceSync && this.failedSinceSync.has(id)) continue;
         queuedEligible.push(id);
       }
@@ -357,8 +372,9 @@ export class SourceRecovery {
             replaceKey: boolean;
             countedReserve: boolean;
             attemptSyncEpoch: number;
-            getReason: () => string | undefined;
-            isReused: () => boolean;
+            getResult: () => SignupAttemptResult | undefined;
+            getLegacyReason: () => string | undefined;
+            isLegacyReused: () => boolean;
             outcomePromise: Promise<{ unavailable: string[] }>;
           }
         | { kind: 'wait'; version: number }
@@ -419,6 +435,10 @@ export class SourceRecovery {
             }
           }
           signal.throwIfAborted();
+          if (this.ownerActionRequired.has(id)) {
+            nextIndex++;
+            continue;
+          }
           if (!replaceKey && (this.options.signupWeight?.(id) === 0 || (this.options.eligible && !this.options.eligible(id)))) {
             nextIndex++;
             continue;
@@ -434,8 +454,9 @@ export class SourceRecovery {
           if (countedReserve) inFlightReserve++;
           if (replaceKey) this.activeResignups.add(id);
           const attemptSyncEpoch = this.syncEpoch;
-          let reason: string | undefined;
-          let reused = false;
+          let attemptResult: SignupAttemptResult | undefined;
+          let legacyReason: string | undefined;
+          let legacyReused = false;
           let setupPromise: Promise<{ unavailable: string[] }>;
           try {
             notify(`grunt routes: opening ${id}`);
@@ -444,11 +465,15 @@ export class SourceRecovery {
             const squire = ensureSquire();
             setupPromise = Promise.resolve((this.options.setup ?? setupFallbacks)({
               directory: this.options.directory, adapters: [id], background: true, acquire: true,
+              session,
+              claimLease: true,
+              ...(this.options.verifyAttempt ? { verifyAttempt: this.options.verifyAttempt } : {}),
               ...(squire ? { squire, ...(squire.connect ? { connect: () => connectSquire(squire) } : {}) } : {}),
               ...(id === 'kilo' && replaceKey ? { kiloAccount: true } : {}),
               notify, signal,
-              onSettled: (_id, available, failure) => { if (!available) reason = failure; },
-              onAccessReused: () => { reused = true; },
+              onAttemptResult: result => { if (result.id === id) attemptResult = result; },
+              onSettled: (_id, available, failure) => { if (!available) legacyReason = failure; },
+              onAccessReused: () => { legacyReused = true; },
               ...(this.options.registry ? { registry: this.options.registry } : {}),
               ...(this.options.signedUp ? { signedUp: this.options.signedUp } : {}),
               run: async (binary, args, interactive) => {
@@ -460,7 +485,7 @@ export class SourceRecovery {
             setupPromise = Promise.reject(error);
           }
           const outcomePromise = setupPromise.catch(error => {
-            reason ??= setupFailureReason(error);
+            legacyReason ??= setupFailureReason(error);
             return { unavailable: [id] };
           }).finally(() => {
             if (replaceKey) this.activeResignups.delete(id);
@@ -473,8 +498,9 @@ export class SourceRecovery {
             replaceKey,
             countedReserve,
             attemptSyncEpoch,
-            getReason: () => reason,
-            isReused: () => reused,
+            getResult: () => attemptResult,
+            getLegacyReason: () => legacyReason,
+            isLegacyReused: () => legacyReused,
             outcomePromise
           };
         }
@@ -490,21 +516,31 @@ export class SourceRecovery {
               await waitForStateChange(claim.version);
               continue;
             }
-            const { id, replaceKey, countedReserve, attemptSyncEpoch, getReason, isReused, outcomePromise } = claim;
+            const { id, replaceKey, countedReserve, attemptSyncEpoch, getResult, getLegacyReason, isLegacyReused, outcomePromise } = claim;
             try {
               const outcome = await outcomePromise;
-              const reason = getReason();
-              const reused = isReused();
-              const failure = outcome.unavailable.includes(id) ? reason ?? 'setup failed' : undefined;
-              if (!signal.aborted) this.options.settled?.(id, failure);
+              const typedResult: SignupAttemptResult = getResult() ?? (
+                signal.aborted
+                  ? { id, status: 'cancelled', reused: false, reason: 'cancelled', stage: 'acquire' }
+                  : outcome.unavailable.includes(id)
+                    ? { id, status: 'failed', reused: false, reason: getLegacyReason() ?? 'setup failed', stage: 'acquire' }
+                    : { id, status: isLegacyReused() ? 'reused' : 'opened', reused: isLegacyReused(), stage: 'commit' }
+              );
+              const succeeded = typedResult.status === 'reused' || typedResult.status === 'opened';
+              const failure = succeeded
+                ? undefined
+                : (typedResult.reason ?? (typedResult.status === 'owner_action' ? 'owner action required' : typedResult.status === 'cancelled' ? 'cancelled' : 'setup failed'));
+              if (!signal.aborted && typedResult.status !== 'cancelled') this.options.settled?.(id, failure);
               this.failed.delete(id);
               this.failedSinceSync.delete(id);
-              if (failure !== undefined) {
+              if (!succeeded) {
                 this.failed.add(id);
                 if (this.syncEpoch === attemptSyncEpoch) this.failedSinceSync.add(id);
+                if (typedResult.status === 'owner_action') this.ownerActionRequired.add(id);
               } else if (!signal.aborted) {
+                this.ownerActionRequired.delete(id);
                 this.resignupQueue.delete(id);
-                if (reused) attempts--;
+                if (typedResult.status === 'reused') attempts--;
                 else {
                   opened = true;
                   this.openedSinceExhaustion++;
@@ -512,9 +548,15 @@ export class SourceRecovery {
                 }
               }
               // A durable, fixed-text outcome per opening (setupFailureReason never copies upstream text).
-              if (!signal.aborted) {
-                const result = failure !== undefined ? `not opened (${failure})` : reused ? 'existing access reused' : 'opened';
-                notify(`grunt routes: ${id} ${result}`);
+              if (!signal.aborted && typedResult.status !== 'cancelled') {
+                const outcomeText = typedResult.status === 'owner_action'
+                  ? `needs owner action (${failure})`
+                  : !succeeded
+                    ? `not opened (${failure})`
+                    : typedResult.status === 'reused'
+                      ? 'existing access reused'
+                      : 'opened';
+                notify(`grunt routes: ${id} ${outcomeText}`);
               }
             } finally {
               if (replaceKey) this.activeResignups.delete(id);

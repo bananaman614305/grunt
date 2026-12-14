@@ -186,3 +186,40 @@ it('keeps the verified anonymous Kilo route after setup ends and drops it once a
   await account.close();
   expect(await readKiloRoute(path)).toBe('account');
 });
+
+it('supports background claim -> verify -> release/hold transitions without clobbering anonymous Kilo', async () => {
+  const path = await directory();
+  const fg = await beginSetupSession(path, ['kilo'], { anonymousKilo: true });
+  await fg.release('kilo');
+  await fg.close();
+  expect(await readKiloRoute(path)).toBe('anonymous');
+
+  const bg = await beginSetupSession(path, [], { background: true });
+  sessions.push(bg);
+  expect(await readSetupSession(path)).toEqual({
+    owned: new Set(),
+    pending: new Set(),
+    verifying: new Set(),
+    background: true
+  });
+  await bg.claim!('zro');
+  expect(await readSetupSession(path)).toEqual({
+    owned: new Set(['zro']),
+    pending: new Set(['zro']),
+    verifying: new Set(),
+    background: true
+  });
+  await bg.verify('zro');
+  expect((await readSetupSession(path))?.verifying).toEqual(new Set(['zro']));
+  await bg.hold('zro');
+  expect((await readSetupSession(path))?.verifying.size).toBe(0);
+  expect((await readSetupSession(path))?.pending).toEqual(new Set(['zro']));
+  await bg.verify('zro');
+  await bg.release('zro');
+  expect((await readSetupSession(path))?.pending.size).toBe(0);
+  await bg.claim!('kilo');
+  await bg.release('kilo');
+  await bg.close();
+  expect(await readSetupSession(path)).toBeUndefined();
+  expect(await readKiloRoute(path)).toBe('anonymous');
+});

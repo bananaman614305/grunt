@@ -265,7 +265,7 @@ export class RefusalSource extends DelegatingSource {
       const earlier = (atStart !== undefined && refusalIdentity(atStart) === id) || (this.recorded.get(id) ?? Infinity) < startedSequence;
       if (earlier) await clearRefusalById(this.directory, this.id, id).catch(() => {});
     }
-    if (!this.signInRejected() && hasDeadKeySync(this.directory, this.id)) {
+    if (currentDiagnosticContext()?.kind !== 'setup' && !this.signInRejected() && hasDeadKeySync(this.directory, this.id)) {
       await clearDeadKeys(this.directory, this.id).catch(() => {});
     }
     return result;

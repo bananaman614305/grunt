@@ -23,6 +23,10 @@ import { createSourceMaintenance } from './runtime-maintenance.js';
 import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute, isQuotaLow } from './recovery.js';
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
+import { setupFailureReason } from './setup-failure.js';
+import { withVerifiedCredentialCapture } from './attempt-context.js';
+import { activeProviderCredential } from './provider-grant.js';
+import { isDeadGrant } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
@@ -30,6 +34,39 @@ import { configure } from './source-factory.js';
 
 export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
+
+/**
+ * Wraps a local API fetch handler so verifying `/v1/chat/completions` probes
+ * attach the exact dispatch-derived credential version in
+ * `X-Grunt-Verified-Credential-Version` without modifying `src/local/api.ts`.
+ */
+export function wrapVerifiedCompletionFetch(
+  fetchHandler: (request: Request) => Response | Promise<Response>,
+  getVerifying: () => ReadonlySet<string>
+): (request: Request) => Promise<Response> {
+  return async request => {
+    const path = new URL(request.url).pathname;
+    const verifyingAtStart = new Set(getVerifying());
+    const requested = request.headers.get('x-grunt-verify-credential') === '1';
+    if (request.method !== 'POST' || path !== '/v1/chat/completions' || (!requested && verifyingAtStart.size === 0)) {
+      return await fetchHandler(request);
+    }
+    const captured = new Map<string, string>();
+    const response = await withVerifiedCredentialCapture((sourceId, version) => {
+      captured.set(sourceId, version);
+    }, () => fetchHandler(request));
+    const answered = response.headers.get('x-grunt-source');
+    if (response.ok && answered && (requested || verifyingAtStart.has(answered) || getVerifying().has(answered))) {
+      const version = captured.get(answered);
+      if (version) {
+        const headers = new Headers(response.headers);
+        headers.set('x-grunt-verified-credential-version', version);
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      }
+    }
+    return response;
+  };
+}
 function positive(value: string | undefined, fallback: number): number {
   const number = value === undefined ? fallback : Number(value);
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers. Check GRUNT_PORT / GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
@@ -80,16 +117,28 @@ export function start(env = process.env) {
     const result = sessionRead.then(async () => {
       sources.refreshPool();
       const session = await readSetupSession(directory);
-      setupReleased ||= foreground && !session?.owned.size;
-      foreground = Boolean(session?.owned.size);
+      const foregroundSession = Boolean(session && !session.background && session.owned.size);
+      setupReleased ||= foreground && !foregroundSession;
+      foreground = foregroundSession;
       // Setup owns the Kilo route while it runs; afterwards keep the verified one.
-      anonymousKilo = session?.owned.has('kilo') ? session.anonymousKilo === true : await readKiloRoute(directory) === 'anonymous';
+      anonymousKilo = session?.owned.has('kilo')
+        ? (session.background
+          ? (session.kiloAccount ? false : await readKiloRoute(directory) === 'anonymous')
+          : session.anonymousKilo === true)
+        : await readKiloRoute(directory) === 'anonymous';
       sources.pending.clear();
       for (const id of session?.pending ?? []) if (sources.sources.some(source => source.id === id)) sources.pending.add(id);
       sources.verifying.clear();
       for (const id of session?.verifying ?? []) if (sources.pending.has(id)) sources.verifying.add(id);
+      if (foregroundSession) {
+        for (const id of session!.owned) {
+          if (!session!.pending.has(id) && !(id === 'kilo' && session!.anonymousKilo === true)) {
+            recovery.clearOwnerAction(id);
+          }
+        }
+      }
       reconcile();
-      // Setup just finished: send its queued setup_completed event now.
+      // Setup just finished: resume eligible background recovery and send queued setup_completed now.
       if (setupReleased && !foreground && !passive) {
         setupReleased = false;
         triggerRecovery();
@@ -141,8 +190,40 @@ export function start(env = process.env) {
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
     openingChange: active => { opening = new Set(active); reconcile(); },
+    verifyAttempt: async ({ id, signal }) => {
+      const state = await refreshSession(true);
+      if (!sources.sources.some(source => source.id === id)) return { ok: true };
+      const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+      let capturedVersion: string | undefined;
+      try {
+        await withVerifiedCredentialCapture((sourceId, version) => {
+          if (sourceId === id) capturedVersion = version;
+        }, () => sources.complete({
+          model: id,
+          cwd: directory,
+          messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+          tools: [],
+          stream: false,
+          maxTokens: 16,
+          ...(id === 'freepi' ? { publicContext: true } : {})
+        }, probeSignal));
+        if (id === 'kilo' && state?.kiloAccount) {
+          const installed = await activeProviderCredential('kilo', directory).catch(() => undefined);
+          if (!installed || await isDeadGrant(directory, 'kilo', installed.grant)) {
+            return { ok: false, reason: 'key test failed' };
+          }
+        }
+        return { ok: true, ...(capturedVersion ? { credentialVersion: capturedVersion } : {}) };
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof SourceError && error.code === 'quota') {
+          return { ok: false, reason: 'quota exhausted', preserveCredential: true };
+        }
+        return { ok: false, reason: setupFailureReason(error) };
+      }
+    },
     signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
-    settled: (id, reason) => sources.setSetupFailure(id, reason),
+    settled: (id, reason) => { sources.setSetupFailure(id, reason); void refreshSession(true); },
     notify: console.error });
   // Account acquisition is distinct from registry refresh, dispatch and daily
   // access maintenance. Read the explicit operator policy once at startup.
@@ -230,6 +311,7 @@ export function start(env = process.env) {
       telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });
+  const verifiedFetch = wrapVerifiedCompletionFetch(app.fetch, () => sources.verifying);
   const server = serve({ fetch: async request => {
     const path = new URL(request.url).pathname;
     // Observation stays available during startup and stalled session refreshes.
@@ -243,7 +325,7 @@ export function start(env = process.env) {
         await refreshSession(statusRequest && !setupComplete);
       }
     }
-    return app.fetch(request);
+    return verifiedFetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
   let closing = false;
   const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };

@@ -1,11 +1,11 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { recordVerifiedCredential } from './attempt-context.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -104,10 +104,7 @@ export async function readPollinationsGrant(
   return (await resolvePollinationsGrant(location, env)).grant;
 }
 async function persistPollinationsFile(payload: Record<string, unknown>, location: string): Promise<void> {
-  const temporary = join(location, `.pollinations-${randomUUID()}.tmp`);
-  await mkdir(location, { recursive: true, mode: 0o700 });
-  try { await writeFile(temporary, JSON.stringify(payload), { flag: 'wx', mode: 0o600 }); await rename(temporary, pollinationsGrantPath(location)); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(pollinationsGrantPath(location), JSON.stringify(payload));
 }
 // Refusal tracking reads the active Pollinations key through this receipt-aware reader.
 registerAdapterGrantReader('pollinations', resolvePollinationsGrant);
@@ -286,6 +283,7 @@ export class Pollinations implements Source {
       const messages = stripReasoningHistory(request.messages);
       const maxTokens = clampMaxTokens({ messages, tools: [], maxTokens: request.maxTokens }, limits);
       observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
+      recordVerifiedCredential(this.id, credentialFingerprint({ base_url: grant.base_url, token: grant.token }));
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, 'pollinations', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },

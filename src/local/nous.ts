@@ -1,4 +1,7 @@
-import { hasOwnerMode } from './private-file.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
+import { hasOwnerMode, readPrivateFileSnapshotUnlocked } from './private-file.js';
 import { spawn } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
 import { access, lstat, mkdtemp, rm } from 'node:fs/promises';
@@ -50,6 +53,8 @@ def free_account(payload):
 const hermesBridge = String.raw`
 import asyncio
 import contextlib
+import hashlib
+import inspect
 import json
 import logging
 import os
@@ -93,6 +98,149 @@ def has_expected_portal():
     state = get_provider_auth_state("nous") or {}
     return str(state.get("portal_base_url", "")).rstrip("/") == portal
 
+def looks_like_url(text):
+    return text.startswith("http://") or text.startswith("https://")
+
+def extract_auth_bearer(headers):
+    if not headers:
+        return None
+    items = headers.items() if hasattr(headers, "items") else headers
+    try:
+        for key, value in items:
+            if isinstance(key, str) and key.lower() == "authorization" and isinstance(value, str):
+                text = value.strip()
+                if text.lower().startswith("bearer "):
+                    token = text[7:].strip()
+                    if token:
+                        return token
+    except TypeError:
+        return None
+    return None
+
+def extract_bearer_value(value, seen=None):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or looks_like_url(text):
+            return None
+        if text.lower().startswith("bearer "):
+            text = text[7:].strip()
+        return text or None
+    if seen is None:
+        seen = set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
+    if isinstance(value, dict):
+        header_token = extract_auth_bearer(value)
+        if header_token:
+            return header_token
+        for key in ("bearer_token", "api_key", "token", "access_token", "agent_key", "bearer"):
+            found = extract_bearer_value(value.get(key), seen)
+            if found:
+                return found
+        return extract_bearer_value(value.get("headers"), seen)
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            found = extract_bearer_value(item, seen)
+            if found:
+                return found
+        return None
+    for attr in ("bearer_token", "api_key", "token", "access_token", "agent_key", "bearer", "headers"):
+        if hasattr(value, attr):
+            found = extract_bearer_value(getattr(value, attr), seen)
+            if found:
+                return found
+    return None
+
+def is_upstream_inference_url(url, session=None):
+    text = str(url or "")
+    if text == "http://localhost/v1/chat/completions":
+        return False
+    if text.startswith(portal + "/api/oauth/"):
+        return False
+    connector = getattr(session, "_connector", None) or getattr(session, "connector", None)
+    if connector is not None and isinstance(connector, UnixConnector):
+        return False
+    return text.startswith("http://") or text.startswith("https://")
+
+def bearer_digest(token):
+    return "nous:bearer:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def instrument_nous_adapter(adapter, on_bearer):
+    for method_name in ("get_credential", "get_retry_credential", "resolve_credentials", "prepare_request", "build_headers", "get_headers"):
+        orig = getattr(adapter, method_name, None)
+        if not callable(orig):
+            continue
+        if inspect.iscoroutinefunction(orig):
+            async def _async_wrap(*args, __orig=orig, **kwargs):
+                res = await __orig(*args, **kwargs)
+                token = extract_bearer_value(res)
+                if token:
+                    on_bearer(token)
+                return res
+            setattr(adapter, method_name, _async_wrap)
+        else:
+            def _sync_wrap(*args, __orig=orig, **kwargs):
+                res = __orig(*args, **kwargs)
+                if inspect.isawaitable(res):
+                    async def _await_wrap():
+                        awaited = await res
+                        token = extract_bearer_value(awaited)
+                        if token:
+                            on_bearer(token)
+                        return awaited
+                    return _await_wrap()
+                token = extract_bearer_value(res)
+                if token:
+                    on_bearer(token)
+                return res
+            setattr(adapter, method_name, _sync_wrap)
+
+class _TrackedResponseCM:
+    def __init__(self, cm, bearer, on_ok):
+        self._cm = cm
+        self._bearer = bearer
+        self._on_ok = on_ok
+    async def __aenter__(self):
+        resp = await self._cm.__aenter__()
+        if getattr(resp, "status", 500) < 300 and self._bearer:
+            self._on_ok(self._bearer)
+        return resp
+    async def __aexit__(self, *args):
+        return await self._cm.__aexit__(*args)
+
+def install_upstream_bearer_hook(session_cls, on_ok):
+    orig_internal = getattr(session_cls, "_request", None)
+    if callable(orig_internal):
+        async def _tracked_internal(self, method, str_or_url, *args, **kwargs):
+            resp = await orig_internal(self, method, str_or_url, *args, **kwargs)
+            if is_upstream_inference_url(str_or_url, self) and getattr(resp, "status", 500) < 300:
+                bearer = (
+                    extract_auth_bearer(kwargs.get("headers"))
+                    or extract_auth_bearer(getattr(self, "headers", None))
+                    or extract_auth_bearer(getattr(self, "_default_headers", None))
+                )
+                if bearer:
+                    on_ok(bearer)
+            return resp
+        setattr(session_cls, "_request", _tracked_internal)
+        return
+    for name in ("request", "post"):
+        orig = getattr(session_cls, name, None)
+        if not callable(orig):
+            continue
+        def _tracked_cm(self, *args, __orig=orig, __name=name, **kwargs):
+            url = args[1] if __name == "request" and len(args) > 1 else (args[0] if args else kwargs.get("url"))
+            cm = __orig(self, *args, **kwargs)
+            if is_upstream_inference_url(url, self):
+                bearer = extract_auth_bearer(kwargs.get("headers")) or extract_auth_bearer(getattr(self, "headers", None))
+                return _TrackedResponseCM(cm, bearer, on_ok)
+            return cm
+        setattr(session_cls, name, _tracked_cm)
+
 async def verify_account():
     if not has_expected_portal():
         return False
@@ -133,7 +281,12 @@ async def request():
     if not isinstance(payload.get("model"), str) or type(payload.get("stream")) is not bool:
         return {"status": 403}
     path = sys.argv[2]
-    runner = web.AppRunner(create_app(NousPortalAdapter()), access_log=None)
+    upstream_ok_bearer = [None]
+    adapter_bearer = [None]
+    adapter = NousPortalAdapter()
+    instrument_nous_adapter(adapter, lambda token: adapter_bearer.__setitem__(0, token))
+    install_upstream_bearer_hook(ClientSession, lambda token: upstream_ok_bearer.__setitem__(0, token))
+    runner = web.AppRunner(create_app(adapter), access_log=None)
     await runner.setup()
     try:
         await web.UnixSite(runner, path).start()
@@ -141,6 +294,10 @@ async def request():
             async with client.post("http://localhost/v1/chat/completions", data=data,
                                    headers={"Content-Type": "application/json"}, allow_redirects=False) as response:
                 result = {"status": response.status}
+                if response.ok:
+                    used_bearer = upstream_ok_bearer[0] or adapter_bearer[0]
+                    if used_bearer:
+                        result["credentialVersion"] = bearer_digest(used_bearer)
                 retry = response.headers.get("Retry-After")
                 if retry:
                     result["retryAfter"] = retry
@@ -196,6 +353,211 @@ export function nousHermesPaths(directory: string, env = process.env) {
     }
   };
 }
+
+export function nousBearerVersion(token: string): string {
+  return `nous:bearer:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
+}
+
+function pickEffectiveNousBearer(record: Record<string, unknown>): string | undefined {
+  // Matches pinned Hermes (hermes_cli/auth.py resolve_nous_access_token /
+  // resolve_nous_runtime_credentials): access_token is required and overrides
+  // any cached agent_key; when access_token is absent, never fall back to agent_key.
+  const accessToken = record.access_token;
+  return typeof accessToken === 'string' && accessToken.trim()
+    ? accessToken.trim()
+    : undefined;
+}
+
+function extractStoredNousBearer(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const root = raw as Record<string, unknown>;
+  if (root.providers && typeof root.providers === 'object' && !Array.isArray(root.providers)) {
+    const providerNous = (root.providers as Record<string, unknown>).nous;
+    return providerNous && typeof providerNous === 'object' && !Array.isArray(providerNous)
+      ? pickEffectiveNousBearer(providerNous as Record<string, unknown>)
+      : undefined;
+  }
+  if (root.systems && typeof root.systems === 'object' && !Array.isArray(root.systems)) {
+    const legacyNous = (root.systems as Record<string, unknown>).nous_portal;
+    return legacyNous && typeof legacyNous === 'object' && !Array.isArray(legacyNous)
+      ? pickEffectiveNousBearer(legacyNous as Record<string, unknown>)
+      : undefined;
+  }
+  return undefined;
+}
+
+export function nousCredentialPath(directory: string, env = process.env): string {
+  return join(nousHermesPaths(directory, env).home, authFilename);
+}
+
+/**
+ * Hermes's cross-process advisory lock file for `auth.json`
+ * (`hermes_cli/auth_store_paths.py`: `store_lock_path(auth_path)` -> `auth.lock`).
+ */
+export function nousAuthStoreLockPath(directory: string, env = process.env): string {
+  return join(nousHermesPaths(directory, env).home, 'auth.lock');
+}
+
+const hermesLockHelper = String.raw`
+import errno
+import os
+import sys
+import time
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+lock_path = sys.argv[1]
+deadline = time.monotonic() + float(sys.argv[2])
+os.umask(0o077)
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    if fcntl is not None:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, OSError) as exc:
+                if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    sys.exit(2)
+                time.sleep(0.02)
+    sys.stdout.write("LOCKED\n")
+    sys.stdout.flush()
+    sys.stdin.read()
+finally:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    os.close(fd)
+`;
+
+/**
+ * Holds Hermes's own `flock(LOCK_EX)` on `nous-hermes/auth.lock` across `work`
+ * so credential verification and lease publication serialize with Hermes's
+ * `_auth_store_lock` transactions and abort promptly on `signal`.
+ */
+export async function withNousAuthStoreLock<T>(
+  directory: string,
+  work: () => Promise<T>,
+  options: { signal?: AbortSignal | undefined; env?: NodeJS.ProcessEnv | undefined; timeoutMs?: number | undefined } = {}
+): Promise<T> {
+  options.signal?.throwIfAborted();
+  const paths = nousHermesPaths(directory, options.env);
+  const home = await lstat(paths.home).catch(() => undefined);
+  if (!home?.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)) {
+    return work();
+  }
+  const lockPath = join(paths.home, 'auth.lock');
+  const timeoutSeconds = String(Math.max(1, (options.timeoutMs ?? 15_000) / 1000));
+  const candidates = [...new Set([
+    'python3',
+    '/usr/bin/python3',
+    ...(await access(paths.python, constants.X_OK).then(() => [paths.python], () => []))
+  ])];
+  const runWithCandidate = async (binary: string): Promise<{ ok: true; result: T } | { ok: false; missing: true }> => {
+    const child = spawn(binary, ['-I', '-c', hermesLockHelper, lockPath, timeoutSeconds], {
+      stdio: ['pipe', 'pipe', 'ignore']
+    });
+    child.on('error', () => {});
+    child.stdin.on('error', () => {});
+    const closed = new Promise<number | null>(resolve => {
+      child.once('close', resolve);
+      child.once('error', () => resolve(null));
+    });
+    const stop = async () => {
+      try { child.stdin.end(); } catch { /* ignore */ }
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      await closed;
+    };
+    let locked = false;
+    try {
+      const acquired = await new Promise<'locked' | 'enoent'>((resolveLock, rejectLock) => {
+        let buffer = '';
+        const cleanupListeners = () => {
+          child.stdout.off('data', onData);
+          child.off('close', onClose);
+          child.off('error', onError);
+          options.signal?.removeEventListener('abort', onAbort);
+        };
+        const onData = (chunk: Buffer) => {
+          buffer += chunk.toString('utf8');
+          if (buffer.includes('LOCKED\n')) {
+            locked = true;
+            cleanupListeners();
+            resolveLock('locked');
+          }
+        };
+        const onClose = (code: number | null) => {
+          cleanupListeners();
+          rejectLock(new Error(code === 2 ? 'Timed out waiting for Nous auth store lock' : 'Nous auth store lock helper exited unexpectedly'));
+        };
+        const onError = (error: NodeJS.ErrnoException) => {
+          cleanupListeners();
+          if (error.code === 'ENOENT') {
+            resolveLock('enoent');
+            return;
+          }
+          rejectLock(error);
+        };
+        const onAbort = () => {
+          cleanupListeners();
+          void stop();
+          rejectLock(options.signal?.reason ?? new Error('Aborted'));
+        };
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        child.stdout.on('data', onData);
+        child.once('close', onClose);
+        child.once('error', onError);
+        options.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      if (acquired === 'enoent') return { ok: false, missing: true };
+      options.signal?.throwIfAborted();
+      return { ok: true, result: await work() };
+    } finally {
+      if (locked) {
+        try { child.stdin.end(); } catch { /* ignore */ }
+        await closed;
+      } else {
+        await stop();
+      }
+    }
+  };
+  for (const binary of candidates) {
+    const attempt = await runWithCandidate(binary);
+    if (attempt.ok) return attempt.result;
+  }
+  throw new Error('Nous auth store lock helper could not locate python3');
+}
+
+export async function readNousCredentialVersion(directory: string, env = process.env): Promise<string | undefined> {
+  try {
+    const paths = nousHermesPaths(directory, env);
+    const home = await lstat(paths.home);
+    const authPath = join(paths.home, authFilename);
+    const auth = await lstat(authPath);
+    if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)
+      || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600)) {
+      return undefined;
+    }
+    const raw = await readPrivateFileSnapshotUnlocked(authPath);
+    if (!raw) return undefined;
+    const bearer = extractStoredNousBearer(JSON.parse(raw.toString('utf8')));
+    return bearer ? nousBearerVersion(bearer) : undefined;
+  } catch { return undefined; }
+}
+
+const hermesCredentialStorage = new AsyncLocalStorage<(version: string) => void>();
+const NOUS_HERMES_VERSION_PATTERN = /^nous:bearer:[a-f0-9]{64}$/;
 
 export async function hasNousProfile(directory: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
   try {
@@ -261,9 +623,12 @@ async function hermesRequest(directory: string, mode: 'check' | 'complete', sign
       if (headerBytes > bridgeLimit) throw invalid();
       header.push(part);
       if (boundary === -1) continue;
-      const result: { status: number; body?: unknown; retryAfter?: string; resets?: Record<string, string>; stream?: boolean } =
+      const result: { status: number; body?: unknown; retryAfter?: string; resets?: Record<string, string>; stream?: boolean; credentialVersion?: unknown } =
         JSON.parse(Buffer.concat(header, headerBytes).toString('utf8'));
       if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) throw invalid();
+      if (typeof result.credentialVersion === 'string' && NOUS_HERMES_VERSION_PATTERN.test(result.credentialVersion)) {
+        hermesCredentialStorage.getStore()?.(result.credentialVersion);
+      }
       const headers = new Headers(result.resets);
       if (result.retryAfter) headers.set('Retry-After', result.retryAfter);
       const response = { status: result.status, headers };
@@ -414,7 +779,22 @@ export class Nous implements Source {
     signal.throwIfAborted();
     if (!await this.approved()) throw new SourceError('refused', 'Nous data sharing is not approved');
     const model = await this.checkCatalog(signal);
-    return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);
+    if (this.options.loadGrant) {
+      return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);
+    }
+    let hermesVersion: string | undefined;
+    const injectedBefore = this.options.fetcher ? await readNousCredentialVersion(this.directory, this.options.env) : undefined;
+    const reply = await withVerifiedCredentialCapture(() => {}, () =>
+      hermesCredentialStorage.run(version => { hermesVersion = version; }, () =>
+        this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model)),
+      { forward: false }
+    );
+    if (!hermesVersion && this.options.fetcher && injectedBefore) {
+      const injectedAfter = await readNousCredentialVersion(this.directory, this.options.env);
+      if (injectedAfter === injectedBefore) hermesVersion = injectedBefore;
+    }
+    if (hermesVersion) recordVerifiedCredential(this.id, hermesVersion);
+    return reply;
   }
 
   async close() {

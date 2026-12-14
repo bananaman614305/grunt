@@ -138,3 +138,26 @@ export const acceptRoutingCompletion = () => routingAttemptProgress.getStore()?.
 export const routingOutputProgress = () => routingAttemptProgress.getStore()?.progress;
 export const routingAcceptance = () => routingAttemptProgress.getStore()?.accepted;
 export const routingAttemptHooks = () => routingAttemptProgress.getStore();
+
+type VerifiedCredentialRecorder = (id: string, version: string) => void;
+const verifiedCredentialStorage = new AsyncLocalStorage<VerifiedCredentialRecorder>();
+
+/**
+ * Captures the secret-free credential version digest actually dispatched by a
+ * provider during a verification request, forwarding to any enclosing capture.
+ */
+export function withVerifiedCredentialCapture<T>(
+  onCapture: VerifiedCredentialRecorder,
+  work: () => T,
+  options?: { forward?: boolean }
+): T {
+  const parent = options?.forward === false ? undefined : verifiedCredentialStorage.getStore();
+  return verifiedCredentialStorage.run((id, version) => {
+    onCapture(id, version);
+    parent?.(id, version);
+  }, work);
+}
+
+export function recordVerifiedCredential(id: string, version: string): void {
+  verifiedCredentialStorage.getStore()?.(id, version);
+}

@@ -1,11 +1,10 @@
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
 import { FreeApi, FREE_API_PROVIDERS } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { credentialFingerprint, defaultProviderOrigin, readVaultGrant, validateDirectOrigin, withNamedLock, writeVaultEntry } from './vault.js';
 
 import type { ModelRequest, ToolCall } from './source-contract.js';
@@ -128,13 +127,8 @@ export async function setupGemini(signupUrl: string, options: {
   await withNamedLock(directory, `${id}-free-account`, async () => {
     signal?.throwIfAborted();
     const receipt = join(directory, `${id}-free.json`);
-    const temporary = join(directory, `${id}-free.${randomUUID()}.tmp`);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    try {
-      await writeFile(temporary, JSON.stringify({ credential_sha256: credentialFingerprint(grant) }), { mode: 0o600, flag: 'wx' });
-      await writeVaultEntry(id, { api_key: grant.token, origin, source: 'squire' }, directory);
-      await rename(temporary, receipt);
-    } finally { await rm(temporary, { force: true }); }
+    await writeVaultEntry(id, { api_key: grant.token, origin, source: 'squire' }, directory);
+    await writePrivateFileAtomic(receipt, JSON.stringify({ credential_sha256: credentialFingerprint(grant) }), { signal });
   });
   notify(`${id}: verified free account connected through the local Grunt vault`);
 }

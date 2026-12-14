@@ -1,9 +1,10 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { createHash } from 'node:crypto';
+import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
+import { hashFileBuffer, hasOwnerMode, openPrivateFile, withLockedPrivateFiles, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { access, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
@@ -93,10 +94,9 @@ export async function readLiveKitFreeBuildReceipt(directory = configDirectory())
 // Setup supplies these public metadata and billing facts only after an actual
 // browser check. The receipt never contains the CLI-owned API key or secret.
 export async function writeLiveKitFreeBuildReceipt(directory: string, receipt: LiveKitFreeBuildReceipt) {
-  const value = validateReceipt(receipt), paths = livekitPaths(directory), temporary = join(paths.home, `.free-build-${randomUUID()}.tmp`);
+  const value = validateReceipt(receipt), paths = livekitPaths(directory);
   await privateDirectory(paths.home, true);
-  try { await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await rename(temporary, paths.receipt); }
-  finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(paths.receipt, JSON.stringify(value));
 }
 // Inspect metadata only. The official CLI remains the only code reading its
 // native API keys and signing its short-lived inference token.
@@ -107,27 +107,69 @@ export async function validateLiveKitNativeConfig(nativeDirectory = join(homedir
     throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
   }
 }
-async function cliOutput(binary: string, args: string[], cwd: string, signal: AbortSignal, maxBuffer: number): Promise<string> {
+async function cliOutput(binary: string, args: string[], cwd: string, signal: AbortSignal, maxBuffer: number, homeOverride?: string): Promise<string> {
   signal.throwIfAborted();
   const deadline = AbortSignal.timeout(10000), tokenSignal = AbortSignal.any([signal, deadline]);
+  const env: NodeJS.ProcessEnv = homeOverride
+    ? { ...livekitEnvironment(), HOME: homeOverride, ...(process.platform === 'win32' ? { USERPROFILE: homeOverride } : {}) }
+    : livekitEnvironment();
   return await new Promise((resolveOutput, reject) => {
     const child = execFile(binary, args,
-    { cwd, env: livekitEnvironment(), encoding: 'utf8', signal: tokenSignal, killSignal: 'SIGKILL', maxBuffer, windowsHide: true }, (error, stdout) => {
+    { cwd, env, encoding: 'utf8', signal: tokenSignal, killSignal: 'SIGKILL', maxBuffer, windowsHide: true }, (error, stdout) => {
       if (error) { reject(new SourceError(signal.aborted ? 'cancelled' : deadline.aborted ? 'timeout' : 'logged_out', 'LiveKit native CLI command failed; rerun usegrunt setup')); return; }
       resolveOutput(stdout);
     });
     child.stdin?.end();
   });
 }
-async function inferenceToken(binary: string, receipt: LiveKitFreeBuildReceipt, cwd: string, signal: AbortSignal): Promise<string> {
+async function readLiveKitSnapshot(
+  paths: ReturnType<typeof livekitPaths>,
+  signal?: AbortSignal
+): Promise<{
+  receipt: LiveKitFreeBuildReceipt;
+  nativeConfigBytes: Buffer;
+  credentialVersion: string;
+}> {
+  return withLockedPrivateFiles([paths.receipt, paths.nativeConfig], async () => {
+    signal?.throwIfAborted();
+    await privateDirectory(paths.home);
+    const receiptHandle = await openPrivateFile(paths.receipt, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let receiptBytes: Buffer;
+    try {
+      const stat = await receiptHandle.stat();
+      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 4096) {
+        throw new SourceError('logged_out', 'Unsafe LiveKit Free Build receipt; rerun usegrunt setup');
+      }
+      receiptBytes = await receiptHandle.readFile();
+    } finally { await receiptHandle.close(); }
+    const receipt = validateReceipt(JSON.parse(receiptBytes.toString('utf8')));
+
+    await validateLiveKitNativeConfig(paths.nativeHome);
+    const configHandle = await openPrivateFile(paths.nativeConfig, constants.O_RDONLY | constants.O_NOFOLLOW);
+    let nativeConfigBytes: Buffer;
+    try {
+      const stat = await configHandle.stat();
+      if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size === 0 || stat.size > 1024 * 1024) {
+        throw new SourceError('logged_out', 'Unsafe LiveKit native login; rerun usegrunt setup');
+      }
+      nativeConfigBytes = await configHandle.readFile();
+    } finally { await configHandle.close(); }
+
+    const credentialVersion = createHash('sha256')
+      .update(`${hashFileBuffer(receiptBytes) ?? ''}:${hashFileBuffer(nativeConfigBytes) ?? ''}`)
+      .digest('hex');
+    return { receipt, nativeConfigBytes, credentialVersion };
+  }, { createDir: false, ...(signal ? { signal } : {}) });
+}
+async function inferenceToken(binary: string, receipt: LiveKitFreeBuildReceipt, cwd: string, snapshotHome: string, signal: AbortSignal): Promise<string> {
   const config = join(cwd, 'livekit.toml');
-  const output = await cliOutput(binary, ['--config', config, 'project', 'list'], cwd, signal, 262144);
+  const output = await cliOutput(binary, ['--config', config, 'project', 'list'], cwd, signal, 262144, snapshotHome);
   const selected = parseLiveKitProjects(output).filter(project => project.selector === receipt.projectSelector);
   if (selected.length !== 1 || selected[0]!.id !== receipt.projectId || selected[0]!.url !== receipt.projectURL) {
     throw new SourceError('logged_out', 'LiveKit native project differs from its verified free Build project; rerun usegrunt setup');
   }
   const token = (await cliOutput(binary, ['--project', receipt.projectSelector, '--config', config, 'token', 'create',
-    '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent'], cwd, signal, 32768)).trim();
+    '--inference', '--token-only', '--valid-for', '10m', '--identity', 'agent'], cwd, signal, 32768, snapshotHome)).trim();
   if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token) || token.length > 16384) {
     throw new SourceError('logged_out', 'LiveKit CLI returned no inference token; rerun usegrunt setup');
   }
@@ -141,7 +183,7 @@ export class LiveKit implements Source {
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
-  private cachedToken: { token: string; key: string; expiresAt: number } | undefined;
+  private cachedToken: { token: string; key: string; credentialVersion: string; expiresAt: number } | undefined;
   constructor(private options: { directory?: string; binary?: string; fetcher?: typeof fetch; timeout?: number; nativeDirectory?: string; now?: () => number } = {}) {}
   private get now() { return (this.options.now ?? Date.now)(); }
   private async configured(paths: ReturnType<typeof livekitPaths>) {
@@ -181,23 +223,38 @@ export class LiveKit implements Source {
       signal.throwIfAborted();
       if (request.imageInput) throw new SourceError('upstream', 'LiveKit requires text input');
       if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'LiveKit requires function tools');
-      const { paths, receipt } = await this.ready(); signal.throwIfAborted();
-      const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt]);
+      const { paths } = await this.ready(); signal.throwIfAborted();
+      const snapshot = await readLiveKitSnapshot(paths, signal); signal.throwIfAborted();
+      const { receipt, nativeConfigBytes, credentialVersion } = snapshot;
+      const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt, credentialVersion]);
       let token: string;
+      let dispatchedCredentialVersion: string;
       if (this.cachedToken && this.cachedToken.key === cacheKey && this.now < this.cachedToken.expiresAt) {
         token = this.cachedToken.token;
+        dispatchedCredentialVersion = this.cachedToken.credentialVersion;
       } else {
         this.cachedToken = undefined;
         await privateDirectory(paths.work, true);
         temporary = await mkdtemp(join(paths.work, '.token-'));
         await writeFile(join(temporary, 'livekit.toml'), '', { mode: 0o600, flag: 'wx' });
-        token = await inferenceToken(this.options.binary ?? paths.binary, receipt, temporary, signal);
-        this.cachedToken = { token, key: cacheKey, expiresAt: this.now + LIVEKIT_TOKEN_TTL_MS };
+        // Mint strictly from the fixed native-login snapshot so concurrent swaps
+        // of ~/.livekit/cli-config.yaml during CLI execution cannot decouple the
+        // minted token from the recorded credential version.
+        const snapshotHome = join(temporary, 'home');
+        const snapshotLivekit = join(snapshotHome, '.livekit');
+        await mkdir(snapshotLivekit, { recursive: true, mode: 0o700 });
+        await writeFile(join(snapshotLivekit, 'cli-config.yaml'), nativeConfigBytes, { mode: 0o600, flag: 'wx' });
+        token = await inferenceToken(this.options.binary ?? paths.binary, receipt, temporary, snapshotHome, signal);
+        dispatchedCredentialVersion = credentialVersion;
+        this.cachedToken = { token, key: cacheKey, credentialVersion: dispatchedCredentialVersion, expiresAt: this.now + LIVEKIT_TOKEN_TTL_MS };
       }
       signal.throwIfAborted();
+      recordVerifiedCredential(this.id, dispatchedCredentialVersion);
       const source = new FreeApi('livekit', { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model, timeout: this.options.timeout ?? 180000,
         loadGrant: async () => ({ base_url: LIVEKIT_GATEWAY, token }) });
-      try { return await source.complete({ ...request, model: this.id }, signal, touchProgress); }
+      try {
+        return await withVerifiedCredentialCapture(() => {}, () => source.complete({ ...request, model: this.id }, signal, touchProgress), { forward: false });
+      }
       finally { await source.close(); }
     } catch (error) {
       if (error instanceof SourceError && (error.code === 'logged_out' || error.diagnostics?.httpStatus === 401)) {

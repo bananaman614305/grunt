@@ -12,9 +12,9 @@ import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
+import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, recordVerifiedCredential, resetUncommittedStreamReply } from './attempt-context.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
-import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
+import { currentDiagnosticContext, diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
@@ -410,9 +410,16 @@ export class Kilo implements Source {
         const modelLimit = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, catalog.modelLimits[model]);
         try {
           const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model), modelLimit), endpoint, grant, request, messages, validators, modelLimit, signal, touchProgress);
-          if (grant && hasDeadKeySync(this.directory, this.id)) await clearDeadKeys(this.directory, this.id).catch(() => {});
+          if (grant && currentDiagnosticContext()?.kind !== 'setup' && hasDeadKeySync(this.directory, this.id)) {
+            await clearDeadKeys(this.directory, this.id).catch(() => {});
+          }
           this.preferred = model; return completion;
         } catch (error) {
+          // During setup verification of an account key, fail directly rather than
+          // silently falling back to the anonymous endpoint.
+          if (grant && isKeyAuthRejection(error) && currentDiagnosticContext()?.kind === 'setup') {
+            throw error;
+          }
           // A revoked or expired saved token gets an auth rejection (401/403 on auth).
           // If a replacement key was already installed while this request was in flight,
           // retry with the replacement without marking it dead.
@@ -472,6 +479,7 @@ export class Kilo implements Source {
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
+    if (grant) recordVerifiedCredential(this.id, credentialFingerprint(grant));
     const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(endpoint, { method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal);
     try { await checkStatus(response); } catch (error) {

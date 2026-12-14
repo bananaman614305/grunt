@@ -12,7 +12,8 @@ import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
 import { claimsToolCallFinish, clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
+import { emitStreamReasoning, emitStreamText, recordVerifiedCredential } from './attempt-context.js';
+import { credentialFingerprint } from './vault.js';
 import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 
 export const IFM_MODEL = 'IFM/K2-Horizon-375B-A23B';
@@ -222,6 +223,7 @@ export class Ifm implements Source {
     try {
       await this.admit(signal);
       observeAttemptDispatch({ model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
+      recordVerifiedCredential(this.id, credentialFingerprint(grant));
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' }, body: payload });
       if (!response.ok) {

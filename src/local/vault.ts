@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -366,12 +367,30 @@ async function ensurePrivateLockFile(lockPath: string): Promise<void> {
  * process exit or crash (including SIGKILL), so contenders never unlink another
  * owner's lockfile or evict a live owner by age.
  */
+async function waitForQueue(previous: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    await previous.catch(() => {});
+    return;
+  }
+  return new Promise<void>((resolveWait, rejectWait) => {
+    const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    previous.then(
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); },
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); }
+    );
+  });
+}
+
 async function withVaultFileLock<T>(
   directory: string,
   work: () => Promise<T>,
   timeoutMs = VAULT_LOCK_TIMEOUT_MS,
-  lockPath = vaultLockPath(directory)
+  lockPath = vaultLockPath(directory),
+  signal?: AbortSignal
 ): Promise<T> {
+  signal?.throwIfAborted();
   await assertPrivateDirectory(directory, true);
   await ensurePrivateLockFile(lockPath);
 
@@ -383,6 +402,7 @@ async function withVaultFileLock<T>(
 
   try {
     while (!transaction) {
+      signal?.throwIfAborted();
       try {
         if (!busyTimeoutSet) {
           await db.execute('PRAGMA busy_timeout=0');
@@ -394,7 +414,7 @@ async function withVaultFileLock<T>(
         if (Date.now() >= deadline) {
           throw new Error('Timed out waiting for local Grunt vault lock');
         }
-        await delay(10 + Math.floor(Math.random() * 15));
+        await delay(10 + Math.floor(Math.random() * 15), undefined, signal ? { signal } : undefined);
       }
     }
 
@@ -412,15 +432,36 @@ async function withVaultFileLock<T>(
   }
 }
 
-function serializeWrite<T>(directory: string, work: () => Promise<T>, timeoutMs = VAULT_LOCK_TIMEOUT_MS): Promise<T> {
+async function serializeWrite<T>(
+  directory: string,
+  work: () => Promise<T>,
+  timeoutMs = VAULT_LOCK_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<T> {
+  signal?.throwIfAborted();
   const key = lockQueueKey(directory);
   const previous = writeQueues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(() => withVaultFileLock(directory, work, timeoutMs));
-  writeQueues.set(key, next);
-  void next.finally(() => {
-    if (writeQueues.get(key) === next) writeQueues.delete(key);
-  }).catch(() => {});
-  return next;
+  let release!: () => void;
+  const current = new Promise<void>(resolveLock => { release = resolveLock; });
+  const tail = previous.then(() => current, () => current);
+  writeQueues.set(key, tail);
+  let acquired = false;
+  try {
+    await waitForQueue(previous, signal);
+    acquired = true;
+    signal?.throwIfAborted();
+    return await withVaultFileLock(directory, work, timeoutMs, vaultLockPath(directory), signal);
+  } finally {
+    if (acquired) {
+      release();
+      if (writeQueues.get(key) === tail) writeQueues.delete(key);
+    } else {
+      void previous.finally(() => {
+        release();
+        if (writeQueues.get(key) === tail) writeQueues.delete(key);
+      });
+    }
+  }
 }
 
 // The same OS-released process lock on a separate lock database, for a multi-step
@@ -440,9 +481,9 @@ export function withNamedLock<T>(directory: string, name: string, work: () => Pr
 export function withVaultLock<T>(
   directory: string,
   work: () => Promise<T>,
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  return serializeWrite(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS);
+  return serializeWrite(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS, options.signal);
 }
 
 async function persistVaultStore(store: VaultStore, directory: string): Promise<void> {
@@ -510,6 +551,29 @@ export async function readVaultGrant(
   return { base_url: entry.origin, token: entry.api_key, source: entry.source };
 }
 
+export interface VaultMutation {
+  provider: VaultProvider;
+  directory: string;
+  prior: VaultEntry | undefined;
+  written: VaultEntry | undefined;
+}
+
+export type VaultMutationObserver = (change: VaultMutation) => void;
+const vaultMutationStorage = new AsyncLocalStorage<VaultMutationObserver>();
+
+export function withVaultMutationObserver<T>(
+  observer: VaultMutationObserver,
+  work: () => Promise<T>
+): Promise<T> {
+  return vaultMutationStorage.run(observer, work);
+}
+
+function sameVaultEntryValue(a: VaultEntry | undefined, b: VaultEntry | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.api_key === b.api_key && a.origin === b.origin && a.source === b.source && a.updated_at === b.updated_at;
+}
+
 export async function writeVaultEntry(
   provider: VaultProvider,
   input: { api_key: string; origin?: string; source?: VaultEntrySource },
@@ -523,8 +587,11 @@ export async function writeVaultEntry(
   await serializeWrite(directory, async () => {
     await assertPrivateDirectory(directory, true);
     const store = (await readVaultStore(directory)) ?? { version: 1 as const, providers: {} };
-    store.providers[id] = { api_key, origin, source, updated_at };
+    const prior = store.providers[id] ? { ...store.providers[id]! } : undefined;
+    const written: VaultEntry = { api_key, origin, source, updated_at };
+    store.providers[id] = written;
     await persistVaultStore(store, directory);
+    vaultMutationStorage.getStore()?.({ provider: id, directory, prior, written: { ...written } });
   });
   return { provider: id, origin, source, updated_at };
 }
@@ -537,6 +604,54 @@ export async function deleteVaultEntry(
   return serializeWrite(directory, async () => {
     const store = await readVaultStore(directory);
     if (!store || !store.providers[id]) return false;
+    const prior = { ...store.providers[id]! };
+    delete store.providers[id];
+    await persistVaultStore(store, directory);
+    vaultMutationStorage.getStore()?.({ provider: id, directory, prior, written: undefined });
+    return true;
+  });
+}
+
+/**
+ * Checks under the vault's cross-process write lock whether the provider's
+ * current vault entry still matches `expectedWritten`.
+ */
+export async function isVaultEntryCurrent(
+  provider: VaultProvider,
+  expectedWritten: VaultEntry | undefined,
+  directory = configRoot()
+): Promise<boolean> {
+  const id = assertVaultProvider(provider);
+  return serializeWrite(directory, async () => {
+    const store = await readVaultStore(directory);
+    return sameVaultEntryValue(store?.providers[id], expectedWritten);
+  });
+}
+
+/**
+ * Atomically compares the current vault entry against `expectedWritten` under
+ * the vault's write lock and restores `prior` (or deletes the entry when absent)
+ * only if the expected write is still current.
+ */
+export async function restoreVaultEntryIfCurrent(
+  provider: VaultProvider,
+  expectedWritten: VaultEntry | undefined,
+  prior: VaultEntry | undefined,
+  directory = configRoot()
+): Promise<boolean> {
+  const id = assertVaultProvider(provider);
+  return serializeWrite(directory, async () => {
+    const store = await readVaultStore(directory);
+    const current = store?.providers[id];
+    if (!sameVaultEntryValue(current, expectedWritten)) return false;
+    if (prior) {
+      await assertPrivateDirectory(directory, true);
+      const next = store ?? { version: 1 as const, providers: {} };
+      next.providers[id] = { ...prior };
+      await persistVaultStore(next, directory);
+      return true;
+    }
+    if (!store?.providers[id]) return false;
     delete store.providers[id];
     await persistVaultStore(store, directory);
     return true;

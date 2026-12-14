@@ -28,9 +28,13 @@ import { BrowserSquire } from './setup.js';
 import { DailyMaintenance } from './maintenance.js';
 import { DeclarativeApi } from './declarative-api.js';
 import * as fallbackSetup from './fallback-setup.js';
-import { readSetupSession } from './setup-session.js';
+import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { recordDeadKey } from './dead-key.js';
+import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { KILO_ORIGIN } from './kilo.js';
+import { writeVaultEntry } from './vault.js';
 
 // vi.waitFor defaults to a 1 s deadline, which a loaded CI runner can miss while the daemon
 // reads its state files; wait on the same conditions with a bounded but generous deadline.
@@ -380,6 +384,141 @@ it('shows all concurrently opening background providers as connecting in /v1/sta
     expect(finalConnecting).toEqual([]);
   } finally {
     for (const release of gates.values()) release();
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
+
+it('keeps a parked owner_action provider parked when an unrelated foreground session is cancelled and resumes only the provider released by the owner', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-owner-action-scope-')); directories.push(directory);
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
+  const adapters = [
+    { ...template, id: 'cand-parked', fit: 'great' as const },
+    { ...template, id: 'cand-other', fit: 'great' as const }
+  ];
+  const attempts = new Map<string, number>();
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(Sources.prototype, 'needsSignup').mockReturnValue(true);
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    attempts.set(id, (attempts.get(id) ?? 0) + 1);
+    if (id === 'cand-parked') {
+      options.onAttemptResult?.({ id, status: 'owner_action', reused: false, reason: 'approval required', stage: 'acquire' });
+    } else {
+      options.onAttemptResult?.({ id, status: 'failed', reused: false, reason: 'setup failed', stage: 'acquire' });
+    }
+    return { unavailable: [id] };
+  });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18799' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(attempts.get('cand-parked')).toBe(1), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const base = 'http://127.0.0.1:18799';
+
+    // An unrelated foreground session (for cand-other) opens and is cancelled without completing.
+    const unrelated = await beginSetupSession(directory, ['cand-other']);
+    await fetch(new Request(`${base}/v1/status`));
+    await unrelated.close();
+    await fetch(new Request(`${base}/v1/status`, { headers: { 'X-Grunt-Setup-Complete': '1' } }));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(attempts.get('cand-parked')).toBe(1);
+
+    // A foreground session that verifies and releases cand-parked clears only cand-parked's owner_action park.
+    const ownerResume = await beginSetupSession(directory, ['cand-parked']);
+    await fetch(new Request(`${base}/v1/status`));
+    await ownerResume.release('cand-parked');
+    await fetch(new Request(`${base}/v1/status`));
+    await ownerResume.close();
+    await fetch(new Request(`${base}/v1/status`, { headers: { 'X-Grunt-Setup-Complete': '1' } }));
+    await vi.waitFor(() => expect(attempts.get('cand-parked')).toBe(2), WAIT);
+  } finally {
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
+
+it('keeps Kilo account approval parked after a normal Kilo request succeeds via anonymous fallback', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-kilo-anon-park-')); directories.push(directory);
+  await recordDataSharingConsent(directory, ['kilo']);
+  const deadGrant = { base_url: 'https://api.kilo.ai', token: 'dead-kilo-account-key' };
+  await writeVaultEntry('kilo', { api_key: deadGrant.token, origin: deadGrant.base_url, source: 'squire' }, directory);
+  await recordDeadKey(directory, 'kilo', { grant: deadGrant, httpStatus: 401 });
+
+  let kiloAttempts = 0;
+  let anonymousReplies = 0;
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === 'kilo');
+  vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    if (id === 'kilo') kiloAttempts++;
+    options.onAttemptResult?.({ id, status: 'owner_action', reused: false, reason: 'approval required', stage: 'acquire' });
+    return { unavailable: [id] };
+  });
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    const target = String(url);
+    if (target === `${KILO_ORIGIN}/models`) {
+      return Response.json({
+        data: [{
+          id: KILO_FIXTURE_MODEL,
+          isFree: true,
+          context_length: 131072,
+          pricing: { prompt: '0', completion: '0' },
+          supported_parameters: ['tools', 'max_tokens']
+        }]
+      });
+    }
+    if (target === `${KILO_ORIGIN}/chat/completions`) {
+      anonymousReplies++;
+      return Response.json({
+        model: KILO_FIXTURE_MODEL,
+        choices: [{ message: { role: 'assistant', content: 'anonymous ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 2, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } }
+      });
+    }
+    if (target === 'https://api.kilo.ai/api/gateway/chat/completions') {
+      return new Response(JSON.stringify({ error: 'Invalid token' }), { status: 401 });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+  });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const kiloOnlyRegistry: Registry = {
+    ...legacyKiloRegistry,
+    adapters: legacyKiloRegistry.adapters.filter(adapter => adapter.id === 'kilo')
+  };
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18801' });
+  try {
+    daemon.options!.changed!(kiloOnlyRegistry);
+    await vi.waitFor(() => expect(kiloAttempts).toBe(1), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    const { fetch: daemonFetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const base = 'http://127.0.0.1:18801';
+
+    // A normal Kilo request falls back to anonymous access and succeeds while the account key stays rejected.
+    const reply = await daemonFetch(new Request(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'kilo', cwd: directory, messages: [{ role: 'user', content: 'Say ok' }] })
+    }));
+    expect(reply.status).toBe(200);
+    expect(anonymousReplies).toBeGreaterThanOrEqual(1);
+
+    // Subsequent registry sync / recovery tick must NOT retry Kilo while its account approval remains parked.
+    daemon.options!.synced!();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    expect(kiloAttempts).toBe(1);
+  } finally {
     await running.close();
     for (const signal of signals) for (const listener of process.listeners(signal)) {
       if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
