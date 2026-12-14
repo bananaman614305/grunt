@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { connectSignupBrowser } from './squire-connect.js';
+import { DEFAULT_SQUIRE_PROFILE, connectSignupBrowser, resolveGruntSquireProfile } from './squire-connect.js';
 import { BrowserSquire } from './setup.js';
 
 let directory: string;
@@ -16,6 +16,7 @@ beforeEach(async () => {
   await writeFile(join(packageDir, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.0', type: 'module' }));
   await writeFile(join(packageDir, 'dist', 'client.js'), 'export function openSession(opts) { return opts; }\n');
   vi.stubEnv('TRUSTY_SQUIRE_BROKER_SOCKET', '');
+  vi.stubEnv('TRUSTY_SQUIRE_PROFILE', '');
 });
 
 afterEach(async () => {
@@ -35,7 +36,84 @@ it('uses a connected machine broker without opening a Grunt browser profile', as
   const connection = await connectSignupBrowser({ ...options(), noHuman: true, onSignInOpen });
   expect(connection.state).toBe('existing');
   expect(onSignInOpen).not.toHaveBeenCalled();
-  expect(await connection.openSession({ url: 'https://example.com' })).toEqual({ url: 'https://example.com' });
+  expect(await connection.openSession({ url: 'https://example.com' })).toEqual({
+    url: 'https://example.com',
+    profile: DEFAULT_SQUIRE_PROFILE,
+  });
+});
+
+it.each([
+  { label: 'default grunt profile', configured: undefined, expectedEnv: 'grunt', expectedSessionProfile: 'grunt', expectsOpencodeTarget: false },
+  { label: 'custom TRUSTY_SQUIRE_PROFILE override', configured: '  testing  ', expectedEnv: 'testing', expectedSessionProfile: 'testing', expectsOpencodeTarget: false },
+  { label: 'explicit default profile opt-in', configured: 'default', expectedEnv: 'default', expectedSessionProfile: undefined, expectsOpencodeTarget: true },
+])('applies $label uniformly across connect, server, and openSession', async ({ configured, expectedEnv, expectedSessionProfile, expectsOpencodeTarget }) => {
+  expect(resolveGruntSquireProfile({ TRUSTY_SQUIRE_PROFILE: configured })).toBe(expectedEnv);
+  const invocations = join(directory, 'invocations.jsonl');
+  await writeFile(join(packageDir, 'dist', 'bin.js'), `
+    import { appendFile } from 'node:fs/promises';
+    import { createRequire } from 'node:module';
+    const require = createRequire(${JSON.stringify(import.meta.url)});
+    await appendFile(${JSON.stringify(invocations)}, JSON.stringify({
+      argv: process.argv.slice(2),
+      profile: process.env.TRUSTY_SQUIRE_PROFILE,
+      identity: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY,
+    }) + '\\n');
+    if (process.argv[2] === 'connect') {
+      console.log(JSON.stringify({ state: 'connected', terminal: true, account: { providers: ['google'] } }));
+    } else {
+      const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
+      const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+      const { CallToolRequestSchema } = require('@modelcontextprotocol/sdk/types.js');
+      const server = new Server({ name: 'test-squire', version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [], structuredContent: { credentials: [] } }));
+      await server.connect(new StdioServerTransport());
+    }
+  `);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (configured === undefined) delete env.TRUSTY_SQUIRE_PROFILE;
+  else env.TRUSTY_SQUIRE_PROFILE = configured;
+
+  const base = options();
+  const connection = await connectSignupBrowser({
+    ...base,
+    options: { ...base.options, env },
+    noHuman: true,
+  });
+  expect(await connection.openSession({ url: 'https://example.com' })).toEqual({
+    url: 'https://example.com',
+    ...(expectedSessionProfile ? { profile: expectedSessionProfile } : {}),
+  });
+  expect(await connection.openSession({ url: 'https://example.com', profile: 'caller-explicit' })).toEqual({
+    url: 'https://example.com',
+    profile: 'caller-explicit',
+  });
+  expect(await connection.openSession({ url: 'https://example.com', ephemeral: true })).toEqual({
+    url: 'https://example.com',
+    ephemeral: true,
+  });
+
+  const vault = await connection.openVault!();
+  try {
+    await vault.call('list_credentials', { fields: 'summary' });
+  } finally {
+    await vault.close();
+  }
+
+  const recorded = (await readFile(invocations, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as {
+    argv: string[];
+    profile?: string;
+    identity?: string;
+  });
+  expect(recorded).toHaveLength(2);
+  expect(recorded[0]).toMatchObject({ profile: expectedEnv });
+  expect(recorded[0]!.argv).toContain('connect');
+  expect(recorded[0]!.argv).toContain('--json');
+  expect(recorded[0]!.argv.includes('--target=opencode')).toBe(expectsOpencodeTarget);
+  expect(recorded[1]).toEqual({
+    argv: ['server'],
+    profile: expectedEnv,
+    identity: 'grunt setup',
+  });
 });
 
 it.each(['active', 'revoked', 'expired', 'missing-token'])('uses standing Squire grants across setup runs with a prior %s grant', async status => {
@@ -109,11 +187,30 @@ it.each(['active', 'revoked', 'expired', 'missing-token'])('uses standing Squire
   expect(requests.some(request => request.name === 'revoke_app_access')).toBe(false);
 });
 
-it('passes an explicitly configured socket directly to the native client', async () => {
+it('passes an explicitly configured socket and resolved profile directly to the native client', async () => {
   const socketPath = join(directory, 'broker.sock');
   vi.stubEnv('TRUSTY_SQUIRE_BROKER_SOCKET', socketPath);
-  const connection = await connectSignupBrowser({ ...options(), noHuman: true });
-  expect(await connection.openSession({ url: 'https://example.com' })).toEqual({ url: 'https://example.com', socketPath });
+  const defaultConn = await connectSignupBrowser({ ...options(), noHuman: true });
+  expect(await defaultConn.openSession({ url: 'https://example.com' })).toEqual({
+    url: 'https://example.com',
+    profile: 'grunt',
+    socketPath,
+  });
+
+  vi.stubEnv('TRUSTY_SQUIRE_PROFILE', 'testing');
+  const customConn = await connectSignupBrowser({ ...options(), noHuman: true });
+  expect(await customConn.openSession({ url: 'https://example.com' })).toEqual({
+    url: 'https://example.com',
+    profile: 'testing',
+    socketPath,
+  });
+
+  vi.stubEnv('TRUSTY_SQUIRE_PROFILE', 'default');
+  const optOutConn = await connectSignupBrowser({ ...options(), noHuman: true });
+  expect(await optOutConn.openSession({ url: 'https://example.com' })).toEqual({
+    url: 'https://example.com',
+    socketPath,
+  });
 });
 
 it('stops unattended setup before opening a login ceremony', async () => {

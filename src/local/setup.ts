@@ -52,7 +52,7 @@ import type { InMemoryCapturedGrant } from './signup-mcp.js';
 import { driveSignupBrowser, readSignupEmail, signupEmailAddress } from './signup-browser.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
-import { connectSignupBrowser } from './squire-connect.js';
+import { connectSignupBrowser, resolveGruntSquireProfile } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
@@ -451,7 +451,8 @@ export function squireEnvironment() {
       ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
       ...(home ? { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } : {}),
       ...(xdg ? { XDG_CONFIG_HOME: xdg } : {}),
-      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup'
+      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup',
+      TRUSTY_SQUIRE_PROFILE: resolveGruntSquireProfile(process.env)
   };
 }
 export class BrowserSquire implements SetupSquire {

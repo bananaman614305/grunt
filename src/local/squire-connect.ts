@@ -20,14 +20,24 @@ interface SquireVaultTools {
   close(): Promise<void>;
 }
 
+export const DEFAULT_SQUIRE_PROFILE = 'grunt';
+
+export function resolveGruntSquireProfile(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.TRUSTY_SQUIRE_PROFILE?.trim();
+  return configured || DEFAULT_SQUIRE_PROFILE;
+}
+
 async function openSquireVault(candidate: ResolvedSquirePackage, options: SquireResolutionOptions) {
-  const env = sanitizeSquireEnv(options.env ?? process.env);
+  const rawEnv = options.env ?? process.env;
+  const profile = resolveGruntSquireProfile(rawEnv);
+  const env = sanitizeSquireEnv(rawEnv);
   const transport = new StdioClientTransport({
     command: options.execPath ?? process.execPath,
     args: [candidate.binPath, 'server'],
     env: {
       ...Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
       TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup',
+      TRUSTY_SQUIRE_PROFILE: profile,
     },
     stderr: 'ignore',
   });
@@ -132,10 +142,17 @@ export async function connectSignupBrowser(input: {
   const options = { ...input.options, signal: input.signal };
   const { entry: candidate, client } = await loadSquireClient(input.directory, options);
   input.signal.throwIfAborted();
+  const rawEnv = options.env ?? process.env;
+  const profile = resolveGruntSquireProfile(rawEnv);
   const openVault = () => openSquireVault(candidate, options);
-  const socketPath = process.env.TRUSTY_SQUIRE_BROKER_SOCKET;
+  const socketPath = rawEnv.TRUSTY_SQUIRE_BROKER_SOCKET ?? process.env.TRUSTY_SQUIRE_BROKER_SOCKET;
+  const openSession: OpenSignupBrowser = session => client.openSession({
+    ...(profile !== 'default' && session.ephemeral !== true ? { profile } : {}),
+    ...session,
+    ...(socketPath ? { socketPath } : {}),
+  });
   if (socketPath) {
-    return { state: 'existing', openSession: session => client.openSession({ ...session, socketPath }) };
+    return { state: 'existing', openSession };
   }
 
   input.onBrokerStart?.();
@@ -143,8 +160,17 @@ export async function connectSignupBrowser(input: {
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(600000)]);
   while (true) {
     signal.throwIfAborted();
-    const env = { ...sanitizeSquireEnv(options.env ?? process.env), TRUSTY_SQUIRE_SKIP_VERSION_CHECK: '1' };
-    const args = [candidate.binPath, 'connect', '--target=opencode', '--json'];
+    const env = {
+      ...sanitizeSquireEnv(options.env ?? process.env),
+      TRUSTY_SQUIRE_PROFILE: profile,
+      TRUSTY_SQUIRE_SKIP_VERSION_CHECK: '1',
+    };
+    const args = [
+      candidate.binPath,
+      'connect',
+      ...(profile === 'default' ? ['--target=opencode'] : []),
+      '--json',
+    ];
     if (input.noHuman) args.push('--skip-browser');
     const output = await connectOutput(options.execPath ?? process.execPath, args, env, signal).catch(error => {
       signal.throwIfAborted();
@@ -155,7 +181,7 @@ export async function connectSignupBrowser(input: {
       try { return [JSON.parse(line) as ConnectReport]; } catch { return []; }
     });
     if (reports.some(report => report?.state === 'connected' && report.account?.providers?.includes('google'))) {
-      return { state: notified ? 'installed' : 'existing', openSession: client.openSession, openVault };
+      return { state: notified ? 'installed' : 'existing', openSession, openVault };
     }
     const last = reports.findLast(report => report?.terminal);
     if (!last || (last.state !== 'needs-sign-in' && last.state !== 'busy')) {
