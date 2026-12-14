@@ -8,7 +8,7 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
-import { providerGrantDirectory } from './provider-grant.js';
+import { providerGrantDirectory, registerAdapterGrantReader } from './provider-grant.js';
 import {
   credentialFingerprint,
   isCredentialFingerprint,
@@ -117,6 +117,8 @@ async function persistBeatAPIFile(payload: Record<string, unknown>, directory: s
   try { await writeFile(temporary, JSON.stringify(payload), { flag: 'wx', mode: 0o600 }); await rename(temporary, beatapiGrantPath(directory)); }
   finally { await rm(temporary, { force: true }); }
 }
+// Refusal tracking reads the active BeatAPI key through this receipt-aware reader.
+registerAdapterGrantReader('beatapi', readBeatAPIGrant);
 /**
  * Persists verification metadata and a SHA-256 credential fingerprint for a
  * direct BeatAPI key stored in the local Grunt vault or environment, without

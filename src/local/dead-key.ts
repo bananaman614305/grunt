@@ -3,7 +3,6 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SourceError } from './source-contract.js';
-import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.js';
 
 const DIRECTORY = 'dead-keys';
@@ -175,18 +174,6 @@ export async function isDeadReference(
 }
 
 /**
- * The credential the provider would send right now, from the same reader that
- * grant loading and rotation use.
- */
-export async function readSavedGrantSnapshot(
-  directory: string,
-  provider: string,
-  env: NodeJS.ProcessEnv = process.env
-): Promise<{ base_url: string; token: string } | undefined> {
-  return (await activeProviderCredential(provider, directory, { env }))?.grant;
-}
-
-/**
  * Records the credential actually sent by a failed request as dead when a live
  * request receives a 401/403 auth rejection. Never falls back to reading a
  * newer key from disk when the sent credential is unknown, and returns false
@@ -196,15 +183,15 @@ export async function recordCurrentKeyDead(
   directory: string,
   provider: string,
   error: unknown,
-  sentGrant?: { base_url: string; token: string } | string,
-  env: NodeJS.ProcessEnv = process.env
+  sentGrant: { base_url: string; token: string } | string | undefined,
+  // Fingerprint of the key installed now (installedCredentialFingerprint in provider-grant.ts).
+  installedFingerprint: string | undefined
 ): Promise<boolean> {
   if (!isKeyAuthRejection(error)) return false;
   const sent = getCredentialFingerprint(error) ?? sentGrant;
   if (sent === undefined) return false;
-  const current = await installedCredentialFingerprint(provider, directory, { env });
   const sentFp = typeof sent === 'string' ? sent : credentialFingerprint(sent);
-  if (current && current !== sentFp) {
+  if (installedFingerprint && installedFingerprint !== sentFp) {
     // A newer replacement key was installed before this late rejection arrived.
     return false;
   }

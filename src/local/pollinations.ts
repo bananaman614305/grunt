@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { dataSharingAccepted } from './data-sharing.js';
+import { registerAdapterGrantReader } from './provider-grant.js';
 import {
   credentialFingerprint,
   isCredentialFingerprint,
@@ -101,6 +102,8 @@ async function persistPollinationsFile(payload: Record<string, unknown>, locatio
   try { await writeFile(temporary, JSON.stringify(payload), { flag: 'wx', mode: 0o600 }); await rename(temporary, pollinationsGrantPath(location)); }
   finally { await rm(temporary, { force: true }); }
 }
+// Refusal tracking reads the active Pollinations key through this receipt-aware reader.
+registerAdapterGrantReader('pollinations', readPollinationsGrant);
 /**
  * Persists verification metadata and a SHA-256 credential fingerprint for a
  * direct Pollinations key stored in the local Grunt vault or environment,

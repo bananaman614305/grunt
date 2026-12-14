@@ -4,15 +4,17 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, writeBeatAPIVaultReceipt } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { isStaleAuthRejection, readDeadKeys, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
+import { isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, writePollinationsVaultReceipt } from './pollinations.js';
+import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceError } from './source-contract.js';
 import { credentialFingerprint, defaultProviderOrigin, vaultEnvKeyName, writeVaultEntry } from './vault.js';
 
+const readSavedGrantSnapshot = async (path: string, id: string, env: NodeJS.ProcessEnv) => (await activeProviderCredential(id, path, { env }))?.grant;
 const directory = () => mkdtemp(join(tmpdir(), 'grunt-dead-key-'));
 const rejection = () => new SourceError('logged_out', 'invalid api key', undefined, undefined, { httpStatus: 401 });
 const kilo = (token: string) => ({ base_url: defaultProviderOrigin('kilo'), token });
@@ -21,7 +23,8 @@ it('reads the active key from the environment override passed in', async () => {
   const path = await directory();
   await writeVaultEntry('kilo', { api_key: 'sk-kilo-vault-key', source: 'local' }, path);
   expect(await readSavedGrantSnapshot(path, 'kilo', { [vaultEnvKeyName('kilo')]: 'sk-kilo-env-key' })).toEqual(kilo('sk-kilo-env-key'));
-  expect(await recordCurrentKeyDead(path, 'kilo', rejection(), kilo('sk-kilo-vault-key'), { [vaultEnvKeyName('kilo')]: 'sk-kilo-env-key' })).toBe(false);
+  expect(await recordCurrentKeyDead(path, 'kilo', rejection(), kilo('sk-kilo-vault-key'),
+    await installedCredentialFingerprint('kilo', path, { env: { [vaultEnvKeyName('kilo')]: 'sk-kilo-env-key' } }))).toBe(false);
   expect(await readDeadKeys(path, 'kilo')).toBeUndefined();
 });
 
@@ -38,7 +41,7 @@ it.each(['loose permissions', 'symlink'] as const)('does not trust a grant file 
   }
   expect(await readSavedGrantSnapshot(path, 'acme', {})).toBeUndefined();
   const sent = { base_url: 'https://api.acme.example', token: 'sk-sent-key' };
-  expect(await recordCurrentKeyDead(path, 'acme', rejection(), sent, {})).toBe(true);
+  expect(await recordCurrentKeyDead(path, 'acme', rejection(), sent, await installedCredentialFingerprint('acme', path, { env: {} }))).toBe(true);
   expect((await readDeadKeys(path, 'acme'))?.fingerprints).toEqual([credentialFingerprint(sent)]);
 });
 

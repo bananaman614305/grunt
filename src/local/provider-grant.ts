@@ -447,12 +447,13 @@ function compatibleConfig(id: string) {
   return compatibleConfigs.get(id);
 }
 
-// Adapters with their own verification receipt format. Loaded lazily because
-// these modules import refusal tracking, which imports this module.
-const adapterGrantReaders: Record<string, () => Promise<(location: string, env: NodeJS.ProcessEnv) => Promise<FreeApiGrant>>> = {
-  beatapi: async () => (await import('./beatapi.js')).readBeatAPIGrant,
-  pollinations: async () => (await import('./pollinations.js')).readPollinationsGrant
-};
+// Adapters with their own verification receipt format register their reader
+// here when their module loads, which happens before their source can run.
+type AdapterGrantReader = (location: string, env: NodeJS.ProcessEnv) => Promise<FreeApiGrant>;
+const adapterGrantReaders = new Map<string, AdapterGrantReader>();
+export function registerAdapterGrantReader(id: string, reader: AdapterGrantReader): void {
+  adapterGrantReaders.set(id, reader);
+}
 
 /**
  * The credential a provider would send right now, for callers that do not know
@@ -468,9 +469,9 @@ export async function activeProviderCredential(
 ): Promise<ResolvedProviderCredential | undefined> {
   const env = options.env ?? process.env;
   try {
-    const adapterReader = adapterGrantReaders[id];
+    const adapterReader = adapterGrantReaders.get(id);
     if (adapterReader) {
-      const grant = validateProviderGrant(await (await adapterReader())(location, env));
+      const grant = validateProviderGrant(await adapterReader(location, env));
       const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env) : undefined;
       const fromKeyStore = vaulted && credentialFingerprint(vaulted) === credentialFingerprint(grant);
       return describe(grant, !fromKeyStore ? 'file' : vaulted.source === 'env' ? 'env' : 'vault');
