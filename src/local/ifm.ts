@@ -30,6 +30,8 @@ export const IFM_MEASURED_INPUT = 205019;
 export const IFM_DAILY_TOKENS = 10000000;
 // The catalog check is reused for this long; any failed completion discards it.
 export const IFM_PREFLIGHT_MS = 60000;
+// How long a failed catalog check may spend reading its error body.
+const IFM_ERROR_BODY_MS = 1000;
 // A reply streams for liveness. The first delta (usually reasoning) must arrive within 120 s, which covers the 2 to 6 s
 // seen on 50K-token prompts with a wide margin, and 60 s of silence after output starts is a stall. The overall bound
 // covers a 32K-token reply at the ~125 tokens a second measured, with margin.
@@ -97,12 +99,15 @@ async function catalogFailure(response: Response, grant: FreeApiGrant, signal: A
   if (status === 401 || status < 400 || status === 429 || status >= 500) {
     return openAiHttpFailure(response, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
   }
-  const text = await readBoundedBytes(response, signal, 4096, 'prefix').then(bytes => bytes.toString('utf8'), () => '');
+  // A stalled error body gets a short deadline of its own so setup can move on to the next key; the caller's
+  // cancellation still ends the check.
+  const text = await readBoundedBytes(response, AbortSignal.any([signal, AbortSignal.timeout(IFM_ERROR_BODY_MS)]), 4096, 'prefix')
+    .then(bytes => bytes.toString('utf8'), () => { signal.throwIfAborted(); return ''; });
   const diagnostics = { httpStatus: status, transport: 'http' as const, httpMethod: 'GET' as const, endpointLabel: 'models' as const };
   let failure: SourceError | undefined;
   if (hasAccountBanSignal(text, status)) failure = new AccountBanError(diagnostics);
-  // IFM is used only on its free allowance, so a payment demand means the account has no credit for this route.
-  else if (status === 402 || hasAccountNoCreditSignal(text, status)) failure = new AccountParkingError('no_credit', diagnostics);
+  // Only an explicit account billing or credit signal parks the account; a bare 402 may be a passing billing outage.
+  else if (hasAccountNoCreditSignal(text, status)) failure = new AccountParkingError('no_credit', diagnostics);
   else if (status === 403 && !isAccountRefusalText(text) && isAuthRejectionText(text)) {
     failure = new SourceError('logged_out', 'IFM returned HTTP 403', undefined, undefined, diagnostics);
     failure.failureCause = 'auth_invalid';

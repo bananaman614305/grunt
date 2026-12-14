@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { Ifm } from './ifm.js';
+import { Ifm, IFM_DOCUMENTED_CONTEXT, IFM_MODEL } from './ifm.js';
 import { setupIfm } from './ifm-setup.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 import { readDeadKeys } from './dead-key.js';
@@ -15,7 +15,7 @@ const key = (extra = {}) => ({ service: 'ifm', label: 'Grunt Free', reference: '
 function fixture(credentials: unknown[] = [key()]) {
   const call = vi.fn(async () => ({ credentials }));
   const signup = vi.fn(async () => {});
-  const grant = vi.fn(async () => ({ base_url: 'https://api.ifm.ai', token: 'synthetic' }));
+  const grant = vi.fn(async (_reference: string) => ({ base_url: 'https://api.ifm.ai', token: 'synthetic' }));
   const squire = { call, signup, credentials: { grant } };
   return { squire, options: { directory, squire: squire as never, notify: vi.fn(), connect: vi.fn(async () => {}), background: false } };
 }
@@ -73,7 +73,7 @@ it.each([
   ['a bare 401', 401, {}, { dead: true }],
   ['an invalid-key 403', 403, { error: { message: 'Invalid API key provided' } }, { dead: true }],
   ['a banned-account 403', 403, { error: { message: 'Your account has been banned' } }, { refusal: { account_banned: true, http_status: 403 } }],
-  ['a no-credit 402', 402, { error: { message: 'Payment required' } }, { refusal: { account_no_credit: true, http_status: 402 } }]
+  ['a no-credit 402', 402, { error: { code: 'billing_required', message: 'Your account has no available credit balance' } }, { refusal: { account_no_credit: true, http_status: 402 } }]
 ] as const)('records %s from IFM verification and passes the setup signal to it', async (_name, status, body, expected) => {
   await recordDataSharingConsent(directory, ['ifm']);
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(body, { status }));
@@ -92,3 +92,18 @@ it.each([
     expect(await readProviderRefusal(directory, 'ifm')).toMatchObject(expected.refusal);
   }
 });
+
+it.each([
+  ['a temporary billing error (HTTP 402)', () => Response.json({ error: { message: 'Billing service temporarily unavailable' } }, { status: 402 })],
+  ['a 403 whose error body stalls', () => new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"error":')); } }), { status: 403 })]
+] as const)('moves on to the next stored key after %s', async (_name, first) => {
+  await recordDataSharingConsent(directory, ['ifm']);
+  const catalog = { data: [{ id: IFM_MODEL, owned_by: 'MBZUAI', context_length: IFM_DOCUMENTED_CONTEXT }] };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (_url, init) =>
+    new Headers(init?.headers).get('authorization') === 'Bearer first-key' ? first() : Response.json(catalog)));
+  const { options, squire } = fixture([key({ reference: 'vault://synthetic/first' }), key({ reference: 'vault://synthetic/second' })]);
+  squire.credentials.grant.mockImplementation(async (reference: string) => ({ base_url: 'https://api.ifm.ai', token: reference.endsWith('first') ? 'first-key' : 'second-key' }));
+  await setupIfm({ ...options, signal: AbortSignal.timeout(8000) });
+  expect(await readVaultGrant('ifm', directory)).toMatchObject({ token: 'second-key' });
+  expect(await readProviderRefusal(directory, 'ifm')).toBeUndefined();
+}, 10000);
