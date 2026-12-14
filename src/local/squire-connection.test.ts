@@ -1,11 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createServer as createNetServer } from 'node:net';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND } from './dependency-hints.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -1152,7 +1153,128 @@ it('surfaces a broker upgrade error before reporting connected when the running 
     } finally {
       await squire.close();
     }
+
+    // Regression: when a maintenance process holds the profile operation lock with `broker` as an argument
+    // while a different process owns the legacy sockets, SQUIRE_UPDATE_COMMAND must never signal the maintenance process.
+    if (process.platform === 'linux') {
+      await loadBetterSqliteForTest(realSquireDir);
+      const execFileAsync = promisify(execFile);
+      const profileMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'profile.js')).href) as {
+        ensureProfileDeviceAnchor(dir: string): void;
+        profileOperationLockPath(dir: string): string;
+      };
+      const discoveryMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'broker', 'discovery.js')).href) as {
+        defaultBrokerSocket(dir: string): string;
+        liveUnixSocket(path: string): Promise<boolean>;
+      };
+      const mcpSocketPathMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'broker', 'mcp-socket-path.js')).href) as {
+        sharedMcpSocketPath(home: string, dir: string): string;
+      };
+      const onDemandMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'broker', 'on-demand.js')).href) as {
+        liveBrokerPidHoldingProfile(dir: string): number | null;
+      };
+
+      const maintHome = join(directory, 'maint-home');
+      const maintSquireDir = join(maintHome, '.trusty-squire');
+      const maintChromeDir = join(maintSquireDir, 'chrome-profile');
+      const stubBin = join(directory, 'maint-stub-bin');
+      const stagedBin = join(directory, 'maint-staged', 'node_modules', '.bin');
+      const stagedPkg = join(directory, 'maint-staged', 'node_modules', '@trusty-squire', 'mcp');
+      await mkdir(maintChromeDir, { recursive: true, mode: 0o700 });
+      await mkdir(stubBin, { recursive: true, mode: 0o700 });
+      await mkdir(stagedBin, { recursive: true });
+      await mkdir(join(stagedPkg, 'dist'), { recursive: true });
+      await chmod(maintHome, 0o700);
+      await chmod(maintSquireDir, 0o700);
+      await chmod(maintChromeDir, 0o700);
+      await writeFile(join(stubBin, 'systemctl'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      await symlink(join(await realpath(realSquireDir), '..', '..'), join(stagedPkg, 'node_modules'));
+      await writeFile(join(stagedPkg, 'package.json'), await readFile(join(realSquireDir, 'package.json')));
+      await cp(join(realSquireDir, 'dist'), join(stagedPkg, 'dist'), { recursive: true });
+      await writeFile(
+        join(stagedPkg, 'dist', 'install', 'broker-service.js'),
+        'export async function installBrokerService() { throw new Error("REACHED_INSTALL_BROKER_SERVICE"); }\n'
+      );
+
+      profileMod.ensureProfileDeviceAnchor(maintChromeDir);
+      const lockPath = profileMod.profileOperationLockPath(maintChromeDir);
+      const wireSock = discoveryMod.defaultBrokerSocket(maintChromeDir);
+      const mcpSock = mcpSocketPathMod.sharedMcpSocketPath(maintHome, maintChromeDir);
+      const maintReady = join(directory, 'maint-ready.txt');
+      const maintSignaled = join(directory, 'maint-signaled.txt');
+      const maintScript = join(directory, 'maint-holder.mjs');
+      const sockScript = join(directory, 'other-sockets.mjs');
+
+      await writeFile(maintScript, [
+        'import { writeFileSync } from "node:fs";',
+        `const sqliteMod = await import(${JSON.stringify(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'sqlite-native.js')).href)});`,
+        'const Db = sqliteMod.loadBetterSqlite3();',
+        `const db = new Db(${JSON.stringify(lockPath)});`,
+        'db.exec("BEGIN EXCLUSIVE");',
+        `process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(maintSignaled)}, "SIGTERM"); process.exit(77); });`,
+        `writeFileSync(${JSON.stringify(maintReady)}, String(process.pid));`,
+        'setInterval(() => {}, 60000);',
+      ].join('\n'));
+
+      await writeFile(sockScript, [
+        'import { createServer } from "node:net";',
+        'import { mkdirSync, unlinkSync } from "node:fs";',
+        'import { dirname } from "node:path";',
+        `const ws = ${JSON.stringify(wireSock)};`,
+        `const ms = ${JSON.stringify(mcpSock)};`,
+        'mkdirSync(dirname(ws), { recursive: true, mode: 0o700 });',
+        'mkdirSync(dirname(ms), { recursive: true, mode: 0o700 });',
+        'try { unlinkSync(ws); } catch {}',
+        'try { unlinkSync(ms); } catch {}',
+        'const s1 = createServer(s => { s.on("error", () => {}); });',
+        'const s2 = createServer(s => { s.on("error", () => {}); s.setEncoding("utf8"); let b = ""; s.on("data", c => { b += c; let i; while ((i = b.indexOf("\\n")) >= 0) { const ln = b.slice(0, i); b = b.slice(i + 1); try { const m = JSON.parse(ln); if (m.method === "initialize") s.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "legacy", version: "1.4.0" } } }) + "\\n"); } catch {} } }); });',
+        'await new Promise(r => s1.listen(ws, r));',
+        'await new Promise(r => s2.listen(ms, r));',
+        'setInterval(() => {}, 60000);',
+      ].join('\n'));
+
+      const maintProc = spawn(process.execPath, [maintScript, 'broker'], {
+        stdio: 'ignore',
+        env: { ...process.env, HOME: maintHome },
+      });
+      const otherSockProc = spawn(process.execPath, [sockScript], {
+        stdio: 'ignore',
+        env: { ...process.env, HOME: maintHome },
+      });
+      try {
+        for (let i = 0; i < 50; i++) {
+          const ready = await readFile(maintReady, 'utf8').then(() => true, () => false);
+          if (ready && (await discoveryMod.liveUnixSocket(wireSock)) && (await discoveryMod.liveUnixSocket(mcpSock))) break;
+          await new Promise(r => setTimeout(r, 50));
+        }
+        expect(onDemandMod.liveBrokerPidHoldingProfile(maintChromeDir)).toBe(maintProc.pid);
+
+        const inlineBody = SQUIRE_UPDATE_COMMAND.slice(
+          SQUIRE_UPDATE_COMMAND.indexOf("node --input-type=module -e '") + "node --input-type=module -e '".length,
+          SQUIRE_UPDATE_COMMAND.lastIndexOf("'")
+        );
+        const runErr = await execFileAsync(process.execPath, ['--input-type=module', '-e', inlineBody], {
+          cwd: directory,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${stubBin}:${stagedBin}:${process.env.PATH ?? ''}`,
+            HOME: maintHome,
+          },
+        }).then(() => undefined, (caught: unknown) => caught as { stderr?: string });
+        expect(String(runErr?.stderr ?? '')).toContain('REACHED_INSTALL_BROKER_SERVICE');
+        expect(maintProc.exitCode).toBeNull();
+        expect(otherSockProc.exitCode).toBeNull();
+        expect(await readFile(maintSignaled, 'utf8').catch(() => null)).toBeNull();
+      } finally {
+        maintProc.kill('SIGKILL');
+        otherSockProc.kill('SIGKILL');
+        await unlink(wireSock).catch(() => {});
+        await unlink(mcpSock).catch(() => {});
+        await rm(join(wireSock, '..'), { recursive: true, force: true }).catch(() => {});
+      }
+    }
   } finally {
     await new Promise<void>(resolve => legacyMcpServer.close(() => resolve()));
   }
-});
+}, 20_000);

@@ -326,6 +326,10 @@ describe('dependency-hints', () => {
       expect(SQUIRE_UPDATE_COMMAND).toContain('SKIP_VERSION_CHECK');
       expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerUnitMarkerSync(CHROME_PROFILE_DIR).kind === "absent"');
       expect(SQUIRE_UPDATE_COMMAND).toContain('/trusty-squire-broker');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('parseSquireBrokerArgv');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('versionFromBrokerEntry');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('processBirthIdentityState');
+      expect(SQUIRE_UPDATE_COMMAND).not.toContain('b.version === null');
       expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerAccountBinding(resolveNamedProfileDir(p))');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('!b.profileDir');
       expect(SQUIRE_CONNECT_COMMAND).not.toContain('\\');
