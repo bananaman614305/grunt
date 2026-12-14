@@ -3176,6 +3176,13 @@ const server = http.createServer((req, res) => {
         { finish_reason: 'stop', message: { content: 'second' } }
       ] }));
     }
+    if (prompt === 'multi-choice-refusal') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ model: 'fixture-model', choices: [
+        { finish_reason: 'content_filter', message: { content: '', refusal: 'policy refusal' } },
+        { finish_reason: 'stop', message: { content: 'second' } }
+      ] }));
+    }
     if (prompt === 'empty-tools') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ model: 'fixture-model', choices: [{ finish_reason: 'tool_calls', message: { content: '' } }] }));
@@ -3210,13 +3217,41 @@ server.listen(port, '127.0.0.1', () => process.stdout.write('READY:' + port + '\
       messages: [{ role: 'user' as const, content }]
     });
     await expect(source.complete(req('multi-choice'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+    await expect(source.complete(req('multi-choice-refusal'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
     await expect(source.complete(req('empty-tools'), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
     await expect(source.complete(req('bad-sse-finish', true), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
     const jsonReply = await source.complete(req('billing-json'), AbortSignal.timeout(5000));
     expect(jsonReply.text).toBe(billingProse);
-    const sseReply = await source.complete(req('billing-sse', true), AbortSignal.timeout(5000));
-    expect(sseReply.text).toBe(billingProse);
+    await expect(source.complete(req('billing-sse', true), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota' });
   } finally {
     await source.close();
   }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('reserves a final terminal-auth status probe before confirmation expires', async () => {
+  const { source } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: '^>', promptPattern: '^>', settleMs: 100,
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const file = path.join(process.env.HOME, 'login-done');
+if (process.argv[2] === 'status') process.exit(fs.existsSync(file) ? 0 : 1);
+if (process.argv[2] === 'login') {
+  console.log('Connected');
+  // Delayed sign-in completion past the initial polling steps while reserving a final status check before 2500ms.
+  setTimeout(() => fs.writeFileSync(file, '1'), 2050);
+  setTimeout(() => process.exit(0), 2250);
+}
+`, realBwrap!, 5000, {
+    auth: {
+      type: 'terminal',
+      command: ['login'],
+      statusArgs: ['status'],
+      stepTimeoutMs: 2500,
+      steps: [{ waitFor: '^Connected$' }]
+    },
+    squire: () => ({})
+  });
+  await source.close();
 });

@@ -1424,8 +1424,8 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
         await response.body?.cancel();
         return {};
       }
-      if (!response.ok) {
-        throw await openAiHttpFailure(response, id, { endpoint: 'models', handleUpstreamBusy: true, readErrorBody: true });
+      if (response.status !== 200) {
+        throw await openAiHttpFailure(response, id, { endpoint: 'models', readErrorBody: true });
       }
       return await readBoundedJson(response, timeout, MODELS_MAX_BYTES);
     } catch (error) { signal?.throwIfAborted(); throw error; }

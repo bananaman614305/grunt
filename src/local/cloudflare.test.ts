@@ -177,4 +177,14 @@ it('preserves HTTP 503 status and retry info during discovery while skipping ina
   });
   await setupCloudflare({ directory: path, env: { GRUNT_VAULT_CLOUDFLARE_KEY: key }, fetcher, notify: () => {} });
   expect(JSON.parse(await readFile(join(path, 'cloudflare.json'), 'utf8'))).toEqual({ account_id: account });
+
+  const acceptedPath = await directory();
+  const accepted = await setupCloudflare({
+    directory: acceptedPath,
+    env: { GRUNT_VAULT_CLOUDFLARE_KEY: key },
+    fetcher: async () => Response.json({ success: true, result: [{ id: account }] }, { status: 202 }),
+    notify: () => {}
+  }).catch(error => error);
+  expect(accepted).toMatchObject({ code: 'upstream', diagnostics: { httpStatus: 202 } });
+  await expect(readFile(join(acceptedPath, 'cloudflare.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
 });

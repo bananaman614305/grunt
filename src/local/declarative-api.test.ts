@@ -2678,6 +2678,22 @@ it.each(httpRoutes)('keeps the retry delay of a busy HTTP 503 on the %s route', 
   } finally { await source.close(); }
 });
 
+it('keeps promotional catalog HTTP 503 upstream_busy classified as upstream rather than quota', async () => {
+  const { source } = await catalogRoute(
+    'promotional',
+    () => Response.json({ model: PROMO_MODEL, choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }),
+    url => url.endsWith('/v1/models')
+      ? Response.json({ error: { code: 'upstream_busy', retry_after_s: 42 } }, { status: 503 })
+      : undefined
+  );
+  try {
+    await expect(source.complete(sampleRequest(source.id), AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'upstream',
+      diagnostics: { httpStatus: 503, endpointLabel: 'models' }
+    });
+  } finally { await source.close(); }
+});
+
 it('reports a closed source instead of the quota error while a compatible allowance refresh is pending', async () => {
   let refreshing!: () => void;
   const refresh = new Promise<void>(resolve => { refreshing = resolve; });

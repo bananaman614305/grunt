@@ -1030,14 +1030,21 @@ export async function setupDeclarativeApp(
           await runTerminalSignIn(adapter.id, auth, pane, loginSignal, key =>
             readTerminalVaultKey(adapter.id, key, adapter.declarativeApp.installer, directory), handleUrls);
           // Some CLIs display success before saving the login to their sandbox home.
-          const confirmation = AbortSignal.any([
-            loginSignal, AbortSignal.timeout(auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS)
-          ]);
+          const confirmTimeoutMs = auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS;
+          const deadline = Date.now() + confirmTimeoutMs;
+          const confirmation = AbortSignal.any([loginSignal, AbortSignal.timeout(confirmTimeoutMs)]);
           let pollMs = 250;
+          let maxProbeMs = 0;
           while (!confirmation.aborted) {
+            const probeStart = Date.now();
             authed = await checkAppAuth(adapter, directory, state.binaryRelPath, confirmation, backend);
             if (authed) break;
-            await delay(pollMs, undefined, { signal: confirmation }).catch(() => {});
+            maxProbeMs = Math.max(maxProbeMs, Date.now() - probeStart);
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            const reserveMs = Math.min(Math.floor(confirmTimeoutMs / 3), Math.max(250, maxProbeMs * 2 + 100));
+            const waitMs = remaining > reserveMs ? Math.min(pollMs, remaining - reserveMs) : remaining;
+            await delay(waitMs, undefined, { signal: confirmation }).catch(() => {});
             pollMs = Math.min(1000, pollMs * 2);
           }
           loginSignal.throwIfAborted();

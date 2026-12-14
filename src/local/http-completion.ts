@@ -141,7 +141,7 @@ export async function openAiHttpFailure(
     options.body !== undefined
     || options.readErrorBody
     || (response.status >= 400 && response.status < 500)
-    || (options.handleUpstreamBusy && response.status === 503)
+    || (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503)
   ) {
     const body = options.body ?? await readQuotaError(response);
     if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
@@ -157,7 +157,7 @@ export async function openAiHttpFailure(
         failureReason: response.status === 413 ? 'request_size' : 'request_context'
       });
     }
-    if (options.handleUpstreamBusy && response.status === 503) {
+    if (options.handleUpstreamBusy && endpoint === 'chat.completions' && response.status === 503) {
       const delay = upstreamBusyDelay(response.headers, body, now);
       if (delay !== undefined) {
         return rateLimit(new SourceError('quota', `${source} upstream is busy`, delay, undefined, {
@@ -217,9 +217,9 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   decode.body?.(body);
   decode.usage?.(usage, false);
   if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
-  if ((decode.strictJsonFinish || decode.singleChoice) && body.choices.length !== 1) throw new Error('Unexpected choice count');
   const choice = object(body.choices[0]), message = object(choice.message);
   if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${source} refused the request`);
+  if ((decode.strictJsonFinish || decode.singleChoice) && body.choices.length !== 1) throw new Error('Unexpected choice count');
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
   const reasoning = extractReasoningText(message);
@@ -325,7 +325,6 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         const usage = decode.usage;
         const reply = await readPromotionalStream(response, decode.expectedModel, signal, {
           ...decode.stream,
-          ...(decode.classifyQuotaNotice !== undefined ? { classifyQuotaNotice: decode.classifyQuotaNotice } : {}),
           ...(spec.beforeEvent ? { beforeEvent: spec.beforeEvent } : {}),
           ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
           progress: () => { deadline.touch(); progress?.(); },
