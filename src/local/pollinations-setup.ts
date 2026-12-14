@@ -12,6 +12,7 @@ import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { matchApiKeyCredential } from './setup-squire.js';
+import type { SquireCredential } from './setup-squire.js';
 import { SourceError } from './source-contract.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
 
@@ -19,15 +20,7 @@ export const POLLINATIONS_STORE = { service: 'pollinations', label: 'grunt-free-
 // A fresh name per attempt: an earlier key keeps its name but its value is gone.
 export const pollinationsKeyName = (now = new Date()) => `${POLLINATIONS_STORE.label}-${now.toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-')}`;
 
-interface Credential {
-  service: string | null;
-  reference: string;
-  field_names: string[];
-  allowed_hosts?: string[];
-  auth_strategy?: string | null;
-  label?: string;
-  name?: string;
-}
+type Credential = SquireCredential & { allowed_hosts?: string[]; name?: string };
 export interface PollinationsSetupSquire extends SquireGrantSource {
   signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void>;
   credentials: {
@@ -52,6 +45,12 @@ const eligible = (credential: Credential) =>
   // Squire's egress grant selects its upstream from the first allowed host.
   // A matching service label alone cannot bind an opaque grant to this API.
   && Array.isArray(credential.allowed_hosts) && credential.allowed_hosts[0] === POLLINATIONS_STORE.api_hosts[0]!;
+const verifiedReceipt = (grant: { base_url: string; token: string }): PollinationsGrant => ({
+  version: 1, base_url: grant.base_url, token: grant.token,
+  upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL,
+  verified_at: new Date().toISOString(), free_account_verified: true,
+  key_zero_budget_verified: true, quest_pollen_only: true
+});
 const owned = (credential: Credential) => (credential.label ?? credential.name)?.trim().toLowerCase() === POLLINATIONS_STORE.label;
 
 export async function setupPollinations(options: PollinationsSetupOptions): Promise<'reused' | void> {
@@ -112,12 +111,7 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
       try {
         await abortable(() => verifyPollinationsAccess(localVault, guards), signal);
         if (signal.aborted) throw failure();
-        await writePollinationsVaultReceipt({
-          version: 1, base_url: localVault.base_url, token: localVault.token,
-          upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL,
-          verified_at: new Date().toISOString(), free_account_verified: true,
-          key_zero_budget_verified: true, quest_pollen_only: true
-        }, options.directory);
+        await writePollinationsVaultReceipt(verifiedReceipt(localVault), options.directory);
         if (signal.aborted) throw failure();
         await clearDeadKeys(options.directory, 'pollinations').catch(() => {});
         options.notify?.('Pollinations: zero-budget Quest-only free community GLM access connected through local Grunt vault');
@@ -157,12 +151,7 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
         throw error;
       }
       if (signal.aborted) throw failure();
-      const receipt: PollinationsGrant = {
-        version: 1, base_url: grant.base_url, token: grant.token,
-        upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL,
-        verified_at: new Date().toISOString(), free_account_verified: true,
-        key_zero_budget_verified: true, quest_pollen_only: true
-      };
+      const receipt = verifiedReceipt(grant);
       if (grant.transport === 'direct') {
         await writeVaultEntry('pollinations', { api_key: grant.token, origin: POLLINATIONS_ORIGIN, source: 'squire' }, options.directory);
         await writePollinationsVaultReceipt(receipt, options.directory);

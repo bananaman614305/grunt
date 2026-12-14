@@ -10,11 +10,10 @@ import { credentialFingerprint } from './vault.js';
 
 export const NVIDIA_DEEPSEEK = 'deepseek-ai/deepseek-v4.1-flash';
 export type NvidiaGrant = ProviderGrant;
-const configDirectory = () => configRoot();
-export async function readNvidiaGrant(directory = configDirectory(), env: NodeJS.ProcessEnv = process.env): Promise<NvidiaGrant> {
+export async function readNvidiaGrant(directory = configRoot(), env: NodeJS.ProcessEnv = process.env): Promise<NvidiaGrant> {
   return (await vaultThenFile('nvidia', directory, env)).grant;
 }
-export async function writeNvidiaGrant(grant: NvidiaGrant, directory = configDirectory()) {
+export async function writeNvidiaGrant(grant: NvidiaGrant, directory = configRoot()) {
   await writePrivateProviderGrant('nvidia', validateGrant(grant), directory);
 }
 export class Nvidia implements Source {

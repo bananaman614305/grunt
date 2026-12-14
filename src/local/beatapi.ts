@@ -21,7 +21,6 @@ export const BEATAPI_GLM_MODEL = 'glm-5.3-flash-free';
 export const BEATAPI_MODELS = [BEATAPI_MODEL, BEATAPI_GLM_MODEL] as const;
 const sameOfferFamily = (offered: string, granted: string) => /[-:]free$/i.test(offered) && modelKey(offered) === modelKey(granted);
 export const BEATAPI_ORIGIN = 'https://api.beatapi.io';
-export const BEATAPI_RECEIPT_MAX_AGE_MS = RECEIPT_MAX_AGE_MS;
 const FREE_REQUEST_COOLDOWN_MS = 60_000;
 export type BeatAPIAccess = ProviderGrant;
 interface VerifiedBeatAPIAccess extends BeatAPIAccess {
@@ -47,7 +46,7 @@ function validate(value: unknown): BeatAPIGrant {
     || typeof grant.baseline_balance !== 'number' || !Number.isFinite(grant.baseline_balance) || grant.baseline_balance < 0 || grant.baseline_balance > 2
     || (grant.credit_provenance !== 'zero' && grant.credit_provenance !== 'signup')
     || (grant.credit_provenance === 'zero' ? grant.baseline_balance !== 0 : grant.baseline_balance <= 0)) throw rejected();
-  assertFreshReceipt(grant.verified_at, BEATAPI_RECEIPT_MAX_AGE_MS, rejected);
+  assertFreshReceipt(grant.verified_at, RECEIPT_MAX_AGE_MS, rejected);
   const verified: VerifiedBeatAPIAccess = { ...auth, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: grant.verified_at,
     free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false,
     credit_provenance: grant.credit_provenance, baseline_balance: grant.baseline_balance };
@@ -169,7 +168,6 @@ export class BeatAPI implements Source {
   private now() { return (this.options.now ?? Date.now)(); }
   private grant() { return (this.options.loadGrant?.() ?? readBeatAPIGrant(this.options.directory)).then(validate); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
-  private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private preflightUsage(grant: BeatAPIGrant, signal: AbortSignal) {
     const key = credentialFingerprint(grant);
@@ -201,7 +199,7 @@ export class BeatAPI implements Source {
       signal.throwIfAborted();
       // Grunt's own pacing: report it so status and routing do not read it as missing setup.
       if (this.busy || this.now() < this.next) { observeAvailabilityFailure(this.paced()); return false; }
-      if (!await this.approved()) return false;
+      if (!dataSharingAccepted(this.id)) return false;
       const grant = await this.grant(), usage = await this.preflightUsage(grant, signal);
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
@@ -246,7 +244,7 @@ export class BeatAPI implements Source {
       if (toolTurn) validateToolConversation(request);
       const toolChoice = upstreamToolChoice(request);
       const validators = compileToolSchemas(request.tools, 'Invalid BeatAPI function schema');
-      if (!await this.approved()) throw new SourceError('refused', 'BeatAPI data sharing is not approved; rerun usegrunt setup');
+      if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'BeatAPI data sharing is not approved; rerun usegrunt setup');
       const grant = await this.grant(), guards = { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal };
       const before = await this.preflightUsage(grant, signal); if (before.credit_balance !== grant.baseline_balance) throw new SourceError('refused', 'BeatAPI account balance changed; rerun usegrunt setup');
       // Use a fresh account read so an overlapping preflight cannot mask a charge.

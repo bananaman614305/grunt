@@ -711,10 +711,6 @@ export class Nous implements Source {
     if (options.loadGrant && !options.fetcher) throw new Error('A test grant requires an injected transport');
   }
 
-  private async approved(): Promise<boolean> {
-    return dataSharingAccepted(this.id);
-  }
-
   private async grant(): Promise<FreeApiGrant> {
     if (this.options.loadGrant) {
       const grant = await this.options.loadGrant();
@@ -759,7 +755,7 @@ export class Nous implements Source {
   }
 
   async available(signal = this.shutdown.signal): Promise<boolean> {
-    if (!await this.approved() || !await this.source.available()) return false;
+    if (!dataSharingAccepted(this.id) || !await this.source.available()) return false;
     try {
       await this.checkCatalog(signal);
       return true;
@@ -775,7 +771,7 @@ export class Nous implements Source {
 
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {
     signal.throwIfAborted();
-    if (!await this.approved()) throw new SourceError('refused', 'Nous data sharing is not approved');
+    if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'Nous data sharing is not approved');
     const model = await this.checkCatalog(signal);
     if (this.options.loadGrant) {
       return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);

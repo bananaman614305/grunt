@@ -3,7 +3,8 @@ import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_WIRE_MODEL, POLLINATIONS_RETURNED_MODEL, POLLINATIONS_ORIGIN, POLLINATIONS_RECEIPT_MAX_AGE_MS, pollinationsGrantPath, readPollinationsGrant, writePollinationsGrant, verifyPollinationsAccess, stripPollinationsThinking } from './pollinations.js';
+import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_WIRE_MODEL, POLLINATIONS_RETURNED_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant, writePollinationsGrant, verifyPollinationsAccess, stripPollinationsThinking } from './pollinations.js';
+import { RECEIPT_MAX_AGE_MS } from './provider-grant.js';
 import type { PollinationsGrant } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { createLocalApp } from './api.js';
@@ -213,7 +214,7 @@ it('rejects unsupported schemas, native tools, images, and fabricated results be
 it('rechecks stale verification before network requests without a saved consent receipt', async () => {
   const path = await directory(false), fetcher = mock(), item = source({ directory: path, fetcher });
   expect(await item.available()).toBe(true); fetcher.mockClear();
-  await writeFile(pollinationsGrantPath(path), JSON.stringify({ ...receipt(), verified_at: new Date(Date.now() - POLLINATIONS_RECEIPT_MAX_AGE_MS - 10000).toISOString() }), { mode: 0o600 });
+  await writeFile(pollinationsGrantPath(path), JSON.stringify({ ...receipt(), verified_at: new Date(Date.now() - RECEIPT_MAX_AGE_MS - 10000).toISOString() }), { mode: 0o600 });
   expect(await item.available()).toBe(false); await expect(item.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'logged_out' });
   expect(fetcher).not.toHaveBeenCalled();
 });
