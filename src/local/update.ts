@@ -12,6 +12,7 @@ import { bootoutService, serviceEnvironment, serviceEnvironmentTokens as environ
 import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
+import { abortable, readBoundedJson } from './http-transport.js';
 import { hasOwnerMode } from './private-file.js';
 import { runningRuntimeVersion } from './runtime-version.js';
 import { startWindowsService, stopWindowsService, windowsService, writeWindowsLauncher } from './windows-service.js';
@@ -35,9 +36,14 @@ export interface UpdateOptions {
 }
 interface Service { identity: string; port: number; node: string; entry: string; active: boolean; automaticSources?: string[]; windowsEnv?: Record<string, string>; stop(): Promise<void>; start(): Promise<void> }
 const failed = (message: string) => new Error(message);
-const runCommand: UpdateRun = async (binary, args, options = {}) => {
+export const runCommand: UpdateRun = async (binary, args, options = {}) => {
   try { return (await execute(binary, args, { ...options, timeout: options.timeout ?? 30000, maxBuffer: 2 * 1024 * 1024 })).stdout; }
-  catch { throw failed(missingBinaryMessage(binary, `Could not run ${basename(binary)} while updating Grunt`)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw failed(missingBinaryMessage(binary, `Could not run ${basename(binary)} while updating Grunt`));
+    }
+    throw failed(`${basename(binary)} failed while updating Grunt`);
+  }
 };
 function port(value: string | undefined) {
   if (value === undefined || !/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535) throw failed(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
@@ -132,18 +138,22 @@ async function bytes(response: Response, limit: number, signal: AbortSignal) {
   try {
     for (;;) {
       signal.throwIfAborted();
-      const part = await reader.read(); if (part.done) break;
+      const part = await abortable(reader.read(), signal);
+      if (part.done) break;
       size += part.value.length; if (size > limit) throw failed('The Grunt update download is too large'); chunks.push(part.value);
     }
     return Buffer.concat(chunks);
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 async function latest(fetcher: typeof fetch, signal: AbortSignal) {
-  let metadata: unknown;
-  try { metadata = JSON.parse((await bytes(await fetcher(LATEST, { signal, redirect: 'error', headers: { 'Cache-Control': 'no-cache', Accept: 'application/json' } }), 1024 * 1024, signal)).toString()); }
-  catch { throw failed('Could not fetch the latest Grunt release from npm. Check network access, then run: usegrunt update'); }
-  const pkg = metadata as { name?: unknown; version?: unknown; dist?: { tarball?: unknown; integrity?: unknown } } | null;
-  if (!pkg || pkg.name !== 'usegrunt' || typeof pkg.version !== 'string' || !semver.test(pkg.version) || !pkg.dist || typeof pkg.dist.tarball !== 'string' || typeof pkg.dist.integrity !== 'string') throw failed('npm returned invalid Grunt release metadata');
+  let metadata: Record<string, unknown>;
+  try {
+    const response = await fetcher(LATEST, { signal, redirect: 'error', headers: { 'Cache-Control': 'no-cache', Accept: 'application/json' } });
+    if (!response.ok) { await response.body?.cancel(); throw failed('unavailable'); }
+    metadata = await readBoundedJson(response, signal, 1024 * 1024);
+  } catch { throw failed('Could not fetch the latest Grunt release from npm. Check network access, then run: usegrunt update'); }
+  const pkg = metadata as { name?: unknown; version?: unknown; dist?: { tarball?: unknown; integrity?: unknown } };
+  if (pkg.name !== 'usegrunt' || typeof pkg.version !== 'string' || !semver.test(pkg.version) || !pkg.dist || typeof pkg.dist.tarball !== 'string' || typeof pkg.dist.integrity !== 'string') throw failed('npm returned invalid Grunt release metadata');
   const expected = `https://registry.npmjs.org/usegrunt/-/usegrunt-${pkg.version}.tgz`;
   if (pkg.dist.tarball !== expected || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(pkg.dist.integrity)) throw failed('npm returned an unsupported Grunt artifact');
   const archive = await bytes(await fetcher(expected, { signal, redirect: 'error' }), MAX_ARCHIVE, signal);
@@ -169,7 +179,8 @@ export function vetArchive(names: string, verbose: string) {
 async function status(fetcher: typeof fetch, selected: number, signal: AbortSignal) {
   const response = await fetcher(`http://127.0.0.1:${selected}/v1/status`, { redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]) });
   if (response.status === 404) { await response.body?.cancel(); return { legacy: true, active: 0 }; }
-  const body = JSON.parse((await bytes(response, 128 * 1024, signal)).toString()) as { version?: unknown; activeRequests?: unknown; sources?: unknown };
+  if (!response.ok) { await response.body?.cancel(); throw failed('The installed Grunt status could not be verified. Run: usegrunt status'); }
+  const body = await readBoundedJson(response, signal, 128 * 1024);
   if (body.version !== 1 || !Number.isSafeInteger(body.activeRequests) || Number(body.activeRequests) < 0 || !Array.isArray(body.sources)) throw failed('The installed Grunt status could not be verified. Run: usegrunt status');
   return { legacy: false, active: Number(body.activeRequests) };
 }

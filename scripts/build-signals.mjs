@@ -29,7 +29,10 @@ export function buildSignals(rows, listed, now = new Date()) {
   const routes = Object.create(null);
   for (const row of rows) {
     if (!listed.has(row.route)) continue;
-    const n = key => Math.max(0, Number(row[key]) || 0);
+    const n = key => {
+      const value = Number(row[key]);
+      return Number.isFinite(value) ? Math.max(0, value) : 0;
+    };
     const fast = Object.fromEntries(Object.keys(fields).map(key => [key, n(key)]));
     Object.assign(fast, { distinctInstalls: n('installs'), ttftP50Ms: n('fastLatency'), failureCostMs: n('cost'),
       transientBucket: n('transientBucket'), toolBucket: n('toolBucket'),

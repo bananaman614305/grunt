@@ -125,7 +125,9 @@ export async function runEfficiencyBenchmark(args: string[]) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runEfficiencyBenchmark(process.argv.slice(2)).then(result => console.log(JSON.stringify(result, null, 2))).catch(() => {
-    console.error('Efficiency benchmark failed; check arguments, checkout dependencies and task verification.'); process.exitCode = 1;
+  runEfficiencyBenchmark(process.argv.slice(2)).then(result => console.log(JSON.stringify(result, null, 2))).catch(error => {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`Efficiency benchmark failed (${detail}); check arguments, checkout dependencies and task verification.`);
+    process.exitCode = 1;
   });
 }

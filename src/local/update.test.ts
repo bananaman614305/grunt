@@ -6,7 +6,7 @@ import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { updateRuntime } from './update.js';
+import { runCommand, updateRuntime } from './update.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import type { UpdateRun, UpdateOptions } from './update.js';
 import { beginSetupSession } from './setup-session.js';
@@ -471,4 +471,11 @@ it('restores both the Windows runtime and launcher if the new task fails its hea
   expect(await readFile(join(f.runtime, 'daemon.mjs'), 'utf8')).toBe('original runtime');
   expect(await readFile(launcher, 'utf8')).toBe(before);
   await f.preserved();
+});
+
+it('emits missing-binary install guidance only on ENOENT and reports non-zero command exits cleanly', async () => {
+  await expect(runCommand('nonexistent-grunt-binary-xyz', [], { env: { PATH: '' } }))
+    .rejects.toThrow(/Could not run nonexistent-grunt-binary-xyz while updating Grunt\. Install nonexistent-grunt-binary-xyz on PATH/);
+  await expect(runCommand(process.execPath, ['-e', 'process.exit(2)']))
+    .rejects.toThrow(/^node failed while updating Grunt$/);
 });

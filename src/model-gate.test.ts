@@ -181,6 +181,9 @@ describe('model gate', () => {
     expect(modelRecordErrors([{ ...record, context: { tokens: 200000 } }])).toEqual([
       '0.context.url: must be the HTTPS source', '0.context.checkedAt: must be a YYYY-MM-DD day'
     ]);
+    expect(modelRecordErrors([{ ...record, context: { tokens: 200000, url: 'https://user:pass@openrouter.ai/api/v1/models', checkedAt: '2026-02-30' } }])).toEqual([
+      '0.context.url: must be the HTTPS source', '0.context.checkedAt: must be a YYYY-MM-DD day'
+    ]);
     expect(modelRecordErrors([record, { ...scored('Other', 40, 40) }]))
       .toEqual(['1.source.reference: differs from another record on terminal-bench']);
     expect(() => readModelRecords([{ ...record, source: { ...record.source!, url: 'http://example.com' } }])).toThrow('0.source.url');

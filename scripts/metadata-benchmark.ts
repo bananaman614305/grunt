@@ -8,11 +8,11 @@ import { performance } from 'node:perf_hooks';
 import { BeatAPI, BEATAPI_MODEL, BEATAPI_ORIGIN } from '../src/local/beatapi.js';
 import { DeclarativeApi } from '../src/local/declarative-api.js';
 import type { DeclarativeApiOptions } from '../src/local/declarative-api.js';
-import { bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../src/registry.js';
+import { bundledRuntimeRegistry, isDeclarativeAdapter } from '../src/registry.js';
 import { recordDataSharingConsent } from '../src/local/data-sharing.js';
 import type { Completion, ModelRequest } from '../src/local/source.js';
 
-const darus = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === 'darus');
+const darus = bundledRuntimeRegistry.adapters.find(entry => entry.id === 'darus');
 if (!isDeclarativeAdapter(darus)) throw new Error('Missing Darus benchmark adapter');
 const DARUS_HOST = new URL(darus.declarative.baseUrl).hostname, DARUS_MODEL = 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE';
 

@@ -52,10 +52,15 @@ export interface ModelEvaluation {
   record?: ModelRecord;
 }
 
-const httpsUrl = (value: unknown) => {
-  try { return typeof value === 'string' && new URL(value).protocol === 'https:'; } catch { return false; }
+export const httpsUrl = (value: unknown) => {
+  if (typeof value !== 'string') return false;
+  try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
 };
-const day = (value: unknown) => typeof value === 'string' && DAY.test(value) && Number.isFinite(Date.parse(value));
+export function exactDayValid(value: unknown): boolean {
+  if (typeof value !== 'string' || !DAY.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+}
 const percent = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 const finiteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 
@@ -104,7 +109,7 @@ export function modelRecordErrors(value: unknown): string[] {
       if (!s) {
         errors.push(`${index}.source: must be an object`);
       } else {
-        if (!day(s.checkedAt)) errors.push(`${index}.source.checkedAt: must be a YYYY-MM-DD day`);
+        if (!exactDayValid(s.checkedAt)) errors.push(`${index}.source.checkedAt: must be a YYYY-MM-DD day`);
         if (s.board !== undefined && (typeof s.board !== 'string' || !BOARD_ID.test(s.board))) {
           errors.push(`${index}.source.board: must be a non-empty board or suite identifier`);
         }
@@ -133,7 +138,7 @@ export function modelRecordErrors(value: unknown): string[] {
       const c = r.context && typeof r.context === 'object' ? r.context as Record<string, unknown> : {};
       if (typeof c.tokens !== 'number' || !Number.isSafeInteger(c.tokens) || c.tokens <= 0) errors.push(`${index}.context.tokens: must be a positive integer`);
       if (!httpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
-      if (!day(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
+      if (!exactDayValid(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
     }
     if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
       || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
@@ -253,10 +258,6 @@ function rawRecordScore(routeId: string | undefined, record: ModelRecord | undef
   return record.score;
 }
 
-// Effective numeric score for a model on a route:
-//   < 0  rejected (never route)
-//   === 0 unscored or context unknown (skip automatic routing; allow explicit)
-//   > 0  admitted and ranked descending by score
 export function effectiveModelScore(
   routeId: string | undefined,
   model: string,

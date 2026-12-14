@@ -1,16 +1,34 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { bundledRegistry, bundledRuntimeRegistry, isSupportedAdapter, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
-import { previousCanonicalRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry } from '../registry-publish.js';
+import {
+  bundledRegistry, bundledRuntimeRegistry, findBundledOpenAiRoute, installers,
+  isDeclarativeAdapter, isSupportedAdapter, publishedRegistry, resolveRegistryMigrations, validateRegistry
+} from '../registry.js';
 import type { Registry } from '../registry.js';
 import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// V10 carries model-family selectors for routes with live catalogs.
+// V10 carries unified modelScores alongside legacy v10 compatibility fields for older clients.
 export const REGISTRY_URL = 'https://grunt.run/v10/registry.json';
 const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v8/registry.json';
+
+export function previousCanonicalRegistry(registry: Registry): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (isDeclarativeAdapter(adapter) && findBundledOpenAiRoute(adapter.id)) {
+      const { declarative: _declarative, ...legacy } = adapter;
+      return { ...legacy, install: installers[adapter.id]! };
+    }
+    if (adapter.id === 'kilo' && adapter.models) {
+      const { models: _models, ...legacy } = adapter;
+      return legacy;
+    }
+    if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
+    const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
+    return { ...adapter, declarativeApp };
+  }) };
+}
 function readRegistryCache(directory: string) {
   let fd: number | undefined;
   try {
@@ -42,8 +60,8 @@ export class RegistrySync {
   current = bundledRuntimeRegistry;
   private etag: string | undefined;
   private etagFeed: 8 | 10 = 10;
-  // Permit one same-timestamp upgrade from an older published projection.
-  private legacyFeed: 1 | 2 | 3 | 4 | 'canonical' | undefined;
+  // Permit one same-timestamp upgrade from a previous canonical cache projection.
+  private legacyFeed: 'canonical' | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private pending: Promise<void> | undefined;
   private controller = new AbortController();
@@ -68,13 +86,8 @@ export class RegistrySync {
     if (incoming > current) return true;
     if (incoming !== current) return false;
     if (isDeepStrictEqual({ ...registry, published: '' }, { ...this.feed, published: '' })) return true;
-    const project = this.legacyFeed === 1 ? publishedV1Registry
-      : this.legacyFeed === 2 ? publishedV2Registry
-      : this.legacyFeed === 3 ? publishedV3Registry
-      : this.legacyFeed === 4 ? publishedV4Registry
-      : this.legacyFeed === 'canonical' ? previousCanonicalRegistry : undefined;
-    return allowFeedMigration && !this.options.url && project !== undefined && isDeepStrictEqual(
-      { ...project(registry), published: '' }, { ...this.feed, published: '' }
+    return allowFeedMigration && !this.options.url && this.legacyFeed === 'canonical' && isDeepStrictEqual(
+      { ...previousCanonicalRegistry(registry), published: '' }, { ...this.feed, published: '' }
     );
   }
   private loadCache() {
@@ -83,16 +96,15 @@ export class RegistrySync {
     const { registry } = saved;
     if (!isDeepStrictEqual(registry, this.feed)) this.current = resolveRegistryMigrations(registry);
     this.feed = registry;
-    if (this.options.url || saved.feed === 10 || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
-    else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
-    else this.legacyFeed = 1;
+    this.legacyFeed = !this.options.url && saved.feed === 'canonical' ? 'canonical' : undefined;
     this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
     this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 10;
   }
   // Setup can install a newer feed while the daemon is running.
   load() {
+    const previous = this.current;
     this.loadCache();
-    this.options.changed?.(this.current);
+    if (!isDeepStrictEqual(this.current, previous)) this.options.changed?.(this.current);
   }
   sync(): Promise<void> {
     this.pending ??= this.refresh().finally(() => { this.pending = undefined; });

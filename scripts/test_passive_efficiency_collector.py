@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -280,6 +281,48 @@ class PassiveCollectorTests(unittest.TestCase):
             code = collector.main(['--once', '--database', str(self.root / 'secret.db'), '--state-directory', str(self.state)])
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(err.getvalue()), {'version': 1, 'error': 'collection_failed'})
+
+    def test_schema_parity_with_typescript_and_registry(self):
+        repo = Path(__file__).resolve().parent.parent
+        types_ts = (repo / 'src/local/diagnostic-types.ts').read_text(encoding='utf-8')
+        metrics_ts = (repo / 'src/local/diagnostic-metrics.ts').read_text(encoding='utf-8')
+        registry_ts = (repo / 'src/registry.ts').read_text(encoding='utf-8')
+        adapters = json.loads((repo / 'registry/adapters.json').read_text(encoding='utf-8'))
+        v5_apps = json.loads((repo / 'registry/v5-apps.json').read_text(encoding='utf-8'))
+
+        def ts_strings(source, name):
+            match = re.search(rf'export const {re.escape(name)}\s*=\s*\[(.*?)\]\s*as const', source, re.S)
+            self.assertIsNotNone(match, f'Missing {name} in TypeScript source')
+            body = re.sub(r'//[^\n]*', '', match.group(1))
+            return set(re.findall(r"'([^']+)'", body))
+
+        expected_types = (
+            ts_strings(types_ts, 'diagnosticTypes')
+            | ts_strings(types_ts, 'detailTypes')
+            | ts_strings(types_ts, 'observationTypes')
+        )
+        self.assertEqual(collector.TYPES, expected_types)
+        self.assertEqual(collector.KINDS, ts_strings(types_ts, 'diagnosticKinds'))
+        self.assertEqual(collector.STAGES, ts_strings(types_ts, 'diagnosticStages'))
+        self.assertEqual(collector.DISPOSITIONS, ts_strings(types_ts, 'diagnosticWorkDispositions'))
+        self.assertEqual(collector.ERRORS, ts_strings(types_ts, 'diagnosticErrors'))
+        self.assertEqual(collector.FAILURES, ts_strings(types_ts, 'diagnosticFailureReasons'))
+        self.assertNotIn('checkpoint', collector.STAGES)
+        self.assertFalse(hasattr(collector, 'OPERATIONS'))
+
+        bounds_match = re.search(r'export const DIAGNOSTIC_LATENCY_BOUNDS_MS\s*=\s*\[(.*?)\]\s*as const', metrics_ts, re.S)
+        self.assertIsNotNone(bounds_match)
+        self.assertEqual(list(collector.BINS_MS), [int(x) for x in re.findall(r'\d+', bounds_match.group(1))])
+
+        disabled_match = re.search(r'export const disabledAdapters\s*=\s*new Set\(\[(.*?)\]\)', registry_ts, re.S)
+        disabled = set(re.findall(r"'([^']+)'", disabled_match.group(1))) if disabled_match else set()
+        builtin_match = re.search(r'const BUILTIN_ADAPTERS:.*?=\s*\{(.*?)\n\};', registry_ts, re.S)
+        self.assertIsNotNone(builtin_match)
+        builtin_ids = set(re.findall(r"^\s*(?:'([a-z0-9-]+)'|([a-z0-9-]+))\s*:\s*\{", builtin_match.group(1), re.M))
+        shipped_ids = {(a or b) for a, b in builtin_ids} - disabled
+
+        active_ids = {entry['id'] for entry in adapters['adapters']} | {entry['id'] for entry in v5_apps['adapters']}
+        self.assertEqual((active_ids | shipped_ids) - collector.PROVIDERS, set())
 
 
 if __name__ == '__main__':

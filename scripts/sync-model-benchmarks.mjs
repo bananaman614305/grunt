@@ -1,6 +1,16 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import {
+  BENCHMARK_BOARDS,
+  exactDayValid,
+  httpsUrl,
+  modelKey,
+  modelRecordErrors,
+  normalizeBenchmarkScore
+} from '../src/model-gate.ts';
+
+export { modelKey, normalizeBenchmarkScore, modelRecordErrors as validateCandidateRecords };
 
 export const DEFAULT_OPENROUTER_URL = 'https://openrouter.ai/api/v1/models';
 export const DEFAULT_MODELS_DEV_URL = 'https://models.dev/api.json';
@@ -8,25 +18,8 @@ export const DEFAULT_BENCHMARKS_URL = 'https://www.tbench.ai/';
 export const DEFAULT_MODELS_PATH = 'registry/models.json';
 export const DEFAULT_STALE_DAYS = 45;
 const FETCH_TIMEOUT_MS = 15_000;
-const MODEL_RECORDS_MAX = 100;
-const ALIAS_MAX = 200;
-const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
-const ROUTE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-const BOARD_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const BENCHMARK_BOARDS = new Set(['terminal-bench', 'swe-bench-verified', 'terminal-bench-2.1', 'terminal-bench-4.0']);
-const BENCHMARK_SCORE_RATIO = 28.5 / 38.5;
+const BENCHMARK_BOARD_SET = new Set(BENCHMARK_BOARDS);
 const REFERENCE_FAMILY_KEY = 'deepseek-v4-1-flash';
-
-// Keep normalized family keys identical to src/model-gate.ts.
-const offerLabels = /(?:-(?:free|eco|economy|tee|batch|starter|gatewayai|(?:20\d{2}-?)?(?:0[1-9]|1[0-2])-?(?:0[1-9]|[12]\d|3[01])))+$/;
-export function modelKey(id) {
-  return String(id).slice(String(id).lastIndexOf('/') + 1).toLowerCase()
-    .replace(/_v\d+(?:\.\d+)+$/, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .replace(/^([a-z][a-z0-9]*)-\1-/, '$1-')
-    .replace(offerLabels, '');
-}
 
 function isPositiveInt(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
@@ -34,24 +27,6 @@ function isPositiveInt(value) {
 
 function isPercent(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
-}
-
-function isFiniteNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isHttpsUrl(value) {
-  try { return typeof value === 'string' && new URL(value).protocol === 'https:'; } catch { return false; }
-}
-
-function isValidDay(value) {
-  return typeof value === 'string' && DAY_PATTERN.test(value) && Number.isFinite(Date.parse(value));
-}
-
-export function normalizeBenchmarkScore(raw, reference) {
-  if (!isPercent(raw) || !isPercent(reference) || reference <= 0) return 0;
-  if (raw < reference * BENCHMARK_SCORE_RATIO) return -1;
-  return Math.round((raw / reference) * 1000) / 10;
 }
 
 function assertSafeSourceUrl(raw) {
@@ -67,98 +42,9 @@ function assertSafeSourceUrl(raw) {
 }
 
 function isStale(checkedAt, today, staleDays) {
-  if (!isValidDay(checkedAt)) return true;
+  if (!exactDayValid(checkedAt)) return true;
   const ageMs = Date.parse(today) - Date.parse(checkedAt);
   return ageMs > staleDays * 24 * 60 * 60 * 1000;
-}
-
-// Mirror src/model-gate.ts modelRecordErrors so sync can never emit a registry Grunt rejects.
-export function validateCandidateRecords(value) {
-  if (!Array.isArray(value) || value.length > MODEL_RECORDS_MAX) {
-    return [`records: must be an array of at most ${MODEL_RECORDS_MAX}`];
-  }
-  const errors = [];
-  const seen = new Set();
-  const families = new Set();
-  const references = new Map();
-  value.forEach((row, index) => {
-    const r = row && typeof row === 'object' && !Array.isArray(row) ? row : undefined;
-    if (!r) { errors.push(`${index}: must be an object`); return; }
-    const key = typeof r.family === 'string' && r.family.length <= ALIAS_MAX ? modelKey(r.family) : '';
-    if (!key || families.has(key)) errors.push(`${index}.family: must be a unique non-empty family`);
-    else families.add(key);
-    if (!isFiniteNumber(r.score)) errors.push(`${index}.score: must be a finite number`);
-    if (r.routeScores !== undefined) {
-      const routes = r.routeScores && typeof r.routeScores === 'object' && !Array.isArray(r.routeScores) ? r.routeScores : undefined;
-      if (!routes || !Object.keys(routes).length) {
-        errors.push(`${index}.routeScores: must be a non-empty map of adapter IDs to numbers`);
-      } else {
-        for (const [routeId, routeScore] of Object.entries(routes)) {
-          if (!ROUTE_ID_PATTERN.test(routeId)) errors.push(`${index}.routeScores.${routeId}: must be a valid adapter ID`);
-          if (!isFiniteNumber(routeScore)) errors.push(`${index}.routeScores.${routeId}: must be a finite number`);
-        }
-      }
-    }
-    if (r.aliases !== undefined && (!Array.isArray(r.aliases) || !r.aliases.length)) {
-      errors.push(`${index}.aliases: must be a non-empty array`);
-    } else if (Array.isArray(r.aliases)) {
-      for (const alias of r.aliases) {
-        if (typeof alias !== 'string' || !alias.trim() || alias.length > ALIAS_MAX || seen.has(alias)) {
-          errors.push(`${index}.aliases: ${JSON.stringify(alias)} must be a unique non-empty string`);
-        } else {
-          seen.add(alias);
-        }
-      }
-    }
-    if (r.source !== undefined) {
-      const s = r.source && typeof r.source === 'object' && !Array.isArray(r.source) ? r.source : undefined;
-      if (!s) {
-        errors.push(`${index}.source: must be an object`);
-      } else {
-        if (!isValidDay(s.checkedAt)) errors.push(`${index}.source.checkedAt: must be a YYYY-MM-DD day`);
-        if (s.board !== undefined && (typeof s.board !== 'string' || !BOARD_ID_PATTERN.test(s.board))) {
-          errors.push(`${index}.source.board: must be a non-empty board or suite identifier`);
-        }
-        if (s.raw !== undefined && !isPercent(s.raw)) errors.push(`${index}.source.raw: must be a percentage`);
-        if (s.reference !== undefined && !isPercent(s.reference)) errors.push(`${index}.source.reference: must be a percentage`);
-        if ((s.raw !== undefined) !== (s.reference !== undefined)) {
-          errors.push(`${index}.source.reference: raw and reference must be provided together`);
-        }
-        if (s.url !== undefined && !isHttpsUrl(s.url)) errors.push(`${index}.source.url: must be the HTTPS source`);
-        if (s.route !== undefined && (typeof s.route !== 'string' || !ROUTE_ID_PATTERN.test(s.route))) {
-          errors.push(`${index}.source.route: must be a valid adapter ID`);
-        }
-        if (isPercent(s.reference) && typeof s.board === 'string' && BENCHMARK_BOARDS.has(s.board)) {
-          const known = references.get(s.board);
-          if (known !== undefined && known !== s.reference) {
-            errors.push(`${index}.source.reference: differs from another record on ${s.board}`);
-          }
-          references.set(s.board, s.reference);
-        }
-        for (const field of Object.keys(s)) {
-          if (!['board', 'raw', 'reference', 'url', 'checkedAt', 'route'].includes(field)) {
-            errors.push(`${index}.source.${field}: is not a source field`);
-          }
-        }
-      }
-    }
-    if (r.context !== undefined) {
-      const c = r.context && typeof r.context === 'object' ? r.context : {};
-      if (!isPositiveInt(c.tokens)) errors.push(`${index}.context.tokens: must be a positive integer`);
-      if (!isHttpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
-      if (!isValidDay(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
-    }
-    if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
-      || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
-      errors.push(`${index}.publishers: must be a non-empty array of lowercase owner prefixes`);
-    }
-    for (const field of Object.keys(r)) {
-      if (!['family', 'score', 'routeScores', 'source', 'context', 'aliases', 'publishers'].includes(field)) {
-        errors.push(`${index}.${field}: is not a model record field`);
-      }
-    }
-  });
-  return errors;
 }
 
 export function extractOpenRouterContexts(payload, sourceUrl = DEFAULT_OPENROUTER_URL) {
@@ -316,8 +202,8 @@ export function extractBenchmarkUpdates(payload, sourceUrl = DEFAULT_BENCHMARKS_
         ? row.benchmark
         : row;
     const raw = b.raw ?? b.score;
-    if (!BENCHMARK_BOARDS.has(b.board) || !isPercent(raw) || !isPercent(b.reference) || !isHttpsUrl(b.url)) continue;
-    const checkedAt = isValidDay(b.checkedAt) ? b.checkedAt : undefined;
+    if (!BENCHMARK_BOARD_SET.has(b.board) || !isPercent(raw) || !isPercent(b.reference) || !httpsUrl(b.url)) continue;
+    const checkedAt = exactDayValid(b.checkedAt) ? b.checkedAt : undefined;
     map.set(key, {
       score: normalizeBenchmarkScore(raw, b.reference),
       source: {
@@ -374,7 +260,7 @@ export async function syncModelRecords({
   fetcher = fetch
 }) {
   if (!Array.isArray(records)) throw new Error('Expected an array of model records');
-  if (!isValidDay(today)) throw new Error(`Invalid date: ${today}`);
+  if (!exactDayValid(today)) throw new Error(`Invalid date: ${today}`);
 
   const fetchedSources = [];
   const sourceErrors = [];
@@ -389,7 +275,7 @@ export async function syncModelRecords({
       url: openRouterUrl,
       load: async () => {
         const json = await fetchJson(openRouterUrl, fetcher);
-        openRouterContexts = extractOpenRouterContexts(json, isHttpsUrl(openRouterUrl) ? openRouterUrl : DEFAULT_OPENROUTER_URL);
+        openRouterContexts = extractOpenRouterContexts(json, httpsUrl(openRouterUrl) ? openRouterUrl : DEFAULT_OPENROUTER_URL);
       }
     });
   }
@@ -399,7 +285,7 @@ export async function syncModelRecords({
       url: modelsDevUrl,
       load: async () => {
         const json = await fetchJson(modelsDevUrl, fetcher);
-        modelsDevContexts = extractModelsDevContexts(json, isHttpsUrl(modelsDevUrl) ? modelsDevUrl : DEFAULT_MODELS_DEV_URL);
+        modelsDevContexts = extractModelsDevContexts(json, httpsUrl(modelsDevUrl) ? modelsDevUrl : DEFAULT_MODELS_DEV_URL);
       }
     });
   }
@@ -409,7 +295,7 @@ export async function syncModelRecords({
       url: benchmarksUrl,
       load: async () => {
         const payload = await fetchBenchmarkPayload(benchmarksUrl, fetcher);
-        benchmarkUpdates = extractBenchmarkUpdates(payload, isHttpsUrl(benchmarksUrl) ? benchmarksUrl : DEFAULT_BENCHMARKS_URL);
+        benchmarkUpdates = extractBenchmarkUpdates(payload, httpsUrl(benchmarksUrl) ? benchmarksUrl : DEFAULT_BENCHMARKS_URL);
       }
     });
   }
@@ -491,7 +377,7 @@ export async function syncModelRecords({
 
   // Validate the complete candidate list before returning or writing so partial or
   // conflicting updates (such as a mismatched same-board reference) can never be emitted.
-  const validationErrors = validateCandidateRecords(updated);
+  const validationErrors = modelRecordErrors(updated);
   if (validationErrors.length) {
     throw new Error(`Invalid candidate model records: ${validationErrors[0]}`);
   }

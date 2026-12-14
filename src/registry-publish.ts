@@ -3,39 +3,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { BENCHMARK_BOARDS, modelRecordWarnings, type BenchmarkBoard, type ModelRecord } from './model-gate.js';
 import {
-  DECLARATIVE_APP_INSTALL, PUBLISHED_PATTERN, adapterErrors, bundledModels, findBundledOpenAiRoute,
-  installers, isDeclarativeAdapter, isDeclarativeAppAdapter, projectPublishedRegistry, publishedRegistry,
-  record, requiresV5Transport, resolveRegistryMigrations, validateRegistry, readRegistryFile,
-  withMcpToolProxies, type Adapter, type Registry
+  PUBLISHED_PATTERN, adapterErrors, bundledModels, findBundledOpenAiRoute,
+  publishedRegistry, record, requiresV5Transport, resolveRegistryMigrations,
+  validateRegistry, readRegistryFile, withMcpToolProxies, type Adapter, type Registry
 } from './registry.js';
 
 const LEGACY_TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 const LEGACY_STABLE_ADAPTERS = new Set(['opencode', 'zro', 'tokenharbor', 'runcrate']);
 const legacyTierOf = (id: string): 'stable' | 'experimental' => LEGACY_STABLE_ADAPTERS.has(id) ? 'stable' : 'experimental';
-// Only the compatibility publishers use the capabilities of released validators.
-const legacyImageAdapters = new Set<string>(['kilo']);
-const v4ImageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate', 'cloudflare']);
-const postV4Adapters = new Set<string>(['gemini']);
-const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
-
-function legacyModalities(registry: Registry, supportedImages = legacyImageAdapters): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
-    ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
-}
-
-// v8 clients read terminal answers, persisted-output wildcards, completePath, errorPath and
-// config-file MCP delivery. Older clients send the JSON tool prompt to every inference app
-// without native tools, so such an app is v8 only.
-export const requiresV8App = (adapter: Adapter) => {
-  if (!isDeclarativeAppAdapter(adapter)) return false;
-  const app = adapter.declarativeApp;
-  const transport = app.transport;
-  if (typeof app.mcpToolProxy === 'object' || app.mcpToolProxy === 'acp-http' || transport.type === 'acp' && (transport.modelProvider || transport.errors)) return true;
-  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy) return true;
-  if (transport.type !== 'pty-tui') return false;
-  return transport.answers !== undefined || transport.output.type === 'persisted-json'
-    && (transport.output.completePath !== undefined || transport.output.errorPath !== undefined || transport.output.path.split('/').includes('*'));
-};
 
 export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
   const overlay = record(value);
@@ -79,89 +54,6 @@ function legacyUniformWeights(adapters: readonly Adapter[]): Map<string, number>
     }
   }
   return weights;
-}
-
-// Released readers retain their original routing preference for surviving providers.
-const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
-function legacyLabels(registry: Registry, kiloPool = false): Registry {
-  const { modelScores: _scores, ...feed } = registry;
-  const uniformWeights = legacyUniformWeights(feed.adapters);
-  const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
-  return { ...feed, ...(candidates ? { candidates } : {}), adapters: feed.adapters.map(adapter => {
-    const tier = legacyTierOf(adapter.id);
-    const { models, ...scalar } = adapter;
-    const { model: _primary, ...pool } = adapter;
-    const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
-    const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
-    const weight = uniformWeights.get(adapter.id)!;
-    return { ...entry, tier, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' } as Adapter;
-  }) };
-}
-
-// v4 clients require their original installer and modality declarations.
-export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter) && !requiresV8App(adapter)), v4ImageAdapters));
-}
-function legacyFeed(registry: Registry): Registry {
-  const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
-  // The released static-feed clients reject these fields. Keep the adapter's
-  // catalog and credential checks intact in the feeds that support them.
-  const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
-    || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  return previousCanonicalRegistry(legacyLabels(compatible));
-}
-
-export function previousCanonicalRegistry(registry: Registry): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => {
-    if (isDeclarativeAdapter(adapter) && findBundledOpenAiRoute(adapter.id)) {
-      const { declarative: _declarative, ...legacy } = adapter;
-      return { ...legacy, install: installers[adapter.id]! };
-    }
-    if (adapter.id === 'kilo' && adapter.models) {
-      const { models: _models, ...legacy } = adapter;
-      return legacy;
-    }
-    if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
-    const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
-    return { ...adapter, declarativeApp };
-  }) };
-}
-const requiresV4DeclarativeApp = (adapter: Adapter) =>
-  isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined || requiresV5Transport(adapter));
-function stripV4DeclarativeAppFields(registry: Registry): Registry {
-  return {
-    ...registry,
-    adapters: registry.adapters.map(adapter => {
-      if (!isDeclarativeAppAdapter(adapter)) return adapter;
-      const auth = adapter.declarativeApp.auth;
-      const hasLogoutArgs = auth.type !== 'none' && auth.logoutArgs !== undefined;
-      const hasCodeQueryParam = auth.type === 'device-code' && auth.codeQueryParam !== undefined;
-      if (!hasLogoutArgs && !hasCodeQueryParam) return adapter;
-      const legacyAuth = { ...auth };
-      delete legacyAuth.logoutArgs;
-      if (legacyAuth.type === 'device-code') delete legacyAuth.codeQueryParam;
-      return {
-        ...adapter,
-        declarativeApp: { ...adapter.declarativeApp, auth: legacyAuth }
-      };
-    })
-  };
-}
-// Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
-export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)), v4ImageAdapters)));
-}
-// Legacy v2 projection for daemons 0.10.22 to 0.10.25.
-export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)))));
-}
-// Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
-export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
 }
 
 // The legacy raw file and feeds keep the old descriptors for released clients.

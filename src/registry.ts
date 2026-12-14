@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { dispatchGate, effectiveModelScore, evaluateModel, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
+import { dispatchGate, effectiveModelScore, evaluateModel, exactDayValid, httpsUrl, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -393,7 +393,7 @@ export function qualificationFingerprint(adapter: Adapter): string {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   return createHash('sha256').update(serialized).digest('hex');
 }
-function adapterModels(adapter: Adapter | undefined): string[] {
+export function adapterModels(adapter: Adapter | undefined): string[] {
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
 // Configured fixed models for no-catalog routes; catalog-backed routes return [].
@@ -457,12 +457,64 @@ export const DECLARATIVE_FIELDS = [
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
-export const installers: Readonly<Record<string, string>> = { opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
-export const knownAdapters = new Set(Object.keys(installers));
-// The v1 wire format keeps these descriptors for installed clients. Current
-// clients resolve them using the validated declarativeMigrations map.
-const originalMigrations = new Set(['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek']);
-const currentMigrations = new Set(['zro', 'tokenharbor', 'runcrate', 'cloudflare', 'fikra', 'reflection-beam']);
+interface BuiltinAdapterDescriptor {
+  install?: string;
+  kind?: 'agent' | 'model';
+  migration?: 'declarative' | 'openAi';
+  catalog?: 'catalog' | 'fixed';
+  pinnedModel?: string;
+  retiredDefaults?: { signup?: string; expires?: string };
+  // Explicit fallback descriptors do not enroll sources in the bundled registry.
+  localOptIn?: 'pinned' | 'unpinned';
+}
+
+const BUILTIN_ADAPTERS: Readonly<Record<string, BuiltinAdapterDescriptor>> = {
+  opencode: { install: 'npm:opencode-ai', kind: 'agent', catalog: 'catalog' },
+  kilo: {},
+  nvidia: {},
+  zro: { migration: 'openAi', catalog: 'fixed' },
+  tokenharbor: { migration: 'openAi', catalog: 'fixed' },
+  runcrate: { migration: 'openAi' },
+  apinex: {},
+  'mistral-vibe': { kind: 'agent', catalog: 'fixed' },
+  livekit: { catalog: 'fixed' },
+  pollinations: { catalog: 'fixed' },
+  beatapi: { catalog: 'catalog' },
+  perch: { kind: 'agent', catalog: 'fixed' },
+  nous: { pinnedModel: 'qwen/qwen4-max:free' },
+  kenari: { migration: 'declarative' },
+  numes: { catalog: 'catalog' },
+  goedel: {
+    migration: 'declarative',
+    pinnedModel: 'deepseek/deepseek-v4.1-flash',
+    retiredDefaults: { signup: 'https://inference.goedelmachines.com/keys', expires: '2026-11-30' }
+  },
+  crowllm: { pinnedModel: 'glm-5.3-flash:free', localOptIn: 'pinned' },
+  fikra: {
+    migration: 'openAi',
+    pinnedModel: 'deepseek-v4-1-flash-economy-free',
+    retiredDefaults: { signup: 'https://fikraapi.co.ke/account/signup', expires: '2026-11-24' }
+  },
+  openference: { migration: 'declarative', pinnedModel: 'DeepSeek-V4.1-Flash-1017-Free' },
+  darus: { migration: 'declarative', pinnedModel: 'darus/deepseek-v4.1-flash-1017-FREE' },
+  'aperture-ai': { migration: 'declarative', pinnedModel: 'baidu/ernie-5.5-flash-preview:free' },
+  'reflection-beam': { migration: 'openAi', pinnedModel: 'reflection/beam-free' },
+  'antseed-vikey': { pinnedModel: 'deepseek/deepseek-v4.1-flash-free', localOptIn: 'unpinned' },
+  millionseek: { migration: 'declarative', pinnedModel: 'deepseek-v4.1-flash-free' },
+  freepi: { catalog: 'catalog', pinnedModel: 'deepseek-v4.1-flash' },
+  // Unverified price, terms and quality: opt-in only by explicit selection.
+  ifm: { pinnedModel: 'IFM/K2-Horizon-375B-A23B', localOptIn: 'pinned' },
+  cloudflare: { migration: 'openAi', catalog: 'fixed', pinnedModel: '@cf/google/gemma-4-26b-a4b-it' },
+  gemini: { pinnedModel: 'gemini-3.5-flash-lite' }
+};
+
+const builtinEntries = Object.entries(BUILTIN_ADAPTERS);
+export const installers: Readonly<Record<string, string>> = Object.fromEntries(
+  builtinEntries.map(([id, spec]) => [id, spec.install ?? `builtin:${id}`])
+);
+export const knownAdapters = new Set(Object.keys(BUILTIN_ADAPTERS));
+const originalMigrations = new Set(builtinEntries.filter(([, spec]) => spec.migration === 'declarative').map(([id]) => id));
+const currentMigrations = new Set(builtinEntries.filter(([, spec]) => spec.migration === 'openAi').map(([id]) => id));
 export const migratedAdapters = new Set([...originalMigrations, ...currentMigrations]);
 // Ship app transitions in the client. Published legacy registries retain the
 // original installer so older daemons can continue to read the feed.
@@ -482,24 +534,21 @@ const shippedApps: Readonly<Record<string, DeclarativeAppConfig>> = {
   },
 };
 export const hasShippedAppMigration = (id: string) => Object.hasOwn(shippedApps, id);
-// Shipped adapters with kind "model"; the other shipped adapters are agents.
-export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini']);
-// Shipped adapters whose code serves exactly one model.
-export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
+export const modelAdapters = new Set(builtinEntries.filter(([, spec]) => (spec.kind ?? 'model') === 'model').map(([id]) => id));
+export const pinnedModels: Readonly<Record<string, string>> = Object.fromEntries(
+  builtinEntries.flatMap(([id, spec]) => spec.pinnedModel ? [[id, spec.pinnedModel]] : [])
+);
 // Trusted signup URLs and expiry ceilings baked into the client for retired migrated adapters
 // so an older compatibility feed cannot redirect signup or extend an ended offer.
-const retiredMigrationDefaults: Readonly<Record<string, { signup?: string; expires?: string }>> = {
-  goedel: { signup: 'https://inference.goedelmachines.com/keys', expires: '2026-11-30' },
-  fikra: { signup: 'https://fikraapi.co.ke/account/signup', expires: '2026-11-24' }
-};
-// Explicit fallback descriptors do not enroll sources in the bundled registry.
-export const localOptInAdapters: readonly Adapter[] = [
-  { id: 'crowllm', kind: 'model', modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
-  { id: 'antseed-vikey', kind: 'model', modalities: ['text'], install: 'builtin:antseed-vikey' },
-  // Unverified price, terms and quality: opt-in only by explicit selection.
-  { id: 'ifm', kind: 'model', modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
-];
+const retiredMigrationDefaults: Readonly<Record<string, { signup?: string; expires?: string }>> = Object.fromEntries(
+  builtinEntries.flatMap(([id, spec]) => spec.retiredDefaults ? [[id, spec.retiredDefaults]] : [])
+);
+export const localOptInAdapters: readonly Adapter[] = builtinEntries.flatMap(([id, spec]): Adapter[] => spec.localOptIn
+  ? [{ id, kind: 'model', modalities: ['text'], install: spec.install ?? `builtin:${id}`, ...(spec.localOptIn === 'pinned' && spec.pinnedModel ? { model: spec.pinnedModel } : {}) }]
+  : []);
 export const localOptInAdapterIds = new Set(localOptInAdapters.map(adapter => adapter.id));
+const CATALOG_BACKED_BUILTINS = new Set(builtinEntries.filter(([, spec]) => spec.catalog === 'catalog').map(([id]) => id));
+const FIXED_MODEL_BUILTINS = new Set(builtinEntries.filter(([, spec]) => spec.catalog === 'fixed').map(([id]) => id));
 // Keep retired IDs as tombstones for saved selections and explicit requests.
 // Clixad's installer/source are removed; its ID must not become an automatic
 // fallback alias or send an old setup request through legacy provisioning.
@@ -627,15 +676,7 @@ export function safeRelFilePath(value: unknown): value is string {
   return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
 }
 
-const httpsUrl = (value: unknown) => {
-  if (typeof value !== 'string') return false;
-  try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
-};
 const hintsValid = (value: unknown) => typeof value === 'string' && !!value.trim() && value.length <= HINTS_MAX;
-const dayValid = (value: unknown) => typeof value === 'string' && DAY_PATTERN.test(value) && Number.isFinite(Date.parse(value));
-const exactDayValid = (value: string) => DAY_PATTERN.test(value)
-  && Number.isFinite(Date.parse(`${value}T00:00:00.000Z`))
-  && new Date(Date.parse(`${value}T00:00:00.000Z`)).toISOString().slice(0, 10) === value;
 const checkedAtValid = (value: unknown) => typeof value === 'string' && (
   exactDayValid(value)
   || PUBLISHED_PATTERN.test(value) && Number.isFinite(Date.parse(value)) && exactDayValid(value.slice(0, 10))
@@ -917,7 +958,6 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       push('mcpToolProxy', `must be copilot-http or a config-file with a safe work-directory path outside ${DECLARATIVE_APP_PROMPT_FILE} on a oneshot-exec or pty-tui adapter`);
     }
   }
-  // Validate installer
   const inst = record(d.installer);
   if (!inst) {
     push('installer', 'must be a JSON object');
@@ -948,7 +988,6 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   } else {
     push('installer.type', 'must be npm, uv, or archive');
   }
-  // Validate auth
   const auth = record(d.auth);
   if (!auth) {
     push('auth', 'must be a JSON object');
@@ -1050,7 +1089,6 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       push('auth.type', 'must be none, terminal, browser-url, or device-code');
     }
   }
-  // Validate transport
   const transport = record(d.transport);
   if (!transport) {
     push('transport', 'must be a JSON object');
@@ -1149,7 +1187,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       else if (!safeRegexPattern(pattern)) push(`transport.errors.${key}`, 'must be a safe regular expression');
     }
   }
-  // Validate seedFiles (non-secret initial config files written into sandbox home if absent)
+  // Non-secret initial config files written into sandbox home when absent.
   if (d.seedFiles !== undefined) {
     const seedFiles = record(d.seedFiles);
     if (!seedFiles || Object.keys(seedFiles).length > 16) {
@@ -1164,7 +1202,6 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       }
     }
   }
-  // Validate env
   if (d.env !== undefined) {
     const env = record(d.env);
     if (!env || Object.keys(env).length > 32) {
@@ -1213,7 +1250,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
-  check(a.expires === undefined || dayValid(a.expires), 'expires');
+  check(a.expires === undefined || exactDayValid(a.expires), 'expires');
   check(a.signup === undefined || httpsUrl(a.signup), 'signup');
   // Known adapters keep their shipped kind and installer. The registry declares input modalities.
   if (known) {
@@ -1240,7 +1277,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(primary !== undefined || safeApiPath(record(a.declarative)?.modelsEndpoint), 'model');
     check(safePublicHttpsUrl(a.signup), 'signup');
     check(hintsValid(a.hints), 'hints');
-    check(dayValid(a.expires), 'expires');
+    check(exactDayValid(a.expires), 'expires');
     check(a.declarativeApp === undefined, 'declarativeApp');
     errors.push(...declarativeErrors(a.declarative));
     const api = record(a.declarative);
@@ -1449,8 +1486,6 @@ export function validateRegistry(value: unknown): Registry {
   if (!projected.adapters.length) projected.retired ??= [];
   return projected;
 }
-// An adapter whose offer has ended (its `expires` day is over, UTC) is left out
-// of the published registry and the packaged copy, so clients never see it.
 export function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
   const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
   return { ...structuredClone(registry), adapters: kept };
@@ -1464,6 +1499,7 @@ export function isRegistryRetired(registry: Registry, id: string, now = Date.now
   const adapter = registry.adapters.find(entry => entry.id === id);
   return adapter ? scoutRetired(adapter, now) : registry.retired?.includes(id) ?? false;
 }
+// Omit inactive adapters and offers whose UTC expires day has passed from published feeds.
 export function publishedRegistry(registry: Registry, now = Date.now()): Registry {
   const removed = registry.adapters.filter(adapter => ended(adapter, now));
   const published = projectPublishedRegistry(registry, adapter => !ended(adapter, now));
@@ -1477,9 +1513,6 @@ export function publishedRegistry(registry: Registry, now = Date.now()): Registr
 
 export const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
-
-const CATALOG_BACKED_BUILTINS = new Set(['opencode', 'freepi', 'beatapi', 'numes']);
-const FIXED_MODEL_BUILTINS = new Set(['zro', 'tokenharbor', 'mistral-vibe', 'livekit', 'perch', 'cloudflare', 'pollinations']);
 
 export function isCatalogBackedAdapter(adapter: Adapter, registry?: Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>): boolean {
   if (isDeclarativeAdapter(adapter)) {

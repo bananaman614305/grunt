@@ -9,18 +9,21 @@ import type { VerificationBrokerRunner } from './verification-broker.js';
 import { createVerificationBrokerFileClient, tickVerificationBroker } from './verification-broker-client.js';
 import { assertVerificationArtifactContents, captureVerificationState, verificationEnvironmentDigest, verificationPlanDigest } from './verification.js';
 import type { VerificationPlan } from './verification.js';
-import { DEFAULT_MAX_SCREENED_COMMITS, HostRefusal, PublicationQueue, publicationPolicy } from './publication.js';
+import { DEFAULT_MAX_SCREENED_COMMITS, HostRefusal, PublicationQueue, isUuid, parseReviewRecord, publicationPolicy } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationRequest } from './publication.js';
 import { GithubPublicationTransport, readPublicationArtifacts } from './publication-github.js';
 import type { PublicationGithubExec } from './publication-github.js';
-import { parseReviewRecord } from './publication-review.js';
 import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
 import type { ProcessLease } from './lease-lock.js';
 import { runtimeWorkTiming } from './work-timing-store.js';
 import type { WorkTimingObserver } from './work-timing.js';
 
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-const sha = /^[a-f0-9]{40}$/;
+const HOME_SECRET_DIRS = ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'] as const;
+const protectedHostPaths = (policy: Pick<ExecutionHostPolicy, 'stateDirectory' | 'channelDirectory'>) => [
+  policy.stateDirectory,
+  policy.channelDirectory,
+  ...(process.env.HOME ? HOME_SECRET_DIRS.map(name => join(process.env.HOME!, name)) : [])
+];
 const object = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const inside = (root: string, path: string) => root === path || relative(root, path) !== '..' && !relative(root, path).startsWith('..' + sep) && !isAbsolute(relative(root, path));
 const digest = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -91,7 +94,7 @@ export function executionHostPolicy(input: unknown): ExecutionHostPolicy {
       const kind = argv[i], source = argv[++i], destination = argv[++i];
       if (source === '$WORKSPACE') { if (kind !== '--bind' || destination !== '$PROJECT') throw failure(); workspaceBindings++; continue; }
       const dependencies = source === join(policy.projectRoot, 'node_modules') && kind === '--ro-bind';
-      const secrets = [policy.stateDirectory, policy.channelDirectory, ...(process.env.HOME ? ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'].map(name => join(process.env.HOME!, name)) : [])];
+      const secrets = protectedHostPaths(policy);
       if (!canonical(source) || !canonical(destination) || !dependencies && (inside(source, policy.projectRoot) || inside(policy.projectRoot, source))
         || secrets.some(secret => inside(source, secret) || inside(secret, source)) || kind !== '--ro-bind') throw failure();
     }
@@ -111,9 +114,9 @@ type Operation = 'prepare' | 'advance' | 'status' | 'review-record';
 interface Envelope { version: 1; id: string; operation: Operation; input: unknown }
 function envelope(value: unknown): Envelope {
   const e = object(value);
-  if (Object.keys(e).sort().join(',') !== 'id,input,operation,version' || e.version !== 1 || typeof e.id !== 'string' || !uuid.test(e.id) || !['prepare', 'advance', 'status', 'review-record'].includes(String(e.operation))) throw failure();
-  if (e.operation === 'review-record') { try { parseReviewRecord(e.input); } catch { throw failure(); } if (!uuid.test(String(object(e.input).id))) throw failure(); }
-  else if (e.operation !== 'prepare') { const input = object(e.input); if (Object.keys(input).length !== 1 || typeof input.id !== 'string' || !uuid.test(input.id)) throw failure(); }
+  if (Object.keys(e).sort().join(',') !== 'id,input,operation,version' || e.version !== 1 || !isUuid(e.id) || !['prepare', 'advance', 'status', 'review-record'].includes(String(e.operation))) throw failure();
+  if (e.operation === 'review-record') { try { parseReviewRecord(e.input); } catch { throw failure(); } if (!isUuid(object(e.input).id)) throw failure(); }
+  else if (e.operation !== 'prepare') { const input = object(e.input); if (Object.keys(input).length !== 1 || !isUuid(input.id)) throw failure(); }
   return e as unknown as Envelope;
 }
 const paths = (channelDirectory: string) => ({ verificationInbox: join(channelDirectory, 'verification-inbox'), verificationResults: join(channelDirectory, 'verification-results'), publicationInbox: join(channelDirectory, 'publication-inbox'), publicationResults: join(channelDirectory, 'publication-results'), releases: join(channelDirectory, 'releases') });
@@ -224,7 +227,7 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
         if (source === join(policy.projectRoot, 'node_modules') && canonicalSource !== source) throw failure();
         const handle = await open(canonicalSource, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); handles.push(handle);
         const pinned = await realpath('/proc/self/fd/' + handle.fd);
-        if (pinned !== canonicalSource || [policy.stateDirectory, policy.channelDirectory, ...(process.env.HOME ? ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'].map(name => join(process.env.HOME!, name)) : [])].some(secret => inside(pinned, secret) || inside(secret, pinned))) throw failure();
+        if (pinned !== canonicalSource || protectedHostPaths(policy).some(secret => inside(pinned, secret) || inside(secret, pinned))) throw failure();
         // bwrap consumes inherited descriptors before entering its private namespaces.
         argv[i] = '--ro-bind-fd'; argv[i + 1] = String(handles.length + 2); i += 2;
       }
@@ -264,29 +267,6 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
       screenedRanges.add(range!);
     }
   };
-  const capture = async () => {
-    await guardedConfig();
-    const state = await captureVerificationState(policy.projectRoot, [policy.publication.artifactDirectory]);
-    await publicSource(state.head);
-    const [branch, tree, remote] = await Promise.all([
-      git(['symbolic-ref', '--short', 'HEAD']), git(['rev-parse', 'HEAD^{tree}']),
-      github(['api', '--method', 'GET', `repos/${policy.publication.repository}/git/ref/heads/${policy.publication.base}`]),
-    ]);
-    const baseHead = object(object(JSON.parse(remote.stdout)).object).sha;
-    if (branch.code) throw new HostRefusal('Publication requires the project checkout to be on a named branch, not a detached HEAD.');
-    if (tree.code || remote.code || typeof baseHead !== 'string' || !sha.test(baseHead)) throw new HostRefusal('Cannot capture the policy-pinned publication base.');
-    // The candidate is still local and unpushed. A clean release must already contain this pinned base.
-    // A missing base object fails closed during preparation; after our recorded merge it may be remote-only.
-    const ancestry = await git(['merge-base', '--is-ancestor', baseHead, state.head]);
-    if (ancestry.code === 0) await publicSource(state.head, baseHead);
-    return { ...state, branch: branch.stdout.trim(), gitTree: tree.stdout.trim(), baseHead, baseIsAncestor: ancestry.code === 0 };
-  };
-  // The builder records its own review over the channel. The host still refuses private-looking commits and changed paths first.
-  const screen = async (record: PublicationRecord) => {
-    await publicSource(record.snapshot.head, record.snapshot.baseHead);
-    const changed = await git(['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', record.snapshot.baseHead, record.snapshot.head, '--'], undefined, historyOutputBytes);
-    if (changed.code || changed.stdout.split('\0').filter(Boolean).some(privateProjectPath)) throw new HostRefusal('Private-looking changed paths cannot be reviewed or published.');
-  };
   const transport = new GithubPublicationTransport({ exec: github,
     pushHead: async (record, publication, signal) => {
       await guardedConfig();
@@ -308,6 +288,29 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
       }
       return files;
     } });
+  const capture = async () => {
+    await guardedConfig();
+    const state = await captureVerificationState(policy.projectRoot, [policy.publication.artifactDirectory]);
+    await publicSource(state.head);
+    const [branch, tree, baseHead] = await Promise.all([
+      git(['symbolic-ref', '--short', 'HEAD']),
+      git(['rev-parse', 'HEAD^{tree}']),
+      transport.ref(policy.publication, policy.publication.base).catch(() => undefined),
+    ]);
+    if (branch.code) throw new HostRefusal('Publication requires the project checkout to be on a named branch, not a detached HEAD.');
+    if (tree.code || !baseHead) throw new HostRefusal('Cannot capture the policy-pinned publication base.');
+    // The candidate is still local and unpushed. A clean release must already contain this pinned base.
+    // A missing base object fails closed during preparation; after our recorded merge it may be remote-only.
+    const ancestry = await git(['merge-base', '--is-ancestor', baseHead, state.head]);
+    if (ancestry.code === 0) await publicSource(state.head, baseHead);
+    return { ...state, branch: branch.stdout.trim(), gitTree: tree.stdout.trim(), baseHead, baseIsAncestor: ancestry.code === 0 };
+  };
+  // The builder records its own review over the channel. The host still refuses private-looking commits and changed paths first.
+  const screen = async (record: PublicationRecord) => {
+    await publicSource(record.snapshot.head, record.snapshot.baseHead);
+    const changed = await git(['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', record.snapshot.baseHead, record.snapshot.head, '--'], undefined, historyOutputBytes);
+    if (changed.code || changed.stdout.split('\0').filter(Boolean).some(privateProjectPath)) throw new HostRefusal('Private-looking changed paths cannot be reviewed or published.');
+  };
   const queue = await PublicationQueue.open({ directory: join(policy.stateDirectory, 'publication'), policy: policy.publication, capture,
     verification: async id => { try { return await broker.verifiedReceipt(id); } catch { return undefined; } }, screen, transport });
   const ledger = join(policy.stateDirectory, 'publication-requests'); await directory(ledger);
@@ -432,7 +435,6 @@ export async function acquireExecutionHostLease(stateDirectory: string) {
   return async () => { const current = parseLease(await read(path)); if (current.token !== next.token) throw new Error('Execution host lease ownership changed.'); await rm(path); };
 }
 
-/** CLI hook: main.ts dispatches executionHostCommand(argv.slice(1)); root owns that entrypoint edit. */
 export async function executionHostCommand(args: string[]) {
   const mode = args[0] === 'serve' || args[0] === 'tick' || args[0] === 'status' ? args[0] : undefined;
   const remaining = mode ? args.slice(1) : args;

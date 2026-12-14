@@ -1,13 +1,12 @@
 import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { HostRefusal, publicationMarker, safeRelative } from './publication.js';
+import { HostRefusal, isGitSha, isGithubPagesUrl, publicationMarker, safeRelative } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationTransport } from './publication.js';
 import { privateProjectPath } from './project-paths.js';
 
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
-const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const privateArtifact = (path: string) => privateProjectPath(path) || path.split('/').some(part => part === '.github' || part === '.gitmodules');
 /** A trusted host supplies fixed-argv gh execution. No auth token, executable, URL or shell comes from a model request. */
 export interface PublicationGithubExec {
@@ -97,14 +96,14 @@ export class GithubPublicationTransport implements PublicationTransport {
     const repo = object(await this.api(policy, '', 'GET', undefined, signal));
     if (repo.full_name !== policy.repository || repo.private !== false || repo.archived !== false) throw new Error('Publication policy requires its exact active public repository.');
   }
-  private async ref(policy: PublicationPolicy, name: string, signal?: AbortSignal) {
+  async ref(policy: PublicationPolicy, name: string, signal?: AbortSignal) {
     const value = object(await this.api(policy, '/git/ref/heads/' + name, 'GET', undefined, signal)), commit = object(value.object).sha;
-    if (!sha(commit)) throw new Error('The configured publication branch is unavailable.');
+    if (!isGitSha(commit)) throw new Error('The configured publication branch is unavailable.');
     return commit;
   }
   private async commit(policy: PublicationPolicy, head: string, signal?: AbortSignal) {
     const value = object(await this.api(policy, '/git/commits/' + head, 'GET', undefined, signal));
-    if (value.sha !== head || !sha(object(value.tree).sha)) throw new Error('GitHub commit identity mismatch.');
+    if (value.sha !== head || !isGitSha(object(value.tree).sha)) throw new Error('GitHub commit identity mismatch.');
     return value;
   }
   async ensurePullRequest(value: PublicationRecord, policy: PublicationPolicy, signal?: AbortSignal) {
@@ -123,7 +122,7 @@ export class GithubPublicationTransport implements PublicationTransport {
       row = object(await this.api(policy, '/pulls/' + Number(row.number), 'GET', undefined, signal));
     }
     const head = object(row.head), base = object(row.base);
-    if (head.sha !== value.snapshot.head && head.ref === value.request.branch && sha(head.sha)) throw new HostRefusal('The pull request does not yet show the pushed head; advance the release again.');
+    if (head.sha !== value.snapshot.head && head.ref === value.request.branch && isGitSha(head.sha)) throw new HostRefusal('The pull request does not yet show the pushed head; advance the release again.');
     if (head.sha !== value.snapshot.head || head.ref !== value.request.branch || base.ref !== policy.base || object(base.repo).full_name !== policy.repository || !Number.isSafeInteger(row.number)
       || object(head.repo).full_name !== policy.repository || row.html_url !== `https://github.com/${policy.repository}/pull/${row.number}`) throw new Error('Pull request does not match the reviewed release.');
     return { number: Number(row.number), url: String(row.html_url) };
@@ -142,7 +141,7 @@ export class GithubPublicationTransport implements PublicationTransport {
     // A concurrent unrelated base advancement cannot fast-forward to this two-parent commit.
     const merged = object(await this.api(policy, '/git/commits', 'POST', { message: marker, tree: value.snapshot.gitTree,
       parents: [value.snapshot.baseHead, value.snapshot.head] }, signal));
-    if (!sha(merged.sha) || object(merged.tree).sha !== value.snapshot.gitTree) throw new Error('Invalid exact-tree merge commit.');
+    if (!isGitSha(merged.sha) || object(merged.tree).sha !== value.snapshot.gitTree) throw new Error('Invalid exact-tree merge commit.');
     await this.api(policy, '/git/refs/heads/' + policy.base, 'PATCH', { sha: merged.sha, force: false }, signal);
     if (await this.ref(policy, policy.base, signal) !== merged.sha) throw new Error('Merge ref confirmation failed.');
     return merged.sha;
@@ -152,8 +151,9 @@ export class GithubPublicationTransport implements PublicationTransport {
     await this.publicRepository(policy, signal);
     if (await this.ref(policy, policy.base, signal) !== value.mergeCommit) throw new Error('Base advanced after review; this release cannot deploy over newer work.');
     const pages = object(await this.api(policy, '/pages', 'GET', undefined, signal)), source = object(pages.source);
-    if (source.branch !== policy.pagesBranch || source.path !== '/' || typeof pages.html_url !== 'string'
-      || !/^https:\/\/[a-zA-Z0-9.-]+\.github\.io\/[a-zA-Z0-9._/-]*$/.test(pages.html_url)) throw new Error('Configure the policy-pinned free public GitHub Pages branch before publication.');
+    if (source.branch !== policy.pagesBranch || source.path !== '/' || !isGithubPagesUrl(pages.html_url)) {
+      throw new Error('Configure the policy-pinned free public GitHub Pages branch before publication.');
+    }
     let head = await this.ref(policy, policy.pagesBranch, signal), current = await this.commit(policy, head, signal);
     const marker = publicationMarker(value, 'pages');
     if (value.pagesCommit && head !== value.pagesCommit) throw new Error('Pages advanced while deployment was pending; preserve newer work.');
@@ -172,14 +172,14 @@ export class GithubPublicationTransport implements PublicationTransport {
       for (const file of files) {
         signal?.throwIfAborted();
         const blob = object(await this.api(policy, '/git/blobs', 'POST', { content: file.content.toString('base64'), encoding: 'base64' }, signal));
-        if (!sha(blob.sha)) throw new Error('Invalid deployment blob.');
+        if (!isGitSha(blob.sha)) throw new Error('Invalid deployment blob.');
         tree.push({ path: file.path, mode: '100644', type: 'blob', sha: blob.sha });
       }
       const createdTree = object(await this.api(policy, '/git/trees', 'POST', { tree }, signal));
-      if (!sha(createdTree.sha)) throw new Error('Invalid deployment tree.');
+      if (!isGitSha(createdTree.sha)) throw new Error('Invalid deployment tree.');
       // base_tree is omitted intentionally: removed build artifacts must also disappear from Pages.
       const created = object(await this.api(policy, '/git/commits', 'POST', { message: marker, tree: createdTree.sha, parents: [head] }, signal));
-      if (!sha(created.sha)) throw new Error('Invalid Pages commit.');
+      if (!isGitSha(created.sha)) throw new Error('Invalid Pages commit.');
       if (await this.ref(policy, policy.base, signal) !== value.mergeCommit) throw new Error('Base advanced during artifact upload; preserve newer work.');
       await this.api(policy, '/git/refs/heads/' + policy.pagesBranch, 'PATCH', { sha: created.sha, force: false }, signal);
       if (await this.ref(policy, policy.pagesBranch, signal) !== created.sha) throw new Error('Pages ref confirmation failed.');

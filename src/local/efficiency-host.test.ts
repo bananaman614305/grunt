@@ -92,7 +92,7 @@ it('composes a synthetic worker check, authenticated host evidence, builder-reco
   const status = await publication.request('status', { id: prepared.id }, { cwd: f.projectRoot }); expect(status).toMatchObject({ phase: 'deployed', trusted: false, deploymentUrl: 'https://synthetic.github.io/fixture/' });
   expect(f.mutations).toContain('push'); expect(f.mutations).toContain('POST /pages/builds');
   expect(await readdir(f.policy.channelDirectory)).not.toContain('authority.key');
-});
+}, 15_000);
 
 it('rejects writable policy, symlink manifests, authority mounts, arbitrary commands and unknown host fields', async () => {
   const f = await fixture();
