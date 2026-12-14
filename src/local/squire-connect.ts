@@ -686,9 +686,7 @@ async function hasIsolatedNamedProfileBinding(
       if ((await accountBindingMod.readBrokerAccountBinding(dir)) === accountId) {
         return true;
       }
-    } catch {
-      // Ignore invalid or aliased profile entries.
-    }
+    } catch { /* invalid or aliased profile entry */ }
   }
   return false;
 }
@@ -810,6 +808,12 @@ function spawnIsolatedOnDemandBroker(
   }
 }
 
+function withoutDefaultProfile<T extends { profile?: unknown }>(replOpts: T | undefined): T | undefined {
+  if (replOpts?.profile !== 'default') return replOpts;
+  const { profile: _profile, ...rest } = replOpts;
+  return rest as T;
+}
+
 function adaptDefaultProfileTransport(
   callerTransport: NonNullable<ClientSdk.OpenClientSessionOptions['transport']>
 ): NonNullable<ClientSdk.OpenClientSessionOptions['transport']> {
@@ -823,14 +827,7 @@ function adaptDefaultProfileTransport(
           notifyUser?: Parameters<typeof callerTransport.openReplSession>[3],
           replOpts?: Parameters<typeof callerTransport.openReplSession>[4]
         ) => {
-          const cleanOpts = replOpts && replOpts.profile === 'default'
-            ? (() => {
-                const copy = { ...replOpts };
-                delete copy.profile;
-                return copy;
-              })()
-            : replOpts;
-          return callerTransport.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
+          return callerTransport.openReplSession(url, requestId, signal, notifyUser, withoutDefaultProfile(replOpts));
         };
       }
       const value = Reflect.get(callerTransport, prop, callerTransport);
@@ -903,9 +900,7 @@ async function readNamedProfileBoundAccount(profilesRootDir: string, slug: strin
     if (raw && typeof raw === 'object' && raw.version === 1 && typeof raw.accountId === 'string' && raw.accountId.length > 0) {
       return raw.accountId;
     }
-  } catch {
-    // Missing or unreadable binding file is handled by caller.
-  }
+  } catch { /* no readable binding */ }
   return undefined;
 }
 
@@ -1176,14 +1171,7 @@ function createProfileAwareOpenSession(
           notifyUser?: unknown,
           replOpts?: Record<string, unknown>
         ) {
-          const cleanOpts = replOpts && replOpts.profile === 'default'
-            ? (() => {
-                const copy = { ...replOpts };
-                delete copy.profile;
-                return copy;
-              })()
-            : replOpts;
-          return super.openReplSession(url, requestId, signal, notifyUser, cleanOpts);
+          return super.openReplSession(url, requestId, signal, notifyUser, withoutDefaultProfile(replOpts));
         }
       }
       ownedForwarder = new IsolatedOperatorForwarder(initialSocket, effectiveGuard);
@@ -1287,10 +1275,10 @@ export async function connectSignupBrowser(input: {
       '--json',
     ];
     if (input.noHuman) args.push('--skip-browser');
-    const output = await connectOutput(resolvedOptions.execPath ?? process.execPath, args, env, signal).catch(error => {
+    const output = await connectOutput(resolvedOptions.execPath ?? process.execPath, args, env, signal).catch((error: unknown) => {
       signal.throwIfAborted();
       if (error instanceof SquireNativeCrashError) throw error;
-      return '';
+      throw new Error(`Could not run Squire connect: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     });
     const reports = output.split('\n').flatMap(line => {
       try { return [JSON.parse(line) as ConnectReport]; } catch { return []; }
