@@ -52,7 +52,7 @@ async function read(path: string, limit = 128 * 1024): Promise<unknown> {
     }
     const after = await file.stat(), current = await lstat(path);
     if (bytesRead !== initial.size || bytesRead > limit || !current.isFile() || current.isSymbolicLink()
-      || current.dev !== initial.dev || current.ino !== initial.ino || after.dev !== initial.dev || after.ino !== initial.ino
+      || after.nlink !== 1 || current.nlink !== 1 || current.dev !== initial.dev || current.ino !== initial.ino || after.dev !== initial.dev || after.ino !== initial.ino
       || after.size !== initial.size || after.mtimeMs !== initial.mtimeMs || after.ctimeMs !== initial.ctimeMs
       || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) throw failure();
     return JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')) as unknown;
