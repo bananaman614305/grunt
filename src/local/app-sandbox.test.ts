@@ -170,6 +170,30 @@ describe('app-sandbox', () => {
       allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
       requiredEntries: ['freebuff']
     })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/duplicate entry/i) });
+
+    // Missing archive and mid-stream cancellation must reject cleanly without unhandled stream errors.
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => { uncaught.push(err); };
+    process.on('uncaughtException', onUncaught);
+    try {
+      await expect(validateTarGzArchive(join(work, 'does-not-exist.tar.gz'), AbortSignal.timeout(5000))).rejects.toBeDefined();
+      const largePayload = Buffer.alloc(6 * 1024 * 1024, 0x41);
+      const largeArchive = join(work, 'large.tar.gz');
+      await writeFile(largeArchive, buildRawTarGz([
+        { name: 'freebuff', content: largePayload.toString('ascii'), type: '0', magic: 'ustar\0' }
+      ]));
+      const cancel = new AbortController();
+      const pending = validateTarGzArchive(largeArchive, cancel.signal, {
+        allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
+        requiredEntries: ['freebuff']
+      });
+      cancel.abort(new Error('cancelled archive validation'));
+      await expect(pending).rejects.toBeDefined();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
   });
 
   it('proves real bwrap containment: blocks host-home and runtime-sibling canaries, mounts pkg read-only, captures xdg-open via host pipe FD, and cleans up completely', async () => {

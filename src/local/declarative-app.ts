@@ -60,6 +60,7 @@ import {
   addUsageCounts,
   completionEnding,
   isHostedSearchToolType,
+  isTimeoutAbortReason,
   noModelRefusal,
   preventReplay,
   replayTimeout,
@@ -73,12 +74,6 @@ import { readTerminalVaultKey } from './vault.js';
 
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
-
-function isTimeoutAbortReason(reason: unknown): boolean {
-  if (reason instanceof SourceError && reason.code === 'timeout') return true;
-  return reason !== null && typeof reason === 'object' && 'name' in reason
-    && (reason as { name?: unknown }).name === 'TimeoutError';
-}
 
 const forwardsFunctionTools = (app: DeclarativeAppAdapter['declarativeApp'] | undefined) =>
   app?.execution === 'inference' && (app.transport.type === 'local-http' || Boolean(app.mcpToolProxy));

@@ -13,7 +13,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { currentDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticSink } from './diagnostic-types.js';
 import { safeRelFilePath } from '../registry.js';
-import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
+import { SourceError, addUsageCounts, extractUsageCounts, isTimeoutAbortReason, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
@@ -186,7 +186,10 @@ class Session {
   private priorToolUsageTotal: UsageCounts | undefined;
   private turnAttempts = new Map<number, { requestId: string; attemptId: string; sink: DiagnosticSink }>();
 
-  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
+  private readonly classifyDeadlineAbort: boolean;
+
+  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false, classifyDeadlineAbort = false) {
+    this.classifyDeadlineAbort = classifyDeadlineAbort;
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
     if (request.piSession) this.piToolResults = new Map();
@@ -486,7 +489,13 @@ class Session {
   }
 
   wait(signal: AbortSignal) {
-    const abort = () => this.abort(signal.reason);
+    const abort = () => {
+      if (this.classifyDeadlineAbort && isTimeoutAbortReason(signal.reason)) {
+        this.abort(signal.reason);
+        return;
+      }
+      this.close(signal.reason);
+    };
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
@@ -494,6 +503,10 @@ class Session {
 
   abortedReason(fallback: unknown): unknown {
     return this.abortedWith ? this.abortedWith.reason : fallback;
+  }
+
+  allowsClassifiedAbortError(): boolean {
+    return this.classifyDeadlineAbort && this.abortedWith !== undefined && isTimeoutAbortReason(this.abortedWith.reason);
   }
 
   private tearDownResources(error: unknown) {
@@ -609,17 +622,19 @@ export class McpToolProxy {
     }
   }
 
-  start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
-    return this.startSession(new Session(request, timeout, this.options), signal, session => session.start(launch));
+  start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch, options?: { classifyDeadlineAbort?: boolean }) {
+    return this.startSession(new Session(request, timeout, this.options, false, options?.classifyDeadlineAbort === true), signal, session => session.start(launch));
   }
 
-  startNative(request: ModelRequest, signal: AbortSignal, timeout: number, launch: NativeLaunch) {
-    return this.startSession(new Session(request, timeout, this.options, true), signal, session => session.startNative(launch));
+  startNative(request: ModelRequest, signal: AbortSignal, timeout: number, launch: NativeLaunch, options?: { classifyDeadlineAbort?: boolean }) {
+    return this.startSession(new Session(request, timeout, this.options, true, options?.classifyDeadlineAbort === true), signal, session => session.startNative(launch));
   }
 
   private startSession(session: Session, signal: AbortSignal, launch: (session: Session) => Promise<void>) {
     const done = launch(session).catch(error => {
-      const classified = error instanceof SourceError && ['quota', 'logged_out', 'refused'].includes(error.code);
+      const classified = session.allowsClassifiedAbortError()
+        && error instanceof SourceError
+        && ['quota', 'logged_out', 'refused'].includes(error.code);
       session.close(classified ? error : session.abortedReason(error));
     }).finally(() => {
       session.close(session.abortedReason(new SourceError('cancelled', 'MCP session ended')));

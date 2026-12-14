@@ -22,10 +22,18 @@ import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } 
 import { withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
-import { SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { SourceError, isTimeoutAbortReason, preventReplay, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
 export const DEFAULT_TUI_TIMEOUT_MS = 30000;
+
+// Specific provider modal/status patterns safe to match while a persisted-json TUI is still
+// running so ordinary conversation prose ("not logged in", "daily limit", "403") never
+// aborts a healthy delayed transcript while real modals and policy blocks still fail fast.
+const LIVE_QUOTA_MODAL_PATTERN = /\b0\/\d+\s+hours?\s+remaining\b|\bno (?:free )?hours? (?:left|remaining)\b|\bout of free time\b|\b(?:reached|exceeded|hit)\s+(?:your\s+|the\s+)?daily limit\b|\bdaily limit (?:reached|exceeded)\b/i;
+const LIVE_LOGGED_OUT_MODAL_PATTERN = /\bpress enter to login\b|\bplease log ?in again\b|(?:we )?found an? api key but it(?:'s| appears to be) invalid|^\s*(?:│\s*)?(?:⚠\s*)?(?:error:\s*)?(?:you are )?not logged in[.!]?(?:\s*│)?\s*$/im;
+const LIVE_REFUSED_STATUS_PATTERN = /\b(?:blocked by|breaks|violat\w*|against)\s+(?:the\s+|our\s+)?usage policy\b|\brelaying requests\b|\bdid not send this message\b/i;
 
 export type {
   PreparedProviderTurn,
@@ -156,21 +164,26 @@ export async function runTui(
   };
   const terminalError = (sample: string) =>
     classifyCliError(id, stripConversationText(sample).slice(-16384), transport.errors, hooks);
-  // Live persisted-json screen checks match provider status/modal errors (auth/quota/hook refusals)
-  // against screen text outside conversation text; prompt refusals arrive via errorPath or exit.
+  // Live persisted-json screen checks match specific provider status/modal banners outside
+  // conversation text; broad prose keywords ("not logged in", "daily limit", "403") wait for
+  // errorPath, process exit, or deadline teardown so healthy replies are never misclassified.
   const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
     const statusText = stripConversationText(sample);
+    if (hasPromptPolicySignal(statusText)) return new PromptPolicyRefusal(`${id} refused the prompt`);
     for (const hook of hooks) {
       const classified = hook.classifyCliError?.(id, statusText);
       if (classified) return classified;
     }
     const patterns = transport.errors;
     if (!patterns) return undefined;
-    if (patterns.quota && new RegExp(patterns.quota, 'i').test(statusText)) {
+    if (patterns.quota && new RegExp(patterns.quota, 'i').test(statusText) && LIVE_QUOTA_MODAL_PATTERN.test(statusText)) {
       return new SourceError('quota', `${id} reported quota exhaustion`);
     }
-    if (patterns.loggedOut && new RegExp(patterns.loggedOut, 'i').test(statusText)) {
+    if (patterns.loggedOut && new RegExp(patterns.loggedOut, 'i').test(statusText) && LIVE_LOGGED_OUT_MODAL_PATTERN.test(statusText)) {
       return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+    }
+    if (patterns.refused && new RegExp(patterns.refused, 'i').test(statusText) && LIVE_REFUSED_STATUS_PATTERN.test(statusText)) {
+      return preventReplay(new SourceError('refused', `${id} refused the request`), '');
     }
     return undefined;
   };
@@ -293,7 +306,7 @@ export async function runTui(
       await delay(50, undefined, { signal: active });
     }
   } catch (error) {
-    if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
+    if ((signal.aborted && isTimeoutAbortReason(signal.reason)) || (error instanceof SourceError && error.code === 'timeout')) {
       const classified = classifyTerminal();
       if (classified.code !== 'upstream') throw classified;
     }
@@ -525,12 +538,12 @@ export class PtyMcpAppTransport {
         const startHttpMcpSession = (launch: (endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>
           this.session.runManagedSession('http', epoch, options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
             sessionTookOwnership = true;
-          });
+          }, { classifyDeadlineAbort: true });
 
         const startNativeMcpSession = (launch: (endpoint: NativeToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>
           this.session.runManagedSession('native', epoch, options.request, turnSignal, ws.timeoutMs, launch, cleanupOnce, () => {
             sessionTookOwnership = true;
-          });
+          }, { classifyDeadlineAbort: true });
 
         const context: ProviderPtyTurnContext = {
           appId: this.id,

@@ -3346,6 +3346,32 @@ process.stdin.on('data', chunk => {
     }, 250);
     return;
   }
+  if (prompt === 'EXPLAIN_NOT_LOGGED_IN') {
+    process.stdout.write('\\n> ' + prompt + '\\nReturn HTTP 401 when the user is not logged in.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Return HTTP 401 when the user is not logged in.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_DAILY_LIMIT') {
+    process.stdout.write('\\n> ' + prompt + '\\nEnforce a daily limit of 100 requests per user.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Enforce a daily limit of 100 requests per user.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL') {
+    setTimeout(() => {
+      process.stdout.write('\\nRequest blocked by usage policy\\n');
+    }, 80);
+    return;
+  }
   if (prompt === 'DEADLINE_LOGIN' || prompt === 'Say hello in one short sentence.') {
     // >16 KiB of full-screen redraw noise followed by generic 401/Unauthorized screen so only abort teardown classifies it.
     process.stdout.write('R'.repeat(20000));
@@ -3380,12 +3406,27 @@ process.stdin.on('data', chunk => {
   }, fixture, realBwrap!, 120000, undefined, { mcpToolProxy: { type: 'freebuff-client' } });
   const readTool = [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
   try {
-    // 1) Ordinary explanation of HTTP 403 Forbidden succeeds and does not false-positive as refused.
-    const explained = await source.complete(
-      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'EXPLAIN_403' }] },
-      AbortSignal.timeout(10000)
-    );
-    expect(explained.text).toContain('HTTP 403 Forbidden');
+    // 1) Delayed healthy replies mentioning "HTTP 403 Forbidden", "not logged in", or "daily limit"
+    // must succeed without false-positiving as refused, logged_out, or quota.
+    for (const [prompt, expected] of [
+      ['EXPLAIN_403', 'HTTP 403 Forbidden'],
+      ['EXPLAIN_NOT_LOGGED_IN', 'not logged in'],
+      ['EXPLAIN_DAILY_LIMIT', 'daily limit']
+    ] as const) {
+      const explained = await source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(10000)
+      );
+      expect(explained.text, prompt).toContain(expected);
+    }
+
+    // 1b) Live provider policy refusal ("Request blocked by usage policy") fast-fails as refused.
+    const refusalStarted = performance.now();
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'LIVE_POLICY_REFUSAL' }] },
+      AbortSignal.timeout(15000)
+    )).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    expect(performance.now() - refusalStarted).toBeLessThan(8000);
 
     // 2) Healthy prompt mentioning "not logged in" succeeds when echoed on screen.
     const normal = await source.complete(

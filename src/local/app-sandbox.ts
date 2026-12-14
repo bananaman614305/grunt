@@ -7,6 +7,7 @@ import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import { createGunzip } from 'node:zlib';
@@ -1070,15 +1071,6 @@ export async function validateTarGzArchive(
 ): Promise<void> {
   signal.throwIfAborted();
   const maxStreamBytes = MAX_ARCHIVE_UNCOMPRESSED_BYTES + MAX_ARCHIVE_ENTRIES * TAR_BLOCK_BYTES + 16 * 1024 * 1024;
-  const fileStream = createReadStream(archivePath);
-  const gunzip = createGunzip();
-  const onAbort = () => {
-    const err = signal.reason instanceof Error ? signal.reason : new Error('Aborted');
-    fileStream.destroy(err);
-    gunzip.destroy(err);
-  };
-  signal.addEventListener('abort', onAbort, { once: true });
-  fileStream.pipe(gunzip);
 
   const seenFiles = new Set<string>();
   let entryCount = 0;
@@ -1183,52 +1175,58 @@ export async function validateTarGzArchive(
   };
 
   try {
-    for await (const rawChunk of gunzip) {
-      const chunk = rawChunk as Buffer;
-      streamBytes += chunk.length;
-      if (streamBytes > maxStreamBytes) {
-        throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
-      }
-      if (eofReached) continue;
-      let offset = 0;
-      while (offset < chunk.length && !eofReached) {
-        if (collectMeta) {
-          const need = collectMeta.padded - collectMeta.collected;
-          const take = Math.min(need, chunk.length - offset);
-          collectMeta.chunks.push(chunk.subarray(offset, offset + take));
-          collectMeta.collected += take;
-          offset += take;
-          if (collectMeta.collected === collectMeta.padded) {
-            const payload = Buffer.concat(collectMeta.chunks).subarray(0, collectMeta.size);
-            if (collectMeta.kind === 'pax') nextPax = { ...nextPax, ...parsePaxRecords(payload) };
-            else if (collectMeta.kind === 'pax-global') globalPax = { ...globalPax, ...parsePaxRecords(payload) };
-            else nextLongName = payload.toString('utf8').replace(/\0+$/, '');
-            collectMeta = undefined;
+    await pipeline(
+      createReadStream(archivePath),
+      createGunzip(),
+      async (source: AsyncIterable<Buffer>) => {
+        for await (const chunk of source) {
+          streamBytes += chunk.length;
+          if (streamBytes > maxStreamBytes) {
+            throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
           }
-          continue;
+          if (eofReached) continue;
+          let offset = 0;
+          while (offset < chunk.length && !eofReached) {
+            if (collectMeta) {
+              const need = collectMeta.padded - collectMeta.collected;
+              const take = Math.min(need, chunk.length - offset);
+              collectMeta.chunks.push(chunk.subarray(offset, offset + take));
+              collectMeta.collected += take;
+              offset += take;
+              if (collectMeta.collected === collectMeta.padded) {
+                const payload = Buffer.concat(collectMeta.chunks).subarray(0, collectMeta.size);
+                if (collectMeta.kind === 'pax') nextPax = { ...nextPax, ...parsePaxRecords(payload) };
+                else if (collectMeta.kind === 'pax-global') globalPax = { ...globalPax, ...parsePaxRecords(payload) };
+                else nextLongName = payload.toString('utf8').replace(/\0+$/, '');
+                collectMeta = undefined;
+              }
+              continue;
+            }
+            if (skipBytes > 0) {
+              const skip = Math.min(skipBytes, chunk.length - offset);
+              skipBytes -= skip;
+              offset += skip;
+              continue;
+            }
+            if (pending.length === 0 && chunk.length - offset >= TAR_BLOCK_BYTES) {
+              processHeader(chunk.subarray(offset, offset + TAR_BLOCK_BYTES));
+              offset += TAR_BLOCK_BYTES;
+              continue;
+            }
+            const need = TAR_BLOCK_BYTES - pending.length;
+            const take = Math.min(need, chunk.length - offset);
+            pending = pending.length ? Buffer.concat([pending, chunk.subarray(offset, offset + take)]) : Buffer.from(chunk.subarray(offset, offset + take));
+            offset += take;
+            if (pending.length === TAR_BLOCK_BYTES) {
+              const header = pending;
+              pending = Buffer.alloc(0);
+              processHeader(header);
+            }
+          }
         }
-        if (skipBytes > 0) {
-          const skip = Math.min(skipBytes, chunk.length - offset);
-          skipBytes -= skip;
-          offset += skip;
-          continue;
-        }
-        if (pending.length === 0 && chunk.length - offset >= TAR_BLOCK_BYTES) {
-          processHeader(chunk.subarray(offset, offset + TAR_BLOCK_BYTES));
-          offset += TAR_BLOCK_BYTES;
-          continue;
-        }
-        const need = TAR_BLOCK_BYTES - pending.length;
-        const take = Math.min(need, chunk.length - offset);
-        pending = pending.length ? Buffer.concat([pending, chunk.subarray(offset, offset + take)]) : Buffer.from(chunk.subarray(offset, offset + take));
-        offset += take;
-        if (pending.length === TAR_BLOCK_BYTES) {
-          const header = pending;
-          pending = Buffer.alloc(0);
-          processHeader(header);
-        }
-      }
-    }
+      },
+      { signal }
+    );
     if (collectMeta || skipBytes > 0 || pending.length > 0 || entryCount === 0) {
       throw new SourceError('refused', 'Could not parse archive entry metadata');
     }
@@ -1243,10 +1241,6 @@ export async function validateTarGzArchive(
     if (error instanceof SourceError) throw error;
     signal.throwIfAborted();
     throw new SourceError('refused', 'Could not parse archive entry metadata');
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    fileStream.destroy();
-    gunzip.destroy();
   }
 }
 
