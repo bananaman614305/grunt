@@ -1,4 +1,5 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
+import { hashPrivateFiles, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
@@ -180,6 +181,10 @@ export class LiveKit implements Source {
       if (request.imageInput) throw new SourceError('upstream', 'LiveKit requires text input');
       if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'LiveKit requires function tools');
       const { paths, receipt } = await this.ready(); signal.throwIfAborted();
+      const credentialVersion = await hashPrivateFiles([
+        join(this.options.directory ?? configRoot(), 'livekit', 'free-build.json'),
+        join(homedir(), '.livekit', 'cli-config.yaml')
+      ]);
       const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt]);
       let token: string;
       if (this.cachedToken && this.cachedToken.key === cacheKey && this.now < this.cachedToken.expiresAt) {
@@ -193,9 +198,12 @@ export class LiveKit implements Source {
         this.cachedToken = { token, key: cacheKey, expiresAt: this.now + LIVEKIT_TOKEN_TTL_MS };
       }
       signal.throwIfAborted();
+      if (credentialVersion) recordVerifiedCredential(this.id, credentialVersion);
       const source = new FreeApi('livekit', { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model, timeout: this.options.timeout ?? 180000,
         loadGrant: async () => ({ base_url: LIVEKIT_GATEWAY, token }) });
-      try { return await source.complete({ ...request, model: this.id }, signal, touchProgress); }
+      try {
+        return await withVerifiedCredentialCapture(() => {}, () => source.complete({ ...request, model: this.id }, signal, touchProgress), { forward: false });
+      }
       finally { await source.close(); }
     } catch (error) {
       if (error instanceof SourceError && (error.code === 'logged_out' || error.diagnostics?.httpStatus === 401)) {

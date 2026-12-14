@@ -1,5 +1,6 @@
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { diagnosticFetch, observeAttemptDispatch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
@@ -10,7 +11,7 @@ import { classifyHttpFailure } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { clampMaxTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
-import { readVaultGrant } from './vault.js';
+import { credentialFingerprint, readVaultGrant } from './vault.js';
 
 export const NVIDIA_DEEPSEEK = 'deepseek-ai/deepseek-v4.1-flash';
 export interface NvidiaGrant { base_url: string; token: string }
@@ -89,6 +90,7 @@ export class Nvidia implements Source {
       // This grant is bound to integrate.api.nvidia.com. There is no local
       // aggregator or secondary provider that could answer or spend paid quota.
       observeAttemptDispatch({ model: NVIDIA_DEEPSEEK, account: 'vaulted', maxOutputTokens: maxTokens });
+      recordVerifiedCredential(this.id, credentialFingerprint(grant));
       response = await diagnosticFetch(this.fetcher, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },

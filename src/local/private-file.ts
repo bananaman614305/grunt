@@ -38,6 +38,12 @@ export async function readPrivateFileSnapshotUnlocked(path: string): Promise<Buf
   }
 }
 
+export async function hashPrivateFiles(paths: readonly string[]): Promise<string | undefined> {
+  const hashes = await Promise.all(paths.map(async filePath => hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath))));
+  if (hashes.every(hash => hash === undefined)) return undefined;
+  return createHash('sha256').update(hashes.map(hash => hash ?? '').join(':')).digest('hex');
+}
+
 function isSqliteBusy(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const code = 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';

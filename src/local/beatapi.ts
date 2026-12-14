@@ -1,3 +1,4 @@
+import { recordVerifiedCredential } from './attempt-context.js';
 import { providerLiveness } from './provider-liveness.js';
 import { bundledRegistry, type Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
@@ -394,6 +395,7 @@ export class BeatAPI implements Source {
         const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
         awaitingInferenceResponse = true;
         observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
+        recordVerifiedCredential(this.id, credentialFingerprint({ base_url: grant.base_url, token: grant.token }));
         liveness?.awaitAcceptance();
         const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,

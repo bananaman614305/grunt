@@ -10,9 +10,8 @@ import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { AccountParkingReason, ModelRequest, Source } from './source-contract.js';
 import { AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, NO_CREDIT_REASON, observeAvailabilityFailure, parkedAccountError, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
-import { recordVerifiedCredential } from './attempt-context.js';
 import { currentDiagnosticContext } from './diagnostic-types.js';
-import { credentialFingerprint, withNamedLock } from './vault.js';
+import { withNamedLock } from './vault.js';
 
 // Confirmed account bans and billing gates block routing until the user re-adds the provider.
 // Ambiguous routed refusals get a short automatic-routing bench. A success or
@@ -252,7 +251,6 @@ export class RefusalSource extends DelegatingSource {
     const parkedAtStart = parkingReason(atStart);
     if (parkedAtStart) throw parkedAccountError(parkedAtStart);
     const sentGrant = (await activeProviderCredential(this.id, this.directory))?.grant;
-    if (sentGrant) recordVerifiedCredential(this.id, credentialFingerprint(sentGrant));
     signal.throwIfAborted();
     const parked = this.accountParked();
     if (parked) throw parkedAccountError(parked);

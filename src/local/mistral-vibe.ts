@@ -1,4 +1,5 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { recordVerifiedCredential } from './attempt-context.js';
+import { hashPrivateFiles, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
@@ -297,6 +298,8 @@ export class MistralVibe implements Source {
         VIBE_SESSION_LOGGING: '{"enabled":false,"generate_titles":false}' };
       const tools = endpoint ? ['--auto-approve', ...mcpTools.flatMap(name => ['--enabled-tools', name])] : ['--disabled-tools', '*'];
       observeAttemptDispatch({ model: MISTRAL_VIBE_WIRE_MODEL, account: 'local_session', maxOutputTokens: cap });
+      const credentialVersion = await hashPrivateFiles([join(paths.home, 'free-plan.json'), join(paths.home, '.env')]);
+      if (credentialVersion) recordVerifiedCredential(this.id, credentialVersion);
       const run = async (socketPath?: string, apiBase = MISTRAL_VIBE_API) => {
         const result = await runMistralVibeProcess(this.options.binary ?? paths.binary, ['--model', MISTRAL_VIBE_MODEL,
           ...(socketPath ? ['--agent-socket', socketPath] : []), ...tools, '--prompt-file', promptFile,

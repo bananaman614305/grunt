@@ -148,9 +148,10 @@ const verifiedCredentialStorage = new AsyncLocalStorage<VerifiedCredentialRecord
  */
 export function withVerifiedCredentialCapture<T>(
   onCapture: VerifiedCredentialRecorder,
-  work: () => T
+  work: () => T,
+  options?: { forward?: boolean }
 ): T {
-  const parent = verifiedCredentialStorage.getStore();
+  const parent = options?.forward === false ? undefined : verifiedCredentialStorage.getStore();
   return verifiedCredentialStorage.run((id, version) => {
     onCapture(id, version);
     parent?.(id, version);

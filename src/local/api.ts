@@ -12,7 +12,7 @@ import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredMode
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
-import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
+import { currentStreamReplyId, takeBufferedStreamReasoning, withVerifiedCredentialCapture } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
 import type { StreamTextObserver } from './attempt-context.js';
@@ -348,7 +348,15 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const local = request.requireImage || request.expectedFunctionCall || request.setupProbe ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
-      const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
+      const verifiedVersions = new Map<string, string>();
+      const verifyingAtStart = new Set(sources.verifying);
+      const requestedVerifiedVersion = c.req.header('X-Grunt-Verify-Credential') === '1';
+      const captureVerifiedVersion = requestedVerifiedVersion || verifyingAtStart.size > 0;
+      const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined
+        ? (captureVerifiedVersion
+          ? withVerifiedCredentialCapture((sourceId, version) => { verifiedVersions.set(sourceId, version); }, () => sources.complete(request, signal, onStreamText))
+          : sources.complete(request, signal, onStreamText))
+        : Promise.resolve({ text: local });
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
@@ -357,7 +365,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (qualification && source === request.model && sources.qualificationConfig(source) === qualification) {
           c.header('X-Grunt-Adapter-SHA256', qualification);
         }
-        if (source) c.header('X-Grunt-Source', source);
+        if (source) {
+          c.header('X-Grunt-Source', source);
+          const verifiedVersion = verifiedVersions.get(source);
+          if (verifiedVersion && (requestedVerifiedVersion || verifyingAtStart.has(source) || sources.verifying.has(source))) {
+            c.header('X-Grunt-Verified-Credential-Version', verifiedVersion);
+          }
+        }
         if (model) c.header('X-Grunt-Model', model);
         c.header('X-Grunt-Pool-State', sources.poolState());
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));

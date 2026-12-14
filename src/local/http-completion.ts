@@ -2,8 +2,9 @@
 // for OpenAI-compatible chat completions. FreeApi and both DeclarativeApi
 // modes (compatible and promotional) describe their differences as a policy
 // and run the same steps here.
-import { emitStreamReasoning, emitStreamText, hasEmittedStreamText } from './attempt-context.js';
+import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, recordVerifiedCredential } from './attempt-context.js';
 import { attachCredentialFingerprint } from './dead-key.js';
+import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { createActivityTimeout, readBoundedJson, readBoundedText } from './http-transport.js';
@@ -243,6 +244,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
     try {
       observeAttemptDispatch(spec.dispatch);
       spec.beforeDispatch?.();
+      if (spec.grant) recordVerifiedCredential(source, credentialFingerprint(spec.grant));
       response = await diagnosticFetch(spec.fetcher, source, 'chat.completions', spec.stream)(spec.url, {
         method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
       });

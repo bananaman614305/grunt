@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { access, lstat, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -5,6 +6,7 @@ import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
@@ -39,7 +41,11 @@ async function readOptional(path: string) {
   }
 }
 
-async function openCodeLogin(directory: string) {
+export function openCodeCredentialVersion(source: 'free' | 'native', key: string): string {
+  return createHash('sha256').update(`opencode:${source}:${key}`).digest('hex');
+}
+
+async function openCodeLogin(directory: string): Promise<{ auth: Record<string, unknown>; version?: string }> {
   // Import the Zen login only. An old Grunt grant may include the former
   // relay URL, which must never become the app's provider endpoint.
   const grant = join(directory, 'opencode-free.json');
@@ -49,11 +55,20 @@ async function openCodeLogin(directory: string) {
   });
   if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
     const key = parse(await readOptional(grant))?.provider?.opencode?.options?.apiKey;
-    if (typeof key === 'string' && key) return { opencode: { type: 'api', key } };
+    if (typeof key === 'string' && key) {
+      return { auth: { opencode: { type: 'api', key } }, version: openCodeCredentialVersion('free', key) };
+    }
   }
   const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
   const login = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(data, 'opencode', 'auth.json')))?.opencode;
-  return login?.type === 'api' && typeof login.key === 'string' ? { opencode: { type: 'api', key: login.key } } : {};
+  if (login?.type === 'api' && typeof login.key === 'string') {
+    return { auth: { opencode: { type: 'api', key: login.key } }, version: openCodeCredentialVersion('native', login.key) };
+  }
+  return { auth: {} };
+}
+
+export async function readOpenCodeLoginVersion(directory: string): Promise<string | undefined> {
+  return (await openCodeLogin(directory)).version;
 }
 
 export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRegistry, signupModel?: string) {
@@ -71,9 +86,11 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
+      const login = signupModel === undefined ? await openCodeLogin(directory) : { auth: {} };
+      if (login.version) recordVerifiedCredential('opencode', login.version);
       return {
         ...env,
-        OPENCODE_AUTH_CONTENT: JSON.stringify(signupModel === undefined ? await openCodeLogin(directory) : {}),
+        OPENCODE_AUTH_CONTENT: JSON.stringify(login.auth),
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),

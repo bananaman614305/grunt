@@ -24,7 +24,6 @@ import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRo
 import { BROWSER_CONCURRENCY, SETUP_CONCURRENCY } from './parallel.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { setupFailureReason } from './setup-failure.js';
-import { readEffectiveCredentialVersion } from './signup-attempt.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { activeProviderCredential } from './provider-grant.js';
 import { isDeadGrant } from './dead-key.js';
@@ -164,7 +163,6 @@ export function start(env = process.env) {
       const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
       let capturedVersion: string | undefined;
       try {
-        const beforeVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
         await withVerifiedCredentialCapture((sourceId, version) => {
           if (sourceId === id) capturedVersion = version;
         }, () => sources.complete({
@@ -182,8 +180,7 @@ export function start(env = process.env) {
             return { ok: false, reason: 'key test failed' };
           }
         }
-        const credentialVersion = capturedVersion ?? beforeVersion ?? await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
-        return { ok: true, ...(credentialVersion ? { credentialVersion } : {}) };
+        return { ok: true, ...(capturedVersion ? { credentialVersion: capturedVersion } : {}) };
       } catch (error) {
         signal.throwIfAborted();
         if (error instanceof SourceError && error.code === 'quota') {
@@ -293,26 +290,6 @@ export function start(env = process.env) {
         if (setupComplete) await sync.load();
         await refreshSession(statusRequest && !setupComplete);
       }
-    }
-    if (request.method === 'POST' && path === '/v1/chat/completions' && sources.verifying.size > 0) {
-      const captured = new Map<string, string>();
-      const preVersions = new Map<string, string | undefined>();
-      for (const verifyingId of sources.verifying) {
-        preVersions.set(verifyingId, await readEffectiveCredentialVersion(verifyingId, directory).catch(() => undefined));
-      }
-      const response = await withVerifiedCredentialCapture((sourceId, version) => {
-        captured.set(sourceId, version);
-      }, () => app.fetch(request));
-      const answered = response.headers.get('x-grunt-source');
-      if (response.ok && answered && sources.verifying.has(answered)) {
-        const version = captured.get(answered) ?? preVersions.get(answered);
-        if (version) {
-          const headers = new Headers(response.headers);
-          headers.set('x-grunt-verified-credential-version', version);
-          return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-        }
-      }
-      return response;
     }
     return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));

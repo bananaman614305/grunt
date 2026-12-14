@@ -1,5 +1,6 @@
+import { recordVerifiedCredential } from './attempt-context.js';
 import { providerLiveness } from './provider-liveness.js';
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { hashPrivateFiles, hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
@@ -389,6 +390,11 @@ export class Perch implements Source {
       if (!session.identity || session.identity.email !== r.email) throw eligibilityError();
       inferenceStarted = true;
       observeAttemptDispatch({ account: 'local_session' });
+      const credentialVersion = await hashPrivateFiles([
+        join(this.directory, 'perch', 'free-plan.json'),
+        join(this.directory, 'perch', 'auth', 'cli-auth-session.json')
+      ]);
+      if (credentialVersion) recordVerifiedCredential(this.id, credentialVersion);
       const result = object(await session.acp.request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: prompt }] }));
       signal.throwIfAborted();
       if (result.stopReason === 'refusal') throw new PromptPolicyRefusal('Perch refused the prompt');

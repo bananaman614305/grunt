@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import { createLocalApp } from './api.js';
+import * as sandbox from './app-sandbox.js';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { clearDeadKeysIfUnchanged, clearSupersededDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, readDeadKeyHash, readDeadKeys, recordDeadKey } from './dead-key.js';
@@ -15,6 +17,9 @@ import { setupFallbacks } from './fallback-setup.js';
 import { FreePi, FREEPI_BASE, FREEPI_MODEL } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
+import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
+import { openCodeApp } from './opencode-app.js';
+import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
 import { hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceRecovery } from './recovery.js';
@@ -22,11 +27,11 @@ import { beginSetupSession, readSetupSession } from './setup-session.js';
 import type { SetupSession } from './setup-session.js';
 import { BrowserSquire } from './setup.js';
 import type { SetupSquire } from './setup-squire.js';
-import { runSignupAttempt } from './signup-attempt.js';
+import { readEffectiveCredentialVersion, runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult } from './signup-attempt.js';
 import { SourceError, Sources } from './source.js';
 import type { Source } from './source-contract.js';
-import { readVaultGrant, withVaultLock, writeVaultEntry } from './vault.js';
+import { credentialFingerprint, readVaultGrant, withVaultLock, writeVaultEntry } from './vault.js';
 import { checkFallbackServices, wizard } from './wizard.js';
 
 const directories: string[] = [];
@@ -408,9 +413,12 @@ describe('SignupAttempt unified lifecycle owner', () => {
         installService: async () => {},
         checkService: async () => {},
         checkServiceSources: async () => {},
-        checkFallbackServices: async (unavailable, _port, _notify, ids) => {
+        checkFallbackServices: async (unavailable, _port, _notify, ids, wait) => {
           if (ids[0] === 'kilo' && ++kiloChecks === 1) {
             unavailable.push('kilo');
+          } else if (ids[0] === 'kilo') {
+            const version = await readEffectiveCredentialVersion('kilo', dir);
+            if (version) wait?.onVerifiedCredential?.('kilo', version);
           }
         },
         smokeTest: async () => {},
@@ -572,7 +580,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
             ...(state.background ? { background: true } : {})
           });
         }
-        return { ok: true };
+        const credentialVersion = await readEffectiveCredentialVersion(id, dir);
+        return { ok: true, ...(credentialVersion ? { credentialVersion } : {}) };
       }
     });
     recovery.queueResignup('kilo');
@@ -710,7 +719,10 @@ describe('SignupAttempt unified lifecycle owner', () => {
       connect: async () => {},
       run: async () => {},
       notify: () => {},
-      verifyAttempt: async () => ({ ok: true })
+      verifyAttempt: async () => ({
+        ok: true,
+        credentialVersion: await readEffectiveCredentialVersion('kilo', dir)
+      })
     });
     expect(passedOutcome).toEqual({ unavailable: [] });
     await expect(readVaultGrant('kilo', dir)).resolves.toMatchObject({ token: 'new-good-kilo-key', source: 'squire' });
@@ -1115,7 +1127,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
             if (!response.ok) return { ok: false, reason: 'empty completion' };
             const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
             const text = body.choices?.[0]?.message?.content?.trim() ?? '';
-            return text ? { ok: true } : { ok: false, reason: 'empty completion' };
+            const credentialVersion = await readEffectiveCredentialVersion('kilo', dir);
+            return text ? { ok: true, ...(credentialVersion ? { credentialVersion } : {}) } : { ok: false, reason: 'empty completion' };
           } finally {
             sources.verifying.delete('kilo');
             sources.pending.delete('kilo');
@@ -1159,7 +1172,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
             expect(response.status).toBe(200);
             const body = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
             const text = body.choices?.[0]?.message?.content?.trim() ?? '';
-            return text ? { ok: true } : { ok: false, reason: 'empty completion' };
+            const credentialVersion = await readEffectiveCredentialVersion('kilo', dir);
+            return text ? { ok: true, ...(credentialVersion ? { credentialVersion } : {}) } : { ok: false, reason: 'empty completion' };
           } finally {
             sources.verifying.delete('kilo');
             sources.pending.delete('kilo');
@@ -1449,7 +1463,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
         await writeBeatAPIGrant(attemptGrant, dir);
         return { status: 'acquired' };
       },
-      verify: async () => ({ ok: true })
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('beatapi', dir) })
     });
 
     expect(replacedResult).toEqual({
@@ -1489,7 +1503,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
         await writeBeatAPIGrant(attemptGrant, dir2);
         return { status: 'acquired' };
       },
-      verify: async () => ({ ok: true })
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('beatapi', dir2) })
     });
 
     expect(rejectedResult).toEqual({
@@ -1543,9 +1557,10 @@ describe('SignupAttempt unified lifecycle owner', () => {
       skipPreflight: true,
       acquire: async () => ({ reused: true }),
       verify: async () => {
+        const credentialVersion = await readEffectiveCredentialVersion(id, dir);
         if (++verifiedCount === 2) releaseBoth();
         await bothVerified;
-        return { ok: true };
+        return { ok: true, ...(credentialVersion ? { credentialVersion } : {}) };
       }
     });
 
@@ -1599,8 +1614,9 @@ describe('SignupAttempt unified lifecycle owner', () => {
       skipPreflight: true,
       acquire: async () => ({ reused: true }),
       verify: async () => {
+        const credentialVersion = await readEffectiveCredentialVersion('nvidia', dir);
         verifyDone = true;
-        return { ok: true };
+        return { ok: true, ...(credentialVersion ? { credentialVersion } : {}) };
       }
     });
 
@@ -1836,7 +1852,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
         await writeBeatAPIGrant(grant, dir);
         return { status: 'acquired' };
       },
-      verify: async () => ({ ok: true })
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('beatapi', dir) })
     });
 
     expect(result).toEqual({
@@ -1876,7 +1892,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
       session: racingSession,
       skipPreflight: true,
       acquire: async () => ({ reused: true }),
-      verify: async () => ({ ok: true })
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('opencode', dir) })
     });
 
     expect(result).toEqual({
@@ -2015,7 +2031,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
         await writeBeatAPIGrant(grant, dir);
         return { status: 'acquired' };
       },
-      verify: async () => ({ ok: true })
+      verify: async () => ({ ok: true, credentialVersion: await readEffectiveCredentialVersion('beatapi', dir) })
     });
 
     await closePromise;
@@ -2026,5 +2042,216 @@ describe('SignupAttempt unified lifecycle owner', () => {
       stage: 'commit'
     });
     expect((await readBeatAPIGrant(dir)).token).toBe('beatapi-session-close-cutoff-token');
+  });
+
+  it('refuses to admit NVIDIA original vault key when the probe dispatched a temporary replacement after RefusalSource (ABA)', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['nvidia']);
+    const originalGrant = { base_url: 'https://integrate.api.nvidia.com', token: 'nvapi-original-unverified' };
+    const replacementGrant = { base_url: 'https://integrate.api.nvidia.com', token: 'nvapi-temporary-verified' };
+    await writeVaultEntry('nvidia', { api_key: originalGrant.token, origin: originalGrant.base_url, source: 'local' }, dir);
+
+    const observedAuth: string[] = [];
+    let swapped = false;
+    const nvidia = new Nvidia({
+      directory: dir,
+      loadGrant: async () => {
+        // Swap right when Nvidia builds its request (after RefusalSource.complete already ran).
+        if (!swapped) {
+          swapped = true;
+          await writeVaultEntry('nvidia', { api_key: replacementGrant.token, origin: replacementGrant.base_url, source: 'local' }, dir);
+        }
+        const vaulted = await readVaultGrant('nvidia', dir);
+        if (!vaulted) throw new Error('missing vault entry');
+        return { base_url: vaulted.base_url, token: vaulted.token };
+      },
+      fetcher: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith('/v1/models')) {
+          return Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] });
+        }
+        observedAuth.push(new Headers(init?.headers).get('authorization') ?? '');
+        return Response.json({
+          choices: [{ message: { role: 'assistant', content: 'ready' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 4, completion_tokens: 2 }
+        });
+      }
+    });
+    const sources = new Sources([new RefusalSource(nvidia, dir)]);
+    const session = await beginSetupSession(dir, ['nvidia']);
+    sessions.push(session);
+
+    try {
+      const result = await runSignupAttempt({
+        id: 'nvidia',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('nvidia');
+          sources.verifying.add('nvidia');
+          try {
+            await sources.complete({
+              model: 'nvidia',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('nvidia');
+            sources.pending.delete('nvidia');
+            // Restore original unverified key before lease release (ABA).
+            await writeVaultEntry('nvidia', { api_key: originalGrant.token, origin: originalGrant.base_url, source: 'local' }, dir);
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(observedAuth).toEqual([`Bearer ${replacementGrant.token}`]);
+      expect(result).toEqual({
+        id: 'nvidia',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('nvidia')).toBe(true);
+      expect(credentialFingerprint(originalGrant)).not.toBe(credentialFingerprint(replacementGrant));
+    } finally {
+      await sources.close();
+    }
+  });
+
+  it('refuses to admit OpenCode original native login when launchEnv injected a temporary replacement (ABA)', async () => {
+    const dir = await tempDir();
+    const xdgData = await tempDir('grunt-oc-aba-xdg-');
+    vi.stubEnv('XDG_DATA_HOME', xdgData);
+    vi.stubEnv('OPENCODE_AUTH_CONTENT', '');
+    await recordDataSharingConsent(dir, ['opencode']);
+    const authPath = join(xdgData, 'opencode', 'auth.json');
+    await mkdir(join(xdgData, 'opencode'), { recursive: true, mode: 0o700 });
+    await writeFile(authPath, JSON.stringify({ opencode: { type: 'api', key: 'oc-orig-unverified' } }), { mode: 0o600 });
+
+    const installed = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'opencode');
+    if (!isDeclarativeAppAdapter(installed)) throw new Error('Missing OpenCode app adapter');
+    const paths = await sandbox.prepareAppDirectories('opencode', dir);
+    await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+    const fakeBin = join(paths.pkg, 'opencode');
+    const observedReplies: string[] = [];
+    const fakeAcp = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const readline = require("node:readline");',
+      `fs.writeFileSync(path.join(process.cwd(), ${JSON.stringify(OPENCODE_RUNTIME_READY_FILE)}), "ready");`,
+      'const auth = JSON.parse(process.env.OPENCODE_AUTH_CONTENT || "{}");',
+      'const key = auth.opencode && auth.opencode.key || "";',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", line => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
+      '  else if (msg.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));',
+      '  else if (msg.method === "session/set_config_option") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));',
+      '  else if (msg.method === "session/prompt") {',
+      '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ready:" + key } } } }));',
+      '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
+      '  }',
+      '});'
+    ].join('\n');
+    await writeFile(fakeBin, fakeAcp, { mode: 0o755 });
+    await sandbox.writeAppState('opencode', {
+      version: 1,
+      binaryRelPath: 'opencode',
+      installedAt: '2026-12-06T00:00:00Z',
+      installerFingerprint: sandbox.installerFingerprint(installed.declarativeApp.installer)
+    }, dir);
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      opencode: {
+        models: {
+          'big-pickle': { id: 'big-pickle', cost: { input: 0, output: 0 }, limit: { context: 200000 } }
+        }
+      }
+    })));
+
+    const source = openCodeApp(dir, () => ['big-pickle']);
+    const sources = new Sources([new RefusalSource(source, dir)]);
+    const session = await beginSetupSession(dir, ['opencode']);
+    sessions.push(session);
+
+    try {
+      const result = await runSignupAttempt({
+        id: 'opencode',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          // Temporarily swap native auth.json for the probe, then restore original before release (ABA).
+          await writeFile(authPath, JSON.stringify({ opencode: { type: 'api', key: 'oc-temp-verified' } }), { mode: 0o600 });
+          sources.pending.add('opencode');
+          sources.verifying.add('opencode');
+          try {
+            const reply = await sources.complete({
+              model: 'opencode',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+            observedReplies.push(reply.text);
+            expect(reply.text).toBe('ready:oc-temp-verified');
+          } finally {
+            sources.verifying.delete('opencode');
+            sources.pending.delete('opencode');
+            await writeFile(authPath, JSON.stringify({ opencode: { type: 'api', key: 'oc-orig-unverified' } }), { mode: 0o600 });
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(observedReplies).toEqual(['ready:oc-temp-verified']);
+      expect(result).toEqual({
+        id: 'opencode',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('opencode')).toBe(true);
+    } finally {
+      await sources.close();
+    }
+  });
+
+  it('requires a dispatch-derived credential version for credential-backed admission', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['nvidia']);
+    await writeVaultEntry('nvidia', { api_key: 'nvapi-needs-dispatch-proof', origin: 'https://integrate.api.nvidia.com', source: 'local' }, dir);
+    const session = await beginSetupSession(dir, ['nvidia']);
+    sessions.push(session);
+
+    const result = await runSignupAttempt({
+      id: 'nvidia',
+      directory: dir,
+      session,
+      skipPreflight: true,
+      acquire: async () => ({ reused: true }),
+      verify: async () => ({ ok: true })
+    });
+
+    expect(result).toEqual({
+      id: 'nvidia',
+      status: 'failed',
+      reused: false,
+      reason: 'credential verification did not report a dispatched version',
+      stage: 'commit'
+    });
+    expect((await readSetupSession(dir))?.pending.has('nvidia')).toBe(true);
   });
 });

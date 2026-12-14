@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash } from 'node:crypto';
-import { lstat, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
@@ -10,7 +9,8 @@ import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
-import { hasOwnerMode, hashFileBuffer, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { readOpenCodeLoginVersion } from './opencode-app.js';
+import { hashFileBuffer, hashPrivateFiles, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
@@ -87,6 +87,8 @@ export interface SignupAttemptOptions {
   notify?: (line: string) => void;
   onStarted?: (id: string) => void;
   skipPreflight?: boolean;
+  /** True when explicitly verifying unauthenticated/anonymous access rather than a stored credential. */
+  anonymous?: boolean;
   preferDirectFailureReason?: boolean;
   acquire: (context: SignupAttemptContext) => Promise<SignupAttemptAcquireResult | void>;
   verify?: (input: { id: string; reused: boolean; signal: AbortSignal }) => Promise<SignupAttemptVerifyResult | void>;
@@ -363,33 +365,6 @@ function providerCredentialFiles(id: string, directory: string): string[] {
   return [...new Set(files.map(filePath => resolve(filePath)))];
 }
 
-async function readOpenCodeEffectiveVersion(directory: string): Promise<string | undefined> {
-  const parseJson = (text: string | undefined): Record<string, unknown> | undefined => {
-    if (!text) return undefined;
-    try {
-      const value = JSON.parse(text);
-      return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-    } catch { return undefined; }
-  };
-  const grantPath = join(directory, 'opencode-free.json');
-  const metadata = await lstat(grantPath).catch(() => undefined);
-  if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
-    const raw = (await readPrivateFileSnapshotUnlocked(grantPath))?.toString('utf8');
-    const provider = parseJson(raw)?.provider as Record<string, unknown> | undefined;
-    const opencode = provider?.opencode as Record<string, unknown> | undefined;
-    const options = opencode?.options as Record<string, unknown> | undefined;
-    if (typeof options?.apiKey === 'string' && options.apiKey) {
-      return createHash('sha256').update(`opencode:free:${options.apiKey}`).digest('hex');
-    }
-  }
-  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(openCodeNativeAuthPath()))?.toString('utf8');
-  const login = parseJson(authText)?.opencode as Record<string, unknown> | undefined;
-  if (login?.type === 'api' && typeof login.key === 'string') {
-    return createHash('sha256').update(`opencode:native:${login.key}`).digest('hex');
-  }
-  return undefined;
-}
-
 /**
  * Returns a secret-free version digest of the credential currently effective
  * for `id` in `directory` (covering vault/receipt grants, Free-Pi tokens,
@@ -401,14 +376,29 @@ export async function readEffectiveCredentialVersion(id: string, directory: stri
     return token ? freePiCredentialVersion(token) : undefined;
   }
   if (id === 'opencode') {
-    return readOpenCodeEffectiveVersion(directory);
+    return readOpenCodeLoginVersion(directory).catch(() => undefined);
+  }
+  if (id === 'livekit') {
+    return hashPrivateFiles([
+      join(directory, 'livekit', 'free-build.json'),
+      join(homedir(), '.livekit', 'cli-config.yaml')
+    ]);
+  }
+  if (id === 'mistral-vibe') {
+    return hashPrivateFiles([
+      join(directory, 'mistral-vibe', 'free-plan.json'),
+      join(directory, 'mistral-vibe', '.env')
+    ]);
+  }
+  if (id === 'perch') {
+    return hashPrivateFiles([
+      join(directory, 'perch', 'free-plan.json'),
+      join(directory, 'perch', 'auth', 'cli-auth-session.json')
+    ]);
   }
   const grantFp = await installedCredentialFingerprint(id, directory).catch(() => undefined);
   if (grantFp) return grantFp;
-  const files = providerCredentialFiles(id, directory);
-  const hashes = await Promise.all(files.map(async filePath => hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath))));
-  if (hashes.every(hash => hash === undefined)) return undefined;
-  return createHash('sha256').update(hashes.map(hash => hash ?? '').join(':')).digest('hex');
+  return hashPrivateFiles(providerCredentialFiles(id, directory));
 }
 
 /**
@@ -660,7 +650,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         reportedVerifyCredentialVersion = verification.credentialVersion;
       }
     }
-    const expectedEffectiveVersion = reportedVerifyCredentialVersion ?? capturedVerifyCredentialVersion ?? preVerifyEffectiveVersion;
+    const dispatchVerifiedVersion = reportedVerifyCredentialVersion ?? capturedVerifyCredentialVersion;
 
     // Stage 4: Commit / Release
     if (attemptSignal.aborted) {
@@ -704,11 +694,22 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
             return { ok: false, reason: 'credential changed during verification' };
           }
         }
-        if (expectedEffectiveVersion !== undefined) {
-          const currentEffectiveVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
-          if (currentEffectiveVersion !== expectedEffectiveVersion) {
+        const currentEffectiveVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
+        if (options.verify) {
+          if (!options.anonymous && currentEffectiveVersion !== undefined) {
+            if (dispatchVerifiedVersion === undefined) {
+              return { ok: false, reason: 'credential verification did not report a dispatched version' };
+            }
+            if (currentEffectiveVersion !== dispatchVerifiedVersion) {
+              return { ok: false, reason: 'credential changed during verification' };
+            }
+          } else if (dispatchVerifiedVersion !== undefined && currentEffectiveVersion !== dispatchVerifiedVersion) {
+            return { ok: false, reason: 'credential changed during verification' };
+          } else if (!options.anonymous && preVerifyEffectiveVersion !== undefined && currentEffectiveVersion !== preVerifyEffectiveVersion) {
             return { ok: false, reason: 'credential changed during verification' };
           }
+        } else if (preVerifyEffectiveVersion !== undefined && currentEffectiveVersion !== preVerifyEffectiveVersion) {
+          return { ok: false, reason: 'credential changed during verification' };
         }
         if (verifiedFingerprint !== undefined) {
           const currentFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);

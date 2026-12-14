@@ -593,7 +593,7 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': '1', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
             body: JSON.stringify({ model: source, cwd: directory, messages: [{ role: 'user', content: `Reply only: grunt is ready (${source}). Do not use tools or change files. Check ${attempt}.` }], stream: false, max_tokens: 256 }),
             signal: AbortSignal.any([AbortSignal.timeout(120000), ...(wait.signal ? [wait.signal] : [])])
           });
@@ -1077,6 +1077,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           session: session!,
           signal: session!.signal,
           skipPreflight: true,
+          anonymous: true,
           acquire: async () => ({ reused: true }),
           verify: ({ signal }) => verifyProvider('kilo', signal, 'Checking free provider (kilo)')
         });
