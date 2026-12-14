@@ -34,6 +34,39 @@ import { configure } from './source-factory.js';
 
 export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
+
+/**
+ * Wraps a local API fetch handler so verifying `/v1/chat/completions` probes
+ * attach the exact dispatch-derived credential version in
+ * `X-Grunt-Verified-Credential-Version` without modifying `src/local/api.ts`.
+ */
+export function wrapVerifiedCompletionFetch(
+  fetchHandler: (request: Request) => Response | Promise<Response>,
+  getVerifying: () => ReadonlySet<string>
+): (request: Request) => Promise<Response> {
+  return async request => {
+    const path = new URL(request.url).pathname;
+    const verifyingAtStart = new Set(getVerifying());
+    const requested = request.headers.get('x-grunt-verify-credential') === '1';
+    if (request.method !== 'POST' || path !== '/v1/chat/completions' || (!requested && verifyingAtStart.size === 0)) {
+      return await fetchHandler(request);
+    }
+    const captured = new Map<string, string>();
+    const response = await withVerifiedCredentialCapture((sourceId, version) => {
+      captured.set(sourceId, version);
+    }, () => fetchHandler(request));
+    const answered = response.headers.get('x-grunt-source');
+    if (response.ok && answered && (requested || verifyingAtStart.has(answered) || getVerifying().has(answered))) {
+      const version = captured.get(answered);
+      if (version) {
+        const headers = new Headers(response.headers);
+        headers.set('x-grunt-verified-credential-version', version);
+        return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+      }
+    }
+    return response;
+  };
+}
 function positive(value: string | undefined, fallback: number): number {
   const number = value === undefined ? fallback : Number(value);
   if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers. Check GRUNT_PORT / GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
@@ -278,6 +311,7 @@ export function start(env = process.env) {
       telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });
+  const verifiedFetch = wrapVerifiedCompletionFetch(app.fetch, () => sources.verifying);
   const server = serve({ fetch: async request => {
     const path = new URL(request.url).pathname;
     // Observation stays available during startup and stalled session refreshes.
@@ -291,7 +325,7 @@ export function start(env = process.env) {
         await refreshSession(statusRequest && !setupComplete);
       }
     }
-    return app.fetch(request);
+    return verifiedFetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
   let closing = false;
   const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };

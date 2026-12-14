@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +17,8 @@ import { setupFallbacks } from './fallback-setup.js';
 import { FreePi, FREEPI_BASE, FREEPI_MODEL } from './freepi.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
+import { LiveKit, LIVEKIT_DEEPSEEK, livekitPaths, writeLiveKitFreeBuildReceipt } from './livekit.js';
+import { Nous, NOUS_FREE_MODEL, nousHermesPaths } from './nous.js';
 import { Nvidia, NVIDIA_DEEPSEEK } from './nvidia.js';
 import { openCodeApp } from './opencode-app.js';
 import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-helpers.js';
@@ -2253,5 +2255,291 @@ describe('SignupAttempt unified lifecycle owner', () => {
       stage: 'commit'
     });
     expect((await readSetupSession(dir))?.pending.has('nvidia')).toBe(true);
+  });
+
+  it('invalidates LiveKit cached token when native cli-config.yaml changes and binds admission to the minting login', async () => {
+    const dir = await tempDir();
+    const fakeHome = await tempDir('grunt-lk-home-');
+    vi.stubEnv('HOME', fakeHome);
+    await recordDataSharingConsent(dir, ['livekit']);
+
+    const paths = livekitPaths(dir);
+    await mkdir(paths.nativeHome, { recursive: true, mode: 0o700 });
+    await writeFile(paths.nativeConfig, 'login: old-account\n', { mode: 0o600 });
+    await writeLiveKitFreeBuildReceipt(dir, {
+      version: 1,
+      plan: 'Build',
+      payAsYouGo: false,
+      paymentMethodPresent: false,
+      purchasedCredits: 0,
+      projectSelector: 'test-free-project',
+      projectId: 'p_synthetic',
+      projectURL: 'wss://test-free-project.livekit.cloud',
+      checkedAt: new Date().toISOString()
+    });
+    const fakeLk = join(paths.home, 'fake-lk.mjs');
+    await writeFile(fakeLk, `#!/usr/bin/env node
+import { readFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('project') && args.includes('list')) {
+  process.stdout.write('| * test-free-project | p_synthetic | wss://test-free-project.livekit.cloud | synthetic-key |\\n');
+  process.exit(0);
+}
+const cfg = readFileSync(${JSON.stringify(paths.nativeConfig)}, 'utf8').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+process.stdout.write('eyJhbGciOiJub25lIn0.' + Buffer.from(cfg).toString('base64url') + '.sig');
+`, { mode: 0o755 });
+
+    const observedTokens: string[] = [];
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      observedTokens.push(new Headers(init?.headers).get('authorization') ?? '');
+      return Response.json({
+        model: LIVEKIT_DEEPSEEK,
+        choices: [{ message: { content: 'ready' } }],
+        usage: { prompt_tokens: 4, completion_tokens: 2 }
+      });
+    });
+
+    const livekit = new LiveKit({ directory: dir, binary: fakeLk, fetcher });
+    const sources = new Sources([new RefusalSource(livekit, dir)]);
+    const session = await beginSetupSession(dir, ['livekit']);
+    sessions.push(session);
+
+    try {
+      // 1. Prime cache with old-account token.
+      await sources.complete({
+        model: 'livekit',
+        cwd: dir,
+        messages: [{ role: 'user', content: 'prime' }],
+        tools: [],
+        stream: false,
+        maxTokens: 16
+      }, AbortSignal.timeout(5000));
+
+      // 2. Replace native login -> cache MUST invalidate and mint a fresh token for new-account.
+      await writeFile(paths.nativeConfig, 'login: new-account\n', { mode: 0o600 });
+      const admitted = await runSignupAttempt({
+        id: 'livekit',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('livekit');
+          sources.verifying.add('livekit');
+          try {
+            await sources.complete({
+              model: 'livekit',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'verify' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('livekit');
+            sources.pending.delete('livekit');
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(admitted).toEqual({ id: 'livekit', status: 'reused', reused: true, stage: 'commit' });
+      expect(observedTokens).toHaveLength(2);
+      expect(observedTokens[1]).not.toBe(observedTokens[0]);
+
+      // 3. ABA swap: probe uses temporary login -> original new-account restored before release -> refused!
+      await session.hold('livekit');
+      const aba = await runSignupAttempt({
+        id: 'livekit',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          await writeFile(paths.nativeConfig, 'login: temp-account\n', { mode: 0o600 });
+          sources.pending.add('livekit');
+          sources.verifying.add('livekit');
+          try {
+            await sources.complete({
+              model: 'livekit',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'verify aba' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('livekit');
+            sources.pending.delete('livekit');
+            await writeFile(paths.nativeConfig, 'login: new-account\n', { mode: 0o600 });
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(observedTokens).toHaveLength(3);
+      expect(observedTokens[2]).not.toBe(observedTokens[1]);
+      expect(aba).toEqual({
+        id: 'livekit',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('livekit')).toBe(true);
+    } finally {
+      await sources.close();
+    }
+  });
+
+  it('uses real Hermes credential evidence for Nous instead of the hermes-managed placeholder and rejects ABA swaps', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['nous']);
+
+    const env = { GRUNT_HERMES_ROOT: join(dir, 'hermes') };
+    vi.stubEnv('GRUNT_HERMES_ROOT', env.GRUNT_HERMES_ROOT);
+    const paths = nousHermesPaths(dir, env);
+    const proxy = join(paths.root, 'hermes_cli', 'proxy');
+    await mkdir(join(paths.root, 'venv', 'bin'), { recursive: true });
+    await mkdir(join(proxy, 'adapters'), { recursive: true });
+    await mkdir(paths.home, { mode: 0o700 });
+    const python = execFileSync('python3', ['-I', '-c', 'import sys; print(sys.executable)'], { encoding: 'utf8', timeout: 5000 }).trim();
+    await symlink(python, paths.python);
+    const authPath = join(paths.home, 'auth.json');
+    await writeFile(authPath, JSON.stringify({ access_token: 'hermes-orig-token' }), { mode: 0o600 });
+    await writeFile(join(proxy, '..', 'auth.py'), [
+      "def get_provider_auth_state(_): return {'portal_base_url': 'https://portal.nousresearch.com'}",
+      "def resolve_nous_access_token(**_): return 'synthetic-nous-bearer'"
+    ].join('\n'));
+    await writeFile(join(proxy, 'adapters', 'nous_portal.py'), 'class NousPortalAdapter: pass\n');
+    await writeFile(join(proxy, 'server.py'), 'def create_app(adapter): return adapter\n');
+    await writeFile(join(paths.root, 'aiohttp.py'), `
+import json
+class Response:
+    def __init__(self, status=200, content_type='application/json', headers=None, payload=None, chunks=()):
+        self.status, self.content_type, self.headers = status, content_type, headers or {}
+        self.ok, self.payload, self.chunks = status < 300, payload, chunks
+        self.content = self
+    async def __aenter__(self): return self
+    async def __aexit__(self, *_): pass
+    async def json(self): return self.payload
+    async def iter_chunked(self, _):
+        for chunk in self.chunks:
+            yield chunk
+class ClientSession:
+    def __init__(self, **_): pass
+    async def __aenter__(self): return self
+    async def __aexit__(self, *_): pass
+    def get(self, *_args, **_kwargs):
+        access = dict.fromkeys(['allowed', 'paid_access', 'active_subscription_is_paid', 'has_active_subscription'], False)
+        access.update(dict.fromkeys(['subscription_credits_remaining', 'purchased_credits_remaining', 'total_usable_credits'], 0))
+        return Response(payload={'paid_service_access': access, 'purchased_credits_remaining': 0})
+    def post(self, _url, data, **_):
+        return Response(chunks=[json.dumps({'model': ${JSON.stringify(NOUS_FREE_MODEL)}, 'choices': [{'message': {'role': 'assistant', 'content': 'ready'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 4, 'completion_tokens': 2}}).encode('utf-8')])
+class ClientTimeout:
+    def __init__(self, **_): pass
+class UnixConnector:
+    def __init__(self, **_): pass
+class web:
+    class AppRunner:
+        def __init__(self, *_args, **_kwargs): pass
+        async def setup(self): pass
+        async def cleanup(self): pass
+    class UnixSite:
+        def __init__(self, *_args, **_kwargs): pass
+        async def start(self): pass
+`);
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith('/v1/models')) {
+        return Response.json({
+          data: [{
+            id: NOUS_FREE_MODEL,
+            pricing: { prompt: '0', completion: '0' },
+            context_length: 262144,
+            supported_parameters: ['tools']
+          }]
+        });
+      }
+      return new Response(null, { status: 404 });
+    }));
+
+    const nous = new Nous({ directory: dir, env });
+    const sources = new Sources([new RefusalSource(nous, dir)]);
+    const session = await beginSetupSession(dir, ['nous']);
+    sessions.push(session);
+
+    try {
+      // 1. Normal Hermes probe admits Nous and releases the lease (not stuck on hermes-managed mismatch).
+      const admitted = await runSignupAttempt({
+        id: 'nous',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          sources.pending.add('nous');
+          sources.verifying.add('nous');
+          try {
+            await sources.complete({
+              model: 'nous',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('nous');
+            sources.pending.delete('nous');
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(admitted).toEqual({ id: 'nous', status: 'reused', reused: true, stage: 'commit' });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(false);
+
+      // 2. ABA swap of nous-hermes/auth.json during verification is rejected and keeps Nous held.
+      await session.hold('nous');
+      const aba = await runSignupAttempt({
+        id: 'nous',
+        directory: dir,
+        session,
+        skipPreflight: true,
+        acquire: async () => ({ reused: true }),
+        verify: async ({ signal }) => {
+          await writeFile(authPath, JSON.stringify({ access_token: 'hermes-temp-token' }), { mode: 0o600 });
+          sources.pending.add('nous');
+          sources.verifying.add('nous');
+          try {
+            await sources.complete({
+              model: 'nous',
+              cwd: dir,
+              messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+              tools: [],
+              stream: false,
+              maxTokens: 16
+            }, signal);
+          } finally {
+            sources.verifying.delete('nous');
+            sources.pending.delete('nous');
+            await writeFile(authPath, JSON.stringify({ access_token: 'hermes-orig-token' }), { mode: 0o600 });
+          }
+          return { ok: true };
+        }
+      });
+
+      expect(aba).toEqual({
+        id: 'nous',
+        status: 'failed',
+        reused: false,
+        reason: 'credential changed during verification',
+        stage: 'commit'
+      });
+      expect((await readSetupSession(dir))?.pending.has('nous')).toBe(true);
+    } finally {
+      await sources.close();
+    }
   });
 });

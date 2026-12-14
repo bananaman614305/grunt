@@ -1,4 +1,7 @@
-import { hasOwnerMode } from './private-file.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
+import { hasOwnerMode, readPrivateFileSnapshotUnlocked } from './private-file.js';
 import { spawn } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
 import { access, lstat, mkdtemp, rm } from 'node:fs/promises';
@@ -50,6 +53,7 @@ def free_account(payload):
 const hermesBridge = String.raw`
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -92,6 +96,14 @@ async def read_quota(response):
 def has_expected_portal():
     state = get_provider_auth_state("nous") or {}
     return str(state.get("portal_base_url", "")).rstrip("/") == portal
+
+def auth_file_version():
+    auth_path = os.path.join(os.environ.get("HERMES_HOME", ""), "auth.json")
+    try:
+        with open(auth_path, "rb") as handle:
+            return "nous:hermes:" + hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
 
 async def verify_account():
     if not has_expected_portal():
@@ -137,10 +149,15 @@ async def request():
     await runner.setup()
     try:
         await web.UnixSite(runner, path).start()
+        version_before = auth_file_version()
         async with ClientSession(connector=UnixConnector(path=path), timeout=ClientTimeout(total=None, sock_connect=30, sock_read=150)) as client:
             async with client.post("http://localhost/v1/chat/completions", data=data,
                                    headers={"Content-Type": "application/json"}, allow_redirects=False) as response:
                 result = {"status": response.status}
+                if response.ok:
+                    version_after = auth_file_version()
+                    if version_before and version_before == version_after:
+                        result["credentialVersion"] = version_before
                 retry = response.headers.get("Retry-After")
                 if retry:
                     result["retryAfter"] = retry
@@ -196,6 +213,28 @@ export function nousHermesPaths(directory: string, env = process.env) {
     }
   };
 }
+
+export function nousCredentialPath(directory: string, env = process.env): string {
+  return join(nousHermesPaths(directory, env).home, authFilename);
+}
+
+export async function readNousCredentialVersion(directory: string, env = process.env): Promise<string | undefined> {
+  try {
+    const paths = nousHermesPaths(directory, env);
+    const home = await lstat(paths.home);
+    const authPath = join(paths.home, authFilename);
+    const auth = await lstat(authPath);
+    if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)
+      || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600)) {
+      return undefined;
+    }
+    const raw = await readPrivateFileSnapshotUnlocked(authPath);
+    return raw ? `nous:hermes:${createHash('sha256').update(raw).digest('hex')}` : undefined;
+  } catch { return undefined; }
+}
+
+const hermesCredentialStorage = new AsyncLocalStorage<(version: string) => void>();
+const NOUS_HERMES_VERSION_PATTERN = /^nous:hermes:[a-f0-9]{64}$/;
 
 export async function hasNousProfile(directory: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
   try {
@@ -261,9 +300,12 @@ async function hermesRequest(directory: string, mode: 'check' | 'complete', sign
       if (headerBytes > bridgeLimit) throw invalid();
       header.push(part);
       if (boundary === -1) continue;
-      const result: { status: number; body?: unknown; retryAfter?: string; resets?: Record<string, string>; stream?: boolean } =
+      const result: { status: number; body?: unknown; retryAfter?: string; resets?: Record<string, string>; stream?: boolean; credentialVersion?: unknown } =
         JSON.parse(Buffer.concat(header, headerBytes).toString('utf8'));
       if (!Number.isInteger(result.status) || result.status < 200 || result.status > 599) throw invalid();
+      if (typeof result.credentialVersion === 'string' && NOUS_HERMES_VERSION_PATTERN.test(result.credentialVersion)) {
+        hermesCredentialStorage.getStore()?.(result.credentialVersion);
+      }
       const headers = new Headers(result.resets);
       if (result.retryAfter) headers.set('Retry-After', result.retryAfter);
       const response = { status: result.status, headers };
@@ -414,7 +456,22 @@ export class Nous implements Source {
     signal.throwIfAborted();
     if (!await this.approved()) throw new SourceError('refused', 'Nous data sharing is not approved');
     const model = await this.checkCatalog(signal);
-    return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);
+    if (this.options.loadGrant) {
+      return this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model);
+    }
+    let hermesVersion: string | undefined;
+    const injectedBefore = this.options.fetcher ? await readNousCredentialVersion(this.directory, this.options.env) : undefined;
+    const reply = await withVerifiedCredentialCapture(() => {}, () =>
+      hermesCredentialStorage.run(version => { hermesVersion = version; }, () =>
+        this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model)),
+      { forward: false }
+    );
+    if (!hermesVersion && this.options.fetcher && injectedBefore) {
+      const injectedAfter = await readNousCredentialVersion(this.directory, this.options.env);
+      if (injectedAfter === injectedBefore) hermesVersion = injectedBefore;
+    }
+    if (hermesVersion) recordVerifiedCredential(this.id, hermesVersion);
+    return reply;
   }
 
   async close() {

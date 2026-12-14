@@ -1,16 +1,18 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { rm } from 'node:fs/promises';
+import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { openCodeApiKeyVersion } from './app-sandbox.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
-import { readOpenCodeLoginVersion } from './opencode-app.js';
-import { hashFileBuffer, hashPrivateFiles, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { nousCredentialPath, readNousCredentialVersion } from './nous.js';
+import { hashFileBuffer, hashPrivateFiles, hasOwnerMode, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
@@ -359,16 +361,34 @@ function providerCredentialFiles(id: string, directory: string): string[] {
   } else if (id === 'perch') {
     files.push(join(directory, 'perch', 'free-plan.json'));
     files.push(join(directory, 'perch', 'auth', 'cli-auth-session.json'));
+  } else if (id === 'nous') {
+    files.push(nousCredentialPath(directory));
   } else if (id === 'gemini') {
     files.push(join(directory, 'gemini-verification.json'));
   }
   return [...new Set(files.map(filePath => resolve(filePath)))];
 }
 
+async function readOpenCodeEffectiveVersion(directory: string): Promise<string | undefined> {
+  const grantPath = join(directory, 'opencode-free.json');
+  const metadata = await lstat(grantPath).catch(() => undefined);
+  if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
+    const raw = (await readPrivateFileSnapshotUnlocked(grantPath))?.toString('utf8');
+    const key = raw ? (parseJsonc(raw) as { provider?: { opencode?: { options?: { apiKey?: unknown } } } } | undefined)?.provider?.opencode?.options?.apiKey : undefined;
+    if (typeof key === 'string' && key) return openCodeApiKeyVersion(key);
+  }
+  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(openCodeNativeAuthPath()))?.toString('utf8');
+  const login = authText ? (parseJsonc(authText) as { opencode?: { type?: unknown; key?: unknown } } | undefined)?.opencode : undefined;
+  if (login?.type === 'api' && typeof login.key === 'string') {
+    return openCodeApiKeyVersion(login.key);
+  }
+  return undefined;
+}
+
 /**
  * Returns a secret-free version digest of the credential currently effective
  * for `id` in `directory` (covering vault/receipt grants, Free-Pi tokens,
- * OpenCode free and native logins, and native CLI credential/receipt files).
+ * OpenCode free and native logins, Nous Hermes auth, and native CLI credential/receipt files).
  */
 export async function readEffectiveCredentialVersion(id: string, directory: string): Promise<string | undefined> {
   if (id === 'freepi') {
@@ -376,7 +396,10 @@ export async function readEffectiveCredentialVersion(id: string, directory: stri
     return token ? freePiCredentialVersion(token) : undefined;
   }
   if (id === 'opencode') {
-    return readOpenCodeLoginVersion(directory).catch(() => undefined);
+    return readOpenCodeEffectiveVersion(directory).catch(() => undefined);
+  }
+  if (id === 'nous') {
+    return readNousCredentialVersion(directory).catch(() => undefined);
   }
   if (id === 'livekit') {
     return hashPrivateFiles([
@@ -689,6 +712,11 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
           return { ok: false, reason: 'credential changed during verification' };
         }
         for (const [filePath, expectedHash] of verifiedFileHashes) {
+          // Nous Hermes may refresh its OAuth token in auth.json during verification;
+          // its exact dispatched version is verified against readEffectiveCredentialVersion below.
+          if (id === 'nous' && options.verify && dispatchVerifiedVersion !== undefined && filePath === resolve(nousCredentialPath(directory))) {
+            continue;
+          }
           const currentHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath));
           if (currentHash !== expectedHash) {
             return { ok: false, reason: 'credential changed during verification' };

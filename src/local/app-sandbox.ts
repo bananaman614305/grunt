@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { shellQuote } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
@@ -651,12 +652,32 @@ export async function buildBwrapInvocation(
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
+export function openCodeApiKeyVersion(key: string): string {
+  return createHash('sha256').update(`opencode:api:${key}`).digest('hex');
+}
+
+export function parseOpenCodeAuthVersion(text: string): string | undefined {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as { opencode?: { type?: unknown; key?: unknown } } | null;
+    const login = parsed?.opencode;
+    if (login?.type === 'api' && typeof login.key === 'string') {
+      return openCodeApiKeyVersion(login.key);
+    }
+  } catch { /* Malformed auth JSON leaves version unrecorded. */ }
+  return undefined;
+}
+
 export async function sandboxInvocation(
   program: string,
   args: string[],
   spec: SandboxMountSpec,
   backend: SandboxBackend
 ) {
+  if (spec.mode === 'run' && typeof spec.env?.OPENCODE_AUTH_CONTENT === 'string') {
+    const version = parseOpenCodeAuthVersion(spec.env.OPENCODE_AUTH_CONTENT);
+    if (version) recordVerifiedCredential('opencode', version);
+  }
   if (backend.kind === 'bwrap') {
     const built = await buildBwrapInvocation(program, args, spec);
     return { binary: backend.binary, ...built };

@@ -140,7 +140,7 @@ export class LiveKit implements Source {
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
-  private cachedToken: { token: string; key: string; expiresAt: number } | undefined;
+  private cachedToken: { token: string; key: string; credentialVersion: string; expiresAt: number } | undefined;
   constructor(private options: { directory?: string; binary?: string; fetcher?: typeof fetch; timeout?: number; nativeDirectory?: string; now?: () => number } = {}) {}
   private get now() { return (this.options.now ?? Date.now)(); }
   private async configured(paths: ReturnType<typeof livekitPaths>) {
@@ -181,24 +181,30 @@ export class LiveKit implements Source {
       if (request.imageInput) throw new SourceError('upstream', 'LiveKit requires text input');
       if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'LiveKit requires function tools');
       const { paths, receipt } = await this.ready(); signal.throwIfAborted();
-      const credentialVersion = await hashPrivateFiles([
-        join(this.options.directory ?? configRoot(), 'livekit', 'free-build.json'),
-        join(homedir(), '.livekit', 'cli-config.yaml')
-      ]);
-      const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt]);
+      const credentialVersion = await hashPrivateFiles([paths.receipt, paths.nativeConfig]);
+      const cacheKey = JSON.stringify([receipt.projectSelector, receipt.projectId, receipt.projectURL, receipt.checkedAt, credentialVersion]);
       let token: string;
+      let dispatchedCredentialVersion: string | undefined;
       if (this.cachedToken && this.cachedToken.key === cacheKey && this.now < this.cachedToken.expiresAt) {
         token = this.cachedToken.token;
+        dispatchedCredentialVersion = this.cachedToken.credentialVersion;
       } else {
         this.cachedToken = undefined;
         await privateDirectory(paths.work, true);
         temporary = await mkdtemp(join(paths.work, '.token-'));
         await writeFile(join(temporary, 'livekit.toml'), '', { mode: 0o600, flag: 'wx' });
+        const mintVersionBefore = await hashPrivateFiles([paths.receipt, paths.nativeConfig]);
         token = await inferenceToken(this.options.binary ?? paths.binary, receipt, temporary, signal);
-        this.cachedToken = { token, key: cacheKey, expiresAt: this.now + LIVEKIT_TOKEN_TTL_MS };
+        const mintVersionAfter = await hashPrivateFiles([paths.receipt, paths.nativeConfig]);
+        // Only cache/report a credential version when the native login and receipt
+        // stayed unchanged across token minting.
+        dispatchedCredentialVersion = mintVersionBefore && mintVersionBefore === mintVersionAfter ? mintVersionBefore : undefined;
+        if (dispatchedCredentialVersion) {
+          this.cachedToken = { token, key: cacheKey, credentialVersion: dispatchedCredentialVersion, expiresAt: this.now + LIVEKIT_TOKEN_TTL_MS };
+        }
       }
       signal.throwIfAborted();
-      if (credentialVersion) recordVerifiedCredential(this.id, credentialVersion);
+      if (dispatchedCredentialVersion) recordVerifiedCredential(this.id, dispatchedCredentialVersion);
       const source = new FreeApi('livekit', { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model, timeout: this.options.timeout ?? 180000,
         loadGrant: async () => ({ base_url: LIVEKIT_GATEWAY, token }) });
       try {
