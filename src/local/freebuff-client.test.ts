@@ -3,17 +3,30 @@ import { mkdtemp, readFile, readdir, rm, stat, mkdir, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { FREEBUFF_BINARY, FREEBUFF_PRELUDE, FreebuffToolMap, bunStandaloneModules, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
+import {
+  FREEBUFF_BINARY,
+  FREEBUFF_CLIENT_VERSION,
+  FREEBUFF_PRELUDE,
+  FreebuffToolMap,
+  bunStandaloneModules,
+  extractFreebuffChecksum,
+  isStrictFreebuffReleaseVersion,
+  parseCpuinfoAvx2,
+  parseSysctlAvx2,
+  prepareFreebuffClient,
+  resolveFreebuffTargetKey,
+  withFreebuffBridge
+} from './freebuff-client.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { ModelRequest, Tool } from './source-contract.js';
 
-// The call sites in Freebuff 0.2.38's bundle, in the order they appear.
+// The call sites in Freebuff 0.2.39's bundle, in the order they appear.
 const BUNDLE = [
   '#!/usr/bin/env bun', '// @bun',
-  'var env={CODEBUFF_CLI_VERSION:"0.2.38"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-1nt2c2vg."});',
-  'requestToolCall:async({userInputId:rA,toolName:h$,input:kL,mcpConfig:N$,toolCallId:M_})=>{return M1L({action:{type:"tool-call-request",toolCallId:M_,mcpConfig:N$},overrides:G??{},readPage:1})},',
-  'requestFiles:async({filePaths:rA,fileWindows:h$})=>{let kL=(O$)=>X5A({filePaths:O$,fileWindows:h$,override:G?.read_files,fileFilter:S});if(!iA||G?.read_files)return kL(rA);}',
-  'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:G?.read_files,fileFilter:S});return h$[rA]}',
+  'var env={CODEBUFF_CLI_VERSION:"0.2.39"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-1nt2c2vg."});',
+  'requestToolCall:async({userInputId:M$,toolName:oA,input:w$,mcpConfig:r$,toolCallId:R$})=>{return M1L({action:{type:"tool-call-request",toolCallId:R$,mcpConfig:r$},overrides:O??{},readPage:1})},',
+  'requestFiles:async({filePaths:M$,fileWindows:oA})=>{let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:O?.read_files,fileFilter:g});if(!sA||O?.read_files)return w$(M$);}',
+  'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:O?.read_files,fileFilter:g});return oA[M$]}',
 ].join('\n');
 
 // Lays out modules the way `bun build --compile` appends them to its runtime.
@@ -57,25 +70,25 @@ describe('Freebuff patched client', () => {
   const dirs: string[] = [];
   afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
-  it('extracts the bundle from the installed binary and patches only the local tool call sites', async () => {
+  it('extracts the bundle from the pinned binary in pkgDir and patches only the local tool call sites', async () => {
     const root = await mkdtemp(join(tmpdir(), 'freebuff-client-'));
     dirs.push(root);
-    const home = join(root, 'home');
-    await mkdir(join(home, '.config/manicode'), { recursive: true });
+    const pkg = join(root, 'pkg');
+    await mkdir(join(pkg, 'bin'), { recursive: true });
     const rg = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from('rg')]);
-    await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/rg-1nt2c2vg.', rg]]));
-    expect(bunStandaloneModules(await readFile(join(home, FREEBUFF_BINARY))).modules.map(m => m.name)).toEqual(['/$bunfs/root/freebuff', '/$bunfs/root/rg-1nt2c2vg.']);
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/rg-1nt2c2vg.', rg]]));
+    expect(bunStandaloneModules(await readFile(join(pkg, FREEBUFF_BINARY))).modules.map(m => m.name)).toEqual(['/$bunfs/root/freebuff', '/$bunfs/root/rg-1nt2c2vg.']);
 
-    const options = { home, pkg: join(root, 'pkg'), visiblePkg: '/sandbox/pkg' };
+    const options = { pkg, visiblePkg: '/sandbox/pkg' };
     const { bundle } = await prepareFreebuffClient(options);
     expect(bundle).toMatch(/^\/sandbox\/pkg\/\.grunt-freebuff-client\/[0-9a-f]{32}\/freebuff\.js$/);
     const hostDir = join(options.pkg, bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length));
     const source = await readFile(join(hostDir, 'freebuff.js'), 'utf8');
     expect(source.startsWith('#!/usr/bin/env bun\n// @bun\n' + FREEBUFF_PRELUDE)).toBe(true);
-    expect(source).toContain('overrides:globalThis.__gruntFreebuffBridge?{...G,...globalThis.__gruntFreebuffBridge.tools}:G??{}');
-    expect(source).toContain('override:globalThis.__gruntFreebuffBridge?.readFiles??G?.read_files');
-    expect(source).toContain('if(!iA||G?.read_files||globalThis.__gruntFreebuffBridge)return kL(rA);');
-    expect(source).toContain('requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:globalThis.__gruntFreebuffBridge?.readOptional??G?.read_files,');
+    expect(source).toContain('overrides:globalThis.__gruntFreebuffBridge?{...O,...globalThis.__gruntFreebuffBridge.tools}:O??{}');
+    expect(source).toContain('override:globalThis.__gruntFreebuffBridge?.readFiles??O?.read_files');
+    expect(source).toContain('if(!sA||O?.read_files||globalThis.__gruntFreebuffBridge)return w$(M$);');
+    expect(source).toContain('requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:globalThis.__gruntFreebuffBridge?.readOptional??O?.read_files,');
     expect(source).toContain(`t.exports="${join('/sandbox/pkg', bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length), 'rg-1nt2c2vg.')}"`);
     expect(source).not.toContain('$bunfs');
     expect(await readFile(join(hostDir, 'rg-1nt2c2vg.'))).toEqual(rg);
@@ -83,20 +96,55 @@ describe('Freebuff patched client', () => {
     // The same binary reuses its extracted copy.
     expect(await prepareFreebuffClient(options)).toEqual({ bundle });
 
-    await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('0.2.38', '0.2.39')]]));
-    await expect(prepareFreebuffClient(options)).rejects.toThrow('Freebuff 0.2.38 is required for client tool calls');
-    await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('overrides:G??{}', 'overrides:H??{}')]]));
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('0.2.39', '0.2.38')]]));
+    await expect(prepareFreebuffClient(options)).rejects.toThrow(`Freebuff ${FREEBUFF_CLIENT_VERSION} is required for client tool calls`);
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE.replace('overrides:O??{}', 'overrides:H??{}')]]));
     await expect(prepareFreebuffClient(options)).rejects.toThrow('Freebuff bundle does not match the tool-call patch');
+  });
+
+  it('resolves Freebuff platform targets and validates package binaryChecksums', () => {
+    expect(resolveFreebuffTargetKey({ platform: 'linux', arch: 'x64', hasAvx2: true })).toBe('linux-x64');
+    expect(resolveFreebuffTargetKey({ platform: 'linux', arch: 'x64', hasAvx2: undefined })).toBe('linux-x64');
+    expect(resolveFreebuffTargetKey({ platform: 'linux', arch: 'x64', hasAvx2: false })).toBe('linux-x64-baseline');
+    expect(resolveFreebuffTargetKey({ platform: 'linux', arch: 'arm64', hasAvx2: false })).toBe('linux-arm64');
+    expect(resolveFreebuffTargetKey({ platform: 'darwin', arch: 'x64', hasAvx2: true })).toBe('darwin-x64');
+    expect(resolveFreebuffTargetKey({ platform: 'darwin', arch: 'x64', hasAvx2: false })).toBe('darwin-x64-baseline');
+    expect(resolveFreebuffTargetKey({ platform: 'darwin', arch: 'arm64' })).toBe('darwin-arm64');
+    expect(resolveFreebuffTargetKey({ platform: 'win32', arch: 'x64' })).toBeUndefined();
+
+    expect(parseCpuinfoAvx2('flags\t\t: fpu vme avx avx2 sse4_2\n')).toBe(true);
+    expect(parseCpuinfoAvx2('flags\t\t: fpu vme sse4_2\n')).toBe(false);
+    expect(parseCpuinfoAvx2('model name : unknown\n')).toBeUndefined();
+    expect(parseSysctlAvx2('1\n')).toBe(true);
+    expect(parseSysctlAvx2('0\n')).toBe(false);
+    expect(parseSysctlAvx2('')).toBeUndefined();
+
+    expect(isStrictFreebuffReleaseVersion('0.2.39')).toBe(true);
+    expect(isStrictFreebuffReleaseVersion('0.2.39-rc.1')).toBe(true);
+    expect(isStrictFreebuffReleaseVersion('../0.2.39')).toBe(false);
+    expect(isStrictFreebuffReleaseVersion('latest')).toBe(false);
+
+    const sha = 'A'.repeat(64);
+    expect(extractFreebuffChecksum({ name: 'freebuff', version: '0.2.39', binaryChecksums: { 'linux-x64': sha } }, '0.2.39', 'linux-x64'))
+      .toBe('a'.repeat(64));
+    expect(extractFreebuffChecksum({ name: 'freebuff', version: '0.2.38', binaryChecksums: { 'linux-x64': sha } }, '0.2.39', 'linux-x64'))
+      .toBeUndefined();
+    expect(extractFreebuffChecksum({ name: 'other', version: '0.2.39', binaryChecksums: { 'linux-x64': sha } }, '0.2.39', 'linux-x64'))
+      .toBeUndefined();
+    expect(extractFreebuffChecksum({ name: 'freebuff', version: '0.2.39', binaryChecksums: { 'linux-x64': 'not-a-sha' } }, '0.2.39', 'linux-x64'))
+      .toBeUndefined();
+    expect(extractFreebuffChecksum({ name: 'freebuff', version: '0.2.39', binaryChecksums: {} }, '0.2.39', 'linux-x64'))
+      .toBeUndefined();
   });
 
   it('removes a partly extracted bundle when extraction fails', async () => {
     const root = await mkdtemp(join(tmpdir(), 'freebuff-client-'));
     dirs.push(root);
-    const home = join(root, 'home');
-    await mkdir(join(home, '.config/manicode'), { recursive: true });
+    const pkg = join(root, 'pkg');
+    await mkdir(join(pkg, 'bin'), { recursive: true });
     // A module named "." resolves to the staging folder itself, so writing it fails.
-    await writeFile(join(home, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/.', 'asset']]));
-    const options = { home, pkg: join(root, 'pkg'), visiblePkg: '/sandbox/pkg' };
+    await writeFile(join(pkg, FREEBUFF_BINARY), bunExecutable([['/$bunfs/root/freebuff', BUNDLE], ['/$bunfs/root/.', 'asset']]));
+    const options = { pkg, visiblePkg: '/sandbox/pkg' };
     await expect(prepareFreebuffClient(options)).rejects.toMatchObject({ code: 'EISDIR' });
     expect(await readdir(join(options.pkg, '.grunt-freebuff-client'))).toEqual([]);
   });

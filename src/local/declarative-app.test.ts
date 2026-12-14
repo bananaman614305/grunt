@@ -2847,7 +2847,7 @@ it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/r
     install: DECLARATIVE_APP_INSTALL,
     declarativeApp: {
       execution: 'inference',
-      installer: { type: 'npm', package: 'freebuff', version: '0.2.38', bin: 'freebuff' },
+      installer: { type: 'npm', package: 'freebuff', version: '0.2.39', bin: 'freebuff' },
       auth: { type: 'none' },
       transport: { type: 'pty-tui', args: [], output: freebuffOutput },
       disclosure: 'Direct Freebuff hook check.',
@@ -3291,3 +3291,97 @@ if (process.argv[2] === 'login') {
   });
   await source.close();
 });
+
+it.skipIf(!realBwrap || !hasTmux)('fast-fails persisted-json pty-tui with logged_out when the rendered screen shows Freebuff invalid-key login modal and preserves it on caller deadline abort', async () => {
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hEnter a coding task\\n');
+let input = '';
+process.stdin.on('data', chunk => {
+  input += chunk.toString();
+  const end = input.indexOf('\\x1b[201~');
+  if (end < 0 || !input.slice(end + 6).includes('\\r')) return;
+  const prompt = input.slice(input.indexOf('\\x1b[200~') + 6, end);
+  input = '';
+  if (prompt === 'EXPIRED_LOGIN') {
+    setTimeout(() => {
+      // Simulate full-screen TUI redraws (>16 KiB of noise) followed by the invalid-key login screen.
+      process.stdout.write('R'.repeat(20000));
+      process.stdout.write('\\x1b[2J\\x1b[H⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 100);
+    return;
+  }
+  if (prompt === 'DEADLINE_LOGIN') {
+    // Emit >16 KiB of full-screen redraw noise and generic 401/Unauthorized screen (not matching explicit loggedOut regex)
+    // so only the abort/timeout catch path classifies from rendered screen instead of truncated diagnostics.
+    process.stdout.write('R'.repeat(20000));
+    process.stdout.write('\\x1b[2J\\x1b[HAuthentication required: HTTP 401 unauthorized\\n');
+    return;
+  }
+  if (prompt.includes('USER_CANCEL')) {
+    // Echo the user prompt (which contains "401 unauthorized") and stay busy with no provider error.
+    process.stdout.write('\\n> ' + prompt + '\\nWorking...\\n');
+    return;
+  }
+  // Echo prompt containing "not logged in" and still finish normally via persisted JSON.
+  process.stdout.write('\\n> ' + prompt + '\\n');
+  const dir = path.join(process.env.HOME, '.config/manicode/projects/work/chats/c1');
+  fs.mkdirSync(dir, { recursive: true });
+  setTimeout(() => {
+    fs.writeFileSync(path.join(dir, 'chat-messages.json'), JSON.stringify([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'echoed ok' }], isComplete: true }
+    ]));
+  }, 150);
+});
+`;
+  const { source } = await setupTransport({
+    type: 'pty-tui',
+    args: [],
+    readyPattern: 'Enter a coding task',
+    settleMs: 100,
+    submit: 'bracketed-paste',
+    output: { ...freebuffOutput, errorPath: 'last.userError' },
+    errors: {
+      quota: '0/\\d+ hours? remaining|no (free )?hours? (left|remaining)|daily limit|out of free time',
+      loggedOut: 'Press ENTER to login|not logged in|log ?in again',
+      refused: 'usage policy|relaying requests|did not send this message|403|forbidden|refused'
+    }
+  }, fixture, realBwrap!, 120000);
+  try {
+    // 1) Invalid-key login modal fast-fails as logged_out well before the caller deadline.
+    const started = performance.now();
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'EXPIRED_LOGIN' }] },
+      AbortSignal.timeout(15000)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+    expect(performance.now() - started).toBeLessThan(8000);
+
+    // 2) When caller deadline aborts before adapter timeout, rendered screen classification is preserved as logged_out
+    //    even after >16 KiB of full-screen redraws would have obscured raw diagnostics.
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
+      AbortSignal.timeout(1200)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+
+    // 3) Genuine caller cancellation with no provider error on screen propagates the abort reason (even if prompt mentions 401).
+    const cancel = new AbortController();
+    const cancelReason = new Error('user cancelled request');
+    setTimeout(() => cancel.abort(cancelReason), 600);
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'USER_CANCEL explain 401 unauthorized' }] },
+      cancel.signal
+    )).rejects.toBe(cancelReason);
+
+    // 4) User prompt mentioning "not logged in" echoed on screen does not false-positive as logged_out.
+    const normal = await source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'why does my app say not logged in?' }] },
+      AbortSignal.timeout(10000)
+    );
+    expect(normal.text).toBe('echoed ok');
+  } finally {
+    await source.close();
+  }
+}, 30000);

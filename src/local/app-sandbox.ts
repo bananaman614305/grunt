@@ -1,6 +1,6 @@
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -16,6 +16,15 @@ import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFil
 import { readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
+import {
+  FREEBUFF_ARCHIVE_ENTRIES,
+  FREEBUFF_BINARY,
+  FREEBUFF_NPM_REGISTRY_ORIGIN,
+  FREEBUFF_RELEASE_DOWNLOAD_ORIGIN,
+  extractFreebuffChecksum,
+  isStrictFreebuffReleaseVersion,
+  resolveFreebuffTargetKey
+} from './freebuff-client.js';
 import { SourceError } from './source-contract.js';
 import {
   bwrapInstallCommand,
@@ -949,7 +958,12 @@ export async function runSandboxedCommand(
   });
 }
 
-async function fetchPublicHttpsBytes(urlString: string, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<Buffer> {
+async function fetchPublicHttpsBytes(
+  urlString: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+  maxBytes = MAX_ARCHIVE_BYTES
+): Promise<Buffer> {
   let current = urlString;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     if (!safePublicHttpsUrl(current)) throw new SourceError('refused', 'Archive download URL must be a public HTTPS URL');
@@ -963,7 +977,7 @@ async function fetchPublicHttpsBytes(urlString: string, signal: AbortSignal, fet
     }
     if (!response.ok || !response.body) throw new SourceError('upstream', `Archive download returned HTTP ${response.status}`);
     try {
-      return await readBoundedBytes(response, signal, MAX_ARCHIVE_BYTES);
+      return await readBoundedBytes(response, signal, maxBytes);
     } catch (error) {
       if (error instanceof ResponseTooLarge) throw new SourceError('upstream', 'Archive exceeds maximum supported size');
       throw error;
@@ -973,7 +987,11 @@ async function fetchPublicHttpsBytes(urlString: string, signal: AbortSignal, fet
 }
 
 /** Validate tar.gz entries before extraction: reject traversal, absolute paths, links, special files, and oversized archives. */
-export async function validateTarGzArchive(archivePath: string, signal: AbortSignal): Promise<void> {
+export async function validateTarGzArchive(
+  archivePath: string,
+  signal: AbortSignal,
+  options?: { allowedEntries?: ReadonlySet<string>; requiredEntries?: readonly string[] }
+): Promise<void> {
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync('tar', ['-tvzf', archivePath], { signal, maxBuffer: 8 * 1024 * 1024 }));
@@ -986,6 +1004,7 @@ export async function validateTarGzArchive(archivePath: string, signal: AbortSig
   const lines = stdout.split('\n').filter(Boolean);
   if (lines.length > MAX_ARCHIVE_ENTRIES) throw new SourceError('refused', 'Archive contains too many entries');
   let totalBytes = 0;
+  const seenFiles = new Set<string>();
   for (const line of lines) {
     const typeChar = line[0];
     if (typeChar !== '-' && typeChar !== 'd') {
@@ -1001,7 +1020,29 @@ export async function validateTarGzArchive(archivePath: string, signal: AbortSig
     if (entryPath.startsWith('/') || entryPath.includes('\\') || entryPath.split('/').some(seg => seg === '..')) {
       throw new SourceError('refused', 'Archive contains unsafe path traversal');
     }
+    const normalized = entryPath.startsWith('./') ? entryPath.slice(2) : entryPath;
+    if (options?.allowedEntries) {
+      if (typeChar === 'd') {
+        if (entryPath !== '.' && entryPath !== './') {
+          throw new SourceError('refused', `Archive contains disallowed entry: ${entryPath}`);
+        }
+      } else if (!options.allowedEntries.has(normalized)) {
+        throw new SourceError('refused', `Archive contains disallowed entry: ${entryPath}`);
+      }
+    }
+    if (typeChar === '-') seenFiles.add(normalized);
   }
+  if (options?.requiredEntries) {
+    for (const required of options.requiredEntries) {
+      if (!seenFiles.has(required)) {
+        throw new SourceError('refused', `Archive is missing required entry: ${required}`);
+      }
+    }
+  }
+}
+
+function isFreebuffNpmInstaller(installer: DeclarativeAppInstaller): boolean {
+  return installer.type === 'npm' && installer.package === 'freebuff';
 }
 
 function uvPackageName(installer: Extract<DeclarativeAppInstaller, { type: 'uv' }>): string {
@@ -1009,7 +1050,9 @@ function uvPackageName(installer: Extract<DeclarativeAppInstaller, { type: 'uv' 
 }
 
 export function installerFingerprint(installer: DeclarativeAppInstaller): string {
-  return JSON.stringify(installer.type === 'uv' ? { ...installer, package: uvPackageName(installer) } : installer);
+  if (installer.type === 'uv') return JSON.stringify({ ...installer, package: uvPackageName(installer) });
+  if (isFreebuffNpmInstaller(installer)) return JSON.stringify({ ...installer, strategy: 'freebuff-pinned-binary-v1' });
+  return JSON.stringify(installer);
 }
 
 /**
@@ -1078,8 +1121,9 @@ export async function installDeclarativeApp(
     try {
       const backend = options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, stagingPkg, stagingWork);
+      const pinnedFreebuff = isFreebuffNpmInstaller(installer);
       const runtime = await collectHostRuntimeMounts({
-        needsNpm: installer.type === 'npm',
+        needsNpm: installer.type === 'npm' && !pinnedFreebuff,
         needsUv: installer.type === 'uv'
       });
       const effectiveNodeBin = backend.kind === 'sandbox-exec' ? runtime.hostNodeBin : runtime.nodeBin;
@@ -1088,7 +1132,51 @@ export async function installDeclarativeApp(
       const installMounts = [...runtime.mounts];
 
       let binaryRelPath: string;
-      if (installer.type === 'npm') {
+      if (installer.type === 'npm' && installer.package === 'freebuff') {
+        if (!installer.version || !isStrictFreebuffReleaseVersion(installer.version)) {
+          throw new SourceError('refused', `${id} requires a pinned Freebuff release version`);
+        }
+        const targetKey = resolveFreebuffTargetKey();
+        if (!targetKey) {
+          throw new SourceError('not_installed', `${id} has no pinned binary for platform ${process.platform}-${process.arch}. Use another free route with: usegrunt status`);
+        }
+        const metaUrl = `${FREEBUFF_NPM_REGISTRY_ORIGIN}/freebuff/${encodeURIComponent(installer.version)}`;
+        const metaBytes = await fetchPublicHttpsBytes(metaUrl, options.signal, options.fetcher, 2 * 1024 * 1024);
+        let metaJson: unknown;
+        try { metaJson = JSON.parse(metaBytes.toString('utf8')); }
+        catch { throw new SourceError('refused', `${id} npm package metadata is not valid JSON`); }
+        const expectedChecksum = extractFreebuffChecksum(metaJson, installer.version, targetKey);
+        if (!expectedChecksum) {
+          throw new SourceError('refused', `${id} has no valid SHA-256 checksum for ${targetKey} (${installer.version})`);
+        }
+        const archiveUrl = `${FREEBUFF_RELEASE_DOWNLOAD_ORIGIN}/api/releases/download/${encodeURIComponent(installer.version)}/freebuff-${targetKey}.tar.gz`;
+        const bytes = await fetchPublicHttpsBytes(archiveUrl, options.signal, options.fetcher);
+        const actualChecksum = createHash('sha256').update(bytes).digest('hex');
+        if (actualChecksum !== expectedChecksum) {
+          throw new SourceError('refused', `${id} release archive SHA-256 mismatch for ${targetKey}`);
+        }
+        const archivePath = join(stagingWork, 'release.tar.gz');
+        await writeFile(archivePath, bytes, { mode: 0o600, flag: 'wx' });
+        await validateTarGzArchive(archivePath, options.signal, {
+          allowedEntries: FREEBUFF_ARCHIVE_ENTRIES,
+          requiredEntries: ['freebuff']
+        });
+        const stagingBinDir = join(stagingPkg, 'bin');
+        await mkdir(stagingBinDir, { mode: 0o700 });
+        const spec: SandboxMountSpec = {
+          mode: 'install',
+          pkgDir: stagingPkg,
+          workDir: stagingWork,
+          extraRuntimeMounts: installMounts
+        };
+        const res = await runSandboxedCommand('tar', ['--no-same-owner', '--no-same-permissions', '-xzf', join(visible.work, 'release.tar.gz'), '-C', join(visible.pkg, 'bin')], spec, {
+          signal: options.signal, timeoutMs: 60000, maxOutputBytes: 1024 * 1024, backend
+        });
+        if (res.code !== 0) throw new SourceError('not_installed', `${id} archive extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add ${id}`);
+        const wasmPath = join(stagingBinDir, 'tree-sitter.wasm');
+        if (existsSync(wasmPath)) await chmod(wasmPath, 0o600);
+        binaryRelPath = FREEBUFF_BINARY;
+      } else if (installer.type === 'npm') {
         if (!effectiveNpmCli || !runtime.hostNpmCliPath) throw new SourceError('not_installed', withRunHint(`${id} requires npm alongside Node.js.`, npmInstallCommand(), `usegrunt add ${id}`));
         // Put thin launchers for the exact mounted npm/npx ahead of system PATH so
         // lifecycle scripts (e.g. postinstall) invoke the same npm version as the installer.

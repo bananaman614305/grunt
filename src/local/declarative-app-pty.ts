@@ -22,7 +22,7 @@ import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } 
 import { withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
-import { SourceError, requestRefusal, withUsageCounts } from './source-contract.js';
+import { SourceError, preventReplay, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
 export const DEFAULT_TUI_TIMEOUT_MS = 30000;
@@ -83,16 +83,52 @@ export async function runTui(
     }
     return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
   };
-  const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors);
+  const stripPromptEcho = (sample: string): string => {
+    const trimmed = prompt.trim();
+    if (!dispatched || trimmed.length < 3) return sample;
+    const at = sample.indexOf(trimmed);
+    if (at < 0) return sample;
+    const before = at > 0 ? sample[at - 1]! : '';
+    const after = at + trimmed.length < sample.length ? sample[at + trimmed.length]! : '';
+    if (/\w/.test(before) || /\w/.test(after)) return sample;
+    return sample.slice(0, at) + sample.slice(at + trimmed.length);
+  };
+  const terminalError = (sample: string) => {
+    const cleaned = stripPromptEcho(replySpans ? sample.replace(replySpans, '') : sample);
+    return classifyCliError(id, cleaned.slice(-16384), transport.errors);
+  };
+  const classifyScreenError = (sample: string, excludeText = ''): SourceError | undefined => {
+    const patterns = transport.errors;
+    if (!patterns) return undefined;
+    const matches = (pattern?: string) => {
+      if (!pattern) return false;
+      const re = new RegExp(pattern, 'i');
+      return re.test(sample) && (!excludeText || !re.test(excludeText));
+    };
+    if (matches(patterns.quota)) return new SourceError('quota', `${id} reported quota exhaustion`);
+    if (matches(patterns.loggedOut)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+    if (matches(patterns.refused)) return preventReplay(new SourceError('refused', `${id} refused the request`), '');
+    return undefined;
+  };
+  const classifyTerminal = () => {
+    const fromScreen = screen ? terminalError(screen) : undefined;
+    if (fromScreen && fromScreen.code !== 'upstream') return fromScreen;
+    return terminalError(diagnostics);
+  };
   try {
     unregister = registerAppTransport(paths, stop);
     const startup = performance.now();
     let idlePrompt: string | undefined;
+    const screenOptions = { scrollback: out.type !== 'persisted-json' };
     while (true) {
-      screen = stripTerminalAnsi(await pane.screen());
+      screen = stripTerminalAnsi(await pane.screen(screenOptions));
       diagnostics = screen;
       const state = await pane.state();
       if (state.exited) throw terminalError(screen);
+      if (out.type === 'persisted-json') {
+        const screenError = classifyScreenError(screen);
+        if (screenError) throw screenError;
+      }
       const promptLine = promptPattern ? screen.split('\n').findLast(line => line.trim() && promptPattern.test(line)) : undefined;
       const promptReady = needsPrompt ? promptLine !== undefined : !promptPattern || promptPattern.test(screen);
       if (state.pasteReady && (!ready || ready.test(screen)) && promptReady) {
@@ -115,7 +151,7 @@ export async function runTui(
     let lastChange = performance.now();
     const answers = (transport.answers ?? []).map(step => ({ pattern: new RegExp(step.match, 'm'), send: terminalPasteText(step.send, true), sent: false }));
     while (true) {
-      const current = stripTerminalAnsi(await pane.screen());
+      const current = stripTerminalAnsi(await pane.screen(screenOptions));
       for (const answer of answers) {
         if (answer.sent || !answer.pattern.test(current)) continue;
         answer.sent = true;
@@ -160,6 +196,10 @@ export async function runTui(
         const classified = classifyCliError(id, reportedError, transport.errors);
         throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
       }
+      if (out.type === 'persisted-json' && (file === undefined || file === initialOutput)) {
+        const screenError = classifyScreenError(current, prompt);
+        if (screenError) throw screenError;
+      }
       if (idle >= settle || state.exited) {
         if (textPattern && screen !== baseline && completed) {
           const response = screen.split('\n');
@@ -170,11 +210,11 @@ export async function runTui(
           const match = textPattern.exec(changed);
           const text = (match?.[1] ?? match?.[0])?.trim();
           if (text) return text;
-          const classified = terminalError(diagnostics);
+          const classified = classifyTerminal();
           if (classified.code !== 'upstream') throw classified;
         }
       }
-      if (state.exited) throw terminalError(diagnostics);
+      if (state.exited) throw classifyTerminal();
       if (fallbackTimeoutMs !== undefined && idle > fallbackTimeoutMs) {
         throw new SourceError('timeout', `${id} terminal stopped producing output`);
       }
@@ -182,7 +222,7 @@ export async function runTui(
     }
   } catch (error) {
     if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
-      const classified = terminalError(diagnostics);
+      const classified = classifyTerminal();
       if (classified.code !== 'upstream') throw classified;
     }
     throw error;

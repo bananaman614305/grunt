@@ -20,6 +20,7 @@ import {
   createOpenerPipe,
   detectSandboxBackend,
   installDeclarativeApp,
+  installerFingerprint,
   listInstalledApps,
   prepareAppDirectories,
   pruneRetiredAppSandboxes,
@@ -32,6 +33,7 @@ import {
 } from './app-sandbox.js';
 import { DECLARATIVE_APP_INSTALL } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
+import { FREEBUFF_BINARY, resolveFreebuffTargetKey } from './freebuff-client.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -543,5 +545,117 @@ describe('app-sandbox', () => {
     } finally {
       await new Promise<void>(r => server.close(() => r()));
     }
+  });
+
+  it('pins and SHA-256 verifies the Freebuff binary inside read-only pkgDir without installing launcher.js', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const targetKey = resolveFreebuffTargetKey();
+    if (!targetKey) return;
+
+    const work = await makeTemp('grunt-freebuff-pin-');
+    const makeArchive = async (files: Record<string, string>) => {
+      const dir = await mkdtemp(join(work, 'src-'));
+      for (const [name, content] of Object.entries(files)) {
+        const target = join(dir, name);
+        await mkdir(join(target, '..'), { recursive: true });
+        await writeFile(target, content, { mode: name === 'freebuff' ? 0o755 : 0o644 });
+      }
+      const tarPath = join(work, `archive-${randomUUID().slice(0, 8)}.tar.gz`);
+      execFileSync('tar', ['-czf', tarPath, '-C', dir, ...Object.keys(files)]);
+      const bytes = await readFile(tarPath);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      return { bytes, sha256 };
+    };
+
+    const good = await makeArchive({
+      freebuff: '#!/bin/sh\necho "pinned:$0"\n',
+      'tree-sitter.wasm': 'wasm-bytes'
+    });
+    const installer = { type: 'npm' as const, package: 'freebuff', bin: 'freebuff', version: '0.2.39' };
+    // Fingerprint must differ from legacy launcher-based npm installs so existing installs reinstall.
+    expect(installerFingerprint(installer)).not.toBe(JSON.stringify(installer));
+
+    const fetchedUrls: string[] = [];
+    const makeFetcher = (checksums: Record<string, string>, archiveBytes: Buffer): typeof fetch => async input => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url === 'https://registry.npmjs.org/freebuff/0.2.39') {
+        return new Response(JSON.stringify({ name: 'freebuff', version: '0.2.39', binaryChecksums: checksums }), {
+          status: 200, headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (url === `https://codebuff.com/api/releases/download/0.2.39/freebuff-${targetKey}.tar.gz`) {
+        return new Response(archiveBytes, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const configDir = await makeTemp('grunt-freebuff-cfg-');
+    const installed = await installDeclarativeApp('freebuff-cli', installer, {
+      directory: configDir,
+      signal: AbortSignal.timeout(30000),
+      backend,
+      fetcher: makeFetcher({ [targetKey]: good.sha256 }, good.bytes)
+    });
+
+    expect(installed.state.binaryRelPath).toBe(FREEBUFF_BINARY);
+    expect(installed.state.binaryRelPath).not.toContain('node_modules');
+    expect(existsSync(join(installed.paths.pkg, 'bin', 'freebuff'))).toBe(true);
+    expect(await readFile(join(installed.paths.pkg, 'bin', 'tree-sitter.wasm'), 'utf8')).toBe('wasm-bytes');
+    expect(existsSync(join(installed.paths.pkg, 'node_modules'))).toBe(false);
+    expect(fetchedUrls).toEqual([
+      'https://registry.npmjs.org/freebuff/0.2.39',
+      `https://codebuff.com/api/releases/download/0.2.39/freebuff-${targetKey}.tar.gz`
+    ]);
+
+    // Running the resolved command executes /sandbox/pkg/bin/freebuff directly from read-only pkgDir.
+    const reqWork = await makeTemp('grunt-freebuff-work-');
+    const run = await runSandboxedCommand(join(SANDBOX_PKG, installed.state.binaryRelPath), [], {
+      mode: 'run',
+      pkgDir: installed.paths.pkg,
+      homeDir: installed.paths.home,
+      workDir: reqWork
+    }, { signal: AbortSignal.timeout(15000), timeoutMs: 15000, backend });
+    expect(run.code).toBe(0);
+    expect(run.stdout.trim()).toBe(`pinned:${join(SANDBOX_PKG, FREEBUFF_BINARY)}`);
+
+    // Fail closed on SHA-256 mismatch.
+    const badShaDir = await makeTemp('grunt-freebuff-badsha-');
+    await expect(installDeclarativeApp('freebuff-cli', installer, {
+      directory: badShaDir,
+      signal: AbortSignal.timeout(30000),
+      backend,
+      fetcher: makeFetcher({ [targetKey]: '0'.repeat(64) }, good.bytes)
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/SHA-256 mismatch/i) });
+
+    // Fail closed on missing checksum for target.
+    const missingShaDir = await makeTemp('grunt-freebuff-nosha-');
+    await expect(installDeclarativeApp('freebuff-cli', installer, {
+      directory: missingShaDir,
+      signal: AbortSignal.timeout(30000),
+      backend,
+      fetcher: makeFetcher({}, good.bytes)
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/no valid SHA-256 checksum/i) });
+
+    // Fail closed on disallowed archive entry (even if checksum matches).
+    const disallowed = await makeArchive({ freebuff: '#!/bin/sh\n', 'launcher.js': 'evil' });
+    const disallowedDir = await makeTemp('grunt-freebuff-disallowed-');
+    await expect(installDeclarativeApp('freebuff-cli', installer, {
+      directory: disallowedDir,
+      signal: AbortSignal.timeout(30000),
+      backend,
+      fetcher: makeFetcher({ [targetKey]: disallowed.sha256 }, disallowed.bytes)
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/disallowed entry/i) });
+
+    // Fail closed if version is unpinned.
+    const unpinnedDir = await makeTemp('grunt-freebuff-unpinned-');
+    await expect(installDeclarativeApp('freebuff-cli', { type: 'npm', package: 'freebuff', bin: 'freebuff' }, {
+      directory: unpinnedDir,
+      signal: AbortSignal.timeout(30000),
+      backend,
+      fetcher: makeFetcher({ [targetKey]: good.sha256 }, good.bytes)
+    })).rejects.toMatchObject({ code: 'refused', message: expect.stringMatching(/pinned Freebuff release version/i) });
   });
 });

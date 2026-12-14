@@ -1,22 +1,119 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cpus } from 'node:os';
 import { join, posix } from 'node:path';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { shellQuote } from './process-utils.js';
 
-// Freebuff ships as a Bun-compiled binary. Grunt reads the JavaScript bundle
-// out of the binary the app installed, changes only where local tools run,
+// Freebuff ships as a Bun-compiled binary. Grunt pins and verifies the binary
+// inside the read-only package folder at install time, reads the JavaScript
+// bundle out of that pinned binary, changes only where local tools run,
 // and starts that bundle with the same binary acting as Bun (BUN_BE_BUN=1).
 // Every other part of the app (agent, requests, device key, login) is stock.
-export const FREEBUFF_CLIENT_VERSION = '0.2.38';
-export const FREEBUFF_BINARY = '.config/manicode/freebuff';
+export const FREEBUFF_CLIENT_VERSION = '0.2.39';
+export const FREEBUFF_BINARY = 'bin/freebuff';
+export const FREEBUFF_ARCHIVE_ENTRIES: ReadonlySet<string> = new Set(['freebuff', 'tree-sitter.wasm']);
+export const FREEBUFF_NPM_REGISTRY_ORIGIN = 'https://registry.npmjs.org';
+export const FREEBUFF_RELEASE_DOWNLOAD_ORIGIN = 'https://codebuff.com';
+const STRICT_FREEBUFF_RELEASE_VERSION =
+  /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-(?:0|[1-9]\d{0,8}|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d{0,8}|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
 const BUNDLE_DIR = '.grunt-freebuff-client';
 const BUNFS_ROOT = '/$bunfs/root/';
 const TRAILER = Buffer.from('\n---- Bun! ----\n');
 const MODULE_RECORD_BYTES = 52;
 const MAX_BRIDGE_BYTES = 16 * 1024 * 1024;
+
+export type FreebuffTargetKey =
+  | 'linux-x64'
+  | 'linux-x64-baseline'
+  | 'linux-arm64'
+  | 'darwin-x64'
+  | 'darwin-x64-baseline'
+  | 'darwin-arm64';
+
+export function isStrictFreebuffReleaseVersion(version: string): boolean {
+  return STRICT_FREEBUFF_RELEASE_VERSION.test(version);
+}
+
+export function parseCpuinfoAvx2(text: string): boolean | undefined {
+  if (!/^flags\s*:/m.test(text)) return undefined;
+  return /^flags\s*:.*\bavx2\b/m.test(text);
+}
+
+export function parseSysctlAvx2(output: string): boolean | undefined {
+  const value = output.trim();
+  if (value === '1') return true;
+  if (value === '0') return false;
+  return undefined;
+}
+
+export function probeCpuAvx2(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch
+): boolean | undefined {
+  if (arch !== 'x64') return undefined;
+  if (platform === 'linux') {
+    try {
+      return parseCpuinfoAvx2(readFileSync('/proc/cpuinfo', 'utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+  if (platform === 'darwin') {
+    // x64 Node on Apple Silicon runs under Rosetta, where sysctl reflects the host CPU.
+    if (/\bApple\b/.test(cpus()[0]?.model ?? '')) return undefined;
+    try {
+      return parseSysctlAvx2(
+        execFileSync('/usr/sbin/sysctl', ['-n', 'hw.optional.avx2_0'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 2000
+        })
+      );
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function resolveFreebuffTargetKey(options?: {
+  platform?: NodeJS.Platform;
+  arch?: string;
+  hasAvx2?: boolean | undefined;
+}): FreebuffTargetKey | undefined {
+  const platform = options?.platform ?? process.platform;
+  const arch = options?.arch ?? process.arch;
+  if (platform === 'linux' && arch === 'arm64') return 'linux-arm64';
+  if (platform === 'darwin' && arch === 'arm64') return 'darwin-arm64';
+  if (platform === 'linux' && arch === 'x64') {
+    const hasAvx2 = options && 'hasAvx2' in options ? options.hasAvx2 : probeCpuAvx2(platform, arch);
+    return hasAvx2 === false ? 'linux-x64-baseline' : 'linux-x64';
+  }
+  if (platform === 'darwin' && arch === 'x64') {
+    const hasAvx2 = options && 'hasAvx2' in options ? options.hasAvx2 : probeCpuAvx2(platform, arch);
+    return hasAvx2 === false ? 'darwin-x64-baseline' : 'darwin-x64';
+  }
+  return undefined;
+}
+
+export function extractFreebuffChecksum(
+  packageJson: unknown,
+  expectedVersion: string,
+  targetKey: FreebuffTargetKey
+): string | undefined {
+  const pkg = record(packageJson);
+  if (pkg.name !== 'freebuff' || pkg.version !== expectedVersion) return undefined;
+  const checksums = record(pkg.binaryChecksums);
+  const checksum = checksums[targetKey];
+  if (typeof checksum !== 'string' || !SHA256_HEX.test(checksum)) return undefined;
+  return checksum.toLowerCase();
+}
 
 // The local tools Freebuff runs itself. These reach the client; the rest
 // (end_turn, web and agent tools) keep the app's own handling.
@@ -58,26 +155,26 @@ const PATCHES: readonly { anchor: string; replacement: string }[] = [
   {
     // requestToolCall hands the local tools to Grunt through the SDK's own
     // per-tool override hook; the app keeps its own overrides (ask_user).
-    anchor: 'mcpConfig:N$},overrides:G??{},',
-    replacement: 'mcpConfig:N$},overrides:globalThis.__gruntFreebuffBridge?{...G,...globalThis.__gruntFreebuffBridge.tools}:G??{},',
+    anchor: 'mcpConfig:r$},overrides:O??{},',
+    replacement: 'mcpConfig:r$},overrides:globalThis.__gruntFreebuffBridge?{...O,...globalThis.__gruntFreebuffBridge.tools}:O??{},',
   },
   {
     // read_files reaches the client through the same reader, so the app's
     // ignore rules for secret files still apply.
-    anchor: 'let kL=(O$)=>X5A({filePaths:O$,fileWindows:h$,override:G?.read_files,',
-    replacement: 'let kL=(O$)=>X5A({filePaths:O$,fileWindows:h$,override:globalThis.__gruntFreebuffBridge?.readFiles??G?.read_files,',
+    anchor: 'let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:O?.read_files,',
+    replacement: 'let w$=(zL)=>dYA({filePaths:zL,fileWindows:oA,override:globalThis.__gruntFreebuffBridge?.readFiles??O?.read_files,',
   },
   {
     // write_file and str_replace read the file they change through the
     // client too, so Freebuff works out the change against the client's file.
-    anchor: 'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:G?.read_files,',
-    replacement: 'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:globalThis.__gruntFreebuffBridge?.readOptional??G?.read_files,',
+    anchor: 'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:O?.read_files,',
+    replacement: 'requestOptionalFile:async({filePath:M$})=>{let oA=await dYA({filePaths:[M$],override:globalThis.__gruntFreebuffBridge?.readOptional??O?.read_files,',
   },
   {
     // The app's project fence resolves paths in its own (empty) folder; the
     // client applies its own rules to its project.
-    anchor: 'if(!iA||G?.read_files)return kL(rA);',
-    replacement: 'if(!iA||G?.read_files||globalThis.__gruntFreebuffBridge)return kL(rA);',
+    anchor: 'if(!sA||O?.read_files)return w$(M$);',
+    replacement: 'if(!sA||O?.read_files||globalThis.__gruntFreebuffBridge)return w$(M$);',
   },
 ];
 
@@ -109,10 +206,11 @@ export function patchFreebuffBundle(source: string, assets: Map<string, string>)
 
 export interface PreparedFreebuffClient { bundle: string }
 
-// Extracts and patches the installed binary once per binary build and patch. Files are
-// written under the app package folder, which the sandbox mounts read-only.
-export async function prepareFreebuffClient(options: { home: string; pkg: string; visiblePkg: string }): Promise<PreparedFreebuffClient> {
-  const binaryPath = join(options.home, FREEBUFF_BINARY);
+// Extracts and patches the pinned binary once per binary build and patch. Both the
+// pinned executable and extracted bundle live under the app package folder, which
+// the sandbox mounts read-only.
+export async function prepareFreebuffClient(options: { pkg: string; visiblePkg: string; binaryRelPath?: string }): Promise<PreparedFreebuffClient> {
+  const binaryPath = join(options.pkg, options.binaryRelPath ?? FREEBUFF_BINARY);
   const binary = await readFile(binaryPath).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') throw new Error('The Freebuff app binary is not installed');
     throw error;

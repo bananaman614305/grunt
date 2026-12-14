@@ -810,10 +810,15 @@ export class DeclarativeApp implements Source {
         }
       }
     } catch (error) {
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
-      if (signal.aborted && !(transportType === 'pty-tui' && error instanceof SourceError && ['quota', 'logged_out', 'refused'].includes(error.code))) {
-        throw replayTimeout(`${this.id} request timed out`, !dispatched);
+      const ptyTerminalError = transportType === 'pty-tui'
+        && error instanceof SourceError
+        && ['quota', 'logged_out', 'refused'].includes(error.code);
+      if (!ptyTerminalError) {
+        caller.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
+        if (signal.aborted) {
+          throw replayTimeout(`${this.id} request timed out`, !dispatched);
+        }
       }
       if (execution === 'delegated' && dispatched) throw preventReplay(error, `${this.id} failed after dispatch`);
       if (error instanceof SourceError) throw error;
