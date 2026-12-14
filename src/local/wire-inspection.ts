@@ -602,12 +602,20 @@ const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|in
 const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
 const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
 
+const policyPhraseVerbRe = /(?:refus(?:al|ed)|block(?:ed|ing)|reject(?:ed|ion)|deni(?:ed|al)|violat(?:ed|es|ion)|prohibit(?:ed|ion)|disallow(?:ed)?)/;
+const explicitPolicyPhraseRe = new RegExp(
+  `\\b(?:(?:prompt|content)[ _-]policy[ _-]+(?:(?:was|is)[ _-]+)?${policyPhraseVerbRe.source}`
+  + `|${policyPhraseVerbRe.source}(?:[ _-]+(?:by|due[ _-]+to|under|for|of))?[ _-]+(?:(?:the|our|this|a)[ _-]+)?(?:prompt|content)[ _-]policy)\\b`,
+  'i'
+);
+
 export function hasPromptPolicySignal(value: unknown): boolean {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return /\b(?:ContentFilterError|PolicyError|content[ _-]policy(?:[ _-](?:refused|violation))?|content[ _-]filter(?:ed)?|prompt[_-]policy(?:[_-](?:refused|violation))?|prompt[ _-]policy[ _-](?:refused|violation))\b/i.test(text)
+  return /\b(?:ContentFilterError|PolicyError|content[ _-]filter(?:ed)?)\b/i.test(text)
+    || explicitPolicyPhraseRe.test(text)
     || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
-    || /^content_policy$/i.test(text.trim())
-    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
+    || /^(?:content|prompt)_policy$/i.test(text.trim())
+    || /"(?:code|type)"\s*:\s*"(?:content|prompt)_policy"/i.test(text);
 }
 
 function matchesStreamOptionsMessage(text: string): boolean {

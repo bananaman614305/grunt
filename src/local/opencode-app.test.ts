@@ -368,6 +368,11 @@ globalThis.fetch = async (url, init) => {
       status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-content-policy-so' }
     });
   }
+  if (mode === 'prompt-policy-so') {
+    return new Response(JSON.stringify({ error: { message: 'Blocked by prompt policy: stream_options is unsupported' } }), {
+      status: 400, headers: { 'content-type': 'application/json', 'x-opencode-log-id': 'log-prompt-policy-so' }
+    });
+  }
   if (mode === 'oversized-so') {
     if (body.stream_options?.include_usage === true) {
       return new Response(new ReadableStream({
@@ -419,12 +424,19 @@ if (plainCfRes.status !== 400) throw new Error('expected 400 for plain content f
 if ((await plainCfRes.text()) !== 'ContentFilterError: unsupported stream_options') throw new Error('wrong plain content filter body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
-// 1c. JSON content-policy refusal mentioning stream_options must NOT retry.
+// 1c. JSON content-policy and prompt-policy refusals mentioning stream_options must NOT retry.
 mode = 'content-policy-so';
 const cpRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
 if (cpRes.status !== 400) throw new Error('expected 400 for content-policy refusal, got ' + cpRes.status);
 const cpBody = await cpRes.json();
 if (cpBody.error?.message !== 'Blocked by content policy: stream_options is unsupported') throw new Error('wrong content-policy refusal body');
+plugin['tool.execute.after']({ tool: 'grunt_read_file' });
+
+mode = 'prompt-policy-so';
+const ppRes = await f('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: JSON.stringify({ model: 'm', stream: true }) });
+if (ppRes.status !== 400) throw new Error('expected 400 for prompt-policy refusal, got ' + ppRes.status);
+const ppBody = await ppRes.json();
+if (ppBody.error?.message !== 'Blocked by prompt policy: stream_options is unsupported') throw new Error('wrong prompt-policy refusal body');
 plugin['tool.execute.after']({ tool: 'grunt_read_file' });
 
 // 2. Oversized stream_options 400 retries once without stalling, records receipt, and taps SSE usage.
@@ -452,6 +464,7 @@ process.stdout.write(JSON.stringify(calls));
       { mode: 'policy-400', hasStreamOptions: true },
       { mode: 'plain-content-filter', hasStreamOptions: true },
       { mode: 'content-policy-so', hasStreamOptions: true },
+      { mode: 'prompt-policy-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: true },
       { mode: 'oversized-so', hasStreamOptions: false },
       { mode: 'large-json', hasStreamOptions: false }
@@ -465,6 +478,7 @@ process.stdout.write(JSON.stringify(calls));
       { status: 400, logId: 'log-policy', errorType: 'ContentFilterError' },
       { status: 400, logId: 'log-plain-cf' },
       { status: 400, logId: 'log-content-policy-so' },
+      { status: 400, logId: 'log-prompt-policy-so' },
       { status: 200, logId: 'log-so-200' },
       { status: 200, logId: 'log-large-json' }
     ]);
