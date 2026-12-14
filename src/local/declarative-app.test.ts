@@ -7,7 +7,21 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as FsPromises from 'node:fs/promises';
 import type * as FreebuffClient from './freebuff-client.js';
+
+const rmHook = vi.hoisted(() => ({
+  current: undefined as ((target: unknown, run: () => Promise<void>) => Promise<void>) | undefined
+}));
+
+vi.mock('node:fs/promises', async original => {
+  const actual = await original<typeof FsPromises>();
+  return {
+    ...actual,
+    rm: (target: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) =>
+      rmHook.current ? rmHook.current(target, () => actual.rm(target, options)) : actual.rm(target, options)
+  };
+});
 
 // Launching the patched Freebuff bundle needs no real Freebuff binary in these tests.
 vi.mock('./freebuff-client.js', async original => ({
@@ -29,6 +43,7 @@ import { loopbackHttpOrigin } from './declarative-app-http.js';
 import { PtyMcpAppTransport } from './declarative-app-pty.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
+import { SourceError } from './source-contract.js';
 import { canReplay, Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -39,6 +54,7 @@ async function makeTemp(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  rmHook.current = undefined;
   vi.restoreAllMocks();
   while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -2581,6 +2597,175 @@ it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP 
         await abortSource.close();
       }
     }
+
+    // 9. Holding an aborted oneshot MCP request's directory cleanup while a second request resumes the provider session
+    // must not clear the second request's reservation when cleanup finishes, keeping a third overlapping request off that session.
+    const resumeId = 'oneshot-resume-overlap';
+    const resumeInstaller = {
+      type: 'archive' as const,
+      bin: resumeId,
+      urls: { 'linux-x64': 'https://example.com/cli.tar.gz', 'linux-arm64': 'https://example.com/cli.tar.gz' }
+    };
+    const resumeAdapter: DeclarativeAppAdapter = {
+      id: resumeId,
+      kind: 'model',
+      weight: 0.5,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: resumeInstaller,
+        auth: { type: 'none' },
+        transport: {
+          type: 'oneshot-exec',
+          args: ['{{promptFile}}'],
+          resumeArgs: ['--resume', '{{sessionId}}'],
+          promptInput: 'file',
+          output: { format: 'json', textPath: 'text', sessionIdPath: 'sessionId' }
+        },
+        mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' },
+        disclosure: 'Oneshot reservation overlap test.',
+        policyUrl: 'https://example.com/privacy',
+        policyVersion: '2026-12-03',
+        timeoutMs: 10000
+      }
+    };
+    await recordDataSharingConsent(directory, [resumeId], [declarativeAppDataSharingPolicy(resumeAdapter)]);
+    const resumePaths = await prepareAppDirectories(resumeId, directory);
+    await mkdir(resumePaths.pkg, { recursive: true, mode: 0o700 });
+    await writeFile(join(resumePaths.pkg, resumeId), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const idx = args.indexOf('--resume');
+const resumed = idx !== -1 ? args[idx + 1] : 'none';
+(async () => {
+  if (fs.existsSync('.agents/mcp.json')) {
+    const { url, headers } = JSON.parse(fs.readFileSync('.agents/mcp.json', 'utf8')).mcpServers.grunt;
+    const rpc = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read', arguments: { path: 'x' } } })
+    });
+    const val = (await rpc.json()).result.content[0].text;
+    process.stdout.write(JSON.stringify({ text: 'resumed=' + resumed + ':' + val, sessionId: 'prov-sess-1' }));
+  } else {
+    process.stdout.write(JSON.stringify({ text: 'seed', sessionId: 'prov-sess-1' }));
+  }
+})().catch(() => process.exit(1));
+`, { mode: 0o755 });
+    await writeAppState(resumeId, {
+      version: 1,
+      installedAt: new Date().toISOString(),
+      binaryRelPath: resumeId,
+      installerFingerprint: installerFingerprint(resumeInstaller)
+    }, directory);
+
+    let abortFirstSetup = false;
+    let abortedReqDir: string | undefined;
+    const firstTurnAbort = new AbortController();
+    const resumeSource = new DeclarativeApp(resumeId, {
+      directory,
+      backend: realBwrap!,
+      adapter: () => resumeAdapter,
+      launchEnv: async (_adapter, _visibleWork, _hasInstructions, hostWorkspace) => {
+        if (abortFirstSetup) {
+          abortFirstSetup = false;
+          abortedReqDir = hostWorkspace;
+          firstTurnAbort.abort(new Error('first oneshot aborted in setup'));
+        }
+        return {};
+      }
+    });
+    try {
+      // Establish prov-sess-1 for history ['seed-turn'] (stateless requests without sessionId share the cwd+history session pool).
+      const seeded = await resumeSource.complete({
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: [{ role: 'user', content: 'seed-turn' }],
+        tools: []
+      }, AbortSignal.timeout(10000));
+      expect(seeded.text).toBe('seed');
+
+      let markAbortedRmStarted!: () => void;
+      const abortedRmStarted = new Promise<void>(r => { markAbortedRmStarted = r; });
+      let releaseAbortedRm!: () => void;
+      const holdAbortedRm = new Promise<void>(r => { releaseAbortedRm = r; });
+      rmHook.current = async (target, run) => {
+        if (abortedReqDir && String(target) === abortedReqDir) {
+          markAbortedRmStarted();
+          await holdAbortedRm;
+        }
+        await run();
+      };
+
+      const historyMessages = [
+        { role: 'user' as const, content: 'seed-turn' },
+        { role: 'assistant' as const, content: 'seed' },
+        { role: 'user' as const, content: 'next-turn' }
+      ];
+      abortFirstSetup = true;
+      const abortedAttempt = resumeSource.complete({
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      }, firstTurnAbort.signal);
+      const abortedErr = expect(abortedAttempt).rejects.toThrow('first oneshot aborted in setup');
+      await abortedRmStarted;
+
+      // Request 2 starts while Request 1's directory cleanup is still held, and legitimately reserves prov-sess-1.
+      const req2 = {
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      };
+      const pausedReq2 = await resumeSource.complete(req2, AbortSignal.timeout(10000));
+      expect(pausedReq2.calls).toHaveLength(1);
+
+      // Finish Request 1's held directory cleanup; it must NOT clear Request 2's active reservation of prov-sess-1.
+      releaseAbortedRm();
+      await abortedErr;
+      rmHook.current = undefined;
+
+      // Request 3 arrives while Request 2 still holds prov-sess-1; it must not resume prov-sess-1 concurrently.
+      const req3 = {
+        model: resumeId,
+        cwd: '/',
+        stream: false,
+        messages: historyMessages,
+        tools
+      };
+      const pausedReq3 = await resumeSource.complete(req3, AbortSignal.timeout(10000));
+      expect(pausedReq3.calls).toHaveLength(1);
+
+      const doneReq3 = await resumeSource.complete({
+        ...req3,
+        messages: [
+          ...historyMessages,
+          { role: 'assistant', content: '', tool_calls: pausedReq3.calls! },
+          { role: 'tool', tool_call_id: pausedReq3.calls![0]!.id, content: 'r3' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(doneReq3.text).toBe('resumed=none:r3');
+
+      const doneReq2 = await resumeSource.complete({
+        ...req2,
+        messages: [
+          ...historyMessages,
+          { role: 'assistant', content: '', tool_calls: pausedReq2.calls! },
+          { role: 'tool', tool_call_id: pausedReq2.calls![0]!.id, content: 'r2' }
+        ]
+      }, AbortSignal.timeout(10000));
+      expect(doneReq2.text).toBe('resumed=prov-sess-1:r2');
+      expect(await readdir(resumePaths.tmp)).toEqual([]);
+    } finally {
+      rmHook.current = undefined;
+      await resumeSource.close();
+    }
   } finally {
     await source.close();
   }
@@ -2841,6 +3026,38 @@ process.stdin.on('data', part => {
       signal: AbortSignal.timeout(10000)
     });
     expect(resumedAfterCancel?.text).toBe('done=independent-epoch');
+
+    // 4. cancel(reason) rejects active MCP turns with the exact caller-supplied reason while keeping the snapshot guard.
+    const oneshotDir = await mkdtemp(join(paths.tmp, 'oneshot-cancel-'));
+    const oneshotAdapter: DeclarativeAppAdapter = {
+      ...augmentedHermes,
+      declarativeApp: {
+        ...augmentedHermes.declarativeApp,
+        mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' }
+      }
+    };
+    let markOneshotRunning!: () => void;
+    const oneshotRunning = new Promise<void>(r => { markOneshotRunning = r; });
+    const activeOneshotTurn = transport.startOneshotMcp({
+      request: makeRequest('custom-reason-sess'),
+      signal: AbortSignal.timeout(10000),
+      timeoutMs: 10000,
+      adapter: oneshotAdapter,
+      reqDir: oneshotDir,
+      visibleWork: '/sandbox/work',
+      run: async (_extraArgs, runSignal) => {
+        markOneshotRunning();
+        return await new Promise<string>((_resolve, reject) => {
+          runSignal.addEventListener('abort', () => reject(runSignal.reason), { once: true });
+        });
+      }
+    });
+    await oneshotRunning;
+    const suppliedReason = new SourceError('cancelled', 'caller-supplied cancel reason');
+    const suppliedErr = expect(activeOneshotTurn).rejects.toBe(suppliedReason);
+    await transport.cancel(suppliedReason);
+    await suppliedErr;
+    expect(existsSync(oneshotDir)).toBe(false);
   } finally {
     for (const s of activeSockets) s.destroy();
     probe.close();

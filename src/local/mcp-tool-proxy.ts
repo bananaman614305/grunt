@@ -605,9 +605,9 @@ export class McpToolProxy {
     return session.wait(signal);
   }
 
-  async close() {
+  async close(reason: unknown = new SourceError('cancelled', 'MCP session stopped')) {
     const active = [...this.sessions.entries()];
-    for (const [session] of active) session.close(new SourceError('cancelled', 'MCP session stopped'));
+    for (const [session] of active) session.close(reason);
     await Promise.all(active.map(([, done]) => done));
   }
 }

@@ -203,7 +203,7 @@ export interface DeclarativeAppOptions {
 export class DeclarativeApp implements Source {
   private readonly shutdown = new AbortController();
   private readonly sessions = new Map<string, string>();
-  private readonly busySessions = new Set<string>();
+  private readonly busySessions = new Map<string, symbol>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly http = new LocalHttpApp();
   private readonly pty: PtyMcpAppTransport;
@@ -560,14 +560,21 @@ export class DeclarativeApp implements Source {
       const native = adapter.declarativeApp.mcpToolProxy;
       let sessionKey: string | undefined;
       let priorSession: string | undefined;
+      let releasePriorSession: (() => void) | undefined;
       if (adapter.declarativeApp.transport.type === 'oneshot-exec' && adapter.declarativeApp.transport.resumeArgs) {
         const turns = userTurns(request);
         const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, request.sessionId, history])).digest('hex');
         sessionKey = hash(turns);
         const candidate = !request.handoffPrompt && turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
         if (candidate && !this.busySessions.has(candidate)) {
+          const reservation = Symbol(candidate);
           priorSession = candidate;
-          this.busySessions.add(candidate);
+          this.busySessions.set(candidate, reservation);
+          releasePriorSession = () => {
+            if (this.busySessions.get(candidate) === reservation) {
+              this.busySessions.delete(candidate);
+            }
+          };
         }
       }
       const saveSession = (session: string | undefined) => {
@@ -606,6 +613,7 @@ export class DeclarativeApp implements Source {
           };
           dispatch();
           if (native && request.tools.length) {
+            transportOwnsDirectory = true;
             return await this.pty.startOneshotMcp({
               request,
               signal,
@@ -618,8 +626,7 @@ export class DeclarativeApp implements Source {
                 saveSession(sessionId);
                 return text;
               },
-              onAccepted: () => { transportOwnsDirectory = true; },
-              onEnded: () => { if (priorSession) this.busySessions.delete(priorSession); }
+              onEnded: releasePriorSession
             });
           }
           const extracted = await run(finalArgs, signal);
@@ -782,19 +789,21 @@ export class DeclarativeApp implements Source {
           }
         };
         if (native === 'acp-http' && request.tools.length) {
+          transportOwnsDirectory = true;
           return await this.pty.startAcpMcp({
             request,
             signal,
             timeoutMs,
             reqDir,
-            run,
-            onAccepted: () => { transportOwnsDirectory = true; }
+            run
           });
         }
         return await run(signal);
       } finally {
-        if (priorSession && !transportOwnsDirectory) this.busySessions.delete(priorSession);
-        if (!transportOwnsDirectory) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+        if (!transportOwnsDirectory) {
+          releasePriorSession?.();
+          await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
     } catch (error) {
       caller.throwIfAborted();

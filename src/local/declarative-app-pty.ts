@@ -519,36 +519,39 @@ export class PtyMcpAppTransport {
     reqDir: string;
     visibleWork: string;
     run(extraArgs: string[], signal: AbortSignal): Promise<string>;
-    onAccepted?: (() => void) | undefined;
     onEnded?: (() => void) | undefined;
   }): Promise<Completion> {
-    const epoch = this.epoch;
-    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     let cleanupPromise: Promise<void> | undefined;
     const cleanupOnce = () => cleanupPromise ??= (async () => {
       options.onEnded?.();
       await rm(options.reqDir, { recursive: true, force: true }).catch(() => {});
     })();
 
-    const mcp = options.adapter.declarativeApp.mcpToolProxy;
-    const reply = (text: string): Completion => ({
-      text,
-      free: true,
-      ...(options.adapter.model ? { servedModel: options.adapter.model } : {})
-    });
+    try {
+      const epoch = this.epoch;
+      const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
+      const mcp = options.adapter.declarativeApp.mcpToolProxy;
+      const reply = (text: string): Completion => ({
+        text,
+        free: true,
+        ...(options.adapter.model ? { servedModel: options.adapter.model } : {})
+      });
 
-    return this.runManagedHttpSession(epoch, options.request, turnSignal, options.timeoutMs, async (endpoint, lifetime) => {
-      if (mcp === 'copilot-http') {
-        return reply(await withCopilotMcpConfig(options.reqDir, options.visibleWork, endpoint, lifetime, options.run));
-      }
-      if (typeof mcp !== 'object') {
-        throw new SourceError('upstream', 'MCP entry does not match its transport');
-      }
-      if (mcp.type === 'config-file') {
-        return reply(await withMcpConfigFile(options.reqDir, mcp.path, endpoint, lifetime, runSignal => options.run([], runSignal)));
-      }
-      throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
-    }, cleanupOnce, options.onAccepted);
+      return this.runManagedHttpSession(epoch, options.request, turnSignal, options.timeoutMs, async (endpoint, lifetime) => {
+        if (mcp === 'copilot-http') {
+          return reply(await withCopilotMcpConfig(options.reqDir, options.visibleWork, endpoint, lifetime, options.run));
+        }
+        if (typeof mcp !== 'object') {
+          throw new SourceError('upstream', 'MCP entry does not match its transport');
+        }
+        if (mcp.type === 'config-file') {
+          return reply(await withMcpConfigFile(options.reqDir, mcp.path, endpoint, lifetime, runSignal => options.run([], runSignal)));
+        }
+        throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
+      }, cleanupOnce);
+    } catch (error) {
+      return cleanupOnce().then(() => Promise.reject(error));
+    }
   }
 
   startAcpMcp(options: {
@@ -557,28 +560,30 @@ export class PtyMcpAppTransport {
     timeoutMs: number;
     reqDir: string;
     run(signal: AbortSignal, endpoint: McpToolEndpoint): Promise<Completion>;
-    onAccepted?: (() => void) | undefined;
   }): Promise<Completion> {
-    const epoch = this.epoch;
-    const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
     let cleanupPromise: Promise<void> | undefined;
     const cleanupOnce = () => cleanupPromise ??= rm(options.reqDir, { recursive: true, force: true }).catch(() => {});
 
-    return this.runManagedHttpSession(
-      epoch,
-      options.request,
-      turnSignal,
-      options.timeoutMs,
-      (endpoint, lifetime) => options.run(lifetime, endpoint),
-      cleanupOnce,
-      options.onAccepted
-    );
+    try {
+      const epoch = this.epoch;
+      const turnSignal = AbortSignal.any([options.signal, this.shutdown.signal, epoch.controller.signal]);
+      return this.runManagedHttpSession(
+        epoch,
+        options.request,
+        turnSignal,
+        options.timeoutMs,
+        (endpoint, lifetime) => options.run(lifetime, endpoint),
+        cleanupOnce
+      );
+    } catch (error) {
+      return cleanupOnce().then(() => Promise.reject(error));
+    }
   }
 
   async cancel(reason: unknown = new SourceError('cancelled', `${this.id} transport cancelled`)): Promise<void> {
     const cancelledEpoch = this.epoch;
     this.epoch = { controller: new AbortController(), operations: new Set() };
-    const proxyClosing = this.proxy.close();
+    const proxyClosing = this.proxy.close(reason);
     cancelledEpoch.controller.abort(reason);
     const drain = (async () => {
       await Promise.allSettled([proxyClosing]);
@@ -626,7 +631,9 @@ export class PtyMcpAppTransport {
   ): Promise<Completion> {
     if (signal.aborted) {
       const reason = signal.reason ?? new SourceError('cancelled', `${this.id} transport cancelled`);
-      return cleanupOnce().then(() => Promise.reject(reason));
+      const cleaning = cleanupOnce();
+      this.registerOperation(epoch, cleaning);
+      return cleaning.then(() => Promise.reject(reason));
     }
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
@@ -672,7 +679,9 @@ export class PtyMcpAppTransport {
   ): Promise<Completion> {
     if (signal.aborted) {
       const reason = signal.reason ?? new SourceError('cancelled', `${this.id} transport cancelled`);
-      return cleanupOnce().then(() => Promise.reject(reason));
+      const cleaning = cleanupOnce();
+      this.registerOperation(epoch, cleaning);
+      return cleaning.then(() => Promise.reject(reason));
     }
     let launchEntered = false;
     let resolveSessionCleanup!: () => void;
