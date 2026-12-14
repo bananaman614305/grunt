@@ -2,7 +2,8 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { clearDeadKeys, getCredentialFingerprint, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
+import { clearDeadKeys, getCredentialFingerprint, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, recordCurrentKeyDead } from './dead-key.js';
+import { activeProviderCredential, installedCredentialFingerprint } from './provider-grant.js';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -214,11 +215,12 @@ export class RefusalSource extends DelegatingSource {
         const sent = getCredentialFingerprint(error) ?? sentGrant;
         if (sent === undefined) {
           // Sent credential is unknown; never fingerprint whatever key is on disk now.
-          if (await readSavedGrantSnapshot(this.directory, this.id).catch(() => undefined)) {
+          if (await activeProviderCredential(this.id, this.directory)) {
             markStaleAuthRejection(error);
           }
         } else {
-          const recorded = await recordCurrentKeyDead(this.directory, this.id, error, sent).catch(() => false);
+          const recorded = await installedCredentialFingerprint(this.id, this.directory)
+            .then(installed => recordCurrentKeyDead(this.directory, this.id, error, sent, installed)).catch(() => false);
           if (!recorded) markStaleAuthRejection(error);
         }
       }
@@ -248,7 +250,7 @@ export class RefusalSource extends DelegatingSource {
     const atStart = activeProviderRefusal(this.directory, this.id);
     const parkedAtStart = parkingReason(atStart);
     if (parkedAtStart) throw parkedAccountError(parkedAtStart);
-    const sentGrant = await readSavedGrantSnapshot(this.directory, this.id).catch(() => undefined);
+    const sentGrant = (await activeProviderCredential(this.id, this.directory))?.grant;
     signal.throwIfAborted();
     const parked = this.accountParked();
     if (parked) throw parkedAccountError(parked);

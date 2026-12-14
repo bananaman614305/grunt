@@ -173,23 +173,6 @@ export async function isDeadReference(
   return record.references.includes(reference);
 }
 
-export async function readSavedGrantSnapshot(
-  directory: string,
-  provider: string
-): Promise<{ base_url: string; token: string } | undefined> {
-  if (isVaultProvider(provider)) {
-    const vaulted = await readVaultGrant(provider, directory).catch(() => undefined);
-    if (vaulted) return { base_url: vaulted.base_url, token: vaulted.token };
-  }
-  try {
-    const raw = JSON.parse(await readFile(join(directory, `${provider}.json`), 'utf8')) as { base_url?: unknown; token?: unknown } | null;
-    if (raw && typeof raw.base_url === 'string' && typeof raw.token === 'string' && raw.token.trim()) {
-      return { base_url: raw.base_url.replace(/\/$/, ''), token: raw.token };
-    }
-  } catch { /* No local grant file. */ }
-  return undefined;
-}
-
 /**
  * Records the credential actually sent by a failed request as dead when a live
  * request receives a 401/403 auth rejection. Never falls back to reading a
@@ -200,14 +183,15 @@ export async function recordCurrentKeyDead(
   directory: string,
   provider: string,
   error: unknown,
-  sentGrant?: { base_url: string; token: string } | string
+  sentGrant: { base_url: string; token: string } | string | undefined,
+  // Fingerprint of the key installed now (installedCredentialFingerprint in provider-grant.ts).
+  installedFingerprint: string | undefined
 ): Promise<boolean> {
   if (!isKeyAuthRejection(error)) return false;
   const sent = getCredentialFingerprint(error) ?? sentGrant;
   if (sent === undefined) return false;
-  const current = await readSavedGrantSnapshot(directory, provider);
   const sentFp = typeof sent === 'string' ? sent : credentialFingerprint(sent);
-  if (current && credentialFingerprint(current) !== sentFp) {
+  if (installedFingerprint && installedFingerprint !== sentFp) {
     // A newer replacement key was installed before this late rejection arrived.
     return false;
   }
