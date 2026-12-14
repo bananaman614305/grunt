@@ -20,6 +20,9 @@ function readRegistryCache(directory: string) {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = fstatSync(fd);
     if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return undefined;
+    // O_NOFOLLOW is unavailable on some platforms. Check the path before reading the descriptor.
+    const current = lstatSync(path);
+    if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino) return undefined;
     const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown; feed?: unknown; etag?: unknown };
     const registry = validateRegistry(saved.registry);
     return registry.modelScores ? { registry, feed: saved.feed, etag: saved.etag } : undefined;

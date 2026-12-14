@@ -1,5 +1,6 @@
 import { rawKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
+import * as fs from 'node:fs';
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
@@ -7,6 +8,8 @@ import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegi
 import { previousCanonicalRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedCatalogRegistry } from '../registry-publish.js';
 import type { Registry } from '../registry.js';
 import { REGISTRY_URL, RegistrySync, readEffectiveRegistry } from './registry.js';
+
+vi.mock('node:fs', async original => ({ ...await original<typeof fs>() }));
 
 const directories: string[] = [];
 async function directory() {
@@ -91,15 +94,30 @@ it('retains the last good newer pool, private cache and ETag after a stale respo
   for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({ 'If-None-Match': '"last-good"' });
 });
 
-it.skipIf(process.platform === 'win32').each(['file mode', 'directory mode', 'symlink', 'oversize'])(
+it.each([
+  ...(process.platform === 'win32' ? [] : ['file mode', 'directory mode']),
+  'symlink', 'symlink without O_NOFOLLOW', 'replaced file', 'oversize'
+])(
   'ignores an unsafe cache on offline restart (%s)', async reason => {
     const path = await directory(), cache = join(path, 'registry.json');
     const saved = JSON.stringify({ registry: published(1000), feed: 10, etag: '"unsafe"' });
-    await writeFile(reason === 'symlink' ? join(path, 'target') : cache,
+    const linked = reason.startsWith('symlink');
+    await writeFile(linked ? join(path, 'target') : cache,
       reason === 'oversize' ? saved.padEnd(1024 * 1024 + 1) : saved, { mode: 0o600 });
     if (reason === 'file mode') await chmod(cache, 0o644);
     if (reason === 'directory mode') await chmod(path, 0o755);
-    if (reason === 'symlink') await symlink('target', cache);
+    if (linked) await symlink('target', cache);
+    if (reason === 'symlink without O_NOFOLLOW' || reason === 'replaced file') {
+      const open = fs.openSync;
+      const previous = join(path, 'previous');
+      if (reason === 'replaced file') await writeFile(previous, saved, { mode: 0o600 });
+      vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+        if (file !== cache || typeof flags !== 'number') return open(file, flags, mode);
+        // Simulate a descriptor for the file that occupied the path before replacement.
+        if (reason === 'replaced file') return open(previous, flags, mode);
+        return open(file, flags & ~fs.constants.O_NOFOLLOW, mode);
+      });
+    }
     const fetcher = vi.fn<typeof fetch>(async () => { throw new Error('offline'); });
     const sync = new RegistrySync({ directory: path, fetcher });
     try {
