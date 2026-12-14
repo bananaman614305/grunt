@@ -561,100 +561,129 @@ export class SourceStatus {
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
   }
   isBusy(id: string) { return (this.observations.get(id)?.active ?? 0) > 0; }
-  async available(source: Source, healthCheck = false, onRecovered?: () => void, signal?: AbortSignal): Promise<boolean> {
-    signal?.throwIfAborted();
-    const entry = this.entry(source.id), revision = entry.revision;
+  hasCachedNegativeAvailability(id: string): boolean {
+    const entry = this.entry(id);
     // Retain only negative metadata. Explicit health checks and all adapter
     // completion guards remain fresh; positive metadata is never reused here.
     // Explicit quota discovery keeps its existing fresh recovery behavior.
-    if (!healthCheck && !entry.availabilityQuota && entry.failure !== 'logged_out' && entry.failure !== 'not_installed'
-      && this.routingAvailability(source.id, 0, AVAILABILITY_NEGATIVE_MS) === false) return false;
-    const wasOpenBefore = this.routeOpen(source.id);
+    return !entry.availabilityQuota && entry.failure !== 'logged_out' && entry.failure !== 'not_installed'
+      && this.routingAvailability(id, 0, AVAILABILITY_NEGATIVE_MS) === false;
+  }
+  beginAvailabilityRead(id: string) {
+    const entry = this.entry(id);
+    return { revision: entry.revision, wasOpenBefore: this.routeOpen(id) };
+  }
+  recordAvailabilityResult(
+    id: string,
+    snapshot: { revision: number; wasOpenBefore: boolean },
+    healthCheck: boolean,
+    result: boolean,
+    problem?: SourceError,
+    onRecovered?: () => void
+  ): boolean {
+    const entry = this.entry(id);
+    // A reply or explicit recovery observed after this probe started is
+    // newer evidence. The caller still receives the actual probe result.
+    if (entry.revision !== snapshot.revision) return false;
+    const wasOpen = snapshot.wasOpenBefore || this.routeOpen(id);
+    const local = result ? undefined : localLimitOf(problem);
+    if (!result) {
+      // Grunt's own pacing or busy guard keeps the unavailable path; only its label changes.
+      if (problem && !local) {
+        const problemCode = problem.code;
+        const problemCause = classifySourceError(problem);
+        const problemStatus = problem.diagnostics?.httpStatus;
+        if (problemCode === 'quota') {
+          this.failed(id, 'quota', problem.retryAfter, problemCause, problemStatus, wasOpen);
+          entry.availabilityQuota = true;
+        } else {
+          if (entry.availabilityQuota) this.healthy(id);
+          entry.revision++;
+          entry.failure = problemCode;
+          entry.failureCause = problemCause;
+          if (problemStatus !== undefined && Number.isSafeInteger(problemStatus) && problemStatus >= 100 && problemStatus <= 599) entry.httpStatus = problemStatus;
+          else delete entry.httpStatus;
+          entry.state = problemCode === 'upstream' || problemCode === 'timeout' ? 'error' : 'unavailable';
+        }
+      } else {
+        if (entry.availabilityQuota) this.healthy(id);
+        entry.revision++; entry.state = 'unavailable';
+        if (!entry.failureCause) entry.failureCause = 'unconfigured';
+      }
+    } else if (healthCheck || entry.availabilityQuota) {
+      this.healthy(id);
+      if (healthCheck) onRecovered?.();
+    } else if (entry.state === 'unknown' || entry.state === 'unavailable') {
+      entry.state = 'available';
+      if (entry.failure !== 'logged_out' && entry.failure !== 'not_installed') {
+        delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
+      }
+    }
+    if (local) this.markLocal(entry, local, problem); else { delete entry.localLimit; delete entry.localRetryAt; }
+    const checkedAt = this.now();
+    entry.available = result; entry.availabilityCheckedAt = checkedAt;
+    if (result) { delete entry.setupFailure; delete entry.needsHumanVerification; }
+    this.notifyClosed(id, wasOpen);
+    if (result) for (const observe of this.availabilityObservers) {
+      try { observe(id, checkedAt); } catch { /* Observation cannot change admission. */ }
+    }
+    return true;
+  }
+  recordAvailabilityError(
+    id: string,
+    snapshot: { revision: number; wasOpenBefore: boolean },
+    error: unknown
+  ): { quota: boolean; applied: boolean } {
+    // Caller/shutdown cancellation says nothing about provider availability.
+    if (error instanceof SourceError && error.code === 'cancelled'
+      || error instanceof Error && error.name === 'AbortError') return { quota: false, applied: false };
+    const entry = this.entry(id);
+    if (error instanceof SourceError && error.code === 'quota') {
+      // Preserve a live completion throttle, but accept new evidence after it expires.
+      let applied = false;
+      if (entry.revision === snapshot.revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
+        this.failed(id, 'quota', error.retryAfter, classifySourceError(error), error.diagnostics?.httpStatus, snapshot.wasOpenBefore);
+        const local = localLimitOf(error);
+        if (local) this.markLocal(entry, local, error);
+        entry.availabilityQuota = true;
+        entry.availabilityCheckedAt = this.now();
+        applied = true;
+      }
+      return { quota: true, applied };
+    }
+    if (entry.revision === snapshot.revision) {
+      const wasOpen = snapshot.wasOpenBefore || this.routeOpen(id);
+      const code = failureCode(error);
+      const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+      entry.revision++; entry.state = 'unavailable'; entry.available = false;
+      entry.failure = code;
+      entry.failureCause = classifySourceError(error);
+      if (status !== undefined && Number.isSafeInteger(status) && status >= 100 && status <= 599) entry.httpStatus = status;
+      else delete entry.httpStatus;
+      // Setup/login recovery has an explicit fresh health-check path. Keep
+      // those barriers discoverable immediately after the user repairs them.
+      if (code === 'logged_out' || code === 'not_installed') delete entry.availabilityCheckedAt;
+      else entry.availabilityCheckedAt = this.now();
+      this.notifyClosed(id, wasOpen);
+      return { quota: false, applied: true };
+    }
+    return { quota: false, applied: false };
+  }
+  async available(source: Source, healthCheck = false, onRecovered?: () => void, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
+    if (!healthCheck && this.hasCachedNegativeAvailability(source.id)) return false;
+    const snapshot = this.beginAvailabilityRead(source.id);
     try {
       const { result, problem } = await withAvailabilityFailureCapture(async slot => ({
         result: await (healthCheck ? source.healthCheck!(signal) : source.available(signal)),
         problem: slot.error
       }));
       signal?.throwIfAborted();
-      // A reply or explicit recovery observed after this probe started is
-      // newer evidence. The caller still receives the actual probe result.
-      if (entry.revision === revision) {
-        const wasOpen = wasOpenBefore || this.routeOpen(source.id);
-        const local = result ? undefined : localLimitOf(problem);
-        if (!result) {
-          // Grunt's own pacing or busy guard keeps the unavailable path; only its label changes.
-          if (problem && !local) {
-            const problemCode = problem.code;
-            const problemCause = classifySourceError(problem);
-            const problemStatus = problem.diagnostics?.httpStatus;
-            if (problemCode === 'quota') {
-              this.failed(source.id, 'quota', problem.retryAfter, problemCause, problemStatus, wasOpen);
-              entry.availabilityQuota = true;
-            } else {
-              if (entry.availabilityQuota) this.healthy(source.id);
-              entry.revision++;
-              entry.failure = problemCode;
-              entry.failureCause = problemCause;
-              if (problemStatus !== undefined && Number.isSafeInteger(problemStatus) && problemStatus >= 100 && problemStatus <= 599) entry.httpStatus = problemStatus;
-              else delete entry.httpStatus;
-              entry.state = problemCode === 'upstream' || problemCode === 'timeout' ? 'error' : 'unavailable';
-            }
-          } else {
-            if (entry.availabilityQuota) this.healthy(source.id);
-            entry.revision++; entry.state = 'unavailable';
-            if (!entry.failureCause) entry.failureCause = 'unconfigured';
-          }
-        } else if (healthCheck || entry.availabilityQuota) {
-          this.healthy(source.id);
-          if (healthCheck) onRecovered?.();
-        }
-        else if (entry.state === 'unknown' || entry.state === 'unavailable') {
-          entry.state = 'available';
-          if (entry.failure !== 'logged_out' && entry.failure !== 'not_installed') {
-            delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
-          }
-        }
-        if (local) this.markLocal(entry, local, problem); else { delete entry.localLimit; delete entry.localRetryAt; }
-        const checkedAt = this.now();
-        entry.available = result; entry.availabilityCheckedAt = checkedAt;
-        if (result) { delete entry.setupFailure; delete entry.needsHumanVerification; }
-        this.notifyClosed(source.id, wasOpen);
-        if (result) for (const observe of this.availabilityObservers) {
-          try { observe(source.id, checkedAt); } catch { /* Observation cannot change admission. */ }
-        }
-      }
+      this.recordAvailabilityResult(source.id, snapshot, healthCheck, result, problem, onRecovered);
       return result;
     } catch (error) {
       signal?.throwIfAborted();
-      // Caller/shutdown cancellation says nothing about provider availability.
-      if (error instanceof SourceError && error.code === 'cancelled'
-        || error instanceof Error && error.name === 'AbortError') throw error;
-      if (error instanceof SourceError && error.code === 'quota') {
-        // Preserve a live completion throttle, but accept new evidence after it expires.
-        if (entry.revision === revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
-          this.failed(source.id, 'quota', error.retryAfter, classifySourceError(error), error.diagnostics?.httpStatus, wasOpenBefore);
-          const local = localLimitOf(error);
-          if (local) this.markLocal(entry, local, error);
-          entry.availabilityQuota = true;
-          entry.availabilityCheckedAt = this.now();
-        }
-        return false;
-      }
-      if (entry.revision === revision) {
-        const wasOpen = wasOpenBefore || this.routeOpen(source.id);
-        const code = failureCode(error);
-        const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
-        entry.revision++; entry.state = 'unavailable'; entry.available = false;
-        entry.failure = code;
-        entry.failureCause = classifySourceError(error);
-        if (status !== undefined && Number.isSafeInteger(status) && status >= 100 && status <= 599) entry.httpStatus = status;
-        else delete entry.httpStatus;
-        // Setup/login recovery has an explicit fresh health-check path. Keep
-        // those barriers discoverable immediately after the user repairs them.
-        if (code === 'logged_out' || code === 'not_installed') delete entry.availabilityCheckedAt;
-        else entry.availabilityCheckedAt = this.now();
-        this.notifyClosed(source.id, wasOpen);
-      }
+      if (this.recordAvailabilityError(source.id, snapshot, error).quota) return false;
       throw error;
     }
   }
