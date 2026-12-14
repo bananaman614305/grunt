@@ -27,7 +27,7 @@ interface LiveStream {
 }
 // Messages omits object on the wire, but callers can read it on the encoded union.
 type EncodedValue = ReturnType<typeof chatValue | typeof responseValue>
-  | (ReturnType<typeof messageValue> & { object?: undefined });
+  | (ReturnType<typeof messageValue> & { object?: never });
 interface WireCodec {
   api: InferenceEndpoint;
   allowsSetupProbe?: boolean;
