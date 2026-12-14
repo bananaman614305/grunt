@@ -163,6 +163,22 @@ async function acquireSqliteLock<T>(
   }
 }
 
+async function waitForChain(previous: Promise<void>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    await previous;
+    return;
+  }
+  return new Promise<void>((resolveWait, rejectWait) => {
+    const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    previous.then(
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); },
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); }
+    );
+  });
+}
+
 async function serializeLockKey<T>(
   lockPath: string,
   work: () => Promise<T>,
@@ -174,12 +190,22 @@ async function serializeLockKey<T>(
   const current = new Promise<void>(resolveLock => { release = resolveLock; });
   const tail = previous.then(() => current);
   lockChains.set(lockPath, tail);
-  await previous;
+  let acquired = false;
   try {
+    await waitForChain(previous, options.signal);
+    acquired = true;
+    options.signal?.throwIfAborted();
     return await acquireSqliteLock(lockPath, work, options);
   } finally {
-    release();
-    if (lockChains.get(lockPath) === tail) lockChains.delete(lockPath);
+    if (acquired) {
+      release();
+      if (lockChains.get(lockPath) === tail) lockChains.delete(lockPath);
+    } else {
+      void previous.finally(() => {
+        release();
+        if (lockChains.get(lockPath) === tail) lockChains.delete(lockPath);
+      });
+    }
   }
 }
 

@@ -13,7 +13,7 @@ import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
 import { SourceError } from './source-contract.js';
-import { readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultLock, withVaultMutationObserver } from './vault.js';
+import { isVaultProvider, readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultLock, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
 
 export type SignupAttemptStatus = 'reused' | 'opened' | 'owner_action' | 'failed' | 'cancelled';
@@ -569,20 +569,35 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     const lockFileTargets: string[] = [...tracker.trackedFilePaths()];
     if (deadKeyPath) lockFileTargets.push(deadKeyPath);
     if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) lockFileTargets.push(join(directory, `${id}.json`));
-    const vaultDirs = tracker.trackedVaultDirectories();
+    if (id === 'opencode') lockFileTargets.push(join(directory, 'opencode-free.json'));
+    else if (id === 'freepi') lockFileTargets.push(join(directory, 'freepi', 'credentials.json'));
+    else if (id === 'livekit') lockFileTargets.push(join(directory, 'livekit', 'free-build.json'));
+    else if (id === 'mistral-vibe') lockFileTargets.push(join(directory, 'mistral-vibe', 'free-plan.json'));
+    else if (id === 'perch') lockFileTargets.push(join(directory, 'perch', 'free-plan.json'));
+    else if (id === 'gemini') lockFileTargets.push(join(directory, 'gemini-verification.json'));
+    // Hold the vault lock through publication for vault-backed providers even
+    // when this attempt reused existing access without writing to the vault.
+    const vaultDirSet = new Set(tracker.trackedVaultDirectories());
+    if (isVaultProvider(id)) vaultDirSet.add(resolve(directory));
+    const vaultDirs = [...vaultDirSet].sort();
 
     const withCommitLocks = <T>(work: () => Promise<T>): Promise<T> => {
       const acquireVault = (index: number): Promise<T> => {
-        if (index >= vaultDirs.length) return withLockedPrivateFiles(lockFileTargets, work, { createDir: false });
-        return withVaultLock(vaultDirs[index]!, () => acquireVault(index + 1));
+        if (index >= vaultDirs.length) {
+          return withLockedPrivateFiles(lockFileTargets, work, { createDir: false, signal: attemptSignal });
+        }
+        return withVaultLock(vaultDirs[index]!, () => acquireVault(index + 1), { signal: attemptSignal });
       };
       return acquireVault(0);
     };
 
     const verifyAndAdmitLocked = async (
-      publish?: () => Promise<void>
-    ): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      publish?: () => Promise<boolean>
+    ): Promise<{ ok: true } | { ok: false; cancelled?: true; reason: string }> => {
       return withCommitLocks(async () => {
+        if (attemptSignal.aborted) {
+          return { ok: false, cancelled: true, reason: 'cancelled' };
+        }
         if (!(await tracker.writesStillCurrentUnlocked())) {
           return { ok: false, reason: 'credential changed during verification' };
         }
@@ -605,7 +620,17 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
             }
           }
         }
-        if (publish) await publish();
+        if (attemptSignal.aborted) {
+          return { ok: false, cancelled: true, reason: 'cancelled' };
+        }
+        if (publish) {
+          const published = await publish();
+          if (!published) {
+            return attemptSignal.aborted
+              ? { ok: false, cancelled: true, reason: 'cancelled' }
+              : { ok: false, reason: 'credential changed during verification' };
+          }
+        }
         if (deadKeyPath && supersededDeadKeyHash !== undefined && (tracker.hasWrites() || deferredDeadKeyClearRequested)) {
           await rm(deadKeyPath, { force: true }).catch(() => {});
         }
@@ -616,18 +641,34 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     if (session?.release && (!options.claimLease || leaseClaimed)) {
       let guardInvoked = false;
       let commitOk = true;
+      let commitCancelled = false;
       let commitFailureReason: string | undefined;
       try {
         if (session.signal.aborted) throw new Error('Provider setup session ended');
         const releaseResult = await session.release(id, {
+          signal: attemptSignal,
           commit: async publish => {
             guardInvoked = true;
-            const outcome = await verifyAndAdmitLocked(publish);
-            commitOk = outcome.ok;
-            commitFailureReason = outcome.ok ? undefined : outcome.reason;
-            return outcome.ok;
+            try {
+              const outcome = await verifyAndAdmitLocked(publish);
+              commitOk = outcome.ok;
+              commitCancelled = !outcome.ok && outcome.cancelled === true;
+              commitFailureReason = outcome.ok ? undefined : outcome.reason;
+              return outcome.ok;
+            } catch (error) {
+              if (attemptSignal.aborted || isCancelledError(error)) {
+                commitOk = false;
+                commitCancelled = true;
+                commitFailureReason = 'cancelled';
+                return false;
+              }
+              throw error;
+            }
           }
         });
+        if (commitCancelled || attemptSignal.aborted) {
+          return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
+        }
         if (guardInvoked && (!commitOk || releaseResult === false)) {
           return await cleanupAndFinish('failed', 'commit', commitFailureReason ?? 'credential changed during verification');
         }
@@ -636,6 +677,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
           // under locks and re-hold on mismatch or rejection.
           const outcome = await verifyAndAdmitLocked();
           if (!outcome.ok) {
+            if (outcome.cancelled || attemptSignal.aborted) {
+              return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
+            }
             return await cleanupAndFinish('failed', 'commit', outcome.reason);
           }
         }
@@ -646,9 +690,19 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         return await cleanupAndFinish('failed', 'commit', resolveFailureReason(error), { cancelBrowser: true });
       }
     } else {
-      const commitOutcome = await verifyAndAdmitLocked();
-      if (!commitOutcome.ok) {
-        return await cleanupAndFinish('failed', 'commit', commitOutcome.reason);
+      try {
+        const commitOutcome = await verifyAndAdmitLocked();
+        if (!commitOutcome.ok) {
+          if (commitOutcome.cancelled || attemptSignal.aborted) {
+            return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
+          }
+          return await cleanupAndFinish('failed', 'commit', commitOutcome.reason);
+        }
+      } catch (error) {
+        if (attemptSignal.aborted || isCancelledError(error)) {
+          return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
+        }
+        return await cleanupAndFinish('failed', 'commit', resolveFailureReason(error), { cancelBrowser: true });
       }
     }
     await tracker.runCommitHooks().catch(() => {});

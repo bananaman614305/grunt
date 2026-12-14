@@ -15,13 +15,18 @@ interface State { version: 1; id: string; pid: number; expires: number; owned: s
 export interface SetupSessionState { owned: ReadonlySet<string>; pending: ReadonlySet<string>; verifying: ReadonlySet<string>; anonymousKilo?: true; background?: true; kiloAccount?: true }
 export interface SetupSessionReleaseOptions {
   /**
+   * Optional per-attempt cancellation signal checked inside the serialized
+   * release queue and immediately before `state.json` is atomically published.
+   */
+  signal?: AbortSignal;
+  /**
    * Optional atomic admission guard invoked inside the serialized release write
    * right before `state.json` is atomically published. Must call `publish()`
    * only when the verified credential and its rejection state are safe to admit
    * and return `true`; returning `false` leaves the lease held without failing
    * the session.
    */
-  commit?: (publish: () => Promise<void>) => Promise<boolean>;
+  commit?: (publish: () => Promise<boolean>) => Promise<boolean>;
 }
 
 export interface SetupSession {
@@ -167,38 +172,59 @@ export async function beginSetupSession(directory: string, ids: readonly string[
     for (const peer of await claims(directory)) if (peer.id !== id && await readState(peer)) throw unavailable();
     if (controller.signal.aborted || expires <= Date.now()) throw unavailable();
   };
+  const invalidCall = Symbol('invalidCall');
   const persist = (options?: {
-    nextPending?: ReadonlySet<string>;
-    nextVerifying?: ReadonlySet<string>;
-    commit?: (publish: () => Promise<void>) => Promise<boolean>;
-    onPublished?: () => void;
+    signal?: AbortSignal | undefined;
+    prepare?: () => {
+      owned: ReadonlySet<string>;
+      pending: ReadonlySet<string>;
+      verifying: ReadonlySet<string>;
+      anonymousKilo: boolean;
+      kiloRouteExplicit: boolean;
+      apply: () => void;
+    } | null;
+    commit?: (publish: () => Promise<boolean>) => Promise<boolean>;
   }): Promise<boolean> => {
     const work = tail.then(async () => {
-      if (closed) return false;
+      if (closed || options?.signal?.aborted) return false;
       await assertOwner();
+      const transition = options?.prepare ? options.prepare() : undefined;
+      if (transition === null) return false;
+      if (options?.signal?.aborted) return false;
+      const targetOwned = transition?.owned ?? owned;
+      const targetPending = transition?.pending ?? pending;
+      const targetVerifying = transition?.verifying ?? verifying;
+      const targetAnonymousKilo = transition?.anonymousKilo ?? anonymousKilo;
+      const targetKiloRouteExplicit = transition?.kiloRouteExplicit ?? kiloRouteExplicit;
       const temporary = join(path, `state.${randomUUID()}.tmp`), nextExpiry = Date.now() + ttl;
       try {
-        const state: State = { version: 1, id, pid, expires: nextExpiry, owned: [...owned],
-          pending: [...(options?.nextPending ?? pending)], verifying: [...(options?.nextVerifying ?? verifying)],
-          ...(anonymousKilo ? { anonymousKilo: true } : {}),
+        const state: State = { version: 1, id, pid, expires: nextExpiry, owned: [...targetOwned],
+          pending: [...targetPending], verifying: [...targetVerifying],
+          ...(targetAnonymousKilo ? { anonymousKilo: true } : {}),
           ...(background ? { background: true } : {}),
-          ...(background && kiloRouteExplicit && !anonymousKilo ? { kiloAccount: true } : {}) };
+          ...(background && targetKiloRouteExplicit && !targetAnonymousKilo ? { kiloAccount: true } : {}) };
         await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
-        const publish = async () => {
+        const publish = async (): Promise<boolean> => {
+          if (options?.signal?.aborted) return false;
           // Slow IO must not resurrect a lease after its TTL or watchdog abort.
           await assertOwner();
+          if (options?.signal?.aborted) return false;
           await rename(temporary, join(path, 'state.json'));
           if (controller.signal.aborted || expires <= Date.now()) throw unavailable();
           expires = nextExpiry; initialized = true; armExpiry();
-          options?.onPublished?.();
+          transition?.apply();
+          return true;
         };
         if (options?.commit) {
           return await options.commit(publish);
         }
-        await publish();
-        return true;
+        return await publish();
       } finally { await rm(temporary, { force: true }); }
-    }).catch(() => { fail(); throw failure!; });
+    }).catch(error => {
+      if (error === invalidCall) throw unavailable();
+      fail();
+      throw failure!;
+    });
     tail = work.then(() => {}, () => {});
     return work;
   };
@@ -207,39 +233,73 @@ export async function beginSetupSession(directory: string, ids: readonly string[
   timer = setInterval(() => { void persist().catch(() => {}); }, heartbeat); timer.unref();
   const claimSource = async (source: string) => {
     if (closed || controller.signal.aborted || !sourceId.test(source)) throw unavailable();
-    if (!owned.has(source)) {
-      if (owned.size >= 100) throw unavailable();
-      owned.add(source);
-    }
-    pending.add(source);
-    verifying.delete(source);
-    await persist();
+    await persist({
+      prepare: () => {
+        if (!owned.has(source) && owned.size >= 100) throw invalidCall;
+        const nextOwned = new Set(owned);
+        const nextPending = new Set(pending);
+        const nextVerifying = new Set(verifying);
+        nextOwned.add(source);
+        nextPending.add(source);
+        nextVerifying.delete(source);
+        return {
+          owned: nextOwned,
+          pending: nextPending,
+          verifying: nextVerifying,
+          anonymousKilo,
+          kiloRouteExplicit,
+          apply: () => {
+            owned.add(source);
+            pending.add(source);
+            verifying.delete(source);
+          }
+        };
+      }
+    });
   };
   const update = async (source: string, state: 'verify' | 'hold' | 'release', releaseOptions?: SetupSessionReleaseOptions): Promise<boolean> => {
-    if (closed || controller.signal.aborted || !owned.has(source)) throw unavailable();
-    if (state === 'release' && releaseOptions?.commit) {
-      const nextPending = new Set(pending);
-      const nextVerifying = new Set(verifying);
-      nextPending.delete(source);
-      nextVerifying.delete(source);
-      const admitted = await persist({
-        nextPending,
-        nextVerifying,
-        commit: releaseOptions.commit,
-        onPublished: () => {
-          pending.delete(source);
-          verifying.delete(source);
+    if (closed || controller.signal.aborted) throw unavailable();
+    let routeAnonymous = anonymousKilo;
+    let routeExplicit = kiloRouteExplicit;
+    const admitted = await persist({
+      signal: state === 'release' ? releaseOptions?.signal : undefined,
+      prepare: () => {
+        if (!owned.has(source)) throw invalidCall;
+        const nextPending = new Set(pending);
+        const nextVerifying = new Set(verifying);
+        if (state === 'release') {
+          nextPending.delete(source);
+          nextVerifying.delete(source);
+        } else {
+          nextPending.add(source);
+          if (state === 'verify') nextVerifying.add(source);
+          else nextVerifying.delete(source);
         }
-      });
-      if (admitted && source === 'kilo' && kiloRouteExplicit) await writeKiloRoute(directory, anonymousKilo);
-      return admitted;
-    }
-    if (state === 'release') { pending.delete(source); verifying.delete(source); }
-    else { pending.add(source); if (state === 'verify') verifying.add(source); else verifying.delete(source); }
-    await persist();
+        routeAnonymous = anonymousKilo;
+        routeExplicit = kiloRouteExplicit;
+        return {
+          owned,
+          pending: nextPending,
+          verifying: nextVerifying,
+          anonymousKilo,
+          kiloRouteExplicit,
+          apply: () => {
+            if (state === 'release') {
+              pending.delete(source);
+              verifying.delete(source);
+            } else {
+              pending.add(source);
+              if (state === 'verify') verifying.add(source);
+              else verifying.delete(source);
+            }
+          }
+        };
+      },
+      ...(state === 'release' && releaseOptions?.commit ? { commit: releaseOptions.commit } : {})
+    });
     // Kilo passed verification on the session's current route; keep that route.
-    if (state === 'release' && source === 'kilo' && kiloRouteExplicit) await writeKiloRoute(directory, anonymousKilo);
-    return true;
+    if (admitted && state === 'release' && source === 'kilo' && routeExplicit) await writeKiloRoute(directory, routeAnonymous);
+    return admitted;
   };
   return {
     signal: controller.signal,
@@ -248,10 +308,23 @@ export async function beginSetupSession(directory: string, ids: readonly string[
     hold: async source => { await update(source, 'hold'); },
     release: (source, releaseOptions) => update(source, 'release', releaseOptions),
     async useKiloAccount() {
-      const changed = anonymousKilo || (background && !kiloRouteExplicit);
-      kiloRouteExplicit = true;
-      if (anonymousKilo) anonymousKilo = false;
-      if (changed) await persist();
+      await persist({
+        prepare: () => {
+          const changed = anonymousKilo || (background && !kiloRouteExplicit);
+          if (!changed) return null;
+          return {
+            owned,
+            pending,
+            verifying,
+            anonymousKilo: false,
+            kiloRouteExplicit: true,
+            apply: () => {
+              kiloRouteExplicit = true;
+              anonymousKilo = false;
+            }
+          };
+        }
+      });
     },
     async close() {
       if (closed) return;

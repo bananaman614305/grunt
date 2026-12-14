@@ -367,12 +367,30 @@ async function ensurePrivateLockFile(lockPath: string): Promise<void> {
  * process exit or crash (including SIGKILL), so contenders never unlink another
  * owner's lockfile or evict a live owner by age.
  */
+async function waitForQueue(previous: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    await previous.catch(() => {});
+    return;
+  }
+  return new Promise<void>((resolveWait, rejectWait) => {
+    const onAbort = () => rejectWait(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    previous.then(
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); },
+      () => { signal.removeEventListener('abort', onAbort); resolveWait(); }
+    );
+  });
+}
+
 async function withVaultFileLock<T>(
   directory: string,
   work: () => Promise<T>,
   timeoutMs = VAULT_LOCK_TIMEOUT_MS,
-  lockPath = vaultLockPath(directory)
+  lockPath = vaultLockPath(directory),
+  signal?: AbortSignal
 ): Promise<T> {
+  signal?.throwIfAborted();
   await assertPrivateDirectory(directory, true);
   await ensurePrivateLockFile(lockPath);
 
@@ -384,6 +402,7 @@ async function withVaultFileLock<T>(
 
   try {
     while (!transaction) {
+      signal?.throwIfAborted();
       try {
         if (!busyTimeoutSet) {
           await db.execute('PRAGMA busy_timeout=0');
@@ -395,7 +414,7 @@ async function withVaultFileLock<T>(
         if (Date.now() >= deadline) {
           throw new Error('Timed out waiting for local Grunt vault lock');
         }
-        await delay(10 + Math.floor(Math.random() * 15));
+        await delay(10 + Math.floor(Math.random() * 15), undefined, signal ? { signal } : undefined);
       }
     }
 
@@ -413,15 +432,36 @@ async function withVaultFileLock<T>(
   }
 }
 
-function serializeWrite<T>(directory: string, work: () => Promise<T>, timeoutMs = VAULT_LOCK_TIMEOUT_MS): Promise<T> {
+async function serializeWrite<T>(
+  directory: string,
+  work: () => Promise<T>,
+  timeoutMs = VAULT_LOCK_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<T> {
+  signal?.throwIfAborted();
   const key = lockQueueKey(directory);
   const previous = writeQueues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(() => withVaultFileLock(directory, work, timeoutMs));
-  writeQueues.set(key, next);
-  void next.finally(() => {
-    if (writeQueues.get(key) === next) writeQueues.delete(key);
-  }).catch(() => {});
-  return next;
+  let release!: () => void;
+  const current = new Promise<void>(resolveLock => { release = resolveLock; });
+  const tail = previous.then(() => current, () => current);
+  writeQueues.set(key, tail);
+  let acquired = false;
+  try {
+    await waitForQueue(previous, signal);
+    acquired = true;
+    signal?.throwIfAborted();
+    return await withVaultFileLock(directory, work, timeoutMs, vaultLockPath(directory), signal);
+  } finally {
+    if (acquired) {
+      release();
+      if (writeQueues.get(key) === tail) writeQueues.delete(key);
+    } else {
+      void previous.finally(() => {
+        release();
+        if (writeQueues.get(key) === tail) writeQueues.delete(key);
+      });
+    }
+  }
 }
 
 // The same OS-released process lock on a separate lock database, for a multi-step
@@ -441,9 +481,9 @@ export function withNamedLock<T>(directory: string, name: string, work: () => Pr
 export function withVaultLock<T>(
   directory: string,
   work: () => Promise<T>,
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal | undefined } = {}
 ): Promise<T> {
-  return serializeWrite(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS);
+  return serializeWrite(directory, work, options.timeoutMs ?? VAULT_LOCK_TIMEOUT_MS, options.signal);
 }
 
 async function persistVaultStore(store: VaultStore, directory: string): Promise<void> {

@@ -26,7 +26,7 @@ import { runSignupAttempt } from './signup-attempt.js';
 import type { SignupAttemptResult } from './signup-attempt.js';
 import { SourceError, Sources } from './source.js';
 import type { Source } from './source-contract.js';
-import { readVaultGrant, writeVaultEntry } from './vault.js';
+import { readVaultGrant, withVaultLock, writeVaultEntry } from './vault.js';
 import { checkFallbackServices, wizard } from './wizard.js';
 
 const directories: string[] = [];
@@ -1520,5 +1520,187 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const latestRecord = await readDeadKeys(dir3, 'kilo');
     expect(await clearSupersededDeadKeys(dir3, 'kilo', latestRecord)).toBe(true);
     expect(await hasDeadKey(dir3, 'kilo')).toBe(false);
+  });
+
+  it('serializes overlapping background releases from the latest session state without re-adding released providers', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['groq', 'cerebras']);
+    await writeVaultEntry('groq', { api_key: 'gsk_groq_reused', origin: 'https://api.groq.com', source: 'local' }, dir);
+    await writeVaultEntry('cerebras', { api_key: 'csk_cerebras_reused', origin: 'https://api.cerebras.ai', source: 'local' }, dir);
+
+    const session = await beginSetupSession(dir, [], { background: true });
+    sessions.push(session);
+
+    let verifiedCount = 0;
+    let releaseBoth!: () => void;
+    const bothVerified = new Promise<void>(resolve => { releaseBoth = resolve; });
+
+    const runOne = (id: string) => runSignupAttempt({
+      id,
+      directory: dir,
+      session,
+      claimLease: true,
+      skipPreflight: true,
+      acquire: async () => ({ reused: true }),
+      verify: async () => {
+        if (++verifiedCount === 2) releaseBoth();
+        await bothVerified;
+        return { ok: true };
+      }
+    });
+
+    const [first, second] = await Promise.all([runOne('groq'), runOne('cerebras')]);
+    expect(first).toEqual({ id: 'groq', status: 'reused', reused: true, stage: 'commit' });
+    expect(second).toEqual({ id: 'cerebras', status: 'reused', reused: true, stage: 'commit' });
+
+    const finalState = await readSetupSession(dir);
+    expect(finalState).toBeDefined();
+    expect([...finalState!.owned].sort()).toEqual(['cerebras', 'groq']);
+    expect([...finalState!.pending]).toEqual([]);
+    expect([...finalState!.verifying]).toEqual([]);
+  });
+
+  it('locks reused vault credentials through publication so a concurrent NVIDIA replacement is never admitted as reused', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['nvidia']);
+    await writeVaultEntry('nvidia', { api_key: 'nvapi-original-verified', origin: 'https://integrate.api.nvidia.com', source: 'local' }, dir);
+
+    const session = await beginSetupSession(dir, ['nvidia']);
+    sessions.push(session);
+
+    let lockAcquired!: () => void;
+    const lockHeld = new Promise<void>(resolve => { lockAcquired = resolve; });
+    let releaseVaultLock!: () => void;
+    const lockGate = new Promise<void>(resolve => { releaseVaultLock = resolve; });
+
+    // Hold the vault lock across verify -> release transition, then replace the NVIDIA key under the lock before releasing it.
+    const holder = withVaultLock(dir, async () => {
+      lockAcquired();
+      await lockGate;
+      const store = JSON.parse(await readFile(join(dir, 'vault.json'), 'utf8')) as {
+        version: 1;
+        providers: Record<string, { api_key: string; origin: string; source: string; updated_at: string }>;
+      };
+      store.providers.nvidia = {
+        api_key: 'nvapi-concurrent-replacement',
+        origin: 'https://integrate.api.nvidia.com',
+        source: 'local',
+        updated_at: new Date().toISOString()
+      };
+      await writeFile(join(dir, 'vault.json'), JSON.stringify(store, null, 2), { mode: 0o600 });
+    });
+    await lockHeld;
+
+    let verifyDone = false;
+    const attemptPromise = runSignupAttempt({
+      id: 'nvidia',
+      directory: dir,
+      session,
+      skipPreflight: true,
+      acquire: async () => ({ reused: true }),
+      verify: async () => {
+        verifyDone = true;
+        return { ok: true };
+      }
+    });
+
+    await vi.waitFor(() => expect(verifyDone).toBe(true));
+    // Give the attempt a tick to block on withVaultLock inside session.release.
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect((await readSetupSession(dir))?.pending.has('nvidia')).toBe(true);
+
+    // Release the lock after the concurrent replacement is written; attempt must wait for the lock,
+    // detect the replaced credential, refuse to report reused, and keep the lease held.
+    releaseVaultLock();
+    await holder;
+
+    const result = await attemptPromise;
+    expect(result).toEqual({
+      id: 'nvidia',
+      status: 'failed',
+      reused: false,
+      reason: 'credential changed during verification',
+      stage: 'commit'
+    });
+    expect((await readSetupSession(dir))?.pending.has('nvidia')).toBe(true);
+    expect((await readSetupSession(dir))?.verifying.has('nvidia')).toBe(false);
+    expect((await readVaultGrant('nvidia', dir))?.token).toBe('nvapi-concurrent-replacement');
+  });
+
+  it('honors cancellation while waiting on a file lock to publish, runs rollback, and leaves the lease held', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['beatapi']);
+    const grant = {
+      version: 1 as const,
+      base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop',
+      token: 'beatapi-cancel-publish-token',
+      upstream_origin: BEATAPI_ORIGIN,
+      model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(),
+      free_account_verified: true as const,
+      lifetime_paid: 0 as const,
+      payment_method_present: false as const,
+      auto_recharge: false as const,
+      credit_provenance: 'signup' as const,
+      baseline_balance: 2
+    };
+    await writeBeatAPIGrant(grant, dir);
+
+    const session = await beginSetupSession(dir, ['beatapi']);
+    sessions.push(session);
+
+    let lockHeldResolve!: () => void;
+    const lockHeld = new Promise<void>(resolve => { lockHeldResolve = resolve; });
+    let releaseFileLock!: () => void;
+    const lockGate = new Promise<void>(resolve => { releaseFileLock = resolve; });
+
+    const lockHolder = serializePrivateFile(beatapiGrantPath(dir), async () => {
+      lockHeldResolve();
+      await lockGate;
+    });
+    await lockHeld;
+
+    const controller = new AbortController();
+    let verifyFinished = false;
+    let rolledBackCustom = false;
+    const attemptPromise = runSignupAttempt({
+      id: 'beatapi',
+      directory: dir,
+      session,
+      signal: controller.signal,
+      skipPreflight: true,
+      acquire: async ({ tracker }) => {
+        tracker.registerRollback(() => { rolledBackCustom = true; });
+        return { reused: true };
+      },
+      verify: async () => {
+        verifyFinished = true;
+        return { ok: true };
+      }
+    });
+
+    await vi.waitFor(() => expect(verifyFinished).toBe(true));
+    // Give release a tick to enter the blocked file lock wait.
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // Cancel WHILE the file lock is still held; attempt must settle promptly as cancelled without publishing the lease.
+    controller.abort(new Error('cancelled while waiting on lock'));
+    const result = await attemptPromise;
+    expect(result).toEqual({
+      id: 'beatapi',
+      status: 'cancelled',
+      reused: false,
+      reason: 'cancelled',
+      stage: 'commit'
+    });
+    expect(rolledBackCustom).toBe(true);
+    expect(session.signal.aborted).toBe(false);
+    expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
+    expect((await readSetupSession(dir))?.verifying.has('beatapi')).toBe(false);
+
+    releaseFileLock();
+    await lockHolder;
+    // Even after the lock releases, the lease must stay held.
+    expect((await readSetupSession(dir))?.pending.has('beatapi')).toBe(true);
   });
 });
