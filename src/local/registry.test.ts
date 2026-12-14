@@ -332,7 +332,9 @@ it('upgrades a stale cached 0.2.38 freebuff-cli registry to 0.2.39 with tool tur
   staleFreebuff!.declarativeApp!.installer!.version = '0.2.38';
 
   const priorPublished = publishedCatalogRegistry(publishedV5Registry(bundledRegistry, staleOverlay));
-  const currentPublished = publishedCatalogRegistry(publishedV5Registry(bundledRegistry, overlay));
+  const currentPublished = publishedCatalogRegistry(publishedV5Registry(bundledRegistry, {
+    ...overlay, published: new Date(Date.parse(bundledRegistry.published) + 1).toISOString()
+  }));
   expect(Date.parse(currentPublished.published)).toBeGreaterThan(Date.parse(priorPublished.published));
 
   // With the prior cached publication on disk (freebuff-cli at 0.2.38), the upgraded daemon
