@@ -184,7 +184,7 @@ type RemoteVersionResult =
   | { status: 'compatible'; version: string; parsed: ParsedSemver }
   | { status: 'incompatible'; version?: string };
 
-const inFlightResolutions = new Map<string, Promise<ResolvedSquirePackage>>();
+const inFlightResolutions = new Map<string, Promise<ResolvedSquirePackage[]>>();
 
 export function parseStableSemver(value: string): ParsedSemver | undefined {
   const match = STABLE_SEMVER.exec(value);
@@ -666,22 +666,6 @@ function sourcePriority(source: LocalSquireCandidate['source']): number {
   }
 }
 
-function pickBestLocal(candidates: readonly (LocalSquireCandidate | undefined)[]): LocalSquireCandidate | undefined {
-  const present = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
-  if (present.length === 0) return undefined;
-  present.sort((a, b) => {
-    if (a.parsedVersion && b.parsedVersion) {
-      const cmp = compareSemver(b.parsedVersion, a.parsedVersion);
-      if (cmp !== 0) return cmp;
-    } else if (a.parsedVersion) {
-      return -1;
-    } else if (b.parsedVersion) {
-      return 1;
-    }
-    return sourcePriority(b.source) - sourcePriority(a.source);
-  });
-  return present[0];
-}
 
 async function readUpdateState(directory: string): Promise<SquireUpdateState | undefined> {
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
@@ -971,12 +955,7 @@ function toResolved(candidate: LocalSquireCandidate, updated: boolean): Resolved
 async function resolveLocalCandidates(
   directory: string,
   options?: SquireResolutionOptions
-): Promise<{
-  managed: LocalSquireCandidate | undefined;
-  packaged: LocalSquireCandidate | undefined;
-  hinted: LocalSquireCandidate | undefined;
-  bestLocal: LocalSquireCandidate | undefined;
-}> {
+): Promise<LocalSquireCandidate[]> {
   const bundled = isBundledDaemon(options);
   const abi = currentSquireNodeAbi(options);
   const [managed, hinted, packaged] = await Promise.all([
@@ -984,144 +963,106 @@ async function resolveLocalCandidates(
     bundled ? readHintedSquirePackage(directory) : Promise.resolve(undefined),
     !bundled || options?.packagedDir !== undefined ? readPackagedSquirePackage(options) : Promise.resolve(undefined)
   ]);
-
   let effectivePackaged = packaged;
   if (bundled && !managed && !hinted && options?.packagedDir === undefined) {
     effectivePackaged = await readPackagedSquirePackage(options);
   }
-
-  return {
-    managed,
-    packaged: effectivePackaged,
-    hinted,
-    bestLocal: pickBestLocal([managed, effectivePackaged, hinted])
-  };
+  return orderLocalCandidates([managed, effectivePackaged, hinted]);
 }
 
-export async function resolveFallbackSquirePackage(
-  directory: string,
-  options?: SquireResolutionOptions
-): Promise<ResolvedSquirePackage | undefined> {
-  const bundled = isBundledDaemon(options);
-  const [hinted, packaged] = await Promise.all([
-    bundled ? readHintedSquirePackage(directory) : Promise.resolve(undefined),
-    readPackagedSquirePackage(options)
-  ]);
-  const fallback = pickBestLocal([packaged, hinted]);
-  return fallback ? toResolved(fallback, false) : undefined;
+function orderLocalCandidates(candidates: readonly (LocalSquireCandidate | undefined)[]): LocalSquireCandidate[] {
+  const present = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
+  const unique = [...new Map(present.map(candidate => [candidate.clientEntry, candidate])).values()];
+  unique.sort((a, b) => {
+    if (a.parsedVersion && b.parsedVersion) {
+      const cmp = compareSemver(b.parsedVersion, a.parsedVersion);
+      if (cmp !== 0) return cmp;
+    } else if (a.parsedVersion) return -1;
+    else if (b.parsedVersion) return 1;
+    return sourcePriority(b.source) - sourcePriority(a.source);
+  });
+  return unique;
 }
 
-async function resolveSquirePackageUncoalesced(
+async function resolveSquireCandidatesUncoalesced(
   directory: string,
   options?: SquireResolutionOptions
-): Promise<ResolvedSquirePackage> {
+): Promise<ResolvedSquirePackage[]> {
   options?.signal?.throwIfAborted();
   const abi = currentSquireNodeAbi(options);
-  const { managed, bestLocal } = await resolveLocalCandidates(directory, options);
-
+  let candidates = await resolveLocalCandidates(directory, options);
+  const bestLocal = candidates[0];
   if (!shouldAutoUpdate(options)) {
-    if (bestLocal) return toResolved(bestLocal, false);
+    if (bestLocal) return candidates.map(candidate => toResolved(candidate, false));
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
-
   const now = options?.now ?? Date.now;
   const currentTime = now();
   const cooldownMs = options?.cooldownMs ?? SQUIRE_CHECK_COOLDOWN_MS;
   const failureCooldownMs = options?.failureCooldownMs ?? SQUIRE_FAILURE_COOLDOWN_MS;
   const state = await readUpdateState(directory);
-
   if (bestLocal && state && state.nodeModulesVersion === abi.nodeModulesVersion) {
-    const withinSuccessCooldown =
-      state.checkedAt !== undefined && currentTime >= state.checkedAt && currentTime - state.checkedAt < cooldownMs;
-    const withinFailureCooldown =
-      state.failedAt !== undefined && currentTime >= state.failedAt && currentTime - state.failedAt < failureCooldownMs;
-    if (withinSuccessCooldown || withinFailureCooldown) {
-      return toResolved(bestLocal, false);
-    }
+    const success = state.checkedAt !== undefined && currentTime >= state.checkedAt && currentTime - state.checkedAt < cooldownMs;
+    const failure = state.failedAt !== undefined && currentTime >= state.failedAt && currentTime - state.failedAt < failureCooldownMs;
+    if (success || failure) return candidates.map(candidate => toResolved(candidate, false));
   }
-
   const fetcher = options?.fetcher ?? fetch;
   const metadataTimeoutMs = options?.metadataTimeoutMs ?? SQUIRE_METADATA_TIMEOUT_MS;
-
   let remote: RemoteVersionResult;
   try {
     remote = await fetchLatestCompatibleVersion(fetcher, metadataTimeoutMs, options?.signal);
   } catch (error) {
     if (options?.signal?.aborted) throw error;
     await writeUpdateState(directory, { ...state, failedAt: now(), nodeModulesVersion: abi.nodeModulesVersion });
-    if (bestLocal) return toResolved(bestLocal, false);
+    if (bestLocal) return candidates.map(candidate => toResolved(candidate, false));
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
-
   if (remote.status === 'incompatible') {
-    await writeUpdateState(directory, {
-      checkedAt: now(),
-      nodeModulesVersion: abi.nodeModulesVersion,
-      ...(remote.version ? { latestVersion: remote.version } : {}),
-      ...(managed?.version ? { activeVersion: managed.version } : {})
-    });
-    if (bestLocal) return toResolved(bestLocal, false);
+    await writeUpdateState(directory, { checkedAt: now(), nodeModulesVersion: abi.nodeModulesVersion,
+      ...(remote.version ? { latestVersion: remote.version } : {}), ...(candidates.find(c => c.source === 'managed')?.version ? { activeVersion: candidates.find(c => c.source === 'managed')!.version } : {}) });
+    if (bestLocal) return candidates.map(candidate => toResolved(candidate, false));
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
-
   if (bestLocal?.parsedVersion && compareSemver(remote.parsed, bestLocal.parsedVersion) <= 0) {
-    await writeUpdateState(directory, {
-      checkedAt: now(),
-      latestVersion: remote.version,
-      nodeModulesVersion: abi.nodeModulesVersion,
-      ...(managed?.version ? { activeVersion: managed.version } : {})
-    });
-    return toResolved(bestLocal, false);
+    await writeUpdateState(directory, { checkedAt: now(), latestVersion: remote.version, nodeModulesVersion: abi.nodeModulesVersion,
+      ...(candidates.find(c => c.source === 'managed')?.version ? { activeVersion: candidates.find(c => c.source === 'managed')!.version } : {}) });
+    return candidates.map(candidate => toResolved(candidate, false));
   }
-
   try {
+    options?.signal?.throwIfAborted();
     const installed = await installManagedVersion(directory, remote.version, options);
-    await writeUpdateState(directory, {
-      checkedAt: now(),
-      latestVersion: remote.version,
-      activeVersion: remote.version,
-      nodeModulesVersion: abi.nodeModulesVersion
-    });
-    return toResolved(installed, true);
+    await writeUpdateState(directory, { checkedAt: now(), latestVersion: remote.version, activeVersion: remote.version, nodeModulesVersion: abi.nodeModulesVersion });
+    candidates = orderLocalCandidates([installed, ...candidates]);
+    return candidates.map(candidate => toResolved(candidate, candidate === installed));
   } catch (error) {
     if (options?.signal?.aborted) throw error;
     await writeUpdateState(directory, { ...state, failedAt: now(), nodeModulesVersion: abi.nodeModulesVersion });
-    if (bestLocal) return toResolved(bestLocal, false);
+    if (bestLocal) return candidates.map(candidate => toResolved(candidate, false));
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
 }
 
-export function resolveSquirePackage(
-  directory: string,
-  options?: SquireResolutionOptions
-): Promise<ResolvedSquirePackage> {
+export function resolveSquireCandidates(directory: string, options?: SquireResolutionOptions): Promise<ResolvedSquirePackage[]> {
   const abi = currentSquireNodeAbi(options);
-  const canCoalesce =
-    options?.fetcher === undefined
-    && options?.run === undefined
-    && options?.now === undefined
-    && options?.signal === undefined
-    && options?.packagedDir === undefined
-    && options?.nodeModulesVersion === undefined
-    && options?.platform === undefined
-    && options?.arch === undefined
-    && shouldAutoUpdate(options);
-
-  if (!canCoalesce) {
-    return resolveSquirePackageUncoalesced(directory, options);
-  }
-
+  const canCoalesce = options?.fetcher === undefined && options?.run === undefined && options?.now === undefined
+    && options?.signal === undefined && options?.packagedDir === undefined && options?.nodeModulesVersion === undefined
+    && options?.platform === undefined && options?.arch === undefined && shouldAutoUpdate(options);
+  if (!canCoalesce) return resolveSquireCandidatesUncoalesced(directory, options);
   const key = `${resolve(directory)}:${isBundledDaemon(options) ? '1' : '0'}:${abi.nodeModulesVersion}`;
   const existing = inFlightResolutions.get(key);
   if (existing) return existing;
-
-  const pending = resolveSquirePackageUncoalesced(directory, options).finally(() => {
-    if (inFlightResolutions.get(key) === pending) {
-      inFlightResolutions.delete(key);
-    }
+  const pending = resolveSquireCandidatesUncoalesced(directory, options).finally(() => {
+    if (inFlightResolutions.get(key) === pending) inFlightResolutions.delete(key);
   });
   inFlightResolutions.set(key, pending);
   return pending;
+}
+
+export async function resolveSquirePackage(directory: string, options?: SquireResolutionOptions): Promise<ResolvedSquirePackage> {
+  const candidates = await resolveSquireCandidates(directory, options);
+  const candidate = candidates[0];
+  if (!candidate) throw new Error(MISSING_SQUIRE_MESSAGE);
+  return candidate;
 }
 
 const SQUIRE_LOAD_PROBE_SCRIPT = `

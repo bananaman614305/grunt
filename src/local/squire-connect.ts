@@ -5,7 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
-import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveFallbackSquirePackage, resolveSquirePackage, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
+import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveSquireCandidates, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 
@@ -52,25 +52,24 @@ async function openSquireVault(candidate: ResolvedSquirePackage, options: Squire
 export const SQUIRE_CLIENT_TOO_OLD = withRunHint('Trusty Squire must support the native browser client.', SQUIRE_UPDATE_COMMAND, 'npx usegrunt setup');
 
 export async function loadSquireClient(directory: string, options: SquireResolutionOptions = {}) {
-  const candidate = await resolveSquirePackage(directory, options);
-  const load = async (entry: ResolvedSquirePackage) => {
-    await probeSquireClientEntry(entry.clientEntry, { ...options, rejectAbiMismatch: entry.source === 'managed' });
-    const client = await import(pathToFileURL(entry.clientEntry).href) as typeof ClientSdk;
-    if (typeof client.openSession !== 'function') throw new Error(SQUIRE_CLIENT_TOO_OLD);
-    return { entry, client };
-  };
-  try { return await load(candidate); }
-  catch (error) {
+  const candidates = await resolveSquireCandidates(directory, options);
+  let firstError: unknown;
+  for (const entry of candidates) {
     options.signal?.throwIfAborted();
-    if (candidate.source !== 'managed') throw error;
-    const fallback = await resolveFallbackSquirePackage(directory, options);
-    if (!fallback) throw error;
-    try { return await load(fallback); }
-    catch (fallbackError) {
-      if (error instanceof SquireNativeCrashError) throw error;
-      throw fallbackError;
+    try {
+      await probeSquireClientEntry(entry.clientEntry, { ...options, rejectAbiMismatch: entry.source === 'managed' });
+      options.signal?.throwIfAborted();
+      const client = await import(pathToFileURL(entry.clientEntry).href) as typeof ClientSdk;
+      if (typeof client.openSession !== 'function') throw new Error(SQUIRE_CLIENT_TOO_OLD);
+      return { entry, client };
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      firstError ??= error;
     }
   }
+  if (firstError instanceof SquireNativeCrashError) throw firstError;
+  if (firstError) throw firstError;
+  throw new Error(SQUIRE_CLIENT_TOO_OLD);
 }
 
 interface ConnectReport {

@@ -14,6 +14,7 @@ import {
   parseStableSemver,
   probeSquireClientEntry,
   resolveNpmCommand,
+  resolveSquireCandidates,
   resolveSquirePackage,
   squireBrokerRuntimeMarker,
   squireClientPath
@@ -299,6 +300,34 @@ describe('on-need @trusty-squire/mcp updates', () => {
     }) as unknown as { SDK_MARKER: string };
     expect(third.SDK_MARKER).toBe('fallback-1.2.0');
     expect(brokenInstall).toHaveBeenCalledOnce();
+  });
+
+  it('keeps ordered local candidates when update lookup is cancelled before installation', async () => {
+    const packagedDir = join(root, 'packaged-1.2.0');
+    const hintedDir = join(root, 'hinted-1.2.1');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-local' });
+    await writeFakeSquirePackage(hintedDir, '1.2.1', { marker: 'hinted-local' });
+    await writeFile(join(configDir, 'squire-client-path'), join(hintedDir, 'dist', 'bin.js'), { mode: 0o600 });
+
+    const local = await resolveSquireCandidates(configDir, { bundled: true, packagedDir, autoUpdate: false });
+    expect(local.map(candidate => candidate.source)).toEqual(['hinted', 'packaged']);
+
+    const controller = new AbortController();
+    const installer = createFakeInstaller();
+    const fetcher = vi.fn<typeof fetch>(async () => {
+      const reason = new Error('update cancelled');
+      controller.abort(reason);
+      throw reason;
+    });
+    await expect(resolveSquireCandidates(configDir, {
+      bundled: true,
+      packagedDir,
+      fetcher,
+      run: installer.run,
+      signal: controller.signal,
+      now: () => 1_700_000_000_000
+    })).rejects.toThrow('update cancelled');
+    expect(installer.run).not.toHaveBeenCalled();
   });
 
   it('falls back to the installed copy if a managed package fails verification or throws on import', async () => {
