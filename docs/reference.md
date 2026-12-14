@@ -1661,8 +1661,8 @@ the 30-second default.
 ACP providers have 30 seconds to send their first matching `session/update` after the prompt.
 After acceptance, 90 seconds without model output triggers failover when replay is safe.
 Text, reasoning and tool-call deltas count as output.
-An accepted attempt can run beyond the failed-attempt recovery budget. Grunt records hedges
-lost to another route, recovery budget interruptions and client aborts as cancellations
+An accepted attempt can run beyond the failed-attempt recovery budget. Grunt records
+recovery budget interruptions and client aborts as cancellations
 without penalizing the provider. A stream without a usage block is accepted with unknown
 token counts, a usage block is checked as before, and a provider that answers
 with a single JSON body is parsed as before. The `/api/status` and `/v1/models`

@@ -191,30 +191,40 @@ export class Sources {
     if (preAcceptanceCapMs !== undefined) hooks?.claimPreAcceptance?.();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
+    const dispatchedAt = Date.now();
+    const preAcceptanceDeadline = preAcceptanceCapMs !== undefined ? dispatchedAt + preAcceptanceCapMs : Infinity;
     let timer: NodeJS.Timeout | undefined;
     let finished = false, awaitingAcceptance = false, hasAccepted = false, capSkipped = false, nativeWork = false;
-    let armedAt = Date.now();
+    let windowStartedAt = dispatchedAt;
+    let activeLimitCapped = false;
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
     const arm = (overrideMs?: number) => {
       clearTimeout(timer);
-      armedAt = Date.now();
+      const now = Date.now();
+      if (overrideMs === undefined) windowStartedAt = now;
       const base = overrideMs ?? (awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs);
-      const cap = !hasAccepted && !capSkipped && preAcceptanceCapMs !== undefined ? preAcceptanceCapMs : Infinity;
-      const capped = !hasAccepted && !capSkipped && cap < base;
-      const limit = capped ? cap : base;
+      const remainingCap = !hasAccepted && !capSkipped && Number.isFinite(preAcceptanceDeadline)
+        ? Math.max(0, preAcceptanceDeadline - now)
+        : Infinity;
+      const capped = !hasAccepted && !capSkipped && remainingCap < base;
+      const limit = capped ? remainingCap : base;
+      const reportedMs = capped ? preAcceptanceCapMs! : (awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs);
       const acceptanceTimeout = awaitingAcceptance || capped;
+      activeLimitCapped = capped;
       timer = setTimeout(() => {
         if (caller.aborted) { finished = true; rejectCutoff(caller.reason); return; }
         if (capped && hooks?.shouldPreAcceptanceTimeout && !hooks.shouldPreAcceptanceTimeout()) {
           capSkipped = true;
-          const remaining = Math.max(0, base - Math.max(0, Date.now() - armedAt));
+          activeLimitCapped = false;
+          const fallbackBase = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
+          const remaining = Math.max(0, fallbackBase - Math.max(0, Date.now() - windowStartedAt));
           if (remaining > 0) { arm(remaining); return; }
         }
         finished = true;
-        const error = replayTimeout(`${source.id} ${acceptanceTimeout ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
+        const error = replayTimeout(`${source.id} ${acceptanceTimeout ? 'did not accept the request' : 'was silent'} for ${reportedMs / 1000} seconds`, !nativeWork);
         markProviderDeadlineFailure(error);
         deadline.abort(error);
         rejectCutoff(error);
@@ -245,12 +255,16 @@ export class Sources {
         if (finished) return;
         awaitingAcceptance = false;
         hasAccepted = true;
+        activeLimitCapped = false;
         accepted?.();
         diagnosticAcceptance?.();
         arm();
       },
       activity: () => {
-        if (!finished && !awaitingAcceptance) arm();
+        if (finished || awaitingAcceptance) return;
+        windowStartedAt = Date.now();
+        // Keep the fixed pre-acceptance deadline from dispatch; slide only after acceptance or when uncapped.
+        if (!activeLimitCapped) arm();
       }
     };
     const work = (async () => {

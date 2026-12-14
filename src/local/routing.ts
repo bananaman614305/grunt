@@ -427,38 +427,51 @@ export class StickyRouter {
       let accepted = false;
       let committed = false;
       let done = false;
+      let settled = false;
       let budgetExpired = false;
       let preAcceptanceTimedOut = false;
       let preAcceptanceClaimed = false;
       // Provider failure observed before health writes finish.
       let failedBeforeSettlement = false;
       let unsafeFailure: SourceError | undefined;
-      // A failure is being recorded while the recovery deadline stays live.
+      // A failure is being recorded while the recovery deadline and caller abort stay live.
       let recording = false;
       let budgetTimer: NodeJS.Timeout | undefined;
       let preAcceptanceTimer: NodeJS.Timeout | undefined;
       // A late timer callback cannot extend the deadline: dispatch and commit check it too.
       const budgetEndsAt = activeBudget ? activeBudget.endsAt : Infinity;
       const late = () => !!activeBudget && !committed && !budgetExpired && !accepted && Date.now() >= budgetEndsAt;
-      const finish = (keepBudget = false) => {
+      const finish = (keepLive = false) => {
         done = true;
         clearTimeout(preAcceptanceTimer);
-        if (!keepBudget) clearTimeout(budgetTimer);
-        signal.removeEventListener('abort', abort);
+        if (!keepLive) {
+          clearTimeout(budgetTimer);
+          signal.removeEventListener('abort', abort);
+        }
+      };
+      const settleResolve = (value: Completion) => {
+        if (settled) return;
+        settled = true;
+        recording = false;
+        finish();
+        resolve(value);
+      };
+      const settleReject = (reason: unknown) => {
+        if (settled) return;
+        settled = true;
+        recording = false;
+        finish();
+        reject(reason);
       };
       const abort = () => {
-        if (done && !recording) return;
-        recording = false;
-        finish();
+        if (settled) return;
         if (!controller.signal.aborted) controller.abort(signal.reason);
         release();
-        reject(signal.reason);
+        settleReject(signal.reason);
       };
       const expireBudget = () => {
-        if (!activeBudget || committed || accepted || budgetExpired || (done && !recording)) return;
+        if (!activeBudget || committed || accepted || budgetExpired || settled || (done && !recording)) return;
         budgetExpired = true;
-        recording = false;
-        finish();
         const count = Math.max(1, activeBudget.attemptedCount());
         const budgetError = new SourceError(
           'timeout',
@@ -473,14 +486,14 @@ export class StickyRouter {
         // its own full attempt and supplies no provider failure evidence.
         if (!failedBeforeSettlement && !controller.signal.aborted) controller.abort(budgetError);
         release();
-        reject(unsafeFailure ?? budgetError);
+        settleReject(unsafeFailure ?? budgetError);
       };
       const onDeadline = () => {
-        if (!activeBudget || committed || budgetExpired || accepted) return;
+        if (!activeBudget || committed || budgetExpired || accepted || settled) return;
         expireBudget();
       };
       const shouldPreAcceptanceTimeout = () =>
-        !done && !budgetExpired && !committed && !accepted && (options.hasEligibleBackup?.() ?? true);
+        !done && !settled && !budgetExpired && !committed && !accepted && (options.hasEligibleBackup?.() ?? true);
       const onPreAcceptanceTimeout = async () => {
         if (preAcceptanceClaimed || !shouldPreAcceptanceTimeout()) return;
         if (late()) { expireBudget(); return; }
@@ -493,15 +506,12 @@ export class StickyRouter {
         release();
         try { await fail(source, timeoutError, admittedAt); }
         catch (storageError) {
-          recording = false;
-          if (budgetExpired || signal.aborted) return;
-          finish(); reject(storageError); return;
+          settleReject(signal.aborted ? signal.reason : storageError);
+          return;
         }
-        recording = false;
-        if (budgetExpired || signal.aborted) return;
-        finish(); reject(timeoutError);
+        settleReject(signal.aborted ? signal.reason : timeoutError);
       };
-      const canCommit = () => !done && !budgetExpired && !preAcceptanceTimedOut && !late() && !controller.signal.aborted;
+      const canCommit = () => !done && !settled && !budgetExpired && !preAcceptanceTimedOut && !late() && !controller.signal.aborted;
       const commit = () => {
         if (late()) { expireBudget(); return false; }
         if (!canCommit()) return false;
@@ -530,7 +540,7 @@ export class StickyRouter {
         },
         // A failed or rejected reply ends acceptance before health writes run.
         failed: (error: unknown) => {
-          if (done || budgetExpired || preAcceptanceTimedOut || controller.signal.aborted) return;
+          if (done || settled || budgetExpired || preAcceptanceTimedOut || controller.signal.aborted) return;
           // Keep the provider's replay restriction as soon as it is known.
           if (error instanceof SourceError && error.code !== 'cancelled' && !canReplay(error)) unsafeFailure ??= error;
           failedBeforeSettlement = true;
@@ -548,6 +558,7 @@ export class StickyRouter {
         })
       };
       signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) { abort(); return; }
       if (preAcceptanceCapMs !== undefined) {
         preAcceptanceTimer = setTimeout(() => { void onPreAcceptanceTimeout(); }, preAcceptanceCapMs);
       }
@@ -558,22 +569,24 @@ export class StickyRouter {
         try {
           const result = await withRoutingAttemptProgress(hooks, () => withStreamTextGate({ allow: canCommit, commit },
             () => run(source, controller.signal, () => { hooks.dispatch(); admittedAt = this.now(); })));
-          if (commit()) { finish(); resolve(result); }
+          if (commit()) settleResolve(result);
         } catch (error) {
           if (preAcceptanceTimedOut) return;
           // A known failure is recorded even when the deadline already ended this attempt.
-          if (failedBeforeSettlement && (done || budgetExpired || controller.signal.aborted)) {
-            const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
-            void fail(source, failure, admittedAt).catch(() => {});
+          if (failedBeforeSettlement && (done || settled || budgetExpired || controller.signal.aborted)) {
+            if (!signal.aborted) {
+              const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
+              void fail(source, failure, admittedAt).catch(() => {});
+            }
             return;
           }
-          if (done || budgetExpired || controller.signal.aborted) return;
+          if (done || settled || budgetExpired || controller.signal.aborted) return;
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
           if (!canReplay(failure)) unsafeFailure ??= failure;
           const wasAccepted = accepted;
           accepted = false;
-          // The deadline stays live while the failure is recorded, so a slow
-          // health write cannot hold the request past it.
+          // Both the recovery deadline and caller abort stay live while the failure
+          // is recorded, so a slow health write cannot hold or wedge the request.
           recording = true;
           finish(true);
           release();
@@ -581,13 +594,10 @@ export class StickyRouter {
           if (wasAccepted && late()) expireBudget();
           try { await fail(source, failure, admittedAt); }
           catch (storageError) {
-            recording = false;
-            if (budgetExpired || signal.aborted) return;
-            finish(); reject(storageError); return;
+            settleReject(signal.aborted ? signal.reason : storageError);
+            return;
           }
-          recording = false;
-          if (budgetExpired || signal.aborted) return;
-          finish(); reject(unsafeFailure ?? failure);
+          settleReject(signal.aborted ? signal.reason : (unsafeFailure ?? failure));
         } finally { release(); }
       })();
     });
@@ -1116,14 +1126,22 @@ export class StickyRouter {
           const otherCandidates = !explicit
             ? [...eligible, ...unknownCandidates].filter(candidate => candidate.source.id !== primary.id)
             : [];
-          const hasEligibleBackup = () => otherCandidates.some(candidate => {
-            const id = candidate.source.id;
-            if (attempted.has(id) || sizeRefused.has(id) || dispatchBlockReason(candidate.source)
-              || (this.cooldown(id)?.until ?? 0) > this.now() || this.gateMissUntil(id) > 0) return false;
-            const available = this.availability.peek(id);
-            return available === true || available === undefined
-              || metadataOnlyDenial(observation.errorCode(id), observation.failureCause(id));
-          });
+          const hasEligibleBackup = () => {
+            const liveRegistry = this.options.registry();
+            return otherCandidates.some(candidate => {
+              const id = candidate.source.id;
+              if (attempted.has(id) || sizeRefused.has(id) || dispatchBlockReason(candidate.source)
+                || (this.cooldown(id)?.until ?? 0) > this.now() || this.gateMissUntil(id) > 0) return false;
+              const input = requestFor(id);
+              if (candidate.source.acceptsRequest && !candidate.source.acceptsRequest(input)) return false;
+              if (exceedsSizeLimit(candidate.source, input)) return false;
+              const adapter = liveRegistry.adapters.find(entry => entry.id === id);
+              if (!adapter || !this.gateEligible(adapter, liveRegistry)) return false;
+              const available = this.availability.peek(id);
+              return available === true || available === undefined
+                || metadataOnlyDenial(observation.errorCode(id), observation.failureCause(id));
+            });
+          };
           const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {
             markAdmitted();
             const dispatch = () => this.options.attempt ? this.options.attempt(source, primaryPayload, child)

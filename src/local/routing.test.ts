@@ -2186,3 +2186,186 @@ it('enforces the per-attempt pre-acceptance cap directly in StickyRouter, record
     vi.useRealTimers();
   }
 });
+
+it('settles immediately and releases session busy state when cancelled while recording a route failure', async () => {
+  const first: Source = { ...source('kilo'), complete: vi.fn(failAfter(10)) };
+  const backup = source('zro');
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(['kilo', 'zro']),
+    random: () => 0,
+    failedAttemptBudgetMs: 1000
+  });
+  const record = router.recordFailure.bind(router);
+  const recordingStarted = Promise.withResolvers<void>();
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  vi.spyOn(router, 'recordFailure').mockImplementation(async (id, ...rest) => {
+    if (id === 'kilo') {
+      recordingStarted.resolve();
+      await writeGate;
+    }
+    return record(id, ...rest);
+  });
+  const caller = new AbortController();
+  try {
+    const turn1 = router.complete({ ...request, sessionId: 'cancel-during-record' }, caller.signal);
+    await recordingStarted.promise;
+    const cancelReason = new Error('client cancelled during failure write');
+    caller.abort(cancelReason);
+    await expect(Promise.race([
+      turn1,
+      delay(250).then(() => 'still-pending')
+    ])).rejects.toBe(cancelReason);
+    releaseWrite();
+    await delay(10);
+    // Next turn in the same session must succeed rather than failing with "A request for this task is already running".
+    expect(await router.complete({ ...request, sessionId: 'cancel-during-record' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'zro done' });
+  } finally {
+    releaseWrite?.();
+    await router.close();
+  }
+});
+
+it('keeps a fixed pre-acceptance deadline from dispatch despite periodic activity before acceptance, while sliding silence after acceptance', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  let darusTurn = 0;
+  let activityTick: ReturnType<typeof setInterval> | undefined;
+  const turn2Started = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      const liveness = providerLiveness();
+      turn2Started.resolve();
+      // Periodic activity every 5s WITHOUT calling accept(): must not extend the fixed 30s pre-acceptance cap.
+      activityTick = setInterval(() => liveness?.activity(), 5_000);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          clearInterval(activityTick);
+          reject(signal.reason);
+        }, { once: true });
+      });
+    })
+  };
+  let zroActivityTick: ReturnType<typeof setInterval> | undefined;
+  const zroAcceptedStarted = Promise.withResolvers<void>();
+  let zroTurn = 0;
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      zroTurn++;
+      if (zroTurn === 1) return Promise.resolve({ text: 'zro fallback' });
+      const liveness = providerLiveness();
+      liveness?.accept();
+      zroAcceptedStarted.resolve();
+      // Once accepted, periodic activity slides the 90s silence watchdog so a 130s reply still succeeds.
+      zroActivityTick = setInterval(() => liveness?.activity(), 40_000);
+      return new Promise((resolve, reject) => {
+        const done = setTimeout(() => { clearInterval(zroActivityTick); resolve({ text: 'zro long accepted' }); }, 130_000);
+        signal.addEventListener('abort', () => { clearTimeout(done); clearInterval(zroActivityTick); reject(signal.reason); }, { once: true });
+      });
+    })
+  };
+  const pool = new Sources([darus, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    expect(await pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal))
+      .toEqual({ text: 'darus turn 1' });
+
+    const turn2 = pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal);
+    await turn2Started.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await turn2).toEqual({ text: 'zro fallback' });
+    expect(zro.complete).toHaveBeenCalledOnce();
+    expect(pool.observationRoutes().find(route => route.id === 'darus')?.cooldown).toMatchObject({ reason: 'timeout' });
+
+    // Turn 3 on accepted zro: sliding silence timer stays alive past 90s via periodic activity.
+    const turn3 = pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal);
+    await zroAcceptedStarted.promise;
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(await turn3).toEqual({ text: 'zro long accepted' });
+  } finally {
+    clearInterval(activityTick);
+    clearInterval(zroActivityTick);
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(['approval', 'size', 'gate'] as const)('skips the shorter pre-acceptance cutoff when the sole backup loses %s eligibility mid-attempt', async reason => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  let zroAdmitted = true;
+  let zroApproved = true;
+  const registry = () => {
+    const base = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+    if (zroAdmitted) return base;
+    return {
+      ...base,
+      modelScores: (base.modelScores ?? []).map(record => ({ ...record, routeScores: { ...record.routeScores, zro: 0 } }))
+    };
+  };
+  let darusTurn = 0;
+  const turn2Started = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      turn2Started.resolve();
+      // Valid reply arrives at 38s (> 30s pre-acceptance cap, < 45s recovery deadline).
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve({ text: 'darus valid slow reply' }), 38_000);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    acceptsRequest: () => zroApproved,
+    complete: vi.fn(async () => ({ text: 'zro backup' }))
+  };
+  const pool = new Sources([darus, zro], {
+    registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    await pool.available(zro);
+    expect(await pool.complete({ ...request, sessionId: `ineligible-mid-attempt-${reason}` }, new AbortController().signal))
+      .toEqual({ text: 'darus turn 1' });
+
+    const turn2 = pool.complete({ ...request, sessionId: `ineligible-mid-attempt-${reason}` }, new AbortController().signal);
+    await turn2Started.promise;
+    // Withdraw the sole backup's eligibility mid-attempt before the 30s cutoff fires.
+    if (reason === 'approval') zroApproved = false;
+    else if (reason === 'size') zro.maxRequestBytes = 1;
+    else zroAdmitted = false;
+
+    await vi.advanceTimersByTimeAsync(38_000);
+    expect(await turn2).toEqual({ text: 'darus valid slow reply' });
+    expect(zro.complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+    vi.useRealTimers();
+  }
+});
