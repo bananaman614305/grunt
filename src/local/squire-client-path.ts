@@ -624,24 +624,24 @@ async function readHintedSquirePackage(directory: string): Promise<LocalSquireCa
   };
 }
 
-async function readManagedSquirePackage(
+async function readManagedSquirePackages(
   directory: string,
   expectedAbi: SquireNodeAbi
-): Promise<LocalSquireCandidate | undefined> {
+): Promise<LocalSquireCandidate[]> {
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
   const versionsDir = join(runtimeRoot, VERSIONS_DIR);
   try {
     await assertOwnedPrivateDir(runtimeRoot);
     await assertOwnedPrivateDir(versionsDir);
   } catch {
-    return undefined;
+    return [];
   }
 
   let entries: string[];
   try {
     entries = await readdir(versionsDir);
   } catch {
-    return undefined;
+    return [];
   }
 
   const compatible = entries
@@ -651,11 +651,10 @@ async function readManagedSquirePackage(
     )
     .sort((a, b) => compareSemver(b.parsed, a.parsed));
 
-  for (const entry of compatible) {
-    const verified = await verifyManagedVersionDir(join(versionsDir, entry.name), entry.name, expectedAbi);
-    if (verified) return verified;
-  }
-  return undefined;
+  const verified = await Promise.all(compatible.map(entry =>
+    verifyManagedVersionDir(join(versionsDir, entry.name), entry.name, expectedAbi)
+  ));
+  return verified.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
 }
 
 function sourcePriority(source: LocalSquireCandidate['source']): number {
@@ -907,13 +906,17 @@ async function installManagedVersion(
 
     const staleBackup = join(temporary, 'stale');
     let movedStale = false;
+    options?.signal?.throwIfAborted();
     try {
       await rename(staging, targetDir);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EEXIST' || code === 'ENOTEMPTY') {
         const raced = await verifyManagedVersionDir(targetDir, targetVersion, abi);
-        if (raced) return raced;
+        if (raced) {
+          options?.signal?.throwIfAborted();
+          return raced;
+        }
         await rename(targetDir, staleBackup);
         movedStale = true;
         try {
@@ -927,6 +930,12 @@ async function installManagedVersion(
       }
     }
 
+    if (options?.signal?.aborted) {
+      await rm(targetDir, { recursive: true, force: true }).catch(() => {});
+      if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
+      options.signal.throwIfAborted();
+    }
+
     const verifiedTarget = await verifyManagedVersionDir(targetDir, targetVersion, abi);
     if (!verifiedTarget) {
       await rm(targetDir, { recursive: true, force: true }).catch(() => {});
@@ -934,7 +943,9 @@ async function installManagedVersion(
       throw new Error('Published Squire runtime failed verification');
     }
 
+    options?.signal?.throwIfAborted();
     await pruneOldManagedVersions(versionsDir, targetVersion);
+    options?.signal?.throwIfAborted();
     return verifiedTarget;
   } finally {
     await rm(temporary, { recursive: true, force: true });
@@ -959,21 +970,16 @@ async function resolveLocalCandidates(
   const bundled = isBundledDaemon(options);
   const abi = currentSquireNodeAbi(options);
   const [managed, hinted, packaged] = await Promise.all([
-    readManagedSquirePackage(directory, abi),
+    readManagedSquirePackages(directory, abi),
     bundled ? readHintedSquirePackage(directory) : Promise.resolve(undefined),
-    !bundled || options?.packagedDir !== undefined ? readPackagedSquirePackage(options) : Promise.resolve(undefined)
+    readPackagedSquirePackage(options)
   ]);
-  let effectivePackaged = packaged;
-  if (bundled && !managed && !hinted && options?.packagedDir === undefined) {
-    effectivePackaged = await readPackagedSquirePackage(options);
-  }
-  return orderLocalCandidates([managed, effectivePackaged, hinted]);
+  return orderLocalCandidates([...managed, packaged, hinted]);
 }
 
-function orderLocalCandidates(candidates: readonly (LocalSquireCandidate | undefined)[]): LocalSquireCandidate[] {
-  const present = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
-  const unique = [...new Map(present.map(candidate => [candidate.clientEntry, candidate])).values()];
-  unique.sort((a, b) => {
+async function orderLocalCandidates(candidates: readonly (LocalSquireCandidate | undefined)[]): Promise<LocalSquireCandidate[]> {
+  const ranked = candidates.filter((candidate): candidate is LocalSquireCandidate => candidate !== undefined);
+  ranked.sort((a, b) => {
     if (a.parsedVersion && b.parsedVersion) {
       const cmp = compareSemver(b.parsedVersion, a.parsedVersion);
       if (cmp !== 0) return cmp;
@@ -981,6 +987,15 @@ function orderLocalCandidates(candidates: readonly (LocalSquireCandidate | undef
     else if (b.parsedVersion) return 1;
     return sourcePriority(b.source) - sourcePriority(a.source);
   });
+
+  const unique: LocalSquireCandidate[] = [];
+  const seen = new Set<string>();
+  for (const candidate of ranked) {
+    const canonicalEntry = await realpath(candidate.clientEntry).catch(() => resolve(candidate.clientEntry));
+    if (seen.has(canonicalEntry)) continue;
+    seen.add(canonicalEntry);
+    unique.push(candidate);
+  }
   return unique;
 }
 
@@ -1032,8 +1047,15 @@ async function resolveSquireCandidatesUncoalesced(
     options?.signal?.throwIfAborted();
     const installed = await installManagedVersion(directory, remote.version, options);
     await writeUpdateState(directory, { checkedAt: now(), latestVersion: remote.version, activeVersion: remote.version, nodeModulesVersion: abi.nodeModulesVersion });
-    candidates = orderLocalCandidates([installed, ...candidates]);
-    return candidates.map(candidate => toResolved(candidate, candidate === installed));
+    options?.signal?.throwIfAborted();
+    candidates = await resolveLocalCandidates(directory, options);
+    const installedEntry = await realpath(installed.clientEntry).catch(() => resolve(installed.clientEntry));
+    const updatedCandidates = await Promise.all(candidates.map(async candidate => ({
+      candidate,
+      updated: candidate.source === 'managed'
+        && (await realpath(candidate.clientEntry).catch(() => resolve(candidate.clientEntry))) === installedEntry
+    })));
+    return updatedCandidates.map(({ candidate, updated }) => toResolved(candidate, updated));
   } catch (error) {
     if (options?.signal?.aborted) throw error;
     await writeUpdateState(directory, { ...state, failedAt: now(), nodeModulesVersion: abi.nodeModulesVersion });
@@ -1156,7 +1178,7 @@ export async function probeSquireClientEntry(
           throw new SquireNativeCrashError(crash.signal, crash.exitCode);
         }
         const stderr = typeof execError.stderr === 'string' ? execError.stderr : '';
-        if (isNodeAbiMismatchText(stderr) || isNodeAbiMismatchText(execError.message ?? '')) {
+        if (isNodeAbiMismatchText(stderr)) {
           throw new SquireNativeCrashError(undefined, crash.exitCode, { abiMismatch: true });
         }
         const detail = stderr

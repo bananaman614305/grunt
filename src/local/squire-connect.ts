@@ -54,20 +54,24 @@ export const SQUIRE_CLIENT_TOO_OLD = withRunHint('Trusty Squire must support the
 export async function loadSquireClient(directory: string, options: SquireResolutionOptions = {}) {
   const candidates = await resolveSquireCandidates(directory, options);
   let firstError: unknown;
+  let outdatedError: Error | undefined;
   for (const entry of candidates) {
     options.signal?.throwIfAborted();
     try {
       await probeSquireClientEntry(entry.clientEntry, { ...options, rejectAbiMismatch: entry.source === 'managed' });
       options.signal?.throwIfAborted();
       const client = await import(pathToFileURL(entry.clientEntry).href) as typeof ClientSdk;
+      options.signal?.throwIfAborted();
       if (typeof client.openSession !== 'function') throw new Error(SQUIRE_CLIENT_TOO_OLD);
       return { entry, client };
     } catch (error) {
       options.signal?.throwIfAborted();
       firstError ??= error;
+      if (error instanceof Error && error.message === SQUIRE_CLIENT_TOO_OLD) outdatedError = error;
     }
   }
   if (firstError instanceof SquireNativeCrashError) throw firstError;
+  if (outdatedError) throw outdatedError;
   if (firstError) throw firstError;
   throw new Error(SQUIRE_CLIENT_TOO_OLD);
 }
@@ -127,6 +131,7 @@ export async function connectSignupBrowser(input: {
 }): Promise<{ openSession: OpenSignupBrowser; state: 'existing' | 'installed'; openVault?: () => Promise<SquireVaultTools> }> {
   const options = { ...input.options, signal: input.signal };
   const { entry: candidate, client } = await loadSquireClient(input.directory, options);
+  input.signal.throwIfAborted();
   const openVault = () => openSquireVault(candidate, options);
   const socketPath = process.env.TRUSTY_SQUIRE_BROKER_SOCKET;
   if (socketPath) {
