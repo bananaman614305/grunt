@@ -15,17 +15,16 @@ import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './dat
 import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { executable } from './multiplexer.js';
-import { openCodeApp, openCodeRuntimePlugin } from './opencode-app.js';
+import { loadOpenCodeRuntimePlugin, openCodeApiKeyVersion, openCodeApp, opencodeNativeAuthPath, readOpenCodeEffectiveVersion, readOpenCodeLogin } from './opencode-app.js';
 import createOpenCodeRuntimePlugin, {
   ACP_NATIVE_TOOL_NAMES as PLUGIN_NATIVE_TOOL_NAMES,
   OPENCODE_RUNTIME_READY_FILE,
-  createJsonScanner,
   extractEventTokens,
   extractWireUsage,
   formatAcpUsageLine,
-  isStreamOptionsRejection,
   reportUsage
-} from './opencode-runtime-helpers.js';
+} from './opencode-runtime-plugin.js';
+import { createJsonUsageScanner, isStreamOptionsRejection } from './wire-inspection.js';
 import { Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -100,7 +99,7 @@ it('emits GRUNT_ACP_USAGE from openCodeRuntimePlugin across SSE, JSON, Responses
   const dir = await makeTemp('grunt-opencode-plugin-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
   const driverPath = join(dir, 'driver.mjs');
-  await writeFile(pluginPath, openCodeRuntimePlugin, { mode: 0o600 });
+  await writeFile(pluginPath, await loadOpenCodeRuntimePlugin(), { mode: 0o600 });
   await writeFile(driverPath, `
 import pluginFactory from ${JSON.stringify(pluginPath)};
 const encoder = new TextEncoder();
@@ -338,7 +337,7 @@ it('never retries content-policy 400s, handles oversized 400 stream_options retr
   const dir = await makeTemp('grunt-opencode-plugin-edges-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
   const driverPath = join(dir, 'driver.mjs');
-  await writeFile(pluginPath, instrument(openCodeRuntimePlugin, recorder.endpoint), { mode: 0o600 });
+  await writeFile(pluginPath, instrument(await loadOpenCodeRuntimePlugin(), recorder.endpoint), { mode: 0o600 });
   await writeFile(driverPath, `
 import pluginFactory from ${JSON.stringify(pluginPath)};
 const encoder = new TextEncoder();
@@ -551,7 +550,7 @@ it('bounds read-ahead and propagates cancellation, skips echoed-request 400 retr
   const dir = await makeTemp('grunt-opencode-backpressure-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
   const driverPath = join(dir, 'driver.mjs');
-  await writeFile(pluginPath, openCodeRuntimePlugin, { mode: 0o600 });
+  await writeFile(pluginPath, await loadOpenCodeRuntimePlugin(), { mode: 0o600 });
   await writeFile(driverPath, `
 import pluginFactory from ${JSON.stringify(pluginPath)};
 const encoder = new TextEncoder();
@@ -739,7 +738,7 @@ it('backfills the originating attempt when OpenCode emits fallback usage after t
   const dir = await makeTemp('grunt-opencode-str-err-');
   const pluginPath = join(dir, 'grunt-opencode-runtime.mjs');
   const driverPath = join(dir, 'driver.mjs');
-  await writeFile(pluginPath, openCodeRuntimePlugin, { mode: 0o600 });
+  await writeFile(pluginPath, await loadOpenCodeRuntimePlugin(), { mode: 0o600 });
   await writeFile(driverPath, `
 import pluginFactory from ${JSON.stringify(pluginPath)};
 const encoder = new TextEncoder();
@@ -1008,7 +1007,7 @@ it('directly unit-tests extracted OpenCode plugin usage helpers, ACP_NATIVE_TOOL
   expect(extractEventTokens({ input: 40, output: 10, reasoning: 3, cache: { read: 20, write: 5 } }))
     .toEqual({ inputTokens: 65, outputTokens: 13, cachedInputTokens: 20, reasoningTokens: 3 });
 
-  const scanner = createJsonScanner();
+  const scanner = createJsonUsageScanner();
   scanner.write('{"type":"response.completed","response":{"usageMetadata":{"promptTokenCount":44,');
   scanner.write('"candidatesTokenCount":11}}}');
   expect(scanner.result()).toEqual({
@@ -1103,8 +1102,9 @@ it('directly unit-tests extracted OpenCode plugin usage helpers, ACP_NATIVE_TOOL
 
 it('copies and bundles the extracted OpenCode runtime plugin reliably in built dist/ and standalone daemon.mjs', async () => {
   const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
-  const srcPlugin = await readFile(join(repoRoot, 'src/local/opencode-runtime-plugin.mjs'), 'utf8');
-  expect(openCodeRuntimePlugin).toBe(srcPlugin);
+  const devPlugin = await loadOpenCodeRuntimePlugin();
+  expect(devPlugin).toContain('GRUNT_ACP_USAGE ');
+  expect(devPlugin).toContain(OPENCODE_RUNTIME_READY_FILE);
 
   const existingDir = await makeTemp('grunt-opencode-existing-out-');
   const canaryFile = join(existingDir, 'keep.txt');
@@ -1124,23 +1124,27 @@ it('copies and bundles the extracted OpenCode runtime plugin reliably in built d
   const builtOutDir = join(tempPkg, 'dist');
   execFileSync(process.execPath, [join(repoRoot, 'scripts/build.mjs'), '--out-dir', builtOutDir], { cwd: repoRoot, stdio: 'pipe' });
   const distPluginPath = join(builtOutDir, 'local/opencode-runtime-plugin.mjs');
-  expect(await readFile(distPluginPath, 'utf8')).toBe(srcPlugin);
+  expect(await readFile(distPluginPath, 'utf8')).toBe(devPlugin);
 
   // OpenCode's loader iterates every module export as a plugin factory, so the staged entry point must export only default.
   const stagedMod = await import(pathToFileURL(distPluginPath).href) as Record<string, unknown>;
   expect(Object.keys(stagedMod)).toEqual(['default']);
   expect(typeof stagedMod.default).toBe('function');
 
-  const builtApp = await import(pathToFileURL(join(builtOutDir, 'local/opencode-app.js')).href) as {
-    openCodeRuntimePlugin: string;
+  const builtAppPath = join(builtOutDir, 'local/opencode-app.js');
+  const builtAppSource = await readFile(builtAppPath, 'utf8');
+  const { instrumentStagedPlugin } = await import('../../proof/opencode-receipts.mjs');
+  expect(() => instrumentStagedPlugin(builtAppSource, 'http://127.0.0.1:9999/proof/receipt')).not.toThrow();
+  const builtApp = await import(pathToFileURL(builtAppPath).href) as {
+    loadOpenCodeRuntimePlugin(): Promise<string>;
   };
-  expect(builtApp.openCodeRuntimePlugin).toBe(srcPlugin);
+  expect(await builtApp.loadOpenCodeRuntimePlugin()).toBe(devPlugin);
 
   const opencodeBin = await executable('opencode').catch(() => undefined);
   if (opencodeBin) {
     const ocWorkspace = await makeTemp('grunt-opencode-real-loader-');
     const stagedPluginFile = join(ocWorkspace, 'grunt-opencode-runtime.mjs');
-    await writeFile(stagedPluginFile, builtApp.openCodeRuntimePlugin, { mode: 0o600 });
+    await writeFile(stagedPluginFile, await builtApp.loadOpenCodeRuntimePlugin(), { mode: 0o600 });
     const child = spawn(opencodeBin, ['acp'], {
       cwd: ocWorkspace,
       env: {
@@ -1287,10 +1291,41 @@ it('records OpenCode verified credential inside opencode-app rather than app-san
     );
     expect(captured).toEqual({
       id: 'opencode',
-      version: sandbox.openCodeApiKeyVersion('oc-secret-key-123')
+      version: openCodeApiKeyVersion('oc-secret-key-123')
     });
   } finally {
     vi.unstubAllEnvs();
     await source.close();
   }
+});
+
+it('readOpenCodeLogin rejects symlinks and non-0600 grants while reading safe native auth and effective version', async () => {
+  const dir = await makeTemp('grunt-opencode-auth-');
+  const xdgData = await makeTemp('grunt-opencode-xdg-');
+  vi.stubEnv('XDG_DATA_HOME', xdgData);
+  vi.stubEnv('OPENCODE_AUTH_CONTENT', '');
+
+  const target = join(dir, 'target.json');
+  await writeFile(target, JSON.stringify({ provider: { opencode: { options: { apiKey: 'symlink-secret' } } } }), { mode: 0o600 });
+  const grantPath = join(dir, 'opencode-free.json');
+  await symlink(target, grantPath);
+  expect(await readOpenCodeLogin(dir)).toEqual({});
+  expect(await readOpenCodeEffectiveVersion(dir)).toBeUndefined();
+
+  await rm(grantPath);
+  await writeFile(grantPath, JSON.stringify({ provider: { opencode: { options: { apiKey: 'world-readable' } } } }), { mode: 0o644 });
+  await chmod(grantPath, 0o644);
+  expect(await readOpenCodeLogin(dir)).toEqual({});
+
+  const nativePath = opencodeNativeAuthPath();
+  expect(nativePath).toBe(join(xdgData, 'opencode', 'auth.json'));
+  await mkdir(join(xdgData, 'opencode'), { recursive: true, mode: 0o700 });
+  await writeFile(nativePath, JSON.stringify({ opencode: { type: 'api', key: 'native-key-1' } }), { mode: 0o600 });
+  expect(await readOpenCodeLogin(dir)).toEqual({ opencode: { type: 'api', key: 'native-key-1' } });
+  expect(await readOpenCodeEffectiveVersion(dir)).toBe(openCodeApiKeyVersion('native-key-1'));
+
+  await rm(grantPath);
+  await writeFile(grantPath, JSON.stringify({ provider: { opencode: { options: { apiKey: 'free-key-2' } } } }), { mode: 0o600 });
+  expect(await readOpenCodeLogin(dir)).toEqual({ opencode: { type: 'api', key: 'free-key-2' } });
+  expect(await readOpenCodeEffectiveVersion(dir)).toBe(openCodeApiKeyVersion('free-key-2'));
 });

@@ -212,7 +212,8 @@ async function main() {
   try {
     const registry = await import(new URL('registry.js', dist));
     const sandbox = await import(new URL('local/app-sandbox.js', dist));
-    const { openCodeRuntimePlugin } = await import(new URL('local/opencode-app.js', dist));
+    const { loadOpenCodeRuntimePlugin } = await import(new URL('local/opencode-app.js', dist));
+    const openCodeRuntimePlugin = await loadOpenCodeRuntimePlugin();
     const { readOpenCodeCatalog } = await import(new URL('local/opencode-catalog.js', dist));
     const { configure } = await import(new URL('local/source-factory.js', dist));
     const { createLocalApp, decode } = await import(new URL('local/api.js', dist));

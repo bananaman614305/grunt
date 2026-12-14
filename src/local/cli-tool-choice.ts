@@ -5,15 +5,20 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { StringDecoder } from 'node:string_decoder';
-import { abortable, readBoundedJson } from './http-transport.js';
+import { readBoundedJson } from './http-transport.js';
 import type { UsageTracker } from './mcp-tool-proxy.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { providerLiveness } from './provider-liveness.js';
 import type { ProviderLiveness } from './provider-liveness.js';
 import { cliUserMessage } from './harness.js';
-import { createJsonUsageScanner, extractJsonErrorFields, extractJsonErrorFieldsFromObject, extractUsageCounts, messageText } from './source-contract.js';
+import { extractUsageCounts, messageText } from './source-contract.js';
 import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
+import { createJsonUsageScanner, isStreamOptionsRejection, peekResponsePrefix } from './wire-inspection.js';
+import type { ResponsePrefix } from './wire-inspection.js';
+
+export { isStreamOptionsRejection, peekResponsePrefix };
+export type { ResponsePrefix };
 
 export interface CliConversation {
   marker: string;
@@ -69,136 +74,6 @@ const maxUsageLineChars = 256 * 1024;
 const maxErrorInspectBytes = 65536;
 const hopHeaders = new Set(['accept-encoding', 'connection', 'content-length', 'host', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-
-interface ResponsePrefix {
-  text: string;
-  json: Record<string, unknown> | undefined;
-  complete: boolean;
-  isJsonContentType: boolean;
-  toStream(): ReadableStream<Uint8Array> | null;
-  cancel(): Promise<void>;
-}
-
-async function peekResponsePrefix(response: Response, signal: AbortSignal, maxBytes: number): Promise<ResponsePrefix> {
-  const isJsonContentType = (response.headers.get('content-type') ?? '').toLowerCase().includes('json');
-  if (!response.body) {
-    return { text: '', json: undefined, complete: true, isJsonContentType, toStream: () => null, cancel: async () => {} };
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let done = false;
-  try {
-    while (total <= maxBytes) {
-      const part = await abortable(reader.read(), signal);
-      if (part.done) { done = true; break; }
-      if (part.value.byteLength) {
-        chunks.push(part.value);
-        total += part.value.byteLength;
-      }
-    }
-  } catch (error) {
-    void reader.cancel().catch(() => {});
-    throw error;
-  }
-  const combined = Buffer.concat(chunks);
-  const text = combined.subarray(0, maxBytes).toString('utf8');
-  const complete = done && total <= maxBytes;
-  let json: Record<string, unknown> | undefined;
-  if (complete && text.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        json = parsed as Record<string, unknown>;
-      }
-    } catch { /* Malformed or non-JSON error body. */ }
-  }
-  const cancel = async () => {
-    try { await reader.cancel(); } catch { /* Reader already closed. */ }
-    try { reader.releaseLock(); } catch { /* Lock already released. */ }
-  };
-  const toStream = () => new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const chunk of chunks) controller.enqueue(chunk);
-      if (done) {
-        try { reader.releaseLock(); } catch { /* Lock already released. */ }
-        controller.close();
-      }
-    },
-    async pull(controller) {
-      if (done) return;
-      try {
-        const part = await reader.read();
-        if (part.done) {
-          done = true;
-          try { reader.releaseLock(); } catch { /* Lock already released. */ }
-          controller.close();
-        } else {
-          controller.enqueue(part.value);
-        }
-      } catch (error) {
-        controller.error(error);
-      }
-    },
-    cancel(reason) {
-      return reader.cancel(reason).catch(() => {});
-    }
-  });
-  return { text, json, complete, isJsonContentType, toStream, cancel };
-}
-
-const streamOptionsFieldRe = /^(?:stream_options(?:\.include_usage)?|include_usage)$/i;
-const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)[^\n.{}]{0,60}\b(?:stream_options(?:\.include_usage)?|include_usage)\b/i;
-const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
-const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
-
-function matchesStreamOptionsMessage(text: string): boolean {
-  return streamOptionsBeforeRe.test(text) || streamOptionsAfterRe.test(text);
-}
-
-function isStructuredPolicyCode(value: string): boolean {
-  const trimmed = value.trim();
-  return structuredPolicyCodeRe.test(trimmed) || hasPromptPolicySignal(trimmed);
-}
-
-function isStreamOptionsRejection(prefix: ResponsePrefix): boolean {
-  const trimmed = prefix.text.trimStart();
-  const looksLikeJson = prefix.isJsonContentType || trimmed.startsWith('{') || trimmed.startsWith('[');
-  let fields;
-  if (prefix.complete) {
-    if (prefix.json) {
-      fields = extractJsonErrorFieldsFromObject(prefix.json);
-    } else if (looksLikeJson) {
-      return false;
-    } else {
-      if (hasPromptPolicySignal(prefix.text)) return false;
-      return matchesStreamOptionsMessage(prefix.text);
-    }
-  } else {
-    fields = extractJsonErrorFields(prefix.text);
-    if (!fields.isJsonObject) {
-      if (looksLikeJson) return false;
-      if (hasPromptPolicySignal(prefix.text)) return false;
-      return matchesStreamOptionsMessage(prefix.text);
-    }
-  }
-  if (fields.malformed) return false;
-  if (fields.types.some(isStructuredPolicyCode)) return false;
-  if (fields.details.some(d => (d.type !== undefined && isStructuredPolicyCode(d.type)) || (d.msg !== undefined && hasPromptPolicySignal(d.msg)))) {
-    return false;
-  }
-  if (fields.messages.some(hasPromptPolicySignal)) return false;
-  if (fields.param && streamOptionsFieldRe.test(fields.param.trim())) return true;
-  for (const detail of fields.details) {
-    const targetsField = detail.loc.some(part => streamOptionsFieldRe.test(part));
-    const detailText = `${detail.type ?? ''} ${detail.msg ?? ''}`;
-    if (targetsField && /(?:extra|forbidden|unknown|unrecognized|unsupported|unexpected|invalid|not\s+(?:permitted|allowed|supported))/i.test(detailText)) {
-      return true;
-    }
-    if (detail.msg && matchesStreamOptionsMessage(detail.msg)) return true;
-  }
-  return fields.messages.some(matchesStreamOptionsMessage);
-}
 
 // Keep the CLI's native authentication and conversation. Translate tool choice
 // at its pinned provider endpoint, where the model's tool catalog is available.
@@ -270,7 +145,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       });
       let inspected: ResponsePrefix | undefined;
       if (upstream.status === 400 && injectedStreamOptions) {
-        inspected = await peekResponsePrefix(upstream, active, maxErrorInspectBytes).catch(() => undefined);
+        inspected = await peekResponsePrefix(upstream, maxErrorInspectBytes, active).catch(() => undefined);
         if (inspected && isStreamOptionsRejection(inspected)) {
           void inspected.cancel();
           inspected = undefined;
@@ -283,7 +158,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       }
       if (upstream.status === 200) liveness()?.accept();
       if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 429) {
-        inspected ??= await peekResponsePrefix(upstream, active, maxErrorInspectBytes).catch(() => undefined);
+        inspected ??= await peekResponsePrefix(upstream, maxErrorInspectBytes, active).catch(() => undefined);
         if (inspected && hasPromptPolicySignal(inspected.json ?? inspected.text)) {
           refusal = new PromptPolicyRefusal(`${options.label} refused the prompt`);
         }
