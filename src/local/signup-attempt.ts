@@ -322,14 +322,14 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
   const snapshotDeclaredFiles = async () => {
     for (const filePath of declared) {
       try { declaredSnapshots.set(filePath, await readPrivateFileSnapshotUnlocked(filePath)); }
-      catch (error) { logSetupDebug(`snapshot ${filePath}`, error); }
+      catch (error) { logSetupDebug('snapshot declared credential file', error); }
     }
   };
   const recordDeclaredFileWrites = async () => {
     for (const [filePath, prior] of declaredSnapshots) {
       let current: Buffer | undefined;
       try { current = await readPrivateFileSnapshotUnlocked(filePath); }
-      catch (error) { logSetupDebug(`read ${filePath}`, error); continue; }
+      catch (error) { logSetupDebug('read declared credential file', error); continue; }
       const writtenHash = hashFileBuffer(current);
       const existing = fileRecords.get(filePath);
       if (existing) {
