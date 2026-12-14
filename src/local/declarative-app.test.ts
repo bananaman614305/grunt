@@ -48,6 +48,7 @@ import { openSandboxPane } from './multiplexer.js';
 import { withAvailabilityFailureCapture } from './provider-error.js';
 import { SourceError } from './source-contract.js';
 import { canReplay, Sources } from './source.js';
+import { openCodeAcpStderr } from './opencode-app.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -1265,7 +1266,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     });
 
-    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend, acpStderr: openCodeAcpStderr });
     expect(source.supportsFunctionTools).toBe(native);
     expect(source.inferenceOnly).toBe(true);
 

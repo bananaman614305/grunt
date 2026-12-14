@@ -6,74 +6,20 @@ import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { quotaRetryAfter } from './quota-timing.js';
-import { SourceError, extractUsageCounts } from './source-contract.js';
+import { SourceError } from './source-contract.js';
 import type { UsageCounts } from './source-contract.js';
 
-import { ACP_NATIVE_TOOL_NAMES } from './opencode-runtime-plugin.js';
-
-export { ACP_NATIVE_TOOL_NAMES };
 export type AcpJson = Record<string, unknown>;
 const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
 const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
 
-export type AcpUsageEvent =
+/** An agent-specific stderr side channel, decoded by the caller that knows the agent. */
+export type AcpStderrEvent =
   | { type: 'start'; id: number }
   | { type: 'end'; id: number }
-  | { type: 'usage'; usage: UsageCounts; id?: number };
-
-export function parseAcpUsage(line: string): UsageCounts | undefined {
-  const event = parseAcpUsageEvent(line);
-  return event?.type === 'usage' ? event.usage : undefined;
-}
-
-export function parseAcpUsageEvent(line: string): AcpUsageEvent | undefined {
-  if (line.length > 4096) return undefined;
-  const start = /^GRUNT_ACP_USAGE_START ([1-9]\d{0,14})$/.exec(line);
-  if (start) {
-    const id = Number(start[1]);
-    return Number.isSafeInteger(id) ? { type: 'start', id } : undefined;
-  }
-  const end = /^GRUNT_ACP_USAGE_END ([1-9]\d{0,14})$/.exec(line);
-  if (end) {
-    const id = Number(end[1]);
-    return Number.isSafeInteger(id) ? { type: 'end', id } : undefined;
-  }
-  if (!line.startsWith('GRUNT_ACP_USAGE ')) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(line.slice('GRUNT_ACP_USAGE '.length));
-    const usage = extractUsageCounts(parsed);
-    if (!usage) return undefined;
-    const rawId = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>).id : undefined;
-    if (rawId !== undefined) {
-      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0) return undefined;
-      return { type: 'usage', usage, id: rawId };
-    }
-    return { type: 'usage', usage };
-  } catch {
-    return undefined;
-  }
-}
-
-export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
-  if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
-  if (line === 'GRUNT_ACP_AUTH_REQUIRED') return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`);
-  const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
-  if (native) {
-    const name = native[1] && ACP_NATIVE_TOOL_NAMES.includes(native[1]) ? ` (${native[1]})` : '';
-    return new SourceError('refused', `${source} attempted an unexpected native action${name}`);
-  }
-  if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
-  const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
-  if (!http) return;
-  const status = Number(http[1]);
-  const diagnostics = { httpStatus: status };
-  if (status === 429) return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(http[2]?.trim() || null), undefined, diagnostics);
-  if (status === 401) return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`, undefined, undefined, diagnostics);
-  if (status === 403) return new PromptPolicyRefusal(`${source} refused the prompt`, diagnostics);
-  return new SourceError('upstream', `${source} model request failed`, undefined, undefined, diagnostics);
-}
+  | { type: 'usage'; usage: UsageCounts; id?: number }
+  | { type: 'error'; error: SourceError }
+  | { type: 'ignore' };
 
 export interface AcpClient {
   request(method: string, params: AcpJson): Promise<unknown>;
@@ -92,10 +38,8 @@ export interface AcpClientOptions {
   forbidToolCalls?: boolean;
   allowToolUpdates?: boolean;
   classifyError?(message: string): SourceError;
-  classifyDiagnostics?(message: string): SourceError | undefined;
-  onUsage?(usage: UsageCounts, id?: number): void;
-  onUsageStart?(id: number): void;
-  onUsageEnd?(id: number): void;
+  /** Receives each complete stderr line; a returned error fails the client. */
+  onStderrLine?(line: string): SourceError | undefined;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
   liveness?: () => ProviderLiveness | undefined;
@@ -225,25 +169,14 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       }
     } catch (error) { fail(error); }
   });
-  const hasUsageHandler = Boolean(options.onUsage || options.onUsageStart || options.onUsageEnd);
   const handleStderrLine = (raw: string) => {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (line.startsWith('GRUNT_ACP_USAGE')) {
-      const event = parseAcpUsageEvent(line);
-      if (event?.type === 'start') options.onUsageStart?.(event.id);
-      else if (event?.type === 'end') options.onUsageEnd?.(event.id);
-      else if (event?.type === 'usage') options.onUsage?.(event.usage, event.id);
-      return;
-    }
-    if (options.classifyDiagnostics) {
-      const classified = options.classifyDiagnostics(line);
-      if (classified) fail(classified);
-    }
+    const classified = options.onStderrLine?.(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
+    if (classified) fail(classified);
   };
   child.stderr?.on('data', (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
-    if ((options.classifyDiagnostics || hasUsageHandler) && !failure) {
+    if (options.onStderrLine && !failure) {
       const lines = (stderrTail + stderrDecoder.write(chunk)).split('\n');
       stderrTail = lines.pop()!.slice(-4096);
       for (const line of lines) {
@@ -253,7 +186,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     }
   });
   child.stderr?.on('end', () => {
-    if ((options.classifyDiagnostics || hasUsageHandler) && !failure) {
+    if (options.onStderrLine && !failure) {
       const tail = (stderrTail + stderrDecoder.end()).trim();
       stderrTail = '';
       if (tail) handleStderrLine(tail);

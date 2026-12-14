@@ -18,7 +18,8 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
-import { acpDiagnosticError, openAcpClient } from './acp-client.js';
+import { openAcpClient } from './acp-client.js';
+import type { AcpStderrEvent } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
   appSandboxPaths,
@@ -183,6 +184,8 @@ export interface DeclarativeAppOptions {
   launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
   beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
   allowAcpToolUpdates?: boolean;
+  /** Decodes the agent's stderr side channel (usage and diagnostic markers). */
+  acpStderr?: (source: string, line: string) => AcpStderrEvent | undefined;
   terminalTimeoutMs?: number;
 }
 
@@ -665,43 +668,49 @@ export class DeclarativeApp implements Source {
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => this.pty.classifyCliError(sample, transport.errors) } : {}),
-            onUsageStart: id => {
-              if (!dispatched) return;
-              if (endpoint?.beginUsage) {
-                if (trackers.size > 64) {
-                  for (const [key, tracker] of trackers) if (!tracker.active()) trackers.delete(key);
+            onStderrLine: line => {
+              const event = this.options.acpStderr?.(this.id, line);
+              if (event?.type === 'ignore') return;
+              if (event?.type === 'start') {
+                if (!dispatched) return;
+                if (endpoint?.beginUsage) {
+                  if (trackers.size > 64) {
+                    for (const [key, tracker] of trackers) if (!tracker.active()) trackers.delete(key);
+                  }
+                  if (!trackers.has(event.id)) trackers.set(event.id, endpoint.beginUsage());
+                } else if (!endpoint) {
+                  pendingAcpIds.add(event.id);
                 }
-                if (!trackers.has(id)) trackers.set(id, endpoint.beginUsage());
-              } else if (!endpoint) {
-                pendingAcpIds.add(id);
+                return;
               }
-            },
-            onUsage: (usage, id) => {
-              if (!dispatched) return;
-              if (endpoint) {
-                if (id !== undefined) trackers.get(id)?.record(usage);
-                else endpoint.recordUsage(usage);
-              } else {
-                if (id !== undefined) {
-                  pendingAcpIds.delete(id);
-                  if (recordedAcpIds.has(id)) return;
-                  recordedAcpIds.add(id);
+              if (event?.type === 'usage') {
+                if (!dispatched) return;
+                const { usage, id } = event;
+                if (endpoint) {
+                  if (id !== undefined) trackers.get(id)?.record(usage);
+                  else endpoint.recordUsage(usage);
+                } else {
+                  if (id !== undefined) {
+                    pendingAcpIds.delete(id);
+                    if (recordedAcpIds.has(id)) return;
+                    recordedAcpIds.add(id);
+                  }
+                  acpUsage = addUsageCounts(acpUsage, usage);
                 }
-                acpUsage = addUsageCounts(acpUsage, usage);
+                onUsageWake?.();
+                return;
               }
-              onUsageWake?.();
-            },
-            onUsageEnd: id => {
-              // Keep the tracker until the turn settles so post-stream fallbacks (e.g. step-finish) remain eligible.
-              trackers.get(id)?.end();
-              pendingAcpIds.delete(id);
-              onUsageWake?.();
-            },
-            classifyDiagnostics: sample => {
+              if (event?.type === 'end') {
+                // Keep the tracker until the turn settles so post-stream fallbacks (e.g. step-finish) remain eligible.
+                trackers.get(event.id)?.end();
+                pendingAcpIds.delete(event.id);
+                onUsageWake?.();
+                return;
+              }
               if (!dispatched) return;
-              const diagnostic = acpDiagnosticError(this.id, sample);
-              if (diagnostic || !transport.errors) return diagnostic;
-              const error = this.pty.classifyCliError(sample, transport.errors);
+              if (event?.type === 'error') return event.error;
+              if (!transport.errors) return;
+              const error = this.pty.classifyCliError(line, transport.errors);
               return error.code === 'upstream' ? undefined : error;
             },
             spawnChild: () => child

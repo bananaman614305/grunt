@@ -11,10 +11,13 @@ import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
 import { openCodeApiKeyVersion, readOpenCodeCatalog } from './opencode-catalog.js';
 import { bundleOpenCodeRuntimePlugin } from './opencode-runtime-bundle.mjs';
-import { OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
+import { ACP_NATIVE_TOOL_NAMES, OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
 import { readPrivateJson } from './private-file.js';
-import { noModelRefusal, SourceError } from './source-contract.js';
-import type { Source } from './source-contract.js';
+import { extractUsageCounts, noModelRefusal, SourceError } from './source-contract.js';
+import type { Source, UsageCounts } from './source-contract.js';
+import type { AcpStderrEvent } from './acp-client.js';
+import { PromptPolicyRefusal } from './provider-error.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { Sources } from './source.js';
 
 const runtimePluginFile = 'grunt-opencode-runtime.mjs';
@@ -41,7 +44,64 @@ export async function loadOpenCodeRuntimePlugin(): Promise<string> {
   }
 }
 
-export { openCodeApiKeyVersion };
+/** Decodes the GRUNT_ACP_* stderr markers the OpenCode runtime plugin emits. */
+export function parseAcpUsageEvent(line: string): Extract<AcpStderrEvent, { type: 'start' | 'end' | 'usage' }> | undefined {
+  if (line.length > 4096) return undefined;
+  const start = /^GRUNT_ACP_USAGE_START ([1-9]\d{0,14})$/.exec(line);
+  if (start) {
+    const id = Number(start[1]);
+    return Number.isSafeInteger(id) ? { type: 'start', id } : undefined;
+  }
+  const end = /^GRUNT_ACP_USAGE_END ([1-9]\d{0,14})$/.exec(line);
+  if (end) {
+    const id = Number(end[1]);
+    return Number.isSafeInteger(id) ? { type: 'end', id } : undefined;
+  }
+  if (!line.startsWith('GRUNT_ACP_USAGE ')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(line.slice('GRUNT_ACP_USAGE '.length));
+    const usage = extractUsageCounts(parsed);
+    if (!usage) return undefined;
+    const rawId = asRecord(parsed)?.id;
+    if (rawId !== undefined) {
+      if (typeof rawId !== 'number' || !Number.isSafeInteger(rawId) || rawId <= 0) return undefined;
+      return { type: 'usage', usage, id: rawId };
+    }
+    return { type: 'usage', usage };
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseAcpUsage(line: string): UsageCounts | undefined {
+  const event = parseAcpUsageEvent(line);
+  return event?.type === 'usage' ? event.usage : undefined;
+}
+
+export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
+  if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
+  if (line === 'GRUNT_ACP_AUTH_REQUIRED') return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`);
+  const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
+  if (native) {
+    const name = native[1] && ACP_NATIVE_TOOL_NAMES.includes(native[1]) ? ` (${native[1]})` : '';
+    return new SourceError('refused', `${source} attempted an unexpected native action${name}`);
+  }
+  if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
+  const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
+  if (!http) return;
+  const status = Number(http[1]);
+  const diagnostics = { httpStatus: status };
+  if (status === 429) return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(http[2]?.trim() || null), undefined, diagnostics);
+  if (status === 401) return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`, undefined, undefined, diagnostics);
+  if (status === 403) return new PromptPolicyRefusal(`${source} refused the prompt`, diagnostics);
+  return new SourceError('upstream', `${source} model request failed`, undefined, undefined, diagnostics);
+}
+
+export function openCodeAcpStderr(source: string, line: string): AcpStderrEvent | undefined {
+  if (line.startsWith('GRUNT_ACP_USAGE')) return parseAcpUsageEvent(line) ?? { type: 'ignore' };
+  const error = acpDiagnosticError(source, line);
+  return error ? { type: 'error', error } : undefined;
+}
 
 export function opencodeNativeAuthPath(): string {
   const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
@@ -114,6 +174,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
       return isDeclarativeAppAdapter(entry) ? entry : undefined;
     },
     allowAcpToolUpdates: true,
+    acpStderr: openCodeAcpStderr,
     launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), await loadOpenCodeRuntimePlugin(), { mode: 0o600, flag: 'wx' });
