@@ -90,3 +90,19 @@ it('keeps local imports and re-exports under src acyclic', () => {
   for (const file of files) visit(file);
   expect([...cycles]).toEqual([]);
 }, 30_000);
+
+it('loads grant verification without the FreeApi provider client', () => {
+  const options = { moduleResolution: ts.ModuleResolutionKind.NodeNext, allowJs: true };
+  const loaded = new Set<string>();
+  const visit = (file: string) => {
+    if (loaded.has(file)) return;
+    loaded.add(file);
+    for (const [specifier, runtime] of localSpecifiers(file)) {
+      if (!runtime) continue;
+      const { resolvedModule } = ts.resolveModuleName(specifier, file, options, ts.sys);
+      if (resolvedModule && !resolvedModule.resolvedFileName.includes('node_modules')) visit(resolvedModule.resolvedFileName);
+    }
+  };
+  visit(resolve('src/local/grant-verification.ts'));
+  expect([...loaded].map(file => relative('src', file))).not.toContain('local/free-api.ts');
+});

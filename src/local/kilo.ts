@@ -138,7 +138,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     if (signal.aborted) throw new SourceError('timeout', 'Kilo access check timed out');
     if (error instanceof SourceError) throw error;
     if (catalogResponse && !catalogParsed) {
-      if (error instanceof ResponseTooLarge) throw responseFailure(catalogResponse.status, 'models', 'upstream', 'Kilo response exceeded the supported size', 'response_body');
+      if (error instanceof ResponseTooLarge) throw responseFailure(catalogResponse.status, 'models', 'upstream', 'Kilo key verification response exceeded the supported size', 'response_body');
       throw responseFailure(catalogResponse.status, 'models', 'upstream', 'Kilo free model metadata is unavailable', error instanceof SyntaxError ? 'response_json' : 'response_body');
     }
     throw new SourceError('upstream', 'Kilo free model metadata is unavailable');
@@ -183,7 +183,7 @@ export async function verifyKiloGrant(
     if (signal.aborted) throw new SourceError('timeout', 'Kilo key verification timed out');
     if (error instanceof SourceError) throw error;
     if (grantResponse && !grantParsed) {
-      if (error instanceof ResponseTooLarge) throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo response exceeded the supported size', 'response_body');
+      if (error instanceof ResponseTooLarge) throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo key verification response exceeded the supported size', 'response_body');
       throw responseFailure(grantResponse.status, 'models', 'upstream', 'Kilo key verification failed', error instanceof SyntaxError ? 'response_json' : 'response_body');
     }
     throw new SourceError('upstream', 'Kilo key verification failed');

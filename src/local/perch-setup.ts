@@ -13,7 +13,7 @@ import { currentAttemptTracker } from './signup-attempt.js';
 import type { StagedCredentialFile } from './signup-attempt.js';
 import { classifyOwnerActionStop, isSquireUpgradeOrProfileError, SetupOwnerAction, SetupRefusal, SIGNUP_CAPTCHA_REQUIRED, SignupCaptchaRequired } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
-import { isolatedNpmArgs } from './isolated-npm.js';
+import { runIsolatedNpm } from './isolated-npm.js';
 
 export interface PerchSignup {
   signup(service: string, url: string, goal: string): Promise<void>;
@@ -77,9 +77,8 @@ export async function installPerch(directory: string, options: PerchInstallOptio
     await removeGroupWrite(packagePath);
     await verifyPerchCoreFiles(packagePath, Perch.PERCH_CORE_SHA256, signal);
     const npmEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^npm_config_/i.test(key) && !/^node_(?:options|path)$/i.test(key)));
-    const dependencies = await run('npm', await isolatedNpmArgs(temporary, ['install', '--prefix', packagePath, '--omit=dev', '--package-lock=false']), {
-      cwd: temporary, env: npmEnv, signal, timeoutMs: 300000, maxOutputBytes: 65536
-    });
+    const dependencies = await runIsolatedNpm(temporary, ['install', '--prefix', packagePath, '--omit=dev', '--package-lock=false'], 'npm',
+      (binary, args) => run(binary, args, { cwd: temporary, env: npmEnv, signal, timeoutMs: 300000, maxOutputBytes: 65536 }));
     if (dependencies.code !== 0) throw new Error(`Perch private dependency installation failed. Ensure npm is installed (${npmInstallCommand()}), then run: usegrunt add perch`);
     await removeGroupWrite(packagePath);
     await verifyPerchCoreFiles(packagePath, Perch.PERCH_CORE_SHA256, signal);

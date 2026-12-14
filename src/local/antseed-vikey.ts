@@ -1,5 +1,5 @@
 import { diagnosticFetch } from './diagnostic-types.js';
-import { isDeepSeekV41Model } from './free-api.js';
+import { isDeepSeekV41Model } from './model-catalog.js';
 import { buildOpenAiChatBody, executeOpenAiHttpCompletion, isZeroPriceValue, openAiHttpFailure } from './http-completion.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { sellerQuota } from './quota-policy.js';

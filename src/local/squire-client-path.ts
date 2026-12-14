@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readBoundedJson } from './http-transport.js';
 import { ensurePrivateDirectory, hasOwnerMode, removeGroupWrite, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
-import { isolatedNpmArgs, resolveNpmCommand } from './isolated-npm.js';
+import { runIsolatedNpm } from './isolated-npm.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -655,21 +655,15 @@ async function installManagedVersion(
     const run = options?.run ?? defaultRun;
     const rawEnv = options?.env ?? process.env;
     const installTimeoutMs = options?.installTimeoutMs ?? SQUIRE_INSTALL_TIMEOUT_MS;
-    const npmCommand = await resolveNpmCommand(
-      await isolatedNpmArgs(temporary, ['install', '--prefix', staging, '--omit=dev', '--package-lock=false', '--workspaces=false']),
-      {
-        env: rawEnv,
-        ...(options?.execPath ? { execPath: options.execPath } : {})
-      }
-    );
-    await run(
-      npmCommand.binary,
-      npmCommand.args,
-      {
+    await runIsolatedNpm(
+      temporary,
+      ['install', '--prefix', staging, '--omit=dev', '--package-lock=false', '--workspaces=false'],
+      { nodeRuntime: { env: rawEnv, ...(options?.execPath ? { execPath: options.execPath } : {}) } },
+      (binary, args) => run(binary, args, {
         env: sanitizeSquireEnv(rawEnv),
         timeout: installTimeoutMs,
         ...(options?.signal ? { signal: options.signal } : {})
-      }
+      })
     );
 
     await writeFile(

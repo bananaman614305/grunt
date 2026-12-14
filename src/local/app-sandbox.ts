@@ -91,21 +91,25 @@ export function registerAppTransport(paths: AppSandboxPaths, stop: () => Promise
   };
 }
 
-const heldAppLocks = new AsyncLocalStorage<ReadonlySet<string>>();
+// Each hold is revoked on release, so callbacks that outlive the holder's
+// async context queue for the lock instead of re-entering it.
+const heldAppLocks = new AsyncLocalStorage<ReadonlyMap<string, { live: boolean }>>();
 
-/** Serialize install, active use, and cleanup per app id. Re-entrant within the holder's async context. */
+/** Serialize install, active use, and cleanup per app id. Re-entrant within the live holder's async context. */
 export async function withAppLock<T>(key: string, work: () => Promise<T>): Promise<T> {
   const held = heldAppLocks.getStore();
-  if (held?.has(key)) return work();
+  if (held?.get(key)?.live) return work();
   const previous = appLocks.get(key) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>(resolveLock => { release = resolveLock; });
   const tail = previous.then(() => current);
   appLocks.set(key, tail);
   await previous;
+  const hold = { live: true };
   try {
-    return await heldAppLocks.run(new Set([...held ?? [], key]), work);
+    return await heldAppLocks.run(new Map([...held ?? []]).set(key, hold), work);
   } finally {
+    hold.live = false;
     release();
     if (appLocks.get(key) === tail) appLocks.delete(key);
   }

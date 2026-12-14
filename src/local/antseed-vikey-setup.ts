@@ -10,7 +10,7 @@ import { executable } from './multiplexer.js';
 import { ensurePrivateDirectory, readPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { readBoundedBytes } from './http-transport.js';
 import { runProcessGroup } from './process-utils.js';
-import { isolatedNpmArgs } from './isolated-npm.js';
+import { runIsolatedNpm } from './isolated-npm.js';
 import { systemdQuote } from './service-helpers.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT, AntseedVikey } from './antseed-vikey.js';
@@ -181,7 +181,8 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     await writeFile(join(runtime, 'package.json'), JSON.stringify({ ...(manifest as object), private: true }) + '\n', { mode: 0o600, flag: 'wx' });
     await writeFile(join(runtime, 'package-lock.json'), lock, { mode: 0o600, flag: 'wx' });
     const env = isolatedEnvironment(temporary);
-    await run(await executable('npm'), await isolatedNpmArgs(temporary, ['ci', '--prefix', runtime, '--cache', join(temporary, 'cache')]), { cwd: runtime, env, signal });
+    await runIsolatedNpm(temporary, ['ci', '--prefix', runtime, '--cache', join(temporary, 'cache')], await executable('npm'),
+      (binary, args) => run(binary, args, { cwd: runtime, env, signal }));
     if (await readFile(join(runtime, 'package-lock.json'), 'utf8') !== lock) throw failure();
     await packageVersion(runtime, '@antseed/cli', ANTSEED_CLI_VERSION); await packageVersion(runtime, '@antseed/router-local', ANTSEED_ROUTER_VERSION);
     await packageVersion(runtime, 'better-sqlite3', '12.11.1');

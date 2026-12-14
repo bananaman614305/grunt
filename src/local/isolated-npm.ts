@@ -7,7 +7,7 @@ import { envPathValue, npmInstallCommand, withRunHint } from './dependency-hints
  * followed by flags that pin npm to them and the public registry and skip
  * lifecycle scripts, audit and funding requests.
  */
-export async function isolatedNpmArgs(directory: string, npmArgs: readonly string[]): Promise<string[]> {
+async function isolatedNpmArgs(directory: string, npmArgs: readonly string[]): Promise<string[]> {
   const userconfig = join(directory, 'user.npmrc'), globalconfig = join(directory, 'global.npmrc');
   await writeFile(userconfig, '', { flag: 'wx', mode: 0o600 });
   await writeFile(globalconfig, '', { flag: 'wx', mode: 0o600 });
@@ -116,4 +116,28 @@ export async function resolveNpmCommand(
     throw new Error(withRunHint('Could not locate npm-cli.js for Node on Windows.', npmInstallCommand({ platform: 'win32' }), 'npx usegrunt setup'));
   }
   return { binary: 'npm', args: [...npmArgs] };
+}
+
+/**
+ * How a caller picks the npm executable: a program name or path it already
+ * chose, or npm's JavaScript entry point found next to a Node runtime.
+ */
+export type NpmExecutable = string | { nodeRuntime: { execPath?: string; env?: NodeJS.ProcessEnv } };
+
+/**
+ * Runs npm with `npmArgs` against blank config files written into
+ * `configDirectory`. The caller's `run` keeps its own environment, timeout and
+ * cancellation; this helper only prepares the isolated command line.
+ */
+export async function runIsolatedNpm<T>(
+  configDirectory: string,
+  npmArgs: readonly string[],
+  executable: NpmExecutable,
+  run: (binary: string, args: string[]) => Promise<T>
+): Promise<T> {
+  const args = await isolatedNpmArgs(configDirectory, npmArgs);
+  const command = typeof executable === 'string'
+    ? { binary: executable, args }
+    : await resolveNpmCommand(args, executable.nodeRuntime);
+  return run(command.binary, command.args);
 }

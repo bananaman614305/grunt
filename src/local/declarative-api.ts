@@ -54,6 +54,7 @@ import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
+import { listSquireApiKeyCredentials } from './setup-squire.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { AccountParkingError, classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
@@ -1413,6 +1414,28 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
       return filterDead(list.filter(item => item.service?.trim().toLowerCase() === store.service
         && item.auth_strategy !== 'username_password'
         && item.field_names.some(field => /^(?:value|api_?key|token|key)$/i.test(field))));
+    }
+    // The shared lookup covers a dedicated, primary-host key. Legacy services,
+    // other vault services and any-position hosts need the custom match below.
+    if (requirePrimaryHost && !legacyCredential && store.service === adapter.id) {
+      const call = squire.call.bind(squire);
+      const listed = await listSquireApiKeyCredentials({
+        call: async (tool, args) => {
+          const result = await call(tool, args);
+          if (!Array.isArray(result.credentials)) throw new SetupRefusal('Provider credential lookup incomplete', `${adapter.id} vault lookup incomplete`);
+          return result;
+        }
+      }, {
+        service: store.service,
+        label: store.label,
+        host: apiHost,
+        displayName: adapter.id,
+        rejectMalformedMessage: `${adapter.id} needs a single API key with ${apiHost} as its first host`
+      });
+      if (listed.some(item => !item.allowed_hosts!.every(host => typeof host === 'string' && allowedHost(host)))) {
+        throw new Error(`${adapter.id} needs a single API key with ${apiHost} as its first host`);
+      }
+      return filterDead(listed);
     }
     const service = legacyCredential && legacyCredential.service !== store.service ? [store.service, legacyCredential.service] : store.service;
     const result = await squire.call('list_credentials', { service, fields: 'summary' });

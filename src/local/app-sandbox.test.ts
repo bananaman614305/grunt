@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -768,4 +769,21 @@ it('lets the app lock holder re-enter the lock, including through a held handle,
   await lock.release();
   await waiting;
   expect(order).toEqual(['holder', 'other']);
+});
+
+it('makes callbacks from a released app lock holder wait for the next holder', async () => {
+  const key = '/synthetic:released-holder';
+  const order: string[] = [];
+  let lateCallback!: () => Promise<void>;
+  await withAppLock(key, async () => {
+    const inHolderContext = AsyncLocalStorage.snapshot();
+    lateCallback = () => inHolderContext(() => withAppLock(key, async () => { order.push('former holder cleanup'); }));
+  });
+  const next = await holdLock(work => withAppLock(key, work));
+  const late = lateCallback();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  order.push('next holder still working');
+  await next.release();
+  await late;
+  expect(order).toEqual(['next holder still working', 'former holder cleanup']);
 });

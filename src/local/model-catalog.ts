@@ -1,8 +1,16 @@
 import { dispatchGate, effectiveModelScore, MIN_SERVED_CONTEXT, noteServedContext, servedContextReading } from '../model-gate.js';
 import { adapterModels, admittedModels, bundledModels, bundledRuntimeRegistry, type Adapter, type DeclarativeAdapter, type DeclarativeCompatibleApi, type Registry } from '../registry.js';
-import { isDeepSeekV41Model } from './free-api.js';
 import { hasNonZeroMonetaryField, isZeroPriceValue, MONETARY_KEY_PATTERN, PRICING_METADATA_KEYS } from './http-completion.js';
 import { extractCatalogTokenLimits, type ModelTokenLimits, SourceError } from './source-contract.js';
+
+// Official API metadata maps deepseek-flash to DeepSeek-V4.1-Flash:
+// https://api-docs.deepseek.com/api/list-models/ . Other aliases below are the
+// explicit V4.1 IDs used by these providers, not loose family-name matches.
+const deepSeekV41Aliases = new Set(['deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
+  'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'free/deepseek-v4.1-flash']);
+export function isDeepSeekV41Model(value: unknown): boolean {
+  return typeof value === 'string' && deepSeekV41Aliases.has(value.toLowerCase().replace(/^deepseek(?:-ai)?\//, ''));
+}
 
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

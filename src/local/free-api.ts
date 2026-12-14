@@ -28,14 +28,6 @@ const standalonePins = {
 } as const;
 export const FREE_API_PROVIDERS = Object.assign({}, registryPins, standalonePins);
 export type FreeApiProvider = string;
-// Official API metadata maps deepseek-flash to DeepSeek-V4.1-Flash:
-// https://api-docs.deepseek.com/api/list-models/ . Other aliases below are the
-// explicit V4.1 IDs used by these providers, not loose family-name matches.
-const deepSeekV41Aliases = new Set(['deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017',
-  'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash:free', 'free/deepseek-v4.1-flash']);
-export function isDeepSeekV41Model(value: unknown): boolean {
-  return typeof value === 'string' && deepSeekV41Aliases.has(value.toLowerCase().replace(/^deepseek(?:-ai)?\//, ''));
-}
 function providerName(value: string): FreeApiProvider {
   if (!Object.hasOwn(FREE_API_PROVIDERS, value)) throw new Error('Unsupported free API provider');
   return value;

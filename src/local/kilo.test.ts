@@ -990,9 +990,14 @@ it('clamps outgoing max_tokens and attempt diagnostics against per-model live ca
   });
 });
 
-it('reports malformed Kilo key-verification responses as key-verification failures', async () => {
-  const fetcher = vi.fn(async () => new Response('{not json', { status: 200, headers: { 'content-type': 'application/json' } }));
-  const failure = await verifyKiloGrant({ base_url: 'https://kilo.example', token: 'kilo-key' }, { fetcher: fetcher as unknown as typeof fetch }).catch((error: unknown) => error);
-  expect(failure).toMatchObject({ message: 'Kilo key verification failed' });
-  expect((failure as Error).message).not.toContain('metadata');
+it('names key verification when the Kilo profile response is malformed or oversized', async () => {
+  const verify = (body: string) => verifyKiloGrant(
+    { base_url: 'https://kilo.example', token: 'kilo-key' },
+    { fetcher: (async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch }
+  ).catch((error: unknown) => error);
+  const malformed = await verify('{not json');
+  expect(malformed).toMatchObject({ code: 'upstream', message: 'Kilo key verification failed' });
+  const oversized = await verify(JSON.stringify({ success: true, padding: 'x'.repeat(600 * 1024) }));
+  expect(oversized).toMatchObject({ code: 'upstream', message: 'Kilo key verification response exceeded the supported size' });
+  for (const failure of [malformed, oversized]) expect((failure as Error).message).not.toContain('metadata');
 });
