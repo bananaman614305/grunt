@@ -332,6 +332,15 @@ it('rejects insecure vault permissions, symlinks, broad directories, FIFOs, and 
   await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Unsafe local vault directory');
   await chmod(directory, 0o700);
 
+  // The directory is checked before an existing vault is read or parsed.
+  const saved = await readFile(vaultPath(directory));
+  await writeFile(vaultPath(directory), '{not json', { mode: 0o600 });
+  await chmod(directory, 0o770);
+  await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Unsafe local vault directory');
+  await chmod(directory, 0o700);
+  await expect(readVaultGrant('beatapi', directory, {})).rejects.toThrow('Invalid local vault format');
+  await writeFile(vaultPath(directory), saved, { mode: 0o600 });
+
   // Unsafe lockfile permissions, symlinks, and FIFOs fail closed without touching targets.
   await chmod(vaultLockPath(directory), 0o644);
   await expect(writeVaultEntry('beatapi', { api_key: 'sk-beatapi-secret-2' }, directory)).rejects.toThrow('Unsafe local vault lockfile');

@@ -271,15 +271,20 @@ function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
 
 async function readVaultStore(directory = configRoot()): Promise<VaultStore | undefined> {
   let raw: unknown;
+  let directoryChecked = false;
   try {
-    raw = await readPrivateJson(vaultPath(directory), { maxBytes: MAX_VAULT_BYTES, message: 'Unsafe local vault file' });
+    raw = await readPrivateJson(vaultPath(directory), {
+      maxBytes: MAX_VAULT_BYTES,
+      message: 'Unsafe local vault file',
+      // An existing vault is trusted only inside a private directory.
+      afterOpen: async () => { await assertPrivateDirectory(directory, false); directoryChecked = true; }
+    });
   } catch (error) {
-    if (error instanceof Error && error.message === 'Unsafe local vault file') throw error;
+    if (!directoryChecked || error instanceof Error && error.message === 'Unsafe local vault file') throw error;
     throw new Error('Invalid local vault format');
   }
   if (raw === undefined) return undefined;
   try {
-    await assertPrivateDirectory(directory, false);
     if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.providers)) {
       throw new Error('Invalid local vault format');
     }
