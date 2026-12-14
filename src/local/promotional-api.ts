@@ -74,8 +74,8 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
 export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, provider-scoped SSE tolerances, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
-  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
+  // Optional: runs before each event (and may abort the signal to stop it), receives each parsed chunk, reasoning or text delta, custom model verification, provider-scoped SSE tolerances, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
+  chunk?: (frame: Record<string, unknown>) => void; beforeEvent?: () => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
   const tagged = (error: unknown, reason: FailureReason, streamCause?: StreamCause) => {
@@ -349,6 +349,9 @@ export async function readPromotionalStream(response: Response, model: string | 
   const event = (raw: string) => {
     const joined = extractDataLines(raw).join('\n');
     if (!joined) return;
+    // Buffered events from one read must not outlive the attempt.
+    observe?.beforeEvent?.();
+    signal.throwIfAborted();
     processPayload(joined);
   };
   const abort = () => { clearReasoningTimer(); void cancelReader(); };
