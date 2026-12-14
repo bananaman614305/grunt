@@ -9,6 +9,7 @@ import { SourceError, Sources, endingOf } from './source.js';
 import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } from './free-api.js';
 import type { FreeApiProvider } from './free-api.js';
 import { MIN_CLAMPED_MAX_TOKENS, clampMaxTokens, estimatedInputTokens, extractCatalogTokenLimits } from './source-contract.js';
+import type { ModelRequest } from './source-contract.js';
 import { RegistrySource } from './registry-source.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { bundledRegistry } from '../registry.js';
@@ -256,6 +257,7 @@ it('records a content-free ending on a free-API reply', async () => {
 it('keeps an actively progressing SSE stream alive past the initial connect timeout and reports stream timeout accurately on stall', async () => {
   const encoder = new TextEncoder();
   const active = new FreeApi('cloudflare', {
+    endpoint: { model: '@cf/google/gemma-4-26b-a4b-it', path: '/v1/chat/completions' },
     loadGrant: async () => grant,
     timeout: 60,
     fetcher: async () => new Response(new ReadableStream<Uint8Array>({
@@ -275,6 +277,7 @@ it('keeps an actively progressing SSE stream alive past the initial connect time
   await active.close();
 
   const stalled = new FreeApi('cloudflare', {
+    endpoint: { model: '@cf/google/gemma-4-26b-a4b-it', path: '/v1/chat/completions' },
     loadGrant: async () => grant,
     timeout: 45,
     fetcher: async () => new Response(new ReadableStream<Uint8Array>({
@@ -292,7 +295,7 @@ it('does not advertise streaming progress capabilities when allowStream is false
   const nonStreaming = new FreeApi('gemini', { allowStream: false });
   expect(nonStreaming.reportsOutput).toBe(false);
   expect(nonStreaming.reportsProgress).toBe(false);
-  const streaming = new FreeApi('cloudflare');
+  const streaming = new FreeApi('cloudflare', { endpoint: { model: '@cf/google/gemma-4-26b-a4b-it', path: '/v1/chat/completions' } });
   expect(streaming.reportsOutput).toBe(true);
   expect(streaming.reportsProgress).toBe(true);
 });
@@ -309,20 +312,21 @@ it('clamps outgoing max_tokens in FreeApi against known contextWindow and maxOut
     });
   });
 
-  // Constructor limits: contextWindow 128000, maxOutputTokens 32768.
-  const bounded = new FreeApi('zro', { loadGrant: async () => grant, fetcher, contextWindow: 128000, maxOutputTokens: 32768 });
-  expect(bounded.maxInputTokens).toBe(128000);
+  // Per-call limits: contextWindow 128000, maxOutputTokens 32768.
+  const bounded = new FreeApi('zro', { loadGrant: async () => grant, fetcher });
+  const limits = { contextWindow: 128000, maxOutputTokens: 32768 };
+  const complete = (clamped: ModelRequest) => bounded.completeWithGrant(clamped, AbortSignal.timeout(1000), grant, undefined, limits);
   try {
     // 1) Small prompt with maxTokens 65536 clamps to modelMaxOutput (32768).
-    await bounded.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    await complete({ ...request, maxTokens: 65536 });
     expect(sentMaxTokens.at(-1)).toBe(32768);
 
     // 2) Smaller maxTokens (4096) stays untouched.
-    await bounded.complete({ ...request, maxTokens: 4096 }, AbortSignal.timeout(1000));
+    await complete({ ...request, maxTokens: 4096 });
     expect(sentMaxTokens.at(-1)).toBe(4096);
 
     // 3) Omitted maxTokens stays omitted.
-    await bounded.complete({ ...request }, AbortSignal.timeout(1000));
+    await complete({ ...request });
     expect(sentMaxTokens.at(-1)).toBeUndefined();
 
     // 4) Large ~105k-token prompt with maxTokens 65536 clamps to remaining context headroom (~23k < 32768).
@@ -331,23 +335,23 @@ it('clamps outgoing max_tokens in FreeApi against known contextWindow and maxOut
     const expectedHeadroom = 128000 - estimatedInputTokens(largeRequest);
     expect(expectedHeadroom).toBeGreaterThan(10000);
     expect(expectedHeadroom).toBeLessThan(32768);
-    await bounded.complete(largeRequest, AbortSignal.timeout(1000));
+    await complete(largeRequest);
     expect(sentMaxTokens.at(-1)).toBe(expectedHeadroom);
 
     // 5) Near-boundary positive headroom (< 256) is preserved verbatim, never overridden up to 256.
     const nearBoundaryPrompt = 'a'.repeat((128000 - 106) * 3); // estimatedInputTokens = 127900 -> remaining = 100
     const nearBoundaryRequest = { ...request, messages: [{ role: 'user', content: nearBoundaryPrompt }], maxTokens: 65536 };
     expect(128000 - estimatedInputTokens(nearBoundaryRequest)).toBe(100);
-    await bounded.complete(nearBoundaryRequest, AbortSignal.timeout(1000));
+    await complete(nearBoundaryRequest);
     expect(sentMaxTokens.at(-1)).toBe(100);
 
     // 6) Over-estimate at or past the context ceiling falls back to the safe positive floor, never <= 0.
     const hugePrompt = 'function f() { return 1; }\n'.repeat(16000); // 432,000 bytes -> ~144k estimated tokens > 128k
-    await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 65536 }, AbortSignal.timeout(1000));
+    await complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 65536 });
     expect(sentMaxTokens.at(-1)).toBe(MIN_CLAMPED_MAX_TOKENS);
 
     // 7) Tiny explicit maxTokens below floor is never raised.
-    await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 64 }, AbortSignal.timeout(1000));
+    await complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 64 });
     expect(sentMaxTokens.at(-1)).toBe(64);
   } finally {
     await bounded.close();
@@ -355,7 +359,6 @@ it('clamps outgoing max_tokens in FreeApi against known contextWindow and maxOut
 
   // Per-call limits on completeWithGrant clamp even when the FreeApi instance itself has no static limits.
   const dynamic = new FreeApi('zro', { loadGrant: async () => grant, fetcher });
-  expect(dynamic.maxInputTokens).toBeUndefined();
   try {
     await dynamic.completeWithGrant({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000), grant, undefined, { maxOutputTokens: 16384 });
     expect(sentMaxTokens.at(-1)).toBe(16384);
