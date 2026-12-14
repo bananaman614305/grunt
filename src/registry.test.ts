@@ -66,6 +66,11 @@ it('ships NaraRouter with only the qualified free model and a cardless zero-spen
     declarative: {
       baseUrl: 'https://router.bynara.id', apiPath: '/v1/chat/completions',
       zeroPriceCheck: 'none',
+      account: {
+        path: '/v1/me', equals: { 'account.plan': 'free' },
+        zero: ['credit.available', 'credit.held', 'credit.spendable', 'credit.usd_equivalent'],
+        includes: { models: 'glm-5.3-flash-free' }
+      },
       policyVersion: '2026-12-02', policyUrl: 'https://router.bynara.id/privacy'
     }
   });
@@ -74,8 +79,8 @@ it('ships NaraRouter with only the qualified free model and a cardless zero-spen
   expect(adapter).not.toHaveProperty('models');
   expect(adapter.declarative).not.toHaveProperty('modelsEndpoint');
   expect(adapter.declarative).not.toHaveProperty('catalog');
-  expect(adapter.hints).toContain('Lifetime spend limit');
-  expect(adapter.hints).toContain('0');
+  expect(adapter.hints).not.toContain('Lifetime spend limit');
+  expect(adapter.hints).not.toContain('Accept the terms and all consent options');
   expect(adapter.hints).toContain('Never add a card');
   expect(publishedRegistry(bundledRegistry, Date.parse('2026-12-14T12:00:00Z')).adapters).toContainEqual(adapter);
   expect(effectiveModelScore(adapter.id, adapter.model!, bundledRegistry.modelScores!)).toBe(96.1);

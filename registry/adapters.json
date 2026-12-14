@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-14T19:30:00Z",
+  "published": "2026-12-14T20:12:19Z",
   "adapters": [
     {
       "id": "opencode",
@@ -223,16 +223,32 @@
       "signup": "https://router.bynara.id/register",
       "model": "glm-5.3-flash-free",
       "expires": "2027-02-28",
-      "hints": "On /register press 'Sign up with Google' and use the Squire-connected account, or reuse the existing NaraRouter login. Accept the terms and all consent options. Keep the account on free daily usage without a top-up or payment method. Open API keys, create one key with the supplied key_name, set 'Lifetime spend limit' to 0 (never leave it blank), and restrict the key to glm-5.3-flash-free if model restrictions are offered. Press 'Copy' when the secret is shown so it is stored, then finish. Call only glm-5.3-flash-free; its catalog also advertises optional PAYG prices. Never add a card, top up, buy credits, upgrade, raise the spend limit, or select a paid model or model combo.",
+      "hints": "On /register press 'Sign up with Google' and use the Squire-connected account, or reuse the existing NaraRouter login. Stay on the unfunded Free account. Open API keys and create one key named Grunt Free; restrict it to glm-5.3-flash-free if model restrictions are offered. Press 'Copy' when the secret is shown so it is stored, then finish. Grunt verifies the Free plan, zero available, held and spendable credit, zero USD equivalent, and access to glm-5.3-flash-free through /v1/me before accepting a new or saved key and before every request. Never add a card, top up, buy credits, upgrade, or select a paid model or model combo.",
       "declarative": {
         "baseUrl": "https://router.bynara.id",
         "apiPath": "/v1/chat/completions",
         "zeroPriceCheck": "none",
+        "account": {
+          "path": "/v1/me",
+          "equals": {
+            "account.plan": "free"
+          },
+          "zero": [
+            "credit.available",
+            "credit.held",
+            "credit.spendable",
+            "credit.usd_equivalent"
+          ],
+          "includes": {
+            "models": "glm-5.3-flash-free"
+          }
+        },
         "stream": true,
-        "disclosure": "Prompts, code, tool definitions and tool results pass through NaraRouter to the upstream model provider or publisher account serving glm-5.3-flash-free. NaraRouter states zero prompt/output retention by default and no training on that content; request metadata and short-lived redacted error diagnostics are retained. Upstream retention and data-use terms apply and are not independently verified. Use only free daily usage with Lifetime spend limit set to 0, no card and no top-ups; the same catalog advertises PAYG pricing.",
+        "disclosure": "Prompts, code, tool definitions and tool results pass through NaraRouter to the upstream model provider or publisher account serving glm-5.3-flash-free. NaraRouter states zero prompt/output retention by default and no training on that content; request metadata and short-lived redacted error diagnostics are retained. Upstream retention and data-use terms apply and are not independently verified. Grunt requires the Free plan and zero available, held, spendable and USD-equivalent credit verified through /v1/me before each request. Never fund the account or add a payment method; the catalog also advertises PAYG pricing.",
         "policyVersion": "2026-12-02",
         "policyUrl": "https://router.bynara.id/privacy",
-        "name": "NaraRouter"
+        "name": "NaraRouter",
+        "setupKeyName": "Grunt Free"
       }
     },
     {
