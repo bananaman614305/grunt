@@ -333,10 +333,10 @@ it('streams incremental tokens from Kilo while still verifying model identity an
 });
 
 it.each([
-  { text: 'Hello', tools: [], cancel: false },
-  { text: 'é'.repeat(128) + '!', tools: [{ type: 'function', function: { name: 'read_file' } }], cancel: false },
-  { text: 'Hello', tools: [], cancel: true }
-])('records stream-midflight-false-pass after settlement or cancellation ($cancel)', async ({ text, tools, cancel }) => {
+  ...['chat/completions', 'messages', 'responses'].flatMap(endpoint =>
+    [false, true].map(cancel => ({ endpoint, text: 'Hello', tools: [], cancel }))),
+  { endpoint: 'chat/completions', text: 'é'.repeat(128) + '!', tools: [{ type: 'function', function: { name: 'read_file' } }], cancel: false }
+])('records $endpoint failure or cancellation ($cancel) after the first delta', async ({ endpoint, text, tools, cancel }) => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const first: Source = {
@@ -365,11 +365,11 @@ it.each([
   const finishes = () => records.mock.calls.map(([event]) => event).filter(event => event.type === 'request.finish');
   const local = await startLocal(pool);
   const client = new AbortController();
-  const response = await fetch(local.url('chat/completions'), {
+  const response = await fetch(local.url(endpoint), {
     signal: client.signal,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools, stream: true })
+    body: JSON.stringify({ model: 'grunt', ...(endpoint === 'responses' ? { input: 'hi' } : { messages: [{ role: 'user', content: 'hi' }] }), tools, stream: true })
   });
   const beforeFailure = finishes();
   if (cancel) {
@@ -383,7 +383,10 @@ it.each([
   expect(response.status).toBe(200);
   const wire = await response.text();
   expect(wire).toContain(text);
-  expect(wire).toContain(JSON.stringify({ error: { type: 'server_error', code: 'upstream', message: 'cut stream' } }));
+  const error = endpoint === 'messages' ? { type: 'error', error: { type: 'api_error', message: 'cut stream' } }
+    : endpoint === 'responses' ? { type: 'error', code: 'upstream', message: 'cut stream', sequence_number: 5 }
+    : { error: { type: 'server_error', code: 'upstream', message: 'cut stream' } };
+  expect(wire.trim().split('\n\n').at(-1)).toBe((endpoint === 'chat/completions' ? '' : 'event: error\n') + 'data: ' + JSON.stringify(error));
   expect(beforeFailure).toEqual([]);
   expect(finishes()).toEqual([expect.objectContaining({ outcome: 'failed', errorCode: 'upstream', responseBytes: Buffer.byteLength(text), httpStatus: 200 })]);
   expect(wire).not.toContain('should not run');
