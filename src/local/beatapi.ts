@@ -68,6 +68,7 @@ const beatApiFailure = (response: Response, grant: BeatAPIAccess, endpoint: 'acc
     endpoint,
     paymentAsRefusal: true,
     bareRateLimit: true,
+    plainTextPolicyRefusal: true,
     parseQuotaDelay: async (res, headerRetry) => {
       const quota = await readQuotaError(res);
       return Math.max(headerRetry ?? 0, quotaBodyDelay(quota) ?? 0) || undefined;

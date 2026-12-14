@@ -129,6 +129,7 @@ export interface OpenAiHttpFailureOptions {
   readErrorBody?: boolean | undefined;
   paymentAsRefusal?: boolean | undefined;
   bareRateLimit?: boolean | undefined;
+  plainTextPolicyRefusal?: boolean | undefined;
 }
 
 export async function openAiHttpFailure(
@@ -142,8 +143,8 @@ export async function openAiHttpFailure(
   const now = options.now ?? Date.now();
   let retry = httpRetryDelay(response.headers, response.status, now);
   let accountBanned = false, accountNoCredit = false, consentRequired = false;
-  const cancelUnconsumedBody = async () => {
-    if (!response.bodyUsed) await response.body?.cancel().catch(() => {});
+  const cancelUnconsumedBody = () => {
+    if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
   };
   const shouldReadBody = options.body !== undefined
     || (options.readErrorBody !== false && (
@@ -153,7 +154,7 @@ export async function openAiHttpFailure(
     ));
   if (response.status === 429 && options.parseQuotaDelay) {
     retry = await options.parseQuotaDelay(response, retry);
-    await cancelUnconsumedBody();
+    cancelUnconsumedBody();
   } else if (shouldReadBody) {
     let body: Record<string, unknown>;
     let rawText: string | undefined;
@@ -175,7 +176,7 @@ export async function openAiHttpFailure(
         body = response.status === 402 ? { message: rawText } : {};
       }
     }
-    if (endpoint === 'chat.completions' && (hasPromptPolicySignal(body) || (rawText !== undefined && hasPromptPolicySignal(rawText)))) {
+    if (endpoint === 'chat.completions' && (hasPromptPolicySignal(body) || (options.plainTextPolicyRefusal && response.status !== 429 && rawText !== undefined && hasPromptPolicySignal(rawText)))) {
       return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...requestLabels, failureReason: 'refusal' });
     }
     const missingModel = options.onModelNotFound?.(response.status, body);
@@ -202,7 +203,7 @@ export async function openAiHttpFailure(
       retry ??= quotaBodyDelay(body, now) ?? options.extraRetryDelay?.(response.status, body);
     }
   } else {
-    await cancelUnconsumedBody();
+    cancelUnconsumedBody();
   }
   const failure = classifyHttpFailure({
     source,
