@@ -225,7 +225,7 @@ it('adds a provider to the running daemon with the same unit and runtime', async
   try {
     expect((await sources()).some(source => source.id === 'antseed-vikey')).toBe(false);
     await wizard('antseed-vikey', {
-      preflight, installedSources, installService, resumeBackground, checkService, checkFallbackServices,
+      preflight, installedSources, installService, resumeBackground, checkService, chooseHarness: async () => undefined, checkFallbackServices,
       connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
       setup: async () => { await recordDataSharingConsent(config, ['antseed-vikey']); return {}; },
       approveDataSharing: async () => ({ approved: ['antseed-vikey'], skipped: [] })
@@ -435,7 +435,7 @@ it('preserves a saved Kilo selection from automatic-pool.json in daemon status w
   try {
     expect(await statusIds()).toContain('kilo');
     await wizard('zro', {
-      preflight, installedSources, installService, resumeBackground, checkService,
+      preflight, installedSources, installService, resumeBackground, checkService, chooseHarness: async () => undefined,
       checkFallbackServices: async () => {},
       connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
       setup: async () => ({}),
@@ -495,7 +495,7 @@ it.each([
   const first = startDaemon();
   try {
     await wizard('zro', {
-      preflight, installedSources, installService, resumeBackground, checkService,
+      preflight, installedSources, installService, resumeBackground, checkService, chooseHarness: async () => undefined,
       checkFallbackServices: async () => {},
       connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
       setup: async () => ({}),
@@ -667,7 +667,7 @@ it('keeps automatic discovery and later local opt-in adds working when no-arg in
     // Adding a local-only opt-in provider updates the persisted automatic-pool receipt
     // and appears immediately in daemon status before restart.
     await wizard('antseed-vikey', {
-      preflight, installedSources, installService, resumeBackground, checkService,
+      preflight, installedSources, installService, resumeBackground, checkService, chooseHarness: async () => undefined,
       checkFallbackServices: async () => {},
       loadRegistry: async () => ({ registry: restoredRegistry, origin: 'remote' as const }),
       connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),

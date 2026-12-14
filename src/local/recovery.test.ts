@@ -18,6 +18,15 @@ import { SourceError, Sources } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import type { Source } from './source.js';
 
+type SetupOptions = Parameters<typeof setupFallbacks>[0];
+async function finishAttempt(options: SetupOptions, status: 'opened' | 'reused' | 'failed' | 'cancelled' = 'opened', reason = 'setup failed') {
+  const id = options.adapters![0]!;
+  const success = status === 'opened' || status === 'reused';
+  await options.onAttemptResult?.({ id, status, reused: status === 'reused', stage: success ? 'commit' : 'acquire',
+    ...(!success ? { reason } : {}) });
+  return { unavailable: success ? [] : [id] };
+}
+
 const adapter = migratedAdapter('goedel');
 
 const dirs: string[] = [];
@@ -34,7 +43,7 @@ describe('source recovery', () => {
     await recordDataSharingConsent(dir, ['kilo']);
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const setup = vi.fn(async () => { await gate; return { unavailable: [] }; });
+    const setup = vi.fn(async (options: SetupOptions) => { await gate; return finishAttempt(options); });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['kilo', 'perch', 'kenari', 'zro'], open: async () => 0, notify: () => {}, setup });
     recovery.trigger(); recovery.trigger();
     await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(BROWSER_CONCURRENCY));
@@ -48,16 +57,16 @@ describe('source recovery', () => {
 
   it('reports the route it is signing up, so status can show it connecting', async () => {
     const dir = await directory();
-    const seen: (string | undefined)[] = [];
-    const opening = vi.fn((id: string | undefined) => { seen.push(id); });
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
-      expect(seen.at(-1)).toBe(options.adapters![0]);
+    const seen: string[][] = [];
+    const openingChange = (active: ReadonlySet<string>) => { seen.push([...active]); };
+    const setup = vi.fn(async (options: SetupOptions) => {
+      expect(seen.at(-1)).toContain(options.adapters![0]);
       if (options.adapters![0] === 'perch') throw new Error('squire unavailable');
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
-    const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['perch', 'zro'], open: async () => 0, notify: () => {}, opening, setup });
+    const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['perch', 'zro'], open: async () => 0, notify: () => {}, openingChange, concurrency: 1, setup });
     recovery.trigger();
-    await vi.waitFor(() => expect(seen).toEqual(['perch', undefined, 'zro', undefined]));
+    await vi.waitFor(() => expect(seen).toEqual([['perch'], [], ['zro'], []]));
     await recovery.close();
   });
 
@@ -66,9 +75,11 @@ describe('source recovery', () => {
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo']);
     const setup = vi.fn();
-    const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['kenari', 'kilo'], open: async () => 0, notify: () => {}, setup });
+    const candidates = vi.fn(async () => ['kenari', 'kilo']);
+    const recovery = new SourceRecovery({ directory: dir, candidates, open: async () => 0, notify: () => {}, setup });
     recovery.trigger();
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await vi.waitFor(() => expect(candidates).toHaveBeenCalled());
+    await finished(dir);
     await recovery.close();
     expect(setup).not.toHaveBeenCalled();
   });
@@ -76,7 +87,7 @@ describe('source recovery', () => {
   it('keeps running after a failed run so the next exhaustion can try again', async () => {
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo']);
-    const setup = vi.fn().mockRejectedValueOnce(new Error('squire unavailable')).mockResolvedValue({ unavailable: [] });
+    const setup = vi.fn((options: SetupOptions) => finishAttempt(options)).mockRejectedValueOnce(new Error('squire unavailable'));
     const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['kilo'], open: async () => 0, notify: () => {}, setup });
     recovery.trigger();
@@ -95,7 +106,7 @@ describe('low open routes', () => {
   it('starts a pass whenever a drop leaves healthy great reserve below the reserve target', async () => {
     const dir = await directory();
     let open = RESERVE_CODING_ROUTES;
-    const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
+    const setup = vi.fn(async (options: SetupOptions) => { open++; return finishAttempt(options); });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => open, notify: () => {}, setup });
     await recovery.lowRoutes();
     expect(setup).not.toHaveBeenCalled();
@@ -108,7 +119,7 @@ describe('low open routes', () => {
   it('respects an explicit maxOpenRoutes override in lowRoutes', async () => {
     const dir = await directory();
     let open = 6;
-    const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
+    const setup = vi.fn(async (options: SetupOptions) => { open++; return finishAttempt(options); });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => open, maxOpenRoutes: 6, notify: () => {}, setup });
     await recovery.lowRoutes();
     expect(setup).not.toHaveBeenCalled();
@@ -122,7 +133,7 @@ describe('low open routes', () => {
     const dir = await directory();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const setup = vi.fn(async () => { await gate; return { unavailable: [] }; });
+    const setup = vi.fn(async (options: SetupOptions) => { await gate; return finishAttempt(options); });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro', 'livekit'], open: async () => 0, notify: () => {}, setup });
     recovery.synced();
     await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(2));
@@ -134,9 +145,9 @@ describe('low open routes', () => {
 
   it.each(['unavailable', 'throw'])('skips a failed signup (%s) until the next registry sync', async failure => {
     const dir = await directory();
-    const setup = vi.fn(async () => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       if (failure === 'throw') throw new Error('signup failed');
-      return { unavailable: ['zro'] };
+      return finishAttempt(options, 'failed');
     });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => 0, notify: () => {}, setup });
     await recovery.lowRoutes();
@@ -157,7 +168,7 @@ describe('low open routes', () => {
   it('reacquires a successful signup after it becomes a candidate again', async () => {
     const dir = await directory();
     let open = 1;
-    const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
+    const setup = vi.fn(async (options: SetupOptions) => { open++; return finishAttempt(options); });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => open < 2 ? ['zro'] : [], open: async () => open, notify: () => {}, setup });
     await recovery.lowRoutes();
     await vi.waitFor(() => expect(open).toBe(2));
@@ -274,7 +285,7 @@ describe('low open routes', () => {
     const lost: Source = { id: 'zro', available: async () => available, complete: async () => { available = false; throw new SourceError('logged_out', 'Credentials rejected'); } };
     const healthy: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'ok' }) };
     const sources = new Sources([lost, healthy], { registry: () => legacyKiloRegistry });
-    const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options, 'failed')));
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'],
       open: async () => (await Promise.all(sources.sources.map(async source => await sources.available(source) && sources.openRoute(source.id)))).filter(Boolean).length,
       notify: () => {}, setup });
@@ -294,7 +305,7 @@ describe('low open routes', () => {
       complete: async () => { if (id === 'zro') throw new SourceError('quota', 'Quota exhausted', 120); return { text: 'ok' }; },
     }));
     const sources = new Sources(providers, { registry: () => admitListed(legacyKiloRegistry), now: () => now });
-    const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options, 'failed')));
     const live = async (source: Source) => await sources.available(source) && sources.openRoute(source.id);
     const open = async () => (await Promise.all(providers.map(live))).filter(Boolean).length;
     const recoveryOpen = vi.fn(open);
@@ -413,7 +424,7 @@ describe('Sources recovery trigger', () => {
     };
     const registry = { ...legacyKiloRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...legacyKiloRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
     const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0, attemptAcceptanceMs: 10 });
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options)));
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'], open: async () => 2, notify: () => {}, setup });
     const dispatches: { id: string; activeRequests: number }[] = [];
     sources.setDemandPressure(({ reason, source, activeRequests }) => {
@@ -468,10 +479,10 @@ it('owns the setup lease during discovery and every signup, then releases it', a
   const discoveryGate = new Promise<void>(resolve => { releaseDiscovery = resolve; });
   let done!: () => void;
   const completed = new Promise<void>(resolve => { done = resolve; });
-  const setup = vi.fn(async () => {
+  const setup = vi.fn(async (options: SetupOptions) => {
     await expect(beginSetupSession(dir, ['zro'])).rejects.toThrow('Cannot coordinate');
     done();
-    return { unavailable: [] };
+    return finishAttempt(options);
   });
   const recovery = new SourceRecovery({ directory: dir, candidates: async () => {
     discovered(); await discoveryGate; return ['zro'];
@@ -492,10 +503,9 @@ it('owns the setup lease during discovery and every signup, then releases it', a
 
 it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup or an opening', async outcome => {
   const dir = await directory(), signedUp = vi.fn(), notify = vi.fn();
-  const setup = vi.fn(async ({ onAccessReused }: { onAccessReused?: (id: string) => void }) => {
+  const setup = vi.fn(async (options: SetupOptions) => {
     if (outcome === 'pre-signup error') throw new Error('vault unavailable');
-    if (outcome === 'reused') onAccessReused?.('zro');
-    return { unavailable: outcome === 'unavailable' ? ['zro'] : [] };
+    return finishAttempt(options, outcome === 'unavailable' ? 'failed' : 'reused');
   });
   const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => 0, notify, setup, signedUp });
   try {
@@ -552,13 +562,13 @@ describe('confirmed exhaustion and demand checks', () => {
     const dir = await directory();
     const candidates = ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference', 'darus'];
     const opened = new Set<string>();
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'openference' || id === 'darus') {
         opened.add(id);
-        return { unavailable: [] };
+        return finishAttempt(options);
       }
-      return { unavailable: [id] };
+      return finishAttempt(options, 'failed');
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -581,25 +591,26 @@ describe('confirmed exhaustion and demand checks', () => {
 
       // Once every failing candidate is in failedSinceSync (with only failing ones left), repeated exhausted triggers do not spin.
       setup.mockClear();
+      const failSetup = vi.fn((options: SetupOptions) => finishAttempt(options, 'failed'));
       const allFail = new SourceRecovery({
         directory: dir,
         candidates: async () => ['zro', 'runcrate'],
         open: async () => 0,
         notify: () => {},
-        setup: vi.fn(async (options: { adapters?: string[] }) => ({ unavailable: options.adapters! }))
+        setup: failSetup
       });
       try {
         allFail.exhausted();
-        await vi.waitFor(() => expect(allFail['failedSinceSync'].size).toBe(2));
+        await vi.waitFor(() => expect(failSetup).toHaveBeenCalledTimes(2));
         await finished(dir);
-        const before = (allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length;
+        const before = failSetup.mock.calls.length;
         expect(before).toBe(2);
         allFail.exhausted();
         await finished(dir);
-        expect((allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before);
+        expect(failSetup.mock.calls.length).toBe(before);
         // Registry sync clears failedSinceSync so candidates can be retried after a fresh sync.
         allFail.synced();
-        await vi.waitFor(() => expect((allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before + 2));
+        await vi.waitFor(() => expect(failSetup.mock.calls.length).toBe(before + 2));
         await finished(dir);
       } finally { await allFail.close(); }
     } finally { await recovery.close(); }
@@ -609,10 +620,10 @@ describe('confirmed exhaustion and demand checks', () => {
     const dir = await directory();
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'zro') await firstGate;
-      return id === 'openference' ? { unavailable: [] } : { unavailable: [id] };
+      return finishAttempt(options, id === 'openference' ? 'opened' : 'failed');
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -650,7 +661,7 @@ describe('confirmed exhaustion and demand checks', () => {
       }
       return RESERVE_CODING_ROUTES;
     });
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options)));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
@@ -681,7 +692,7 @@ describe('confirmed exhaustion and demand checks', () => {
     const closing = new Promise<void>(resolve => { closeEntered = resolve; });
     const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
     let sessions = 0;
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options)));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
@@ -733,7 +744,7 @@ describe('confirmed exhaustion and demand checks', () => {
       if (shouldFail) throw new Error('candidates unavailable');
       return ['zro'];
     });
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options)));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates,
@@ -750,7 +761,6 @@ describe('confirmed exhaustion and demand checks', () => {
       // Pass 1 consumes epoch 1; epoch 2 still launches once, consumes epoch 2 on rejection, and stops without spinning.
       await vi.waitFor(() => expect(candidates).toHaveBeenCalledTimes(2));
       await finished(dir);
-      await new Promise(resolve => setTimeout(resolve, 50));
       expect(candidates).toHaveBeenCalledTimes(2);
       expect(setup).not.toHaveBeenCalled();
 
@@ -770,7 +780,7 @@ describe('confirmed exhaustion and demand checks', () => {
     const dir = await directory();
     let now = 1000;
     const candidates = vi.fn(async () => ['zro']);
-    const setup = vi.fn(async () => ({ unavailable: ['zro'] }));
+    const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options, 'failed')));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates,
@@ -859,7 +869,7 @@ it.each(['banned', 'auth_invalid'] as const)('drops a great route and immediatel
   const backup: Source = { id: 'zro', supportsFunctionTools: true, available: async () => true, complete: async () => ({ text: 'backup ok' }) };
   const adapters = [rottingId, 'zro'].map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }));
   const sources = new Sources([rotting, backup], { registry: () => ({ ...legacyKiloRegistry, adapters }), random: () => 0 });
-  const setup = vi.fn(async () => ({ unavailable: [] }));
+  const setup = vi.fn(async (options: SetupOptions) => (finishAttempt(options)));
   const adapterFor = (id: string) => adapters.find(a => a.id === id);
   const recovery = new SourceRecovery({
     directory: dir,
@@ -891,10 +901,10 @@ it.each(['banned', 'auth_invalid'] as const)('drops a great route and immediatel
 it('records one fixed-text outcome line per opening', async () => {
   const dir = await directory();
   const lines: string[] = [];
-  const setup = vi.fn(async (options: { adapters?: string[]; onSettled?: (id: string, available: boolean, reason?: string) => void }) => {
+  const setup = vi.fn(async (options: SetupOptions) => {
     const id = options.adapters![0]!;
-    if (id === 'perch') { options.onSettled?.(id, false, 'browser account check failed'); return { unavailable: [id] }; }
-    return { unavailable: [] };
+    if (id === 'perch') return finishAttempt(options, 'failed', 'browser account check failed');
+    return finishAttempt(options);
   });
   const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['perch', 'zro'], open: async () => 0, notify: line => lines.push(line), setup });
   recovery.trigger();
@@ -913,16 +923,16 @@ describe('concurrent background signups', () => {
     const lines: string[] = [];
     let active = 0;
     let maxActive = 0;
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       active++;
       maxActive = Math.max(maxActive, active);
       try {
         if (id === 'perch') {
           await slowGate;
-          return { unavailable: ['perch'] };
+          return finishAttempt(options, 'failed');
         }
-        return { unavailable: [] };
+        return finishAttempt(options);
       } finally {
         active--;
       }
@@ -957,11 +967,11 @@ describe('concurrent background signups', () => {
     // Subcase A: open=0 with maxOpenRoutes=2 and 5 candidates -> launches at most 2 concurrently even with concurrency=3.
     let openA = 0;
     const gatesA = new Map<string, () => void>();
-    const setupA = vi.fn(async (options: { adapters?: string[] }) => {
+    const setupA = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       await new Promise<void>(resolve => { gatesA.set(id, resolve); });
       openA++;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recoveryA = new SourceRecovery({
       directory: dir,
@@ -975,7 +985,6 @@ describe('concurrent background signups', () => {
     try {
       recoveryA.trigger();
       await vi.waitFor(() => expect(setupA).toHaveBeenCalledTimes(2));
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(adapters(setupA)).toEqual(['zro', 'runcrate']);
       for (const release of gatesA.values()) release();
       await finished(dir);
@@ -991,14 +1000,14 @@ describe('concurrent background signups', () => {
     let openB = 1;
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
-    const setupB = vi.fn(async (options: { adapters?: string[] }) => {
+    const setupB = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'zro') {
         await firstGate;
-        return { unavailable: ['zro'] };
+        return finishAttempt(options, 'failed');
       }
       openB++;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recoveryB = new SourceRecovery({
       directory: dir,
@@ -1012,7 +1021,6 @@ describe('concurrent background signups', () => {
     try {
       recoveryB.trigger();
       await vi.waitFor(() => expect(setupB).toHaveBeenCalledTimes(1));
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(adapters(setupB)).toEqual(['zro']);
       releaseFirst();
       await vi.waitFor(() => expect(adapters(setupB)).toEqual(['zro', 'runcrate']));
@@ -1043,7 +1051,7 @@ describe('concurrent background signups', () => {
     const setupComplete = vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => {
       seenSquires.push(options.squire);
       await options.connect?.();
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -1093,7 +1101,7 @@ describe('concurrent background signups', () => {
         if (options.signal?.aborted) { resolve(); return; }
         options.signal?.addEventListener('abort', () => resolve(), { once: true });
       });
-      return { unavailable: options.adapters ?? [] };
+      return finishAttempt(options, 'cancelled', 'cancelled');
     });
     const abortRecovery = new SourceRecovery({
       directory: dir,
@@ -1114,20 +1122,18 @@ describe('concurrent background signups', () => {
   it('tracks all concurrently opening providers via openingChange and cleans up on success and error', async () => {
     const dir = await directory();
     const snapshots: string[][] = [];
-    const openingEvents: (string | undefined)[] = [];
     const gates = new Map<string, () => void>();
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       await new Promise<void>(resolve => { gates.set(id, resolve); });
       if (id === 'perch') throw new Error('provider error');
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['perch', 'zro'],
       open: async () => 0,
       notify: () => {},
-      opening: id => { openingEvents.push(id); },
       openingChange: active => { snapshots.push([...active].sort()); },
       setup
     });
@@ -1135,14 +1141,10 @@ describe('concurrent background signups', () => {
       recovery.trigger();
       await vi.waitFor(() => expect(gates.size).toBe(2));
       expect(snapshots).toContainEqual(['perch', 'zro']);
-      // perch errors out while zro is still running -> zro remains active in both openingChange and opening.
       gates.get('perch')!();
       await vi.waitFor(() => expect(snapshots.at(-1)).toEqual(['zro']));
-      expect(openingEvents.at(-1)).toBe('zro');
-      // zro completes -> active set empties and opening emits undefined.
       gates.get('zro')!();
       await vi.waitFor(() => expect(snapshots.at(-1)).toEqual([]));
-      expect(openingEvents.at(-1)).toBeUndefined();
       await finished(dir);
     } finally {
       for (const release of gates.values()) release();
@@ -1154,10 +1156,10 @@ describe('concurrent background signups', () => {
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo', 'numes']);
     const gates = new Map<string, () => void>();
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       await new Promise<void>(resolve => { gates.set(id, resolve); });
-      return id === 'kilo' ? { unavailable: [] } : { unavailable: [id] };
+      return finishAttempt(options, id === 'kilo' ? 'opened' : 'failed');
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -1193,10 +1195,10 @@ describe('concurrent background signups', () => {
     // and no further candidates are pulled once openedSinceExhaustion > 0.
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
-    const setupA = vi.fn(async (options: { adapters?: string[] }) => {
+    const setupA = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
-      if (id === 'perch') { await slowGate; return { unavailable: ['perch'] }; }
-      return { unavailable: [] };
+      if (id === 'perch') { await slowGate; return finishAttempt(options, 'failed'); }
+      return finishAttempt(options);
     });
     const recoveryA = new SourceRecovery({
       directory: dir,
@@ -1222,11 +1224,11 @@ describe('concurrent background signups', () => {
     let releaseHead!: () => void;
     const headGate = new Promise<void>(resolve => { releaseHead = resolve; });
     let zroOpened = false;
-    const setupB = vi.fn(async (options: { adapters?: string[] }) => {
+    const setupB = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
-      if (id === 'perch') { await headGate; return { unavailable: ['perch'] }; }
+      if (id === 'perch') { await headGate; return finishAttempt(options, 'failed'); }
       zroOpened = true;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recoveryB = new SourceRecovery({
       directory: dir,
@@ -1241,7 +1243,6 @@ describe('concurrent background signups', () => {
       recoveryB.trigger();
       await vi.waitFor(() => expect(adapters(setupB)).toEqual(['perch']));
       // Worker 2 is parked because open(1) + inFlightReserve(1) == maxOpenRoutes(2).
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(adapters(setupB)).toEqual(['perch']);
       // Mid-pass exhaustion immediately wakes worker 2 to open zro while perch is still blocked.
       recoveryB.exhausted();
@@ -1260,7 +1261,7 @@ describe('concurrent background signups', () => {
     vi.stubEnv('GRUNT_BACKGROUND_SIGNUP_CONCURRENCY', '2');
     let releaseEnv!: () => void;
     const envGate = new Promise<void>(resolve => { releaseEnv = resolve; });
-    const setupEnv = vi.fn(async () => { await envGate; return { unavailable: [] }; });
+    const setupEnv = vi.fn(async (options: SetupOptions) => { await envGate; return finishAttempt(options); });
     const envRecovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit'],
@@ -1271,7 +1272,6 @@ describe('concurrent background signups', () => {
     try {
       envRecovery.trigger();
       await vi.waitFor(() => expect(setupEnv).toHaveBeenCalledTimes(2));
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(setupEnv).toHaveBeenCalledTimes(2);
       releaseEnv();
       await finished(dir);
@@ -1283,7 +1283,7 @@ describe('concurrent background signups', () => {
     // Explicit or env concurrency above SETUP_CONCURRENCY is capped at SETUP_CONCURRENCY.
     let releaseCap!: () => void;
     const capGate = new Promise<void>(resolve => { releaseCap = resolve; });
-    const setupCap = vi.fn(async () => { await capGate; return { unavailable: [] }; });
+    const setupCap = vi.fn(async (options: SetupOptions) => { await capGate; return finishAttempt(options); });
     const capRecovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek'],
@@ -1296,7 +1296,6 @@ describe('concurrent background signups', () => {
     try {
       capRecovery.trigger();
       await vi.waitFor(() => expect(setupCap).toHaveBeenCalledTimes(SETUP_CONCURRENCY));
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(setupCap).toHaveBeenCalledTimes(SETUP_CONCURRENCY);
       releaseCap();
       await finished(dir);
@@ -1320,11 +1319,11 @@ describe('concurrent background signups', () => {
     let firstSettled!: () => void;
     const firstDone = new Promise<void>(resolve => { firstSettled = resolve; });
 
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'zro') await firstGate;
       openCount++;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -1352,7 +1351,7 @@ describe('concurrent background signups', () => {
       releaseFirst();
       await firstDone;
       // Give zro's worker finally block a turn to decrement in-flight before worker 2 receives the stale count.
-      await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise<void>(resolve => setImmediate(resolve));
       releaseSecondOpen(1);
       await finished(dir);
       expect(openCount).toBe(2);
@@ -1372,11 +1371,11 @@ describe('concurrent background signups', () => {
     let fastSettled!: () => void;
     const fastDone = new Promise<void>(resolve => { fastSettled = resolve; });
 
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'runcrate') await slowGate;
       openCount++;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recovery = new SourceRecovery({
       directory: dir,
@@ -1393,7 +1392,6 @@ describe('concurrent background signups', () => {
       // while runcrate is still running toward slot 4.
       recovery.exhausted();
       await fastDone;
-      await new Promise(resolve => setTimeout(resolve, 30));
       expect(adapters(setup)).toEqual(['zro', 'runcrate']);
       releaseSlow();
       await finished(dir);
@@ -1416,14 +1414,14 @@ describe('concurrent background signups', () => {
     const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
     let backupOpened = false;
 
-    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+    const setup = vi.fn(async (options: SetupOptions) => {
       const id = options.adapters![0]!;
       if (id === 'perch') {
         await slowGate;
-        return { unavailable: ['perch'] };
+        return finishAttempt(options, 'failed');
       }
       backupOpened = true;
-      return { unavailable: [] };
+      return finishAttempt(options);
     });
     const recovery = new SourceRecovery({
       directory: dir,

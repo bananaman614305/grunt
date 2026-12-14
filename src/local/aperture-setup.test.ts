@@ -55,8 +55,8 @@ it('routes default onboarding through guarded setup rather than throwing Unsuppo
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport());
   const squire = browser(), settled = vi.fn(), connect = vi.fn(async () => {});
-  await expect(setupFallbacks({ registry: historicalRegistry, directory, squire, adapters: [APERTURE_ID], notify, connect, onSettled: settled, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
-  expect(settled).toHaveBeenCalledWith(APERTURE_ID, true, undefined);
+  await expect(setupFallbacks({ registry: historicalRegistry, directory, squire, adapters: [APERTURE_ID], notify, connect, onAttemptResult: settled, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
+  expect(settled).toHaveBeenCalledWith(expect.objectContaining({ id: APERTURE_ID, status: 'opened', stage: 'commit' }));
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://synthetic-aperture');
   expect(connect).toHaveBeenCalledTimes(1);
 });

@@ -1,3 +1,4 @@
+import type { setupFallbacks } from './fallback-setup.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,7 @@ import type { ModelRequest, Source } from './source-contract.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
 import { DeclarativeApi } from './declarative-api.js';
 
+type SetupOptions = Parameters<typeof setupFallbacks>[0];
 let directory: string;
 
 const kiloModel = () => ({
@@ -80,10 +82,11 @@ describe('dead key detection, background resignup queue, and verification before
     const store = await DiagnosticsStore.open({ directory });
     pool.setDiagnostics(store);
 
-    const setupSpy = vi.fn(async (options: { adapters?: string[]; kiloAccount?: boolean }) => {
+    const setupSpy = vi.fn(async (options: SetupOptions) => {
       expect(options.adapters).toEqual(['kilo']);
       expect(options.kiloAccount).toBe(true);
       await writeVaultEntry('kilo', { api_key: 'fresh-kilo-key', origin: 'https://api.kilo.ai', source: 'squire' }, directory);
+      await options.onAttemptResult?.({ id: 'kilo', status: 'opened', reused: false, stage: 'commit' });
       return { unavailable: [] };
     });
 
@@ -98,7 +101,7 @@ describe('dead key detection, background resignup queue, and verification before
       resignupEligible: id => id === 'kilo',
       registry: () => legacyKiloRegistry,
       notify: () => {},
-      setup: setupSpy as never
+      setup: setupSpy
     });
 
     const warnSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -147,15 +150,17 @@ describe('dead key detection, background resignup queue, and verification before
     let unblockFirst!: () => void;
     const firstGate = new Promise<void>(resolve => { unblockFirst = resolve; });
     let attempt = 0;
-    const setupSpy = vi.fn(async () => {
+    const setupSpy = vi.fn(async (options: SetupOptions) => {
       attempt++;
       if (attempt === 1) {
         releaseFirst();
         await firstGate;
         // First replacement fails verification.
+        await options.onAttemptResult?.({ id: 'kilo', status: 'failed', reused: false, stage: 'verify' });
         return { unavailable: ['kilo'] };
       }
       // Second attempt (triggered by next registry sync) succeeds.
+      await options.onAttemptResult?.({ id: 'kilo', status: 'opened', reused: false, stage: 'commit' });
       return { unavailable: [] };
     });
 
@@ -167,7 +172,7 @@ describe('dead key detection, background resignup queue, and verification before
       resignupEligible: id => id === 'kilo',
       registry: () => legacyKiloRegistry,
       notify: () => {},
-      setup: setupSpy as never
+      setup: setupSpy
     });
 
     try {
@@ -623,12 +628,13 @@ describe('dead key detection, background resignup queue, and verification before
           close: async () => {}
         } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof SourceRecovery>[0]['beginSession']>>>;
       },
-      setup: async () => {
+      setup: async options => {
         if (phase === 'signup_throw') throw new Error('signup unavailable');
         setupCalls++;
         await writeVaultEntry('kilo', { api_key: 'verified-kilo-after-defer', origin: 'https://api.kilo.ai', source: 'squire' }, directory);
         await clearDeadKeys(directory, 'kilo');
-        return { installed: ['kilo'], unavailable: [] };
+        await options.onAttemptResult?.({ id: 'kilo', status: 'opened', reused: false, stage: 'commit' });
+        return { unavailable: [] };
       }
     });
 

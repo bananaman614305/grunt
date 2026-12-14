@@ -80,8 +80,6 @@ export interface RecoveryOptions {
   eligible?: (id: string) => boolean;
   resignupEligible?: (id: string) => boolean;
   notify?: (line: string) => void;
-  // The route this pass is signing up now, or undefined between signups.
-  opening?: (id: string | undefined) => void;
   // Full set of routes this pass is currently signing up concurrently.
   openingChange?: (active: ReadonlySet<string>) => void;
   setup?: typeof setupFallbacks;
@@ -166,14 +164,8 @@ export class SourceRecovery {
     const fromEnv = parsePositiveInt(gruntEnv('BACKGROUND_SIGNUP_CONCURRENCY'));
     return fromEnv !== undefined ? Math.min(fromEnv, SETUP_CONCURRENCY) : BROWSER_CONCURRENCY;
   }
-  private emitOpening(started?: string): void {
+  private emitOpening(): void {
     this.options.openingChange?.(new Set(this.activeOpenings));
-    if (started !== undefined) {
-      this.options.opening?.(started);
-    } else {
-      const remaining = this.activeOpenings.values().next().value;
-      this.options.opening?.(remaining);
-    }
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
   private hasUnhandledExhaustion(): boolean {
@@ -367,10 +359,7 @@ export class SourceRecovery {
             replaceKey: boolean;
             countedReserve: boolean;
             attemptSyncEpoch: number;
-            getResult: () => SignupAttemptResult | undefined;
-            getLegacyReason: () => string | undefined;
-            isLegacyReused: () => boolean;
-            outcomePromise: Promise<{ unavailable: string[] }>;
+            outcomePromise: Promise<SignupAttemptResult>;
           }
         | { kind: 'wait'; version: number }
         | { kind: 'stop' };
@@ -450,13 +439,11 @@ export class SourceRecovery {
           if (replaceKey) this.activeResignups.add(id);
           const attemptSyncEpoch = this.syncEpoch;
           let attemptResult: SignupAttemptResult | undefined;
-          let legacyReason: string | undefined;
-          let legacyReused = false;
           let setupPromise: Promise<{ unavailable: string[] }>;
           try {
             notify(`grunt routes: opening ${id}`);
             this.activeOpenings.add(id);
-            this.emitOpening(id);
+            this.emitOpening();
             const squire = ensureSquire();
             setupPromise = Promise.resolve((this.options.setup ?? setupFallbacks)({
               directory: this.options.directory, adapters: [id], background: true, acquire: true,
@@ -467,8 +454,6 @@ export class SourceRecovery {
               ...(replaceKey && isHybridAnonymousProvider(id) ? { kiloAccount: true } : {}),
               notify, signal,
               onAttemptResult: result => { if (result.id === id) attemptResult = result; },
-              onSettled: (_id, available, failure) => { if (!available) legacyReason = failure; },
-              onAccessReused: () => { legacyReused = true; },
               ...(this.options.registry ? { registry: this.options.registry } : {}),
               ...(this.options.signedUp ? { signedUp: this.options.signedUp } : {}),
               run: async (binary, args, interactive) => {
@@ -479,10 +464,13 @@ export class SourceRecovery {
           } catch (error) {
             setupPromise = Promise.reject(error);
           }
-          const outcomePromise = setupPromise.catch(error => {
-            legacyReason ??= setupFailureReason(error);
-            return { unavailable: [id] };
-          }).finally(() => {
+          const failed = (reason: string): SignupAttemptResult => signal.aborted
+            ? { id, status: 'cancelled', reused: false, reason: 'cancelled', stage: 'acquire' }
+            : { id, status: 'failed', reused: false, reason, stage: 'acquire' };
+          const outcomePromise = setupPromise.then(
+            () => attemptResult ?? failed('setup failed'),
+            error => attemptResult ?? failed(setupFailureReason(error))
+          ).finally(() => {
             if (replaceKey) this.activeResignups.delete(id);
             this.activeOpenings.delete(id);
             this.emitOpening();
@@ -493,9 +481,6 @@ export class SourceRecovery {
             replaceKey,
             countedReserve,
             attemptSyncEpoch,
-            getResult: () => attemptResult,
-            getLegacyReason: () => legacyReason,
-            isLegacyReused: () => legacyReused,
             outcomePromise
           };
         }
@@ -511,16 +496,9 @@ export class SourceRecovery {
               await waitForStateChange(claim.version);
               continue;
             }
-            const { id, replaceKey, countedReserve, attemptSyncEpoch, getResult, getLegacyReason, isLegacyReused, outcomePromise } = claim;
+            const { id, replaceKey, countedReserve, attemptSyncEpoch, outcomePromise } = claim;
             try {
-              const outcome = await outcomePromise;
-              const typedResult: SignupAttemptResult = getResult() ?? (
-                signal.aborted
-                  ? { id, status: 'cancelled', reused: false, reason: 'cancelled', stage: 'acquire' }
-                  : outcome.unavailable.includes(id)
-                    ? { id, status: 'failed', reused: false, reason: getLegacyReason() ?? 'setup failed', stage: 'acquire' }
-                    : { id, status: isLegacyReused() ? 'reused' : 'opened', reused: isLegacyReused(), stage: 'commit' }
-              );
+              const typedResult = await outcomePromise;
               const succeeded = typedResult.status === 'reused' || typedResult.status === 'opened';
               const failure = succeeded
                 ? undefined

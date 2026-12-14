@@ -71,10 +71,10 @@ it('reaches guarded Darus setup through the real default onboarding task map', a
   await recordDataSharingConsent(directory, ['darus']);
   mockDeclarativeFetch(transport());
   const squire = browser(), connect = vi.fn(async () => {}), settled = vi.fn();
-  await expect(setupFallbacks({ directory, squire, adapters: ['darus'], notify, connect, run: vi.fn(), onSettled: settled })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ directory, squire, adapters: ['darus'], notify, connect, run: vi.fn(), onAttemptResult: settled })).resolves.toEqual({ unavailable: [] });
   expect(squire.call).toHaveBeenCalledWith('list_credentials', { service: 'darus', fields: 'summary' });
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://synthetic-darus');
-  expect(settled).toHaveBeenCalledWith('darus', true, undefined);
+  expect(settled).toHaveBeenCalledWith(expect.objectContaining({ id: 'darus', status: 'opened', stage: 'commit' }));
   expect(connect).toHaveBeenCalledTimes(1);
   expect((await stat(join(directory, 'darus.json'))).mode & 0o777).toBe(0o600);
 });

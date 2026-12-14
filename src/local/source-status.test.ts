@@ -312,7 +312,7 @@ it('shows failed background setup in owner status and clears it when the route b
   await sources.available(source);
   const recovery = new SourceRecovery({ directory, candidates: async () => ['beatapi'], open: async () => 0,
     setup: async options => {
-      await options.onSettled?.('beatapi', false, 'provider refused; private browser detail');
+      await options.onAttemptResult?.({ id: 'beatapi', status: 'failed', reused: false, stage: 'acquire', reason: 'provider refused; private browser detail' });
       return { unavailable: ['beatapi'] };
     },
     settled: (id, reason) => sources.setSetupFailure(id, reason),

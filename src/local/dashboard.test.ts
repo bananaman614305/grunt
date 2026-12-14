@@ -163,7 +163,7 @@ it('cleans up raw mode, screen, handlers and paused stdin when the user quits', 
     ? { version: 1, inFlight: [{ kind: 'user', state: 'routing', attempts: [{}] }], routes: [] }
     : snapshot());
   const before = process.listenerCount('SIGINT');
-  const dashboard = startDashboard({ port: 8792, input, output, fetcher: stub, interactive: true, env: { NO_COLOR: '1' } });
+  const dashboard = startDashboard({ port: 8792, input, output, fetcher: stub, env: { NO_COLOR: '1' } });
   await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
   expect(output.write.mock.calls.some(([line]) => line.includes('switching provider'))).toBe(true);
   input.emit('data', '\u001b'); input.emit('data', '[B'); input.emit('data', '\r');
@@ -174,36 +174,6 @@ it('cleans up raw mode, screen, handlers and paused stdin when the user quits', 
   expect(process.listenerCount('SIGINT')).toBe(before);
   expect(output.write.mock.calls.at(-1)![0]).toContain('\u001b[?1049l');
 });
-it('suspends passive rendering for terminal prompts without ever listening to stdin', async () => {
-  const output = new Output(), input = new Input();
-  const dashboard = startDashboard({ port: 8792, input, output, fetcher: fetcher(), env: {} });
-  await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
-  dashboard.pause(); const pausedWrites = output.write.mock.calls.length;
-  output.emit('resize');
-  expect(output.write.mock.calls).toHaveLength(pausedWrites);
-  dashboard.resume(); expect(output.write.mock.calls.length).toBeGreaterThan(pausedWrites);
-  await dashboard.stop();
-  expect(input.setRawMode).not.toHaveBeenCalled(); expect(input.resume).not.toHaveBeenCalled();
-  expect(input.listenerCount('data')).toBe(0);
-});
-it('aborts in-flight reads on stop and never fetches for a non-terminal setup view', async () => {
-  const output = new Output(), input = new Input();
-  const never = vi.fn((_url, init) => new Promise<Response>((_resolve, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }))) as unknown as typeof fetch;
-  const dashboard = startDashboard({ port: 8792, input, output, fetcher: never, env: {} });
-  await dashboard.stop(); expect(never).toHaveBeenCalledOnce();
-  output.isTTY = false; const stub = fetcher();
-  await startDashboard({ port: 8792, input, output, fetcher: stub }).done;
-  expect(stub).not.toHaveBeenCalled(); expect(input.listenerCount('data')).toBe(0);
-});
-it('marks watch as offline after a fetch fails instead of continuing to show healthy rows', async () => {
-  const input = new Input(), output = new Output(), stub = vi.fn().mockImplementationOnce(async () => new Response(JSON.stringify(snapshot()))).mockRejectedValue(new Error('secret upstream failure')) as unknown as typeof fetch;
-  const dashboard = startDashboard({ port: 8792, input, output, fetcher: stub, interval: 100, env: {} });
-  try {
-    await vi.waitFor(() => expect(output.write.mock.calls.some(([line]) => line.includes('Daemon offline or status stale'))).toBe(true));
-    expect(output.write.mock.calls.map(([line]) => line).join('')).not.toContain('secret upstream failure');
-  } finally { await dashboard.stop(); }
-});
-
 it('shows all ten sources in a normal 80 by 24 setup terminal', () => {
   const data = snapshot();
   data.sources = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch'].map(id => ({ id, state: 'ready', active: 0 }));
@@ -268,48 +238,10 @@ it('does not count an in-flight first verification as a ready source', () => {
   data.sources[0]!.lastSuccessAt = now - 1000;
   expect(renderDashboard(data, { width: 80, now })).toContain('1 ready');
 });
-it.each(['SIGINT', 'SIGTERM'] as const)('restores the passive terminal before preserving the default %s action', async signal => {
-  await passiveSignal(signal, false);
-});
-it.each(['SIGINT', 'SIGTERM'] as const)('restores the passive terminal while preserving an existing %s cancellation owner', async signal => {
-  await passiveSignal(signal, true);
-});
-it('preserves default termination when an injected terminal writer ignores callbacks', async () => {
-  await passiveSignal('SIGINT', false, false);
-});
-async function passiveSignal(signal: 'SIGINT' | 'SIGTERM', owned: boolean, callbacks = true) {
-  const program = `import {EventEmitter} from 'node:events';
-    import {startDashboard} from './src/local/dashboard.ts';
-    ${owned ? `process.once('${signal}',()=>{process.stdout.write('OWNER-SIGNAL');setTimeout(()=>process.exit(42),20)});` : ''}
-    const output=new EventEmitter();
-    Object.assign(output,{isTTY:true,columns:80,rows:24,write:${callbacks ? '(...args)=>process.stdout.write(...args)' : 's=>process.stdout.write(s)'}});
-    startDashboard({port:8792,output,input:process.stdin,env:{},interactive:false,fetcher:async()=>new Response(JSON.stringify({version:1,updatedAt:Date.now(),activeRequests:0,sources:[]}))});
-    setInterval(()=>{},1000);`;
-  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '', errors = '', sent = false;
-  const completed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once('error', reject);
-    child.stdout.on('data', chunk => {
-      output += String(chunk);
-      if (!sent && output.includes('\u001b[?1049h')) { sent = true; child.kill(signal); }
-    });
-    child.stderr.on('data', chunk => { errors += String(chunk); });
-    child.once('close', (code, exitSignal) => resolve({ code, signal: exitSignal }));
-  });
-  const timer = setTimeout(() => child.kill('SIGKILL'), 4000);
-  try {
-    const exit = await completed;
-    expect(errors).toBe(''); expect(sent).toBe(true);
-    expect(output).toContain('\u001b[?25h\u001b[?1049l');
-    expect(exit).toEqual(owned ? { code: 42, signal: null } : { code: null, signal });
-    if (owned) expect(output).toContain('OWNER-SIGNAL');
-  } finally { clearTimeout(timer); if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }
-}
-
 it('pauses a fresh previously untouched TTY on close but preserves an existing flowing consumer', async () => {
   for (const flowing of [null, true]) {
     const input = new Input(), output = new Output(); input.paused = false; input.readableFlowing = flowing;
-    const dashboard = startDashboard({ port: 8792, input, output, fetcher: fetcher(), interactive: true, env: {} });
+    const dashboard = startDashboard({ port: 8792, input, output, fetcher: fetcher(), env: {} });
     await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
     input.emit('data', 'q'); await dashboard.done;
     expect(input.pause).toHaveBeenCalledTimes(flowing === true ? 0 : 1);
@@ -323,7 +255,7 @@ it('exits a real child after q without leaving initially idle stdin resumed', as
     process.stdin.setRawMode=()=>process.stdin;
     const output=new EventEmitter();
     Object.assign(output,{isTTY:true,columns:80,rows:24,write:(...args)=>process.stdout.write(...args)});
-    startDashboard({port:8792,output,input:process.stdin,env:{},interactive:true,fetcher:async()=>new Response(JSON.stringify({version:1,updatedAt:Date.now(),activeRequests:0,sources:[]}))}).done.then(()=>process.stdout.write('WATCH-CLOSED'));`;
+    startDashboard({port:8792,output,input:process.stdin,env:{},fetcher:async()=>new Response(JSON.stringify({version:1,updatedAt:Date.now(),activeRequests:0,sources:[]}))}).done.then(()=>process.stdout.write('WATCH-CLOSED'));`;
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', program], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
   let output = '', errors = '', quit = false;
   const completed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {

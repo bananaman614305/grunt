@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type * as Prompts from '@clack/prompts';
 import { afterEach, expect, it, vi } from 'vitest';
-import { wizard, prepareHarnesses, chooseSetupHarness } from './wizard.js';
+import { wizard, chooseSetupHarness } from './wizard.js';
+import { setupFallbacks } from './fallback-setup.js';
+import { connectHarness } from './harnesses.js';
 import { banner } from './banner.js';
 import { BrowserSquire } from './setup.js';
 import { readDataSharingConsent } from './data-sharing.js';
@@ -41,12 +43,9 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
   vi.spyOn(console, 'log').mockImplementation(line => { output += String(line) + '\n'; });
   const ids = ['opencode', 'kilo', 'tokenharbor', 'perch', 'zro'];
   const squire = new BrowserSquire();
-  vi.spyOn(squire.credentials, 'list').mockResolvedValue([{ service: 'zro', reference: 'vault://test', field_names: ['api_key'] }]);
-  vi.spyOn(squire.runs, 'start').mockResolvedValue({ run: { id: 'zro', state: 'completed' }, decision: 'silent' });
   vi.spyOn(squire, 'close').mockResolvedValue();
   const configure = vi.fn(async () => undefined);
-  const tools: Harness[] = ['Pi', 'Claude Code', 'OpenCode'].map((name, index) => ({ id: (['pi', 'claude', 'opencode'] as const)[index]!, name, binary: 'node', configure,
-    check: () => ({ args: [] }), launch: () => `${(['pi', 'claude', 'opencode'] as const)[index]} --grunt` }));
+  const tool: Harness = { id: 'pi', name: 'Pi', binary: 'node', configure, check: () => ({ args: [] }), launch: () => 'pi --grunt' };
   const run = vi.fn(async () => 'OK');
   const probes: string[] = [];
   try {
@@ -55,48 +54,36 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       preflight: async () => {}, installedSources: async () => '', createSquire: () => squire,
       connectSquire: async () => {}, setup: async () => ({}), installService: async () => {}, checkService: async () => {},
       loadRegistry: async () => ({ registry: { ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
-      prepareHarnesses: (port, options) => prepareHarnesses(port, { ...options, harnesses: tools, run }),
-      setupFallbacks: async options => {
-
-        await options.onSettled?.('opencode', true);
-        await options.onSettled?.('kilo', true);
-        await options.onSettled?.('tokenharbor', true);
-        await options.onSettled?.('perch', false);
-        const result = await squire.runs.start({ service: 'zro', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
-        await options.onSettled?.('zro', result.run.state === 'completed');
-        return { unavailable: ['perch'] };
-      },
+      chooseHarness: async () => tool, connectHarness: (selected, port) => connectHarness(selected, port, run),
+      smokeTest: async () => {}, resumeBackground: async () => {},
+      setupFallbacks: options => setupFallbacks({ ...options, run: async () => {}, verify: async () => {} }),
       checkFallbackServices: async (unavailable, _port, _notify, selected) => {
         probes.push(...selected!);
-        if (!keyWorks && selected!.includes('zro')) unavailable.push('zro');
+        if (!keyWorks && selected!.includes('kilo')) unavailable.push('kilo');
       }
     });
-    expect(configure).toHaveBeenCalledTimes(3);
-    expect(run).toHaveBeenCalledTimes(3);
-    expect(probes).toEqual(['opencode', 'kilo', 'tokenharbor', 'zro']);
+    expect(configure).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledOnce();
+    expect(probes).toEqual(keyWorks ? ['kilo'] : ['kilo', 'opencode']);
     expect(await readDataSharingConsent(directory, ids)).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
-    // Tool-agnostic Ready footer with API, connected harnesses, grunt.run/harnesses, and commands for npx installs.
     const plain = stripVTControlCharacters(output);
     const footer = plain.slice(plain.lastIndexOf('└  Ready!'));
     expect(footer).toBe([
       '└  Ready! Use Grunt with any coding tool:',
       '   API:       http://127.0.0.1:8788 (model: grunt)',
       '   Pi:        pi --grunt',
-      '   Claude Code: claude --grunt',
-      '   OpenCode:  opencode --grunt',
       '   All tools: grunt.run/harnesses',
       '   Progress:  npx usegrunt status',
       '   Dashboard: npx usegrunt dashboard',
       ''
     ].join('\n'));
+    expect(plain).toContain(keyWorks ? 'First free provider ready (kilo)' : 'opencode');
     if (!tty) {
-      expect(output).not.toMatch(/\x1b\[[0-9;]*m/);
       expect(output).toMatchSnapshot();
+      expect(output).not.toMatch(/\x1b\[[0-9;]*m/);
     } else {
-      expect(plain).toContain('✓ connected');
-      expect(plain).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
       expect(plain).toContain('└  Ready! Use Grunt with any coding tool:');
       expect(plain.endsWith('   Dashboard: npx usegrunt dashboard\n')).toBe(true);
       expect(plain).not.toMatch(/disclosure|personally|confirm|goal|approval/i);

@@ -5,22 +5,15 @@ exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY
 ┌  grunt setup
 │
 ◇  Local setup
+│  ✓ Signup helper ready (Pi)
 │  ✓ Local service running (port 8788)
 │  opencode         ✓ ready
-│  Pi               ✓ connected
-│  Claude Code      ✓ connected
-│  OpenCode         ✓ connected
-│  kilo             ✓ ready
-│  tokenharbor      ✓ ready
-│  perch            skipped (setup failed)
-│  zro              skipped (key test failed)
 │  · Data sharing on (no prompts/keys)
+│  ✓ Signed in — 4 more providers in background
 │
 └  Ready! Use Grunt with any coding tool:
    API:       http://127.0.0.1:8788 (model: grunt)
    Pi:        pi --grunt
-   Claude Code: claude --grunt
-   OpenCode:  opencode --grunt
    All tools: grunt.run/harnesses
    Progress:  npx usegrunt status
    Dashboard: npx usegrunt dashboard
@@ -32,22 +25,15 @@ exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY
 ┌  grunt setup
 │
 ◇  Local setup
+│  ✓ Signup helper ready (Pi)
 │  ✓ Local service running (port 8788)
-│  opencode         ✓ ready
-│  Pi               ✓ connected
-│  Claude Code      ✓ connected
-│  OpenCode         ✓ connected
-│  kilo             ✓ ready
-│  tokenharbor      ✓ ready
-│  perch            skipped (setup failed)
-│  zro              ✓ ready
+│  ✓ First free provider ready (kilo)
 │  · Data sharing on (no prompts/keys)
+│  ✓ Signed in — 4 more providers in background
 │
 └  Ready! Use Grunt with any coding tool:
    API:       http://127.0.0.1:8788 (model: grunt)
    Pi:        pi --grunt
-   Claude Code: claude --grunt
-   OpenCode:  opencode --grunt
    All tools: grunt.run/harnesses
    Progress:  npx usegrunt status
    Dashboard: npx usegrunt dashboard

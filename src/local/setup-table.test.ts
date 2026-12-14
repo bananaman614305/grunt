@@ -159,10 +159,12 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
       if (id === 'zro') await withTerminal(async () => {
         console.log('[sudo] password for grunt:');
         // A row changes while the prompt is still open.
-        await options.onSettled?.('zro', true);
+        await options.onAttemptResult?.({ id, status: 'opened', reused: false, stage: 'commit' });
         console.log('tmux installed');
       });
-      await options.onSettled?.(id, id !== 'nous', id === 'nous' ? 'needs Nous login' : undefined);
+      else await options.onAttemptResult?.(id === 'nous'
+        ? { id, status: 'failed', reused: false, stage: 'acquire', reason: 'needs Nous login' }
+        : { id, status: 'opened', reused: false, stage: 'commit' });
     }
     return { unavailable: options.adapters.filter(id => id === 'nous') };
   });
@@ -188,7 +190,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
       vi.advanceTimersByTime(3100);
       kiloFrames.push(screen.text().at(-1)!);
     }),
-    connectHarnesses: vi.fn(async () => []), setupFallbacks: signups,
+    setupFallbacks: signups,
     chooseHarness: chooseSetupHarness, connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
     createSquire: () => squire
   });

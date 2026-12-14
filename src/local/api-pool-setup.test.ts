@@ -121,11 +121,11 @@ it('settles anonymous Reflection setup independently of a failed account signup'
     expect(providers).toEqual(['reflection-beam']);
     return {};
   });
-  const onSettled = vi.fn();
+  const onAttemptResult = vi.fn();
   await expect(setupFallbacks({ directory: location, adapters: ['numes', 'reflection-beam'], squire,
-    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['numes'] });
-  expect(onSettled).toHaveBeenCalledWith('reflection-beam', true, undefined);
-  expect(onSettled).toHaveBeenCalledWith('numes', false, expect.any(String));
+    run: vi.fn(), notify: vi.fn(), setupProvider, onAttemptResult, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['numes'] });
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'reflection-beam', status: 'opened', stage: 'commit' }));
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'numes', status: 'failed', reason: expect.any(String) }));
 });
 
 it('provisions an explicitly selected private Antseed buyer without another account or vault grant', async () => {
@@ -152,11 +152,11 @@ it('settles an unsupported Antseed platform without blocking another working fre
     if (providers.includes('antseed-vikey')) throw new Error('Unsupported buyer platform');
     return {};
   });
-  const onSettled = vi.fn();
+  const onAttemptResult = vi.fn();
   await expect(setupFallbacks({ directory: location, adapters: ['antseed-vikey', 'reflection-beam'], squire,
-    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['antseed-vikey'] });
-  expect(onSettled).toHaveBeenCalledWith('antseed-vikey', false, expect.any(String));
-  expect(onSettled).toHaveBeenCalledWith('reflection-beam', true, undefined);
+    run: vi.fn(), notify: vi.fn(), setupProvider, onAttemptResult, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['antseed-vikey'] });
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'antseed-vikey', status: 'failed', reason: expect.any(String) }));
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'reflection-beam', status: 'opened', stage: 'commit' }));
 });
 
 it.each(['pollinations', 'beatapi', 'perch', 'kilo'] as const)('accepts %s terms by default without a saved approval', async provider => {
@@ -196,10 +196,10 @@ it.each(['apinex', 'clixad'])('refuses retired %s setup before account or creden
 });
 
 it('settles a saved Clixad setup request as disabled without installation or account access', async () => {
-  const location = await directory(), squire = client(), run = vi.fn(), connect = vi.fn(), setupProvider = vi.fn(), onSettled = vi.fn();
+  const location = await directory(), squire = client(), run = vi.fn(), connect = vi.fn(), setupProvider = vi.fn(), onAttemptResult = vi.fn();
   await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: ['clixad'],
-    run, connect, setupProvider, notify: vi.fn(), onSettled })).resolves.toEqual({ unavailable: ['clixad'] });
-  expect(onSettled).toHaveBeenCalledWith('clixad', false, undefined);
+    run, connect, setupProvider, notify: vi.fn(), onAttemptResult })).resolves.toEqual({ unavailable: ['clixad'] });
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'clixad', status: 'failed' }));
   for (const operation of [run, connect, setupProvider, squire.signup, squire.call, squire.credentials.list,
     squire.credentials.grant, squire.runs.start, squire.runs.get]) expect(operation).not.toHaveBeenCalled();
 });
@@ -273,13 +273,13 @@ it.each(['millionseek', 'freepi'] as const)('dispatches %s through its guarded p
 });
 
 it('keeps MillionSeek setup progressing when the setup opt-out keeps Free-Pi off', async () => {
-  const location = await directory(), squire = client(), onSettled = vi.fn();
+  const location = await directory(), squire = client(), onAttemptResult = vi.fn();
   await recordDataSharingConsent(location, ['millionseek']);
   vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
   const result = await setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: ['freepi', 'millionseek'],
-    notify: vi.fn(), connect: vi.fn(async () => {}), run: vi.fn(), onSettled });
+    notify: vi.fn(), connect: vi.fn(async () => {}), run: vi.fn(), onAttemptResult });
   expect(result).toEqual({ unavailable: ['freepi'] });
   expect(helpers.freepi).not.toHaveBeenCalled();
   expect(helpers.millionseek).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location }));
-  expect(onSettled).toHaveBeenCalledWith('millionseek', true, undefined);
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'millionseek', status: 'opened', stage: 'commit' }));
 });
