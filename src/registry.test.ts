@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, bundledRuntimeRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, publishedRegistry, resolveRegistryMigrations, scoutRetired, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, bundledRuntimeRegistry, candidateErrors, catalogPolicyErrors, declarativeErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, publishedRegistry, resolveRegistryMigrations, scoutRetired, validateLegacyRegistry, validateRegistry } from './registry.js';
 import { projectV10Compat, publishedV5Registry, publishedCatalogRegistry } from './registry-publish.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters } from './local/routing.js';
@@ -526,6 +526,16 @@ it.each([
 ])('rejects a BazaarLink entry that loses its zero-spend guard: %j', config => {
   const entry = bundledRegistry.adapters.find(adapter => adapter.id === 'bazaarlink')!;
   expect(adapterErrors({ ...entry, declarative: { ...entry.declarative, ...config } })).not.toEqual([]);
+});
+
+it('does not combine an exact catalog mapping with a public offer gate', () => {
+  const config = { ...validDeclarative.declarative!, freeOfferGate: {
+    url: 'https://promo.example/status', active: 'active', model: 'model', checkedAt: 'checked_at',
+    expiresAt: 'expires_at', maxAgeMs: 1000, budgets: [{ used: 'used', cap: 'cap' }]
+  } };
+  expect(declarativeErrors(config)).toEqual([]);
+  expect(declarativeErrors({ ...config, catalogModel: validDeclarative.model }))
+    .toContainEqual(expect.objectContaining({ field: 'declarative.catalogModel' }));
 });
 
 it.each([

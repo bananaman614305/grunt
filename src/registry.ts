@@ -887,6 +887,7 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(zeroPriceValid, 'zeroPriceCheck');
   check(d.zeroPriceCheck === 'models_catalog' ? safeApiPath(d.modelsEndpoint) : d.modelsEndpoint === undefined || safeApiPath(d.modelsEndpoint), 'modelsEndpoint');
   check(d.catalogModel === undefined || d.zeroPriceCheck === 'models_catalog'
+    && d.freeOfferGate === undefined && d.compatibleApi === undefined && d.anonymousGateway === undefined
     && nonBlank(d.catalogModel) && d.catalogModel.length <= MODEL_MAX && !CONTROL_CHARS.test(d.catalogModel), 'catalogModel');
   const requestHeaders = asRecord(d.requestHeaders);
   check(d.requestHeaders === undefined || requestHeaders && Object.keys(requestHeaders).length <= 16
