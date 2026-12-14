@@ -10,6 +10,7 @@ import {
   isSnapshotStale,
   parsePort,
   providerDisplayName,
+  resolvePoolState,
   sanitizeTerminalText as safe
 } from './daemon-client.js';
 
@@ -103,10 +104,10 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
     }
     add(line);
     const activeLabel = `${snapshot.activeRequests} request${snapshot.activeRequests === 1 ? '' : 's'} active`;
-    const poolState = snapshot.poolState;
+    const { state: poolState, earliestResetAt } = resolvePoolState(snapshot);
     if (poolState === 'globally_exhausted') {
-      const reset = snapshot.pool?.earliestResetAt && snapshot.pool.earliestResetAt > now
-        ? ` · next reset in ${countdown(snapshot.pool.earliestResetAt, now)}`
+      const reset = earliestResetAt && earliestResetAt > now
+        ? ` · next reset in ${countdown(earliestResetAt, now)}`
         : '';
       add(chalk.red(fit(`× GLOBALLY EXHAUSTED${reset} · run usegrunt setup`, columns)));
     } else if (poolState && poolState !== 'idle' && poolState !== 'working') {

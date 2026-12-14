@@ -1,6 +1,6 @@
-import { fetchBoundedJson, isSnapshotStale, OBSERVATION_PATH } from './daemon-client.js';
+import { fetchBoundedJson, isSnapshotStale, OBSERVATION_PATH, resolvePoolState } from './daemon-client.js';
 import { isDiagnosticModel } from './diagnostic-types.js';
-import type { DiagnosticMetrics } from './diagnostics.js';
+import { aggregateDiagnosticMetrics, parseDiagnosticMetrics } from './diagnostic-metrics.js';
 import type { Observation } from './observe.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
@@ -82,19 +82,6 @@ function formatRoute(source: SourceSnapshot, quota: RemainingUsage, cooldown: Ob
   ];
 }
 
-function quotaMetrics(value: unknown, until: number): DiagnosticMetrics | null {
-  const metrics = value as DiagnosticMetrics | null;
-  if (metrics?.version !== 1 || metrics.coverage?.available !== true || metrics.window?.until !== until
-    || !Array.isArray(metrics.buckets)) return null;
-  const { startedAt, deduplicationFloor, droppedEvents, droppedLateEvents, overflowEvents } = metrics.coverage;
-  const finite = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
-  if (![startedAt, deduplicationFloor, droppedEvents, droppedLateEvents, overflowEvents,
-    metrics.window.alignedSince, metrics.limits?.retentionDays].every(finite)) return null;
-  if (!metrics.buckets.every(bucket => bucket?.dimensions && finite(bucket.hour) && (bucket.dimensions.type !== 'attempt.finish'
-    || [bucket.count, bucket.inputTokens, bucket.outputTokens, bucket.unknownInput, bucket.unknownOutput].every(finite)))) return null;
-  return metrics;
-}
-
 export async function statusReport(snapshot: PoolSnapshot, port: number, fetcher: typeof fetch, signal?: AbortSignal) {
   const now = Date.now();
   if (isSnapshotStale(snapshot, now)) {
@@ -114,12 +101,13 @@ export async function statusReport(snapshot: PoolSnapshot, port: number, fetcher
   const report = rawObservation as Observation | null;
   const observation = report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report : null;
   const cooldowns = new Map(observation?.routes.filter(route => route && typeof route.id === 'string').map(route => [route.id, route.cooldown]));
-  const metrics = quotaMetrics(rawMetrics, now);
+  const metrics = aggregateDiagnosticMetrics(parseDiagnosticMetrics(rawMetrics, now));
+  const { state } = resolvePoolState(snapshot, observation);
   const last = snapshot.sources.reduce<SourceSnapshot | undefined>((latest, source) =>
     (source.lastSuccessAt ?? -1) > (latest?.lastSuccessAt ?? -1) ? source : latest, undefined);
 
   return [
-    `Grunt status${snapshot.poolState ? ` · ${snapshot.poolState.replaceAll('_', ' ')}` : ''}`,
+    `Grunt status · ${state.replaceAll('_', ' ')}`,
     `Serving now: ${servingNow(snapshot, observation)}`,
     `Last successful route: ${last ? `${last.id} at ${time(last.lastSuccessAt)}` : 'unknown'}`,
     '',

@@ -1,4 +1,5 @@
 import type { Client, InValue, Transaction } from '@libsql/client';
+import type { DiagnosticAttemptSummary, DiagnosticSummary } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticHealth } from './diagnostic-types.js';
 
 export const DIAGNOSTIC_METRIC_HOUR_MS = 3600000;
@@ -223,3 +224,241 @@ export async function readDiagnosticMetrics(db: Client | undefined, streamId: st
   });
   return result;
 }
+
+export interface DiagnosticTokenCounts {
+  input: number;
+  cachedInput: number;
+  uncachedInput: number;
+  output: number;
+  reasoning: number;
+  unknownInput: number;
+  unknownCachedInput: number;
+  unknownOutput: number;
+  unknownReasoning: number;
+  attempts: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface DiagnosticTimeBucket {
+  hour: number;
+  input: number;
+  cachedInput: number;
+  uncachedInput: number;
+  output: number;
+  reasoning: number;
+  attempts: number;
+  unknownCachedInput: number;
+}
+
+export const emptyDiagnosticTokens = (): DiagnosticTokenCounts => ({
+  input: 0, cachedInput: 0, uncachedInput: 0, output: 0, reasoning: 0,
+  unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0,
+  attempts: 0, succeeded: 0, failed: 0, cancelled: 0
+});
+
+function medianFromHistogram(histogram: readonly number[]): number | null {
+  const total = histogram.reduce((sum, count) => sum + count, 0);
+  if (total <= 0) return null;
+  const target = total / 2;
+  let seen = 0;
+  for (let i = 0; i < histogram.length; i++) {
+    seen += histogram[i] ?? 0;
+    if (seen >= target) {
+      return i < DIAGNOSTIC_LATENCY_BOUNDS_MS.length ? DIAGNOSTIC_LATENCY_BOUNDS_MS[i]! : DIAGNOSTIC_LATENCY_BOUNDS_MS.at(-1)!;
+    }
+  }
+  return null;
+}
+
+type OptionalTokenCounter = 'cachedInputTokens' | 'uncachedInputTokens' | 'unknownCachedInput' | 'reasoningTokens' | 'unknownReasoning';
+type LegacyTokenCounters = Partial<Pick<DiagnosticMetricBucket, OptionalTokenCounter>>;
+type ReadableMetricBucket = Omit<DiagnosticMetricBucket, OptionalTokenCounter> & LegacyTokenCounters;
+type ReadableDiagnosticMetrics = Omit<DiagnosticMetrics, 'buckets'> & { buckets: ReadableMetricBucket[] };
+type ReadableAttemptSummary = Omit<DiagnosticAttemptSummary, OptionalTokenCounter> & LegacyTokenCounters;
+type ReadableDiagnosticSummary = {
+  requests: DiagnosticSummary['requests'];
+  attempts: ReadableAttemptSummary;
+  providers: (ReadableAttemptSummary & { source: string })[];
+};
+
+function nonNegativeCounter(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function hasInputOutputCounts(value: Pick<DiagnosticMetricBucket, 'inputTokens' | 'outputTokens' | 'unknownInput' | 'unknownOutput'>) {
+  return [value.inputTokens, value.outputTokens, value.unknownInput, value.unknownOutput].every(nonNegativeCounter);
+}
+
+export function parseDiagnosticMetrics(value: unknown, until: number): ReadableDiagnosticMetrics | null {
+  const metrics = value as ReadableDiagnosticMetrics | null;
+  if (metrics?.version !== 1 || metrics.coverage?.available !== true || metrics.window?.until !== until
+    || !Array.isArray(metrics.buckets)) return null;
+  const { startedAt, deduplicationFloor, droppedEvents, droppedLateEvents, overflowEvents } = metrics.coverage;
+  if ((startedAt !== null && !nonNegativeCounter(startedAt))
+    || ![deduplicationFloor, droppedEvents, droppedLateEvents, overflowEvents,
+      metrics.window.alignedSince, metrics.limits?.retentionDays].every(nonNegativeCounter)) return null;
+  for (const bucket of metrics.buckets) {
+    if (typeof bucket?.dimensions?.type !== 'string' || !nonNegativeCounter(bucket.hour) || !nonNegativeCounter(bucket.count)) return null;
+    if (bucket.dimensions.type === 'attempt.finish' && !hasInputOutputCounts(bucket)) return null;
+    if (bucket.dimensions.type === 'request.finish' && (!Array.isArray(bucket.durationHistogram)
+      || !bucket.durationHistogram.every(nonNegativeCounter))) return null;
+  }
+  return metrics;
+}
+
+function parseDiagnosticSummary(value: unknown): ReadableDiagnosticSummary | null {
+  const summary = value as ReadableDiagnosticSummary | null;
+  const isCounted = (entry: ReadableDiagnosticSummary['requests'] | undefined) =>
+    entry && [entry.total, entry.succeeded, entry.failed, entry.cancelled].every(nonNegativeCounter);
+  if (!isCounted(summary?.requests) || !summary?.attempts || !isCounted(summary.attempts) || !hasInputOutputCounts(summary.attempts)
+    || !Array.isArray(summary.providers) || !summary.providers.every(provider => typeof provider?.source === 'string'
+      && isCounted(provider) && hasInputOutputCounts(provider))) return null;
+  return summary;
+}
+
+function hasHourlyCache(entry: LegacyTokenCounters) {
+  return nonNegativeCounter(entry.cachedInputTokens) || nonNegativeCounter(entry.uncachedInputTokens) || nonNegativeCounter(entry.unknownCachedInput);
+}
+
+function hasHourlyReasoning(entry: LegacyTokenCounters) {
+  return nonNegativeCounter(entry.reasoningTokens) || nonNegativeCounter(entry.unknownReasoning);
+}
+
+function legacySummaryFields(metrics: ReadableDiagnosticMetrics | null) {
+  const attempts = metrics?.buckets.filter(bucket => bucket.dimensions.type === 'attempt.finish') ?? [];
+  return {
+    cache: attempts.length > 0 && !attempts.some(hasHourlyCache),
+    reasoning: attempts.length > 0 && !attempts.some(hasHourlyReasoning)
+  };
+}
+
+export function diagnosticMetricsNeedSummary(metrics: ReadableDiagnosticMetrics | null): boolean {
+  if (!metrics) return true;
+  const { cache, reasoning } = legacySummaryFields(metrics);
+  return cache || reasoning;
+}
+
+function tokenCounters(entry: LegacyTokenCounters, count: number) {
+  const { cachedInputTokens, uncachedInputTokens, unknownCachedInput, reasoningTokens, unknownReasoning } = entry;
+  const hasCache = nonNegativeCounter(cachedInputTokens) && nonNegativeCounter(uncachedInputTokens) && nonNegativeCounter(unknownCachedInput);
+  return {
+    cachedInput: hasCache ? cachedInputTokens : 0,
+    uncachedInput: hasCache ? uncachedInputTokens : 0,
+    unknownCachedInput: hasCache ? unknownCachedInput : count,
+    reasoning: nonNegativeCounter(reasoningTokens) ? reasoningTokens : 0,
+    unknownReasoning: nonNegativeCounter(unknownReasoning) ? unknownReasoning : count
+  };
+}
+
+function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: ReadableAttemptSummary, fields: ReturnType<typeof legacySummaryFields>) {
+  // Summary rows can have been pruned or received a delayed usage update.
+  if (entry.total !== target.attempts || entry.inputTokens !== target.input || entry.unknownInput !== target.unknownInput) return;
+  const counters = tokenCounters(entry, entry.total);
+  if (fields.cache) {
+    target.cachedInput = counters.cachedInput;
+    target.uncachedInput = counters.uncachedInput;
+    target.unknownCachedInput = counters.unknownCachedInput;
+  }
+  if (fields.reasoning) {
+    target.reasoning = counters.reasoning;
+    target.unknownReasoning = counters.unknownReasoning;
+  }
+}
+
+function summaryTokens(entry: ReadableAttemptSummary): DiagnosticTokenCounts {
+  return {
+    ...tokenCounters(entry, entry.total),
+    attempts: entry.total, succeeded: entry.succeeded, failed: entry.failed, cancelled: entry.cancelled,
+    input: entry.inputTokens, output: entry.outputTokens, unknownInput: entry.unknownInput, unknownOutput: entry.unknownOutput
+  };
+}
+
+function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
+  target.attempts += bucket.count;
+  if (bucket.dimensions.outcome === 'passed') target.succeeded += bucket.count;
+  else if (bucket.dimensions.outcome === 'cancelled') target.cancelled += bucket.count;
+  else target.failed += bucket.count;
+  target.input += bucket.inputTokens;
+  target.output += bucket.outputTokens;
+  target.unknownInput += bucket.unknownInput;
+  target.unknownOutput += bucket.unknownOutput;
+  target.cachedInput += counters.cachedInput;
+  target.uncachedInput += counters.uncachedInput;
+  target.unknownCachedInput += counters.unknownCachedInput;
+  target.reasoning += counters.reasoning;
+  target.unknownReasoning += counters.unknownReasoning;
+}
+
+function tokensFor<K>(map: Map<K, DiagnosticTokenCounts>, key: K): DiagnosticTokenCounts {
+  let counts = map.get(key);
+  if (!counts) {
+    counts = emptyDiagnosticTokens();
+    map.set(key, counts);
+  }
+  return counts;
+}
+
+export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | null, rawSummary?: unknown) {
+  const summary = parseDiagnosticSummary(rawSummary);
+  const routeTokens = new Map<string, DiagnosticTokenCounts>();
+  const routeHours = new Map<string, Map<number, DiagnosticTokenCounts>>();
+  const hourMap = new Map<number, DiagnosticTokenCounts>();
+  const totals = {
+    ...emptyDiagnosticTokens(),
+    requests: 0, requestsPassed: 0, requestsFailed: 0, requestsCancelled: 0,
+    failovers: 0, medianLatencyMs: null as number | null
+  };
+  if (metrics) {
+    const histogram = Array.from({ length: DIAGNOSTIC_LATENCY_BOUNDS_MS.length + 1 }, () => 0);
+    for (const bucket of metrics.buckets) {
+      if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
+        totals.requests += bucket.count;
+        if (bucket.dimensions.outcome === 'passed') totals.requestsPassed += bucket.count;
+        else if (bucket.dimensions.outcome === 'cancelled') totals.requestsCancelled += bucket.count;
+        else totals.requestsFailed += bucket.count;
+        for (let i = 0; i < histogram.length; i++) histogram[i]! += bucket.durationHistogram[i] ?? 0;
+      }
+      if (bucket.dimensions.type !== 'attempt.finish') continue;
+      const source = bucket.dimensions.source;
+      const counters = tokenCounters(bucket, bucket.count);
+      addAttempt(totals, bucket, counters);
+      addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+      addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      if (source !== undefined) {
+        let hours = routeHours.get(source);
+        if (!hours) {
+          hours = new Map();
+          routeHours.set(source, hours);
+        }
+        addAttempt(tokensFor(hours, bucket.hour), bucket, counters);
+      }
+    }
+    totals.medianLatencyMs = medianFromHistogram(histogram);
+    if (summary) {
+      const fields = legacySummaryFields(metrics);
+      mergeLegacyTokenCounters(totals, summary.attempts, fields);
+      for (const provider of summary.providers) {
+        const target = routeTokens.get(provider.source);
+        if (target) mergeLegacyTokenCounters(target, provider, fields);
+      }
+    }
+  } else if (summary) {
+    Object.assign(totals, summaryTokens(summary.attempts));
+    totals.requests = summary.requests.total;
+    totals.requestsPassed = summary.requests.succeeded;
+    totals.requestsFailed = summary.requests.failed;
+    totals.requestsCancelled = summary.requests.cancelled;
+    for (const provider of summary.providers) routeTokens.set(provider.source, summaryTokens(provider));
+  }
+  totals.failovers = Math.max(0, totals.attempts - totals.requests);
+  const history: DiagnosticTimeBucket[] = [...hourMap].sort(([a], [b]) => a - b).map(
+    ([hour, { input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput }]) =>
+      ({ hour, input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput })
+  );
+  const quotaCoverage = metrics ? { window: metrics.window, coverage: metrics.coverage, limits: metrics.limits } : null;
+  return { totals, routeTokens, routeHours, history, metricsAvailable: Boolean(metrics || summary), quotaCoverage };
+}
+
+export type DiagnosticMetricsReadModel = ReturnType<typeof aggregateDiagnosticMetrics>;
