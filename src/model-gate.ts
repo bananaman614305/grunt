@@ -1,6 +1,8 @@
-import { DAY_PATTERN, ID_PATTERN } from './validation-constants.js';
+import { canonicalJson, exactDayValid, httpsUrl, ID_PATTERN } from './validation-constants.js';
 import { asRecord } from './local/plain-object.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+
+export { canonicalJson, exactDayValid, httpsUrl };
 
 // Model admission by unified numeric score (docs/router.md, "Model gate").
 // Each model record carries a single numeric `score` (< 0 rejected, 0 unscored,
@@ -20,16 +22,6 @@ export const BENCHMARK_BOARDS = [...LEGACY_BENCHMARK_BOARDS, 'terminal-bench-2.1
 export const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
 const BOARD_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-
-// JSON object key order is insignificant in tool arguments, schema definitions, and adapter fingerprints.
-export function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(item => item === undefined ? 'null' : canonicalJson(item)).join(',') + ']';
-  if (value !== null && typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    return '{' + Object.keys(obj).sort().flatMap(key => obj[key] === undefined ? [] : [JSON.stringify(key) + ':' + canonicalJson(obj[key])]).join(',') + '}';
-  }
-  return JSON.stringify(value) ?? 'null';
-}
 
 export type BenchmarkBoard = typeof BENCHMARK_BOARDS[number];
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
@@ -56,15 +48,6 @@ export interface ModelEvaluation {
   record?: ModelRecord;
 }
 
-export const httpsUrl = (value: unknown) => {
-  if (typeof value !== 'string') return false;
-  try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
-};
-export function exactDayValid(value: unknown): boolean {
-  if (typeof value !== 'string' || !DAY_PATTERN.test(value)) return false;
-  const parsed = Date.parse(`${value}T00:00:00.000Z`);
-  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
-}
 const percent = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
 const finiteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 

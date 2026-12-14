@@ -1,6 +1,5 @@
-import { CONTROL_CHARS } from './validation-constants.js';
+import { CONTROL_CHARS, httpsUrl } from './validation-constants.js';
 import { asRecord } from './local/plain-object.js';
-import { httpsUrl } from './model-gate.js';
 
 const refills = ['rolling', 'account-window', 'daily', 'utc-daily', 'monday', 'monthly', 'utc-monthly', 'earned', 'provider-reported', 'unpublished', 'disabled'] as const;
 const units = ['requests', 'tokens', 'credits', 'PT'] as const;

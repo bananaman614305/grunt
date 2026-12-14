@@ -1,7 +1,44 @@
-import { existsSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+export const PI_GRAMMARS_DIR = 'grunt-pi-grammars';
+
+export const PI_GRAMMAR_SPECS = [
+  { fileName: 'web-tree-sitter.wasm', packageName: 'web-tree-sitter', specifier: 'web-tree-sitter/web-tree-sitter.wasm' },
+  { fileName: 'tree-sitter-html.wasm', packageName: 'tree-sitter-html', specifier: 'tree-sitter-html/tree-sitter-html.wasm' },
+  { fileName: 'tree-sitter-javascript.wasm', packageName: 'tree-sitter-javascript', specifier: 'tree-sitter-javascript/tree-sitter-javascript.wasm' },
+  { fileName: 'tree-sitter-typescript.wasm', packageName: 'tree-sitter-typescript', specifier: 'tree-sitter-typescript/tree-sitter-typescript.wasm' },
+  { fileName: 'tree-sitter-tsx.wasm', packageName: 'tree-sitter-typescript', specifier: 'tree-sitter-typescript/tree-sitter-tsx.wasm' },
+  { fileName: 'tree-sitter-css.wasm', packageName: 'tree-sitter-css', specifier: 'tree-sitter-css/tree-sitter-css.wasm' },
+  { fileName: 'tree-sitter-python.wasm', packageName: 'tree-sitter-python', specifier: 'tree-sitter-python/tree-sitter-python.wasm' },
+] as const;
+
+const req = createRequire(import.meta.url);
+
+export function resolvePiGrammarSource(fileName: string): string {
+  const spec = PI_GRAMMAR_SPECS.find(item => item.fileName === fileName);
+  if (!spec) throw new Error(`Unknown Pi grammar file: ${fileName}`);
+  return req.resolve(spec.specifier);
+}
+
+export function resolvePiGrammarAsset(fileName: string, moduleUrl: string, explicitDir?: string): string | undefined {
+  const candidates = explicitDir ? [join(explicitDir, fileName)] : [
+    fileURLToPath(new URL(`./${PI_GRAMMARS_DIR}/${fileName}`, moduleUrl)),
+    fileURLToPath(new URL(`../../dist/local/${PI_GRAMMARS_DIR}/${fileName}`, moduleUrl)),
+  ];
+  for (const candidate of candidates) {
+    try { accessSync(candidate, constants.R_OK); return candidate; } catch { /* Try the next installed location. */ }
+  }
+  if (explicitDir) return undefined;
+  try {
+    const resolved = resolvePiGrammarSource(fileName);
+    accessSync(resolved, constants.R_OK);
+    return resolved;
+  } catch { return undefined; }
+}
 
 const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const IMAGE_SNIFF_BYTES = 4100;

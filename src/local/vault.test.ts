@@ -16,7 +16,8 @@ import { BeatAPI, BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPat
 import type { BeatAPIGrant } from './beatapi.js';
 import { setupBeatAPI } from './beatapi-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
 import { readFreeApiGrant } from './free-api.js';
 import {
   Pollinations,

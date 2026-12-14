@@ -305,12 +305,21 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
         if (await realpath(descriptor) !== channel[key]) throw failure();
         pinned[key] = descriptor;
       }
-    const entries = (await readdir(pinned.publicationInbox!)).filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).slice(0, 16);
-    for (const name of entries) {
-      signal?.throwIfAborted(); const path = join(pinned.publicationInbox!, name), requestId = name.slice(0, -5);
+    const entries = (await readdir(pinned.publicationInbox!, { withFileTypes: true }))
+      .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && /^[a-f0-9-]{36}\.json$/.test(entry.name))
+      .slice(0, 16);
+    for (const entry of entries) {
+      signal?.throwIfAborted(); const name = entry.name, path = join(pinned.publicationInbox!, name), requestId = name.slice(0, -5);
       let request: Envelope;
-      try { request = envelope(await read(path, 65536)); if (request.id !== requestId) throw failure(); }
-      catch { await atomic(join(pinned.publicationResults!, name), { requestId, state: 'failed', code: 'invalid_request' }); continue; }
+      try {
+        if (entry.isSymbolicLink() || !entry.isFile()) throw failure();
+        request = envelope(await read(path, 65536));
+        if (request.id !== requestId) throw failure();
+      } catch {
+        await atomic(join(pinned.publicationResults!, name), { requestId, state: 'failed', code: 'invalid_request' });
+        await rm(path, { force: true });
+        continue;
+      }
       const saved = join(ledger, name), intentDigest = digest(request);
       let prior: Record<string, unknown> | undefined;
       try { prior = object(await read(saved)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
@@ -342,7 +351,11 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
   let verificationRunning: Promise<unknown> | undefined, publicationRunning: Promise<unknown> | undefined;
   const queued = async (path: string) => {
     const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    try { const pinned = '/proc/self/fd/' + handle.fd; if (await realpath(pinned) !== path) throw failure(); return (await readdir(pinned)).some(name => /^[a-f0-9-]{36}\.json$/.test(name)); }
+    try {
+      const pinned = '/proc/self/fd/' + handle.fd;
+      if (await realpath(pinned) !== path) throw failure();
+      return (await readdir(pinned, { withFileTypes: true })).some(entry => (entry.isFile() || entry.isSymbolicLink()) && /^[a-f0-9-]{36}\.json$/.test(entry.name));
+    }
     finally { await handle.close(); }
   };
   const launch = async (signal?: AbortSignal, onFailure?: () => void) => {

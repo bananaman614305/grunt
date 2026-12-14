@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { sanitizeDiagnosticEvent } from '../dist/local/diagnostics.js';
+import { sanitizeDiagnosticEvent } from '../dist/local/diagnostic-types.js';
 import { buildRecoveryAudit, measureBeatAPI } from '../dist/recovery-audit.js';
 
 const [day, port, exposureFile] = process.argv.slice(2);

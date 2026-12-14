@@ -8,7 +8,7 @@ import { ConsentSource } from './consent-source.js';
 import { configure } from './source-factory.js';
 import { writeAppState } from './app-sandbox.js';
 import { RefusalSource } from './provider-refusal.js';
-import type { ModelRequest } from './source.js';
+import { SourceError, Sources, type ModelRequest, type Source } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const directories: string[] = [];
@@ -99,4 +99,45 @@ it('reports a saved signup backoff through the configured OpenCode source', asyn
   }, path);
   expect(await opencode.signupBackedOff?.()).toBe(true);
   await sources.close();
+});
+
+it('Reproduction w6-1: preserves classifiesAbortError and respectQuotaCooldown through the wrapper chain', async () => {
+  let attempt = 0;
+  const delegate: Source = {
+    id: 'opencode',
+    classifiesAbortError: true,
+    respectQuotaCooldown: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      attempt += 1;
+      if (attempt === 1) throw new SourceError('quota', 'opencode quota exhausted', 120);
+      if (attempt === 2) return { text: 'should not bypass cooldown' };
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => setTimeout(resolve, 10), { once: true }));
+      throw new SourceError('logged_out', 'session expired on terminal screen');
+    }),
+  };
+  const dir = await directory();
+  const wrapped = new RegistrySource(new RefusalSource(new ConsentSource(delegate, () => bundledRuntimeRegistry), dir), () => bundledRuntimeRegistry);
+  expect(wrapped.classifiesAbortError).toBe(true);
+  expect(wrapped.respectQuotaCooldown).toBe(true);
+
+  let now = 1_000_000;
+  const sources = new Sources([wrapped], { registry: () => bundledRuntimeRegistry, now: () => now }, new Set(), 40);
+  try {
+    const namedRequest: ModelRequest = { ...request, model: 'opencode' };
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
+    expect(delegate.complete).toHaveBeenCalledTimes(1);
+
+    now += 121_000;
+    attempt = 2;
+    await expect(sources.complete(namedRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'logged_out' });
+
+    const cancel = new AbortController();
+    const cancelReason = new Error('caller cancelled');
+    setTimeout(() => cancel.abort(cancelReason), 10);
+    await expect(sources.complete(namedRequest, cancel.signal)).rejects.toBe(cancelReason);
+  } finally {
+    await sources.close();
+  }
 });

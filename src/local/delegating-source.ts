@@ -18,8 +18,10 @@ export class DelegatingSource implements Source {
   get metadataOnlyMaintenance() { return this.hasMetadataOnlyMaintenanceOverride ? this.metadataOnlyMaintenanceOverride : this.source.metadataOnlyMaintenance; }
   set metadataOnlyMaintenance(value: boolean | undefined) { this.metadataOnlyMaintenanceOverride = value; this.hasMetadataOnlyMaintenanceOverride = true; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }
+  get classifiesAbortError() { return this.source.classifiesAbortError; }
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }
+  get respectQuotaCooldown() { return this.source.respectQuotaCooldown; }
   get availabilityTimeoutMs() { return this.source.availabilityTimeoutMs; }
   get slowUpstream() { return this.source.slowUpstream; }
   get acceptanceTimeoutMs() { return this.source.acceptanceTimeoutMs; }

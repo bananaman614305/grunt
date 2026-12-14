@@ -1,7 +1,6 @@
 import { extname } from 'node:path';
 import { Language, Parser, type Node as SyntaxNode } from 'web-tree-sitter';
-import { PI_GRAMMAR_SPECS, resolvePiGrammarAsset } from './pi-bundles.js';
-import { PI_OUTLINE_BANNER, PI_OUTLINE_OMITTED_BANNER } from './pi-file-utils.js';
+import { PI_GRAMMAR_SPECS, PI_OUTLINE_BANNER, PI_OUTLINE_OMITTED_BANNER, resolvePiGrammarAsset } from './pi-file-utils.js';
 
 export type OutlineGrammarName = 'html' | 'javascript' | 'typescript' | 'tsx' | 'css' | 'python';
 

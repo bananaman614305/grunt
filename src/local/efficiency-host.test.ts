@@ -453,3 +453,48 @@ it('tells the builder through release status why a release was refused, without 
   const detached = await publication.request('prepare', request, { cwd: f.projectRoot }) as { id: string }; await host.tick();
   expect(await publication.request('status', { id: detached.id }, { cwd: f.projectRoot })).toMatchObject({ lastRequestDetail: expect.stringContaining('named branch') });
 });
+
+it('Reproduction w6-2: removes malformed and symlinked publication-inbox entries so 16 invalid files cannot starve valid requests', async () => {
+  const f = await fixture(), host = await openExecutionHost(f.policy, { exec: f.exec, runner: f.runner });
+  const verification = createVerificationBrokerFileClient({ projectRoot: f.projectRoot, inboxDirectory: join(f.policy.channelDirectory, 'verification-inbox'), resultDirectory: join(f.policy.channelDirectory, 'verification-results') });
+  const check = await verification.start({ planId: 'release', checkId: 'tests' }, { cwd: f.projectRoot });
+  await host.tick();
+
+  const inbox = join(f.policy.channelDirectory, 'publication-inbox');
+  const results = join(f.policy.channelDirectory, 'publication-results');
+  const target = join(f.root, 'outside-target.json');
+  await writeFile(target, '{"outside":true}', { mode: 0o600 });
+
+  const invalidIds: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    invalidIds.push(id);
+    if (i === 0) {
+      await symlink(target, join(inbox, id + '.json'));
+    } else {
+      await writeFile(join(inbox, id + '.json'), '{malformed json', { mode: 0o600 });
+    }
+  }
+  const ignoredDirId = '00000000-0000-4000-8000-000000000099';
+  await mkdir(join(inbox, ignoredDirId + '.json'), { mode: 0o700 });
+
+  const publication = createPublicationFileChannel({ version: 1, projectRoot: f.projectRoot, channelDirectory: f.policy.channelDirectory });
+  const validId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  await writeFile(join(inbox, validId + '.json'), JSON.stringify({
+    version: 1,
+    id: validId,
+    operation: 'prepare',
+    input: { head: f.head, branch: 'grunt/fixture', title: 'Synthetic release', body: 'After 16 invalid files.', verificationIds: [check.id] }
+  }) + '\n', { mode: 0o600 });
+
+  await host.tick();
+  await host.tick();
+  for (const id of invalidIds) {
+    expect(JSON.parse(await readFile(join(results, id + '.json'), 'utf8'))).toEqual({ requestId: id, state: 'failed', code: 'invalid_request' });
+  }
+  expect(await readFile(target, 'utf8')).toBe('{"outside":true}');
+  expect(await host.queue.status(validId)).toMatchObject({ phase: 'awaiting_review' });
+  expect(await readdir(inbox)).toEqual([ignoredDirId + '.json']);
+  await expect(readFile(join(results, ignoredDirId + '.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await publication.request('status', { id: validId }, { cwd: f.projectRoot })).toMatchObject({ phase: 'awaiting_review' });
+});

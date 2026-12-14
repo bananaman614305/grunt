@@ -6,7 +6,7 @@ import { DelegatingSource } from './delegating-source.js';
 import { readBoundedBytes } from './http-transport.js';
 import { modifyPrivateFileAtomic, readPrivateJson, readPrivateJsonSync, removePrivateDirectoryUnlocked, writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError } from './source-contract.js';
+import { isTimeoutAbortReason, SourceError } from './source-contract.js';
 import type { AccountParkingReason, ModelRequest, Source } from './source-contract.js';
 import { AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, NO_CREDIT_REASON, observeAvailabilityFailure, parkedAccountError, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
 import { hasPromptPolicySignal } from './wire-inspection.js';
@@ -230,7 +230,12 @@ export class RefusalSource extends DelegatingSource {
   ): Promise<T> {
     try { return await operation(); }
     catch (error) {
-      signal?.throwIfAborted();
+      const classifiedAbort = this.classifiesAbortError
+        && signal?.aborted
+        && isTimeoutAbortReason(signal.reason)
+        && error instanceof SourceError
+        && (error.code === 'logged_out' || error.code === 'quota' || error.code === 'refused');
+      if (!classifiedAbort) signal?.throwIfAborted();
       if (isAccountRefusal(error)) {
         const id = randomUUID();
         this.recorded.set(id, startedSequence);
