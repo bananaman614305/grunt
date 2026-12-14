@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 
 export function shellQuote(value: string): string {
@@ -71,8 +72,8 @@ function isProcessGroupAlive(pid: number | undefined): boolean {
 
 async function waitForProcessGroupExit(pid: number | undefined, timeoutMs = 250): Promise<void> {
   if (!isProcessGroupAlive(pid)) return;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline && isProcessGroupAlive(pid)) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline && isProcessGroupAlive(pid)) {
     await delay(5);
   }
 }
