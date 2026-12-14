@@ -14,7 +14,7 @@ import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { SourceAvailability } from './source-availability.js';
-import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError, withAvailabilityFailureCapture } from './provider-error.js';
+import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { RoutingOptions } from './routing.js';
@@ -559,12 +559,10 @@ export class Sources {
         if (metadataOnly && !probeTools) {
           guard = this.observation.guard(id);
           // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-          const { available, problem } = source.healthCheck
-            ? await withAvailabilityFailureCapture(async slot => ({
-                available: await source.healthCheck!(signal),
-                problem: slot.error
-              }))
-            : await this.availability.readMetadata(source, { signal });
+          const { available, problem } = await this.availability.readMetadata(source, {
+            signal,
+            read: flightSignal => source.healthCheck?.(flightSignal) ?? source.available(flightSignal)
+          });
           signal.throwIfAborted();
           const newer = newerEvidence();
           if (newer) return newer;

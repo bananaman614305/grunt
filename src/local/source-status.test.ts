@@ -772,3 +772,89 @@ it('cancels a waiting request with HTTP 503 instead of route exhaustion when the
   await expect(response.json()).resolves.toMatchObject({ error: { code: 'cancelled' } });
   expect(kilo.complete).not.toHaveBeenCalled();
 });
+
+it('shares one read across /v1/models, reserve counting, and metadata-only maintenance for delegating healthCheck adapters', async () => {
+  let releaseAvailability!: (available: boolean) => void;
+  const available = vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseAvailability = resolve; }));
+  const delegating: Source = {
+    id: 'beatapi',
+    metadataOnlyMaintenance: true,
+    supportsFunctionTools: true,
+    available,
+    healthCheck() { return this.available(); },
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'unused' }))
+  };
+  const beatapiOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'beatapi')!] });
+  const sources = new Sources([delegating], { registry: () => beatapiOnly });
+  const app = createLocalApp(sources);
+  try {
+    // Maintenance starts first via healthCheck() -> available(), then models() and reserve join the same flight.
+    const maintenance = sources.check('beatapi', new AbortController().signal);
+    await vi.waitFor(() => expect(available).toHaveBeenCalledOnce());
+    const models = app.request('http://127.0.0.1:8788/v1/models').then(res => res.json() as Promise<{ data: { id: string }[] }>);
+    const reserve = sources.available(delegating);
+    expect(available).toHaveBeenCalledOnce();
+    expect(delegating.complete).not.toHaveBeenCalled();
+
+    releaseAvailability(true);
+    expect(await maintenance).toEqual({ outcome: 'passed', evidence: 'metadata' });
+    expect((await models).data.map(entry => entry.id)).toEqual(['grunt', 'beatapi']);
+    expect(await reserve).toBe(true);
+    expect(available).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
+});
+
+it('does not let a late shared waiter overwrite newer reply readiness and emits one low-quota notification per shared read', async () => {
+  let releaseStale!: (available: boolean) => void;
+  const kilo: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseStale = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'fresh success' }))
+  };
+  const kiloOnly = admitListed({ ...legacyKiloRegistry, adapters: [legacyKiloRegistry.adapters.find(a => a.id === 'kilo')!] });
+  const sources = new Sources([kilo], { registry: () => kiloOnly });
+  try {
+    const reserve = sources.available(kilo);
+    await vi.waitFor(() => expect(kilo.available).toHaveBeenCalledOnce());
+
+    // Succeed on a named request while the reserve read is still stalled.
+    await expect(sources.complete({ ...request, model: 'kilo' }, new AbortController().signal)).resolves.toEqual({ text: 'fresh success' });
+    expect(sources.status().sources[0]).toMatchObject({ state: 'ready' });
+
+    // A late waiter joining the old flight before it settles must not overwrite the newer ready state.
+    const models = sources.models();
+    releaseStale(false);
+    expect(await reserve).toBe(false);
+    expect(await models).toEqual(['grunt']);
+    expect(sources.status().sources[0]).toMatchObject({ state: 'ready' });
+  } finally { await sources.close(); }
+
+  // Three concurrent waiters sharing one positive low-quota read emit exactly one low_quota notification.
+  let releaseLow!: (available: boolean) => void;
+  const lowQuotaCalls: string[] = [];
+  const lowSource: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    quotaObserved: () => ({ unit: 'tokens', limit: 1000, remaining: 100, observedAt: Date.now(), source: 'provider_header' }),
+    available: vi.fn<Source['available']>(() => new Promise<boolean>(resolve => { releaseLow = resolve; })),
+    complete: vi.fn<Source['complete']>(async () => ({ text: 'ok' }))
+  };
+  const lowPool = new Sources([lowSource], { registry: () => kiloOnly });
+  lowPool.setDemandPressure(event => { if (event.reason === 'low_quota') lowQuotaCalls.push(event.source.id); });
+  try {
+    const caller = new AbortController();
+    const first = lowPool.available(lowSource, caller.signal);
+    const second = lowPool.models();
+    const third = lowPool.available(lowSource);
+    await vi.waitFor(() => expect(lowSource.available).toHaveBeenCalledOnce());
+    caller.abort(new Error('first cancelled'));
+    await expect(first).rejects.toThrow('first cancelled');
+
+    releaseLow(true);
+    expect(await second).toEqual(['grunt', 'kilo']);
+    expect(await third).toBe(true);
+    expect(lowQuotaCalls).toEqual(['kilo']);
+    expect(lowSource.available).toHaveBeenCalledOnce();
+  } finally { await lowPool.close(); }
+});
