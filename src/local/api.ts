@@ -228,16 +228,18 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const lastFailure = entry?.retry;
     const refused = new Set(Array.isArray(input.refusedRoutes) ? input.refusedRoutes : []);
     for (const id of lastFailure?.request_refused_routes ?? []) refused.add(id);
-    const bytes = Math.max(typeof input.minPromptBytes === 'number' ? input.minPromptBytes : 0, lastFailure?.request_bytes ?? 0);
+    const minBytes = typeof input.minPromptBytes === 'number' ? input.minPromptBytes : 0;
+    const requestBytes = Math.max(typeof input.requestBytes === 'number' ? input.requestBytes : 0, lastFailure?.request_bytes ?? 0);
     const tokens = typeof input.minPromptTokens === 'number' ? input.minPromptTokens : 0;
     const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : entry?.toolsRequired ?? true;
     let retryAt = Infinity;
     const context = entry?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
     const ready = sources.status(true, context).sources.some(row => {
-      const bounds = entry?.textOnly && sources.usesTextOnlyInput(row.id) ? entry.textOnly : { tokens, bytes };
+      // Only the original wire estimate changes when dispatch strips historical images.
+      const textOnly = entry?.textOnly && sources.usesTextOnlyInput(row.id) ? entry.textOnly : undefined;
       if (refused.has(row.id)
-        || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < bounds.tokens
-        || row.maxRequestBytes !== undefined && row.maxRequestBytes < bounds.bytes) return false;
+        || (row.inputCeiling?.tokens ?? row.maxInputTokens ?? Infinity) < Math.max(tokens, textOnly?.tokens ?? 0)
+        || row.maxRequestBytes !== undefined && row.maxRequestBytes < Math.max(minBytes, textOnly?.bytes ?? requestBytes)) return false;
       if (tools ? row.toolRoutable : row.routable) return true;
       for (const time of [row.retryAt, tools ? row.toolRetryAt : undefined]) {
         if (time !== undefined && time > now) retryAt = Math.min(retryAt, time);

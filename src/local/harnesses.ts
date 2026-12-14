@@ -4,7 +4,7 @@ import { constants, readFileSync } from 'node:fs';
 import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
-import { homedir, tmpdir, uptime } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { SetupRefusal, setupFailureReason } from './setup-failure.js';
@@ -197,7 +197,7 @@ async function readPiExtensionFile(directory: string, name: string) {
     if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${name} is owned by another user`);
     if (!privatePiMode(info.mode)) throw piFailure(`Pi ${name} is writable by every user`);
     if (name === PI_SESSION_EXTENSION_FILE && info.size > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure(`Pi ${name} is larger than 64 KiB`);
-    return { extensionsDir, path, text: await file.readFile('utf8'), changedAt: info.ctimeMs };
+    return { extensionsDir, path, text: await file.readFile('utf8') };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
     if (error instanceof SetupRefusal) throw error;
@@ -397,13 +397,17 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
   try { return await publishPiRuntime(directory, root); } finally { await unlock(); }
 }
 
+async function piBootIdentity() {
+  const id = await readFile('/proc/sys/kernel/random/boot_id', 'utf8').catch(() => '');
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id.trim())) return undefined;
+  return createHash('sha256').update(id.trim()).digest('hex');
+}
+
 async function publishPiRuntime(directory: string, root: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   if (current.text !== undefined && !current.text.startsWith(piManagedHeader)) return { changed: false };
   const files = await piRuntimeFiles();
   const id = generationId(files);
-  const script = PI_SESSION_EXTENSION_SOURCE.replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';`);
-  if (script === PI_SESSION_EXTENSION_SOURCE || Buffer.byteLength(script) > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure('Invalid Pi session extension');
   const obsolete = (await readdir(root)).filter(name => name !== id && /^[a-f0-9]{64}$/.test(name));
   const legacy = new Map<string, Buffer>();
   const oldGrammars = join(current.extensionsDir, PI_GRAMMARS_DIR);
@@ -416,13 +420,18 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
     if (piBundles.has(name) || old.equals(data)) legacy.set(name, old);
   }
 
+  // Commit the boot identity with the activation. Legacy extensions cannot
+  // register readers, and a wall clock adjustment is no evidence of a reboot.
+  const previousBoot = /const runtimeBase = '\.\/grunt-pi-runtime\/[a-f0-9]{64}\/';\n\/\/ Pi activation boot: ([a-f0-9]{64})$/m.exec(current.text ?? '')?.[1];
+  const boot = legacy.size || obsolete.length ? await piBootIdentity() : undefined;
+  const legacySafe = !!boot && !!previousBoot && previousBoot !== boot;
+  const activationBoot = boot ?? previousBoot;
+  const stamp = activationBoot ? `\n// Pi activation boot: ${activationBoot}` : '';
+  const script = PI_SESSION_EXTENSION_SOURCE.replace("const runtimeBase = './';", `const runtimeBase = './grunt-pi-runtime/${id}/';${stamp}`);
+  if (script === PI_SESSION_EXTENSION_SOURCE || Buffer.byteLength(script) > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure('Invalid Pi session extension');
   const staged = await stageGeneration(root, id, files);
   const activated = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, script);
   // Only remove recognized files. Preserve edits, unknown files and other installers' staging directories.
-  // Legacy extensions never registered readers. Only a boot since activation
-  // proves that no process still has a lazy import pointing at these files.
-  const legacySafe = !!current.text?.includes("const runtimeBase = './grunt-pi-runtime/")
-    && current.changedAt !== undefined && current.changedAt < Date.now() - (uptime() + 1) * 1000;
   let cleaned = false;
   for (const name of obsolete) {
     const path = join(root, name);

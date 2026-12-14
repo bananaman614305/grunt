@@ -25,7 +25,7 @@ import type { ModelRequest, Source } from './source.js';
 import { PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
-const staging = vi.hoisted(() => ({ newBuild: false, fail: false, edit: '', audit: '',
+const staging = vi.hoisted(() => ({ bootId: undefined as string | undefined, newBuild: false, fail: false, edit: '', audit: '',
   beforeRemove: undefined as ((path: string) => Promise<void>) | undefined,
   onContention: undefined as (() => void) | undefined }));
 vi.mock('node:fs/promises', async original => {
@@ -40,6 +40,7 @@ vi.mock('node:fs/promises', async original => {
       catch (error) { staging.onContention?.(); throw error; }
     },
     readFile: async (...args: Parameters<typeof fs.readFile>) => {
+      if (args[0] === '/proc/sys/kernel/random/boot_id' && staging.bootId !== undefined) return staging.bootId;
       if (staging.audit && args[0] instanceof URL && args[0].pathname.endsWith('/grunt-pi-audit.mjs')) {
         return Buffer.from(staging.audit);
       }
@@ -72,7 +73,7 @@ async function runtime(directory: string) {
   const script = await readFile(join(directory, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   const base = /const runtimeBase = '(\.\/grunt-pi-runtime\/[a-f0-9]{64}\/)'/.exec(script)?.[1];
   expect(base).toBeTruthy();
-  expect(script.replace(base!, './')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(script.replace(base!, './').replace(/\n\/\/ Pi activation boot: [a-f0-9]{64}/, '')).toBe(PI_SESSION_EXTENSION_SOURCE);
   return join(directory, 'extensions', base!);
 }
 async function mockPiAudit(directory: string, implementation: string) {
@@ -2910,6 +2911,10 @@ it.each(['versioned', 'legacy'])('keeps the first lazy audit and grammars availa
     if (++turns === 1) {
       staging.newBuild = true;
       await migrateManagedPiWorkingContext(port, env);
+      if (layout === 'legacy') {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 365 * 86_400_000);
+        try { await migrateManagedPiWorkingContext(port, env); } finally { clock.mockRestore(); }
+      }
       return { text: 'First draft' };
     }
     return { text: 'Corrected after audit' };
@@ -3001,6 +3006,7 @@ it('keeps the active generation through a staging failure and prunes only manage
   await writeFile(legacy, '// Managed by Grunt: previous build');
   await writeFile(join(old, 'mine'), 'keep');
   try {
+    staging.bootId = 'dec89dce-2feb-4651-8b0c-0f3fb93ad467';
     staging.newBuild = staging.fail = true;
     await expect(migrateManagedPiWorkingContext(19878, env)).rejects.toThrow('interrupted staging');
     expect(await readFile(script, 'utf8')).toBe(original);
@@ -3021,13 +3027,19 @@ it('keeps the active generation through a staging failure and prunes only manage
     expect(await readFile(legacy, 'utf8')).toContain('previous build');
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1000 * 60 * 60 * 24 * 365 * 10);
     try { await migrateManagedPiWorkingContext(19878, env); } finally { clock.mockRestore(); }
+    expect(await readFile(legacy, 'utf8')).toContain('previous build');
+    staging.bootId = '';
+    await migrateManagedPiWorkingContext(19878, env);
+    expect(await readFile(legacy, 'utf8')).toContain('previous build');
+    staging.bootId = '64365451-dd62-4cc3-9a0f-fb7ab0d4e834';
+    await migrateManagedPiWorkingContext(19878, env);
     await expect(stat(legacy)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await configurePi(19878, { env })).toEqual({ changed: false });
     const tools = join(active, PI_TOOLS_MODULE_FILE);
     await rm(tools);
     await symlink(script, tools);
     await expect(configurePi(19878, { env })).rejects.toThrow('symbolic link');
-  } finally { staging.newBuild = staging.fail = false; staging.edit = ''; }
+  } finally { staging.bootId = undefined; staging.newBuild = staging.fail = false; staging.edit = ''; }
 });
 
 it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs is absent, and installs tools/grammars idempotently', async () => {

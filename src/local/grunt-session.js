@@ -489,7 +489,7 @@ async function legacyRetryStatus(baseUrl, options, query) {
   const ready = sources.some(source => {
     if (query.refusedRoutes.includes(source.id)
       || (source.admission?.score !== undefined ? source.admission.score <= 0 : source.admission?.grade === 'experimental')
-      || source.maxInputTokens < query.minPromptTokens || source.maxRequestBytes < query.minPromptBytes) return false;
+      || source.maxInputTokens < query.minPromptTokens || source.maxRequestBytes < Math.max(query.minPromptBytes, query.requestBytes)) return false;
     for (const time of [source.retryAt, source.toolRetryAt]) {
       if (time > Date.now()) retryAt = Math.min(retryAt, time);
     }
@@ -518,7 +518,7 @@ async function waitForGruntRoute(baseUrl, signal, query, flattened, minResumeAt)
       if (failure ? !failure.retryable : flattened !== '429') return false;
       // Retain the original constraints if the daemon restarts during a wait.
       query.refusedRoutes = failure?.request_refused_routes ?? [];
-      query.minPromptBytes = Math.max(query.minPromptBytes, failure?.request_bytes ?? 0);
+      query.requestBytes = failure?.request_bytes ?? 0;
       flattened = undefined;
     }
     const now = Date.now();
@@ -823,12 +823,12 @@ export default function gruntSessionExtension(pi) {
       ? contextTokens : bounds.minTokens;
     const reportedBytes = typeof error.request_bytes === 'number' && Number.isFinite(error.request_bytes) && error.request_bytes > 0
       ? error.request_bytes : 0;
-    const minPromptBytes = Math.max(bounds.minBytes, reportedBytes);
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
     const query = {
       sessionId: ctx.sessionManager?.getSessionId?.(),
-      refusedRoutes: error.request_refused_routes ?? [], minPromptTokens, minPromptBytes,
+      refusedRoutes: error.request_refused_routes ?? [], minPromptTokens,
+      minPromptBytes: bounds.minBytes, requestBytes: reportedBytes,
       toolsRequired: typeof pi.getAllTools !== 'function' || tools.length > 0
     };
     if (!await waitForGruntRoute(baseUrl, signal, query, error.flattened, minResumeAt)

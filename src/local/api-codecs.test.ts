@@ -188,6 +188,12 @@ it.each(['long wait', 'image history'])('keeps public Pi context through retry p
     expect((await post('chat/completions', request)).status).toBe(429);
     const ready = async (sessionId: string) => (await (await post('retry-status', { sessionId, toolsRequired: true }, sessionId)).json()).ready;
     expect(await ready('private')).toBe(false);
+    if (image) {
+      const check = async (limits: object) => (await (await post('retry-status', { ...limits, toolsRequired: true })).json()).ready;
+      expect.soft(await check({ minPromptBytes: 513 })).toBe(false);
+      expect.soft(await check({ minPromptTokens: 257 })).toBe(false);
+      expect(await check({ minPromptBytes: 512, minPromptTokens: 256 })).toBe(true);
+    }
     const first = await ready('pi');
     if (!image) clock.mockReturnValue(start + 60 * 60_000);
     const later = await post('retry-status', { sessionId: 'pi', toolsRequired: true }, 'pi');
