@@ -15,6 +15,7 @@ import { ID_PATTERN, safePublicHttpsUrl, safeRelFilePath } from '../registry.js'
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { readBoundedBytes, ResponseTooLarge } from './http-transport.js';
+import { npmCliCandidates } from './isolated-npm.js';
 import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
 import { SourceError } from './source-contract.js';
 import {
@@ -454,11 +455,7 @@ export function sandboxPathsFor(backend: SandboxBackend, pkgDir: string, workDir
 }
 
 async function resolveNpmPackageDir(realNode: string): Promise<{ npmPkgDir: string; npmCliRel: string; hostNpmCli: string } | undefined> {
-  const candidates = [
-    join(dirname(realNode), 'npm'),
-    join(dirname(dirname(realNode)), 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-  ];
-  for (const candidate of candidates) {
+  for (const candidate of [join(dirname(realNode), 'npm'), ...npmCliCandidates(dirname(realNode))]) {
     try {
       const realNpm = await realpath(candidate);
       if (basename(realNpm) !== 'npm-cli.js' || basename(dirname(realNpm)) !== 'bin') continue;

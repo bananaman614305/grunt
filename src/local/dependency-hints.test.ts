@@ -33,7 +33,8 @@ import {
   withRunHint
 } from './dependency-hints.js';
 import { executable } from './multiplexer.js';
-import { resolveNpmCommand, resolveSquirePackage } from './squire-client-path.js';
+import { resolveNpmCommand } from './isolated-npm.js';
+import { resolveSquirePackage } from './squire-client-path.js';
 import { SQUIRE_CLIENT_TOO_OLD } from './squire-connect.js';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';

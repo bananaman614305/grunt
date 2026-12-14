@@ -13,13 +13,13 @@ import {
   parseSemver,
   parseStableSemver,
   probeSquireClientEntry,
-  resolveNpmCommand,
   resolveSquireCandidates,
   resolveSquirePackage,
   squireBrokerRuntimeMarker,
   squireClientPath
 } from './squire-client-path.js';
 import type { SquireInstallRun } from './squire-client-path.js';
+import { resolveNpmCommand } from './isolated-npm.js';
 import { loadSquireClient } from './squire-connect.js';
 
 const loadClient = (...args: Parameters<typeof loadSquireClient>) => loadSquireClient(...args).then(result => result.client);

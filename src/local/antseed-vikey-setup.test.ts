@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_UNIT, antseedBuyerConfig, antseedBuyerUnit, antseedLock, antseedNativeAsset,
+import { ANTSEED_BUYER_UNIT, antseedBuyerConfig, antseedBuyerUnit, antseedLock, antseedNativeAsset,
   antseedVikeyPaths, installAntseedVikey, setupAntseedVikey } from './antseed-vikey-setup.js';
 import type { AntseedSetupCommand } from './antseed-vikey-setup.js';
+import { ANTSEED_BUYER_PEER } from './antseed-vikey.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 // Lets a test act between installer steps or fail one removal; both pass through otherwise.
