@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { generateOutline } from './pi-outline.js';
 import { PI_OUTLINE_BANNER_LINE_RE, PI_OUTLINE_OMITTED_BANNER_LINE_RE, PI_READ_BANNER_LINE_RE, PI_READ_MORE_BANNER, PI_READ_WINDOW_BANNER, resolveExistingPiPath, sniffPiImageMime } from './pi-file-utils.js';
 import type { PiToolHookEvents } from './pi-session-types.js';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 export const OUTLINE_LINE_THRESHOLD = 300;
 export const DEFAULT_READ_MAX_LINES = 2000;
@@ -652,11 +653,9 @@ function applyLegacyEdits(
   return { ok: true, newBody: next };
 }
 
-async function writeAtomicTarget(targetPath: string, content: string): Promise<void> {
-  const { mode } = await stat(targetPath);
-  // A valid target basename can already fill the filesystem's filename limit.
+async function replaceFromShortSibling(targetPath: string, content: string, mode: number): Promise<void> {
   const temporary = join(dirname(targetPath), `.grunt-edit-${randomUUID()}.tmp`);
-  const file = await open(temporary, 'wx', mode & 0o777);
+  const file = await open(temporary, 'wx', mode);
   try {
     await file.writeFile(content).finally(() => file.close());
     await rename(temporary, targetPath);
@@ -982,7 +981,14 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         if (finalContent === rawContent) {
           return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
         }
-        await writeAtomicTarget(targetPath, finalContent);
+        const mode = (await stat(targetPath)).mode & 0o777;
+        try {
+          await writeAtomicPrivateFileUnlocked(targetPath, finalContent, { mode, createDirectory: false });
+        } catch (error) {
+          // A valid target basename can already fill the filesystem's filename limit.
+          if ((error as NodeJS.ErrnoException).code !== 'ENAMETOOLONG') throw error;
+          await replaceFromShortSibling(targetPath, finalContent, mode);
+        }
         return textResult(responseText);
       });
     },

@@ -390,17 +390,36 @@ describe('pi-outline and pi-tools', () => {
 
     execFileSync(process.execPath, ['--unhandled-rejections=strict', '--input-type=module', '-e', `
       import assert from 'node:assert/strict';
-      import { lstat, mkdir, readFile, readdir, rmdir, unlink, writeFile } from 'node:fs/promises';
+      import fs, { lstat, mkdir, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
+      import { syncBuiltinESMExports } from 'node:module';
       import { join } from 'node:path';
       import { setImmediate } from 'node:timers/promises';
 
       const [bundle, cwd] = process.argv.slice(1);
+      const { writeFile } = fs;
+      let failWrite = false;
+      fs.writeFile = async (...args) => {
+        if (failWrite) throw Object.assign(new Error('Synthetic staging failure'), { code: 'EACCES' });
+        return writeFile(...args);
+      };
+      syncBuiltinESMExports();
       const { createEditToolDefinition } = await import(bundle);
       const edit = createEditToolDefinition({ cwd });
       const path = 'é'.repeat(125) + 'a.txt';
       const target = join(cwd, path);
-      const editFile = () => edit.execute('edit', { path, oldText: 'old text', newText: 'new text' },
+      const editFile = (file = path) => edit.execute('edit', { path: file, oldText: 'old text', newText: 'new text' },
         undefined, undefined, { cwd, model: { provider: 'grunt' } });
+
+      const ordinary = 'ordinary.txt';
+      const ordinaryTarget = join(cwd, ordinary);
+      await writeFile(ordinaryTarget, 'old text\\n');
+      failWrite = true;
+      await assert.rejects(() => editFile(ordinary), { code: 'EACCES' });
+      assert.equal(await readFile(ordinaryTarget, 'utf8'), 'old text\\n');
+      failWrite = false;
+      assert.equal((await editFile(ordinary)).isError, undefined);
+      assert.equal(await readFile(ordinaryTarget, 'utf8'), 'new text\\n');
+      await unlink(ordinaryTarget);
 
       await writeFile(target, 'old text\\n', { mode: 0o700 });
       const mode = (await lstat(target)).mode;
