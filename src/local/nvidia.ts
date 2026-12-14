@@ -60,7 +60,7 @@ export class Nvidia implements Source {
     catch { throw new SourceError('logged_out', 'NVIDIA access is unavailable; rerun usegrunt setup'); }
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'NVIDIA Chat Completions requires function tools');
     const timeoutMs = this.options.timeout ?? 120000;
-    const deadline = createActivityTimeout(caller, this.shutdown.signal, timeoutMs);
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, timeoutMs, 'fixed');
     const { signal } = deadline;
     try {
       let limits: ModelTokenLimits | undefined;

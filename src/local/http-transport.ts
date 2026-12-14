@@ -38,16 +38,18 @@ export interface ActivityTimeout {
  * Activity-aware request deadline: bounds initial connect/headers (or buffered JSON reads)
  * at `timeoutMs`, and resets on every meaningful stream progress event via `touch()` so
  * healthy long-running streams are never killed by a flat wall-clock cutoff.
+ * Fixed deadlines stay active under router liveness and ignore progress.
  */
 export function createActivityTimeout(
   caller: AbortSignal,
   shutdown: AbortSignal,
-  timeoutMs?: number
+  timeoutMs?: number,
+  mode: 'activity' | 'fixed' = 'activity'
 ): ActivityTimeout {
   if (caller.aborted || shutdown.aborted) {
     return { signal: caller.aborted ? caller : shutdown, touch() {}, clear() {} };
   }
-  if (timeoutMs === undefined || providerLiveness()) {
+  if (timeoutMs === undefined || (mode === 'activity' && providerLiveness())) {
     return { signal: AbortSignal.any([caller, shutdown]), touch() {}, clear() {} };
   }
   const controller = new AbortController();
@@ -70,7 +72,7 @@ export function createActivityTimeout(
   };
 
   const touch = () => {
-    if (cleared || controller.signal.aborted) return;
+    if (mode === 'fixed' || cleared || controller.signal.aborted) return;
     detachInitial();
     if (timer !== undefined) clearTimeout(timer);
     timer = setTimeout(fireTimeout, limit);

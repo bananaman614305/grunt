@@ -336,13 +336,21 @@ it('clamps outgoing max_tokens and attempt diagnostics when Pollinations catalog
   expect(JSON.parse(String(posts(plainFetcher)[0]![1]!.body)).max_tokens).toBe(65536);
 });
 
-it('keeps a large prompt policy refusal out of account tracking', async () => {
+it.each([0, 1200])('keeps a large prompt policy refusal out of account tracking after %i ms', async delay => {
   const path = await directory();
-  const fetcher = mock({ infer: () => Response.json({
-    padding: 'x'.repeat(10 * 1024), error: { code: 'content_policy' }
-  }, { status: 403 }) });
+  const fetcher = mock({ infer: () => new Response(new ReadableStream({
+    async start(controller) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (controller.desiredSize !== null && controller.desiredSize > 0) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({
+          padding: 'x'.repeat(10 * 1024), error: { code: 'content_policy' }
+        })));
+        controller.close();
+      }
+    }
+  }), { status: 403 }) });
   const item = new RefusalSource(source({ directory: path, fetcher }), path);
-  await expect(item.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  await expect(item.complete(request, AbortSignal.timeout(4000))).rejects.toMatchObject({ code: 'refused' });
   expect(await readProviderRefusal(path, 'pollinations')).toBeUndefined();
 });
 

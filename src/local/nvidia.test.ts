@@ -161,3 +161,21 @@ it('keeps the catalog deadline through the NVIDIA reply', async () => {
   finally { await item.close(); }
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
+
+it('times out a slow NVIDIA catalog through the local completion API before inference', async () => {
+  const fetcher = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/models')) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] });
+    }
+    return Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'late' } }] });
+  });
+  const sources = new Sources([new Nvidia({ loadGrant: async () => grant, fetcher, timeout: 25 })]);
+  try {
+    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+    });
+    expect(response.status).toBe(504);
+    expect(fetcher).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
+});

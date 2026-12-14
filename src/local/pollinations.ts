@@ -1,4 +1,3 @@
-import { readQuotaError } from './quota-timing.js';
 import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -206,7 +205,7 @@ export class Pollinations implements Source {
         dispatch: { model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
         stream: false, readsStream: () => false, errors: 'route', closedMessage: 'Pollinations request cancelled during shutdown',
         failure: async response => openAiHttpFailure(response, 'Pollinations', {
-          grant, body: response.status === 403 ? await readQuotaError(response, 16 * 1024) : undefined
+          grant, body: response.status === 403 ? await readBoundedJson(response, signal, 16 * 1024).catch(() => ({})) : undefined
         }),
         acceptResponse(response) {
           if (Number(response.headers.get('content-length')) > 2 * 1024 * 1024 || !response.body) {
