@@ -13,7 +13,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { DiagnosticsStore, sanitizeDiagnosticEvent, withDiagnosticContext } from './diagnostics.js';
 import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
-import { readPromotionalStream } from './promotional-api.js';
+import { readOpenAiStream } from './openai-stream.js';
 import { selectedReply } from './selected-chat.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -125,9 +125,9 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     ['DeepSeek', { prompt_tokens: 1000, completion_tokens: 40, prompt_cache_hit_tokens: 800 }, 800],
     ['measured zero', { prompt_tokens: 1000, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 0 } }, 0],
     ['over-total omitted', { prompt_tokens: 1000, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 1200 } }, undefined]
-  ])('readPromotionalStream handles %s usage on final usage-only SSE frames (choices:[] and omitted choices)', async (_label, usage, expectedCached) => {
+  ])('readOpenAiStream handles %s usage on final usage-only SSE frames (choices:[] and omitted choices)', async (_label, usage, expectedCached) => {
     for (const finalFrame of [{ choices: [], usage }, { usage }]) {
-      const reply = await readPromotionalStream(sseResponse([
+      const reply = await readOpenAiStream(sseResponse([
         { model: 'test-model', choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }] },
         { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
         finalFrame,
@@ -140,15 +140,15 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     }
   });
 
-  it('readPromotionalStream threads cachedInputTokens on length-truncated and tool-call streams', async () => {
-    const truncated = await readPromotionalStream(sseResponse([
+  it('readOpenAiStream threads cachedInputTokens on length-truncated and tool-call streams', async () => {
+    const truncated = await readOpenAiStream(sseResponse([
       { model: 'm', choices: [{ index: 0, delta: { content: 'cut' }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'length' }] },
       { choices: [], usage: { prompt_tokens: 200, completion_tokens: 10, prompt_cache_hit_tokens: 150 } }
     ]), 'm', AbortSignal.timeout(2000));
     expect(truncated).toEqual({ text: 'cut', finishReason: 'length', inputTokens: 200, cachedInputTokens: 150, outputTokens: 10 });
 
-    const toolReply = await readPromotionalStream(sseResponse([
+    const toolReply = await readOpenAiStream(sseResponse([
       { model: 'm', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: sampleCall.id, type: 'function', function: { name: 'echo', arguments: '{"value":"ok"}' } }] }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
       { choices: [], usage: { prompt_tokens: 300, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 240 } } }

@@ -8,10 +8,13 @@ import { attachCredentialFingerprint } from './dead-key.js';
 import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { abortable, createActivityTimeout, readBoundedBytes, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
-import { readPromotionalStream } from './promotional-api.js';
-import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
-import { httpRetryDelay, quotaBodyDelay, upstreamBusyDelay } from './quota-timing.js';
+import { abortable, createActivityTimeout, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
+import { readOpenAiStream } from './openai-stream.js';
+import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
+import { httpRetryDelay, quotaBodyDelay, readHttpErrorBody, upstreamBusyDelay } from './quota-timing.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
+import { asRecord } from './plain-object.js';
+import { validToolCalls } from './tool-calls.js';
 import {
   claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText,
   lengthLimited, rateLimit, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
@@ -109,32 +112,13 @@ export function throwEmbeddedHttpError(
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
 type StreamCause = SafeDiagnosticMetadata['streamCause'];
-type StreamObserver = NonNullable<Parameters<typeof readPromotionalStream>[3]>;
+type StreamObserver = NonNullable<Parameters<typeof readOpenAiStream>[3]>;
 export type { HttpCredential };
 
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const object = (value: unknown): Record<string, unknown> => asRecord(value) ?? {};
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const finishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call'] as const satisfies readonly Completion['finishReason'][];
 const labels = { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions' } as const;
-
-// 'strict' also requires object arguments, 'unique' distinct non-empty ids, and
-// 'shape' only the call structure (duplicate ids are left to tool validation).
-export function validToolCalls(value: unknown, check: 'strict' | 'unique' | 'shape' = 'strict'): value is ToolCall[] {
-  if (!Array.isArray(value) || check !== 'shape' && value.length > 128) return false;
-  const ids = new Set<string>();
-  return value.every(item => {
-    const call = object(item), fn = object(call.function);
-    if (typeof call.id !== 'string' || call.type !== 'function' || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') return false;
-    if (check === 'shape') return true;
-    if (!call.id || ids.has(call.id) || !fn.name) return false;
-    ids.add(call.id);
-    if (check === 'unique') return true;
-    try {
-      const parsed: unknown = JSON.parse(fn.arguments);
-      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
-    } catch { return false; }
-  });
-}
 
 export interface HttpCompletionDecode {
   // Exact model the reply must name. A verifyModel check replaces it for streams.
@@ -243,26 +227,7 @@ export async function openAiHttpFailure(
     retry = await options.parseQuotaDelay(response, retry);
     cancelUnconsumedBody();
   } else if (shouldReadBody) {
-    let body: Record<string, unknown>;
-    let rawText: string | undefined;
-    if (options.body !== undefined) {
-      body = options.body;
-    } else {
-      const prefix = response.body
-        ? await readBoundedBytes(response, AbortSignal.timeout(1000), 8192, 'prefix').catch(() => Buffer.alloc(0))
-        : Buffer.alloc(0);
-      rawText = prefix.toString('utf8');
-      try {
-        const parsed: unknown = JSON.parse(rawText);
-        body = response.status === 402 && typeof parsed === 'string'
-          ? { message: parsed }
-          : parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? parsed as Record<string, unknown>
-            : {};
-      } catch {
-        body = response.status === 402 ? { message: rawText } : {};
-      }
-    }
+    const { body, rawText } = options.body === undefined ? await readHttpErrorBody(response) : { body: options.body };
     if (endpoint === 'chat.completions' && (hasPromptPolicySignal(body) || (options.plainTextPolicyRefusal && response.status !== 429 && rawText !== undefined && hasPromptPolicySignal(rawText)))) {
       return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...requestLabels, failureReason: 'refusal' });
     }
@@ -314,13 +279,10 @@ function providerFinish(reply: Completion, finish: unknown) {
 
 function finishStream(reply: Completion, decode: HttpCompletionDecode): Completion {
   if (decode.servedModel) { reply.servedModel = decode.servedModel; reply.free = true; }
-  if (reply.finishReason !== 'length') {
-    if (reply.calls !== undefined && !validToolCalls(reply.calls, 'shape')) throw new Error('Invalid completion');
-    if (decode.preserveFinish) {
-      const ended = endingOf(reply);
-      const finishReason = providerFinish(reply, ended?.providerFinish) ?? providerFinish(reply, ended?.finish);
-      if (finishReason) reply.finishReason = finishReason;
-    }
+  if (reply.finishReason !== 'length' && decode.preserveFinish) {
+    const ended = endingOf(reply);
+    const finishReason = providerFinish(reply, ended?.providerFinish) ?? providerFinish(reply, ended?.finish);
+    if (finishReason) reply.finishReason = finishReason;
   }
   return decode.finish ? decode.finish(reply) : reply;
 }
@@ -347,19 +309,43 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   }
   if (decode.requireMessage && message !== choice.message) throw new Error('Missing message');
   if (decode.classifyQuotaNotice !== false && classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
+  const reply = decodeOpenAiChoice(choice, message, usage, {
+    ...decode,
+    decodeCalls(rawCalls) {
+      if (decode.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) throw new Error('Unexpected completion finish');
+      if (rawCalls !== undefined && !validToolCalls(rawCalls, decode.toolCalls)) {
+        throw new SourceError('upstream', `${source} returned an invalid completion`, undefined, undefined, {
+          ...labels, httpStatus: response.status, failureReason: 'response_tools'
+        });
+      }
+      return rawCalls ?? [];
+    }
+  });
+  if (reply.finishReason === 'length') return reply;
+  const finishReason = decode.preserveFinish ? providerFinish(reply, choice.finish_reason) : undefined;
+  if (finishReason) reply.finishReason = finishReason;
+  return decode.finish ? decode.finish(reply) : reply;
+}
+
+export function decodeOpenAiChoice(
+  choice: Record<string, unknown>,
+  message: Record<string, unknown>,
+  usage: Record<string, unknown>,
+  options: Pick<HttpCompletionDecode, 'requireText' | 'rejectEmptyToolFinish' | 'servedModel'> & {
+    decodeCalls: (rawCalls: unknown) => ToolCall[];
+    emptyError?: () => Error;
+  }
+): Completion {
   const reasoning = extractReasoningText(message);
-  const stamp = decode.servedModel ? { servedModel: decode.servedModel, free: true } : {};
+  const stamp = options.servedModel ? { servedModel: options.servedModel, free: true } : {};
   if (lengthLimited(choice.finish_reason)) {
     return truncatedCompletion(message.content, usage, choice.finish_reason, { ...stamp, ...(reasoning ? { reasoning } : {}) });
   }
-  if (decode.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) throw new Error('Unexpected completion finish');
-  const rawCalls = message.tool_calls ?? undefined;
-  if (rawCalls !== undefined && !validToolCalls(rawCalls, decode.toolCalls)) throw new Error('Invalid completion');
-  const calls = rawCalls ?? [];
+  const calls = options.decodeCalls(message.tool_calls ?? undefined);
   const content = message.content;
-  if ((typeof content !== 'string' || decode.requireText && !content) && !calls.length
-    && (decode.rejectEmptyToolFinish || !claimsToolCallFinish(choice.finish_reason))) {
-    throw new Error('Empty completion');
+  if ((typeof content !== 'string' || options.requireText && !content) && !calls.length
+    && (options.rejectEmptyToolFinish || !claimsToolCallFinish(choice.finish_reason))) {
+    throw options.emptyError?.() ?? new Error('Empty completion');
   }
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
   const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
@@ -373,10 +359,7 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens })
   };
-  const finishReason = decode.preserveFinish ? providerFinish(reply, choice.finish_reason) : undefined;
-  if (finishReason) reply.finishReason = finishReason;
-  withEnding(reply, completionEnding(choice.finish_reason, usage, calls.length > 0));
-  return decode.finish ? decode.finish(reply) : reply;
+  return withEnding(reply, completionEnding(choice.finish_reason, usage, calls.length > 0));
 }
 
 // Some providers verify balances or rotate models between dispatch and decoding.
@@ -451,7 +434,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         const usage = decode.usage;
         const textHandler = decode.onStreamText ?? (decode.clientStream ? emitStreamText : undefined);
         const reasoningHandler = decode.onStreamReasoning ?? (decode.clientStream ? emitStreamReasoning : undefined);
-        const reply = await readPromotionalStream(response, decode.expectedModel, signal, {
+        const reply = await readOpenAiStream(response, decode.expectedModel, signal, {
           ...decode.stream,
           ...(spec.beforeEvent ? { beforeEvent: spec.beforeEvent } : {}),
           ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),

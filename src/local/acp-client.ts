@@ -5,7 +5,8 @@ import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
-import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { AccountBanError, hasAccountBanSignal, PromptPolicyRefusal } from './provider-error.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
 import { SourceError } from './source-contract.js';
 import type { UsageCounts } from './source-contract.js';
 

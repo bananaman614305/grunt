@@ -2853,7 +2853,7 @@ it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/r
     install: DECLARATIVE_APP_INSTALL,
     declarativeApp: {
       execution: 'inference',
-      installer: { type: 'npm', package: 'freebuff', version: '0.2.38', bin: 'freebuff' },
+      installer: { type: 'npm', package: 'freebuff', version: '0.2.39', bin: 'freebuff' },
       auth: { type: 'none' },
       transport: { type: 'pty-tui', args: [], output: freebuffOutput },
       disclosure: 'Direct Freebuff hook check.',
@@ -3297,6 +3297,313 @@ if (process.argv[2] === 'login') {
   });
   await source.close();
 });
+
+it.skipIf(!realBwrap || !hasTmux)('fast-fails persisted-json pty-tui on real login modals without rejecting healthy 403 replies and preserves logged_out across text, native tool, and maintenance deadlines', async () => {
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hEnter a coding task\\n');
+let input = '';
+process.stdin.on('data', chunk => {
+  input += chunk.toString();
+  const end = input.indexOf('\\x1b[201~');
+  if (end < 0 || !input.slice(end + 6).includes('\\r')) return;
+  const prompt = input.slice(input.indexOf('\\x1b[200~') + 6, end);
+  input = '';
+  const dir = path.join(process.env.HOME, '.config/manicode/projects/work/chats/' + Math.random().toString(16).slice(2));
+  const writeChat = (messages) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'chat-messages.json'), JSON.stringify(messages));
+  };
+  if (prompt === 'EXPIRED_LOGIN') {
+    setTimeout(() => {
+      process.stdout.write('R'.repeat(20000));
+      process.stdout.write('\\x1b[2J\\x1b[H⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'PARTIAL_THEN_LOGIN') {
+    // Write an incomplete transcript first, then switch to the login modal.
+    writeChat([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Starting task...' }], isComplete: false }
+    ]);
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'PARTIAL_THEN_SIMPLE_LOGIN') {
+    // Partial reply rendered and persisted before the login screen replaces the conversation.
+    process.stdout.write('\\n> ' + prompt + '\\nStarting task...\\n');
+    writeChat([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Starting task...' }], isComplete: false }
+    ]);
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[HPlease log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'Why does my app say Please log in again? EXPIRED') {
+    process.stdout.write('\\n> ' + prompt + '\\n');
+    setTimeout(() => {
+      process.stdout.write('\\n⚠ We found an API key but it appears to be invalid. Please log in again to continue.\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'EXPLAIN_403') {
+    // Ordinary healthy explanation of HTTP 403 Forbidden written on screen past settleMs before chat-messages.json finishes.
+    process.stdout.write('\\n> ' + prompt + '\\nHTTP 403 Forbidden means the server refused to authorize the request.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'HTTP 403 Forbidden means the server refused to authorize the request.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_NOT_LOGGED_IN') {
+    process.stdout.write('\\n> ' + prompt + '\\nReturn HTTP 401 when the user is not logged in.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Return HTTP 401 when the user is not logged in.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_DAILY_LIMIT') {
+    process.stdout.write('\\n> ' + prompt + '\\nEnforce a daily limit of 100 requests per user.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Enforce a daily limit of 100 requests per user.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_RELAYING') {
+    process.stdout.write('\\n> ' + prompt + '\\nThe reverse proxy is relaying requests to the upstream service.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'The reverse proxy is relaying requests to the upstream service.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'EXPLAIN_LOGIN_AGAIN') {
+    process.stdout.write('\\n> ' + prompt + '\\nPlease log in again to refresh the session.\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Please log in again to refresh the session.' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_LOGIN_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample CLI output:\\nPress ENTER to login...\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample CLI output:\\nPress ENTER to login...' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_REFUSAL_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nExample error output:\\nRequest blocked by usage policy\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Example error output:\\nRequest blocked by usage policy' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_LOGIN_BOX_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample login dialog:\\n┌─────────────────────────┐\\n│ Login                   │\\n│ Press ENTER to login... │\\n└─────────────────────────┘\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample login dialog: Press ENTER to login...' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_ERROR_BOX_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample error dialog:\\n┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample error dialog: Request blocked by usage policy' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'MODAL_LOGIN_ONLY') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[HFreebuff\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'MODAL_LOGIN_BOX') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H┌─────────────────────────┐\\n│ Login                   │\\n│ Press ENTER to login... │\\n└─────────────────────────┘\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL_BOX') {
+    setTimeout(() => {
+      process.stdout.write('\\n┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL_BOX_WITH_COMPOSER') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[H┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\nAdd to the current task (/ for commands)\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL_STATUS') {
+    setTimeout(() => {
+      process.stdout.write('\\nError: Request blocked by usage policy\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_FREEBUFF_RELAY_REFUSAL') {
+    setTimeout(() => {
+      process.stdout.write('\\nFreebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'DEADLINE_LOGIN' || prompt === 'Say hello in one short sentence.') {
+    // >16 KiB of full-screen redraw noise followed by generic 401/Unauthorized screen so only abort teardown classifies it.
+    process.stdout.write('R'.repeat(20000));
+    process.stdout.write('\\x1b[2J\\x1b[HAuthentication required: HTTP 401 unauthorized\\n');
+    return;
+  }
+  if (prompt.includes('USER_CANCEL')) {
+    process.stdout.write('\\n> ' + prompt + '\\nWorking...\\n');
+    return;
+  }
+  process.stdout.write('\\n> ' + prompt + '\\n');
+  setTimeout(() => {
+    writeChat([
+      { variant: 'user', content: prompt },
+      { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'echoed ok' }], isComplete: true }
+    ]);
+  }, 150);
+});
+`;
+  const { source } = await setupTransport({
+    type: 'pty-tui',
+    args: [],
+    readyPattern: 'Enter a coding task',
+    settleMs: 100,
+    submit: 'bracketed-paste',
+    output: { ...freebuffOutput, errorPath: 'last.userError' },
+    errors: {
+      quota: '0/\\d+ hours? remaining|no (free )?hours? (left|remaining)|daily limit|out of free time',
+      loggedOut: 'Press ENTER to login|not logged in|log ?in again',
+      refused: 'usage policy|relaying requests|did not send this message|403|forbidden|refused'
+    }
+  }, fixture, realBwrap!, 120000, undefined, { mcpToolProxy: { type: 'freebuff-client' } });
+  const readTool = [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
+  try {
+    // 1) Delayed healthy replies mentioning provider-like prose or quoting CLI lines
+    // ("Press ENTER to login...", "Request blocked by usage policy", "HTTP 403 Forbidden",
+    // "not logged in", "daily limit", "relaying requests", "please log in again to refresh")
+    // must succeed without false-positiving as refused, logged_out, or quota.
+    for (const [prompt, expected] of [
+      ['EXPLAIN_403', 'HTTP 403 Forbidden'],
+      ['EXPLAIN_NOT_LOGGED_IN', 'not logged in'],
+      ['EXPLAIN_DAILY_LIMIT', 'daily limit'],
+      ['EXPLAIN_RELAYING', 'relaying requests'],
+      ['EXPLAIN_LOGIN_AGAIN', 'Please log in again to refresh the session'],
+      ['QUOTE_LOGIN_REPLY', 'Press ENTER to login...'],
+      ['QUOTE_REFUSAL_REPLY', 'Request blocked by usage policy'],
+      ['QUOTE_LOGIN_BOX_REPLY', 'Sample login dialog'],
+      ['QUOTE_ERROR_BOX_REPLY', 'Sample error dialog']
+    ] as const) {
+      const explained = await source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(10000)
+      );
+      expect(explained.text, prompt).toContain(expected);
+    }
+
+    // 1b) Paired provider status/error panels and banners fast-fail as refused (unsafe replay),
+    // including when Freebuff's active composer placeholder is visible beside the Error box.
+    for (const prompt of ['LIVE_POLICY_REFUSAL_BOX', 'LIVE_POLICY_REFUSAL_BOX_WITH_COMPOSER', 'LIVE_POLICY_REFUSAL_STATUS', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
+      const refusalStarted = performance.now();
+      await expect(source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(15000)
+      ), prompt).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(performance.now() - refusalStarted, prompt).toBeLessThan(8000);
+    }
+
+    // 2) Healthy prompt mentioning "not logged in" succeeds when echoed on screen.
+    const normal = await source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'why does my app say not logged in?' }] },
+      AbortSignal.timeout(10000)
+    );
+    expect(normal.text).toBe('echoed ok');
+
+    // 3) Paired login modal screens fast-fail as logged_out well before the caller deadline
+    // (modal takeover, boxed login modal, invalid-key modal, partial reply replaced by login screen, and login-worded prompt).
+    for (const prompt of [
+      'MODAL_LOGIN_ONLY',
+      'MODAL_LOGIN_BOX',
+      'EXPIRED_LOGIN',
+      'PARTIAL_THEN_LOGIN',
+      'PARTIAL_THEN_SIMPLE_LOGIN',
+      'Why does my app say Please log in again? EXPIRED'
+    ]) {
+      const started = performance.now();
+      await expect(source.complete(
+        { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
+        AbortSignal.timeout(15000)
+      ), prompt).rejects.toMatchObject({ code: 'logged_out' });
+      expect(performance.now() - started, prompt).toBeLessThan(8000);
+    }
+
+    // 4) Direct text turn hitting caller deadline preserves logged_out from rendered screen (past >16 KiB redraw noise).
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
+      AbortSignal.timeout(1200)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+
+    // 5) Native tool turn (freebuff-client via McpToolProxy) hitting caller deadline also preserves logged_out.
+    await expect(source.complete(
+      { model: 'local', cwd: '/', stream: false, sessionId: 'tool-deadline', tools: readTool, messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] },
+      AbortSignal.timeout(1200)
+    )).rejects.toMatchObject({ code: 'logged_out' });
+
+    // 6) Maintenance check hitting deadline preserves { outcome: 'failed', code: 'logged_out' } (not deferred cancelled).
+    const sources = new Sources([source], undefined, new Set(), 1200);
+    const maintenanceResult = await sources.check(source.id, new AbortController().signal);
+    expect(maintenanceResult).toEqual({ outcome: 'failed', code: 'logged_out' });
+
+    // 7) Genuine cancellation propagates the cancel reason on text turn, native tool turn, and maintenance check (even on unauthorized screen).
+    for (const [label, run] of [
+      ['text', (sig: AbortSignal) => source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] }, sig)],
+      ['native-tool', (sig: AbortSignal) => source.complete({ model: 'local', cwd: '/', stream: false, sessionId: 'tool-cancel', tools: readTool, messages: [{ role: 'user', content: 'DEADLINE_LOGIN' }] }, sig)],
+      ['maintenance', (sig: AbortSignal) => new Sources([source]).check(source.id, sig)]
+    ] as const) {
+      const cancel = new AbortController();
+      const cancelReason = new Error(`user cancelled ${label}`);
+      setTimeout(() => cancel.abort(cancelReason), 600);
+      await expect(run(cancel.signal), label).rejects.toBe(cancelReason);
+    }
+  } finally {
+    await source.close();
+  }
+}, 45000);
 
 it('throws generic MCP transport mismatch on non-config-file oneshot MCP and delegates Freebuff refusals to hook', async () => {
   const dir = await makeTemp('grunt-session-mismatch-');

@@ -1,11 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
-import { currentDiagnosticContext, diagnosticFinishReasons, providerFailureCauses, providerFinishReasons } from './diagnostic-types.js';
+import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { diagnosticErrors, ProviderFailureCause, SafeDiagnosticMetadata } from './diagnostic-types.js';
+import { asRecord } from './plain-object.js';
 
-export { providerFailureCauses };
-export type { ProviderFailureCause };
 export type ErrorCode = typeof diagnosticErrors[number];
 
 export class SourceError extends Error {
@@ -100,6 +99,12 @@ export function replayTimeout(message: string, safe: boolean) {
   const error = new SourceError('timeout', message);
   error.replay = safe ? 'safe' : 'unsafe';
   return error;
+}
+
+export function isTimeoutAbortReason(reason: unknown): boolean {
+  if (reason instanceof SourceError && reason.code === 'timeout') return true;
+  return reason !== null && typeof reason === 'object' && 'name' in reason
+    && (reason as { name?: unknown }).name === 'TimeoutError';
 }
 
 // Keep observation-only timeouts separate from failure signatures used by routing.
@@ -220,11 +225,9 @@ function positiveSafeInt(value: unknown): number | undefined {
 
 export function extractCatalogTokenLimits(offer: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
   if (!offer) return undefined;
-  const record = (value: unknown): Record<string, unknown> =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const topProvider = record(offer.top_provider);
-  const limits = record(offer.limits);
-  const limit = record(offer.limit);
+  const topProvider = asRecord(offer.top_provider);
+  const limits = asRecord(offer.limits);
+  const limit = asRecord(offer.limit);
   const first = (...values: unknown[]) => {
     for (const value of values) {
       const parsed = positiveSafeInt(value);
@@ -237,18 +240,18 @@ export function extractCatalogTokenLimits(offer: Record<string, unknown> | undef
     offer.context_window,
     offer.max_context_length,
     offer.max_model_len,
-    topProvider.context_length,
-    limits.context,
-    limit.context
+    topProvider?.context_length,
+    limits?.context,
+    limit?.context
   );
   const maxOutputTokens = first(
     offer.max_output_tokens,
     offer.max_completion_tokens,
     offer.max_tokens,
-    topProvider.max_completion_tokens,
-    topProvider.max_output_tokens,
-    limits.output,
-    limit.output
+    topProvider?.max_completion_tokens,
+    topProvider?.max_output_tokens,
+    limits?.output,
+    limit?.output
   );
   if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
   return {
@@ -407,12 +410,9 @@ export function validReasoningTokens(value: unknown): number | undefined {
 }
 
 export function extractReasoningTokens(usage: unknown): number | undefined {
-  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
-  const u = usage as Record<string, unknown>;
-  const record = (value: unknown): Record<string, unknown> =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const details = record(u.completion_tokens_details ?? u.output_tokens_details);
-  return validReasoningTokens(details.reasoning_tokens);
+  const u = asRecord(usage);
+  const details = asRecord(u?.completion_tokens_details ?? u?.output_tokens_details);
+  return validReasoningTokens(details?.reasoning_tokens);
 }
 
 export function lengthLimited(reason: unknown) {
@@ -430,13 +430,11 @@ export function validCachedInputTokens(value: unknown, inputTokens?: number): nu
 // Read measured cache-read input tokens from provider usage aliases without ever summing them.
 // Contradictory, negative, non-integer, or over-total values are omitted as unknown.
 export function extractCachedInputTokens(usage: unknown, inputTokens?: number): number | undefined {
-  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
-  const u = usage as Record<string, unknown>;
-  const record = (value: unknown): Record<string, unknown> =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const u = asRecord(usage);
+  if (!u) return undefined;
   const candidates = [
-    record(u.prompt_tokens_details).cached_tokens,
-    record(u.input_tokens_details).cached_tokens,
+    asRecord(u.prompt_tokens_details)?.cached_tokens,
+    asRecord(u.input_tokens_details)?.cached_tokens,
     u.prompt_cache_hit_tokens
   ].filter(value => value !== undefined && value !== null);
   if (!candidates.length) return undefined;
@@ -467,10 +465,8 @@ export function extractUsageCounts(usage: unknown): UsageCounts | undefined {
   const inputTokens = nonNegativeSafeInt(u.prompt_tokens) ?? nonNegativeSafeInt(u.input_tokens) ?? nonNegativeSafeInt(u.inputTokens);
   const outputTokens = nonNegativeSafeInt(u.completion_tokens) ?? nonNegativeSafeInt(u.output_tokens) ?? nonNegativeSafeInt(u.outputTokens);
   if (inputTokens === undefined || outputTokens === undefined) return undefined;
-  const record = (value: unknown): Record<string, unknown> =>
-    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const hasNestedCached = record(u.prompt_tokens_details).cached_tokens !== undefined
-    || record(u.input_tokens_details).cached_tokens !== undefined
+  const hasNestedCached = asRecord(u.prompt_tokens_details)?.cached_tokens !== undefined
+    || asRecord(u.input_tokens_details)?.cached_tokens !== undefined
     || u.prompt_cache_hit_tokens !== undefined;
   const cachedInputTokens = hasNestedCached
     ? extractCachedInputTokens(u, inputTokens)
@@ -564,8 +560,6 @@ export function subtractUsageCounts(
   };
 }
 
-export { createJsonUsageScanner, extractJsonErrorFields, extractJsonErrorFieldsFromObject } from './wire-inspection.js';
-export type { ExtractedJsonError, JsonUsageScanner, JsonUsageScannerResult } from './wire-inspection.js';
 
 // An unfinished tool call cannot be executed. Keep visible text and measured usage.
 export function truncatedCompletion(
@@ -695,6 +689,8 @@ export interface Source {
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
   metadataOnlyMaintenance?: boolean | undefined;
+  // Terminal/PTY sources inspect their rendered screen during abort teardown to classify provider errors.
+  classifiesAbortError?: boolean | undefined;
   // Adapters may report meaningful output for latency observations.
   reportsOutput?: boolean;
   reportsProgress?: boolean;

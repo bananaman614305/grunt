@@ -1,10 +1,11 @@
+import { asRecord } from './local/plain-object.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { BENCHMARK_BOARDS, modelRecordWarnings, type BenchmarkBoard, type ModelRecord } from './model-gate.js';
 import {
   PUBLISHED_PATTERN, adapterErrors, bundledModels, findBundledOpenAiRoute,
-  publishedRegistry, record, requiresV5Transport, resolveRegistryMigrations,
+  publishedRegistry, requiresV5Transport, resolveRegistryMigrations,
   validateRegistry, readRegistryFile, withMcpToolProxies, type Adapter, type Registry
 } from './registry.js';
 
@@ -13,7 +14,7 @@ const LEGACY_STABLE_ADAPTERS = new Set(['opencode', 'zro', 'tokenharbor', 'runcr
 const legacyTierOf = (id: string): 'stable' | 'experimental' => LEGACY_STABLE_ADAPTERS.has(id) ? 'stable' : 'experimental';
 
 export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
-  const overlay = record(value);
+  const overlay = asRecord(value);
   if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
     throw new Error('Invalid v5 app registry');
   }
@@ -22,7 +23,7 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
   if (typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
     || !Number.isFinite(Date.parse(overlay.published))
     || entries.some(entry => {
-      const item = record(entry);
+      const item = asRecord(entry);
       return !item || Object.hasOwn(item, 'tier') || Object.hasOwn(item, 'weight') || Object.hasOwn(item, 'modelFamilies')
         || adapterErrors(entry).length || !requiresV5Transport(entry as Adapter);
     })) {

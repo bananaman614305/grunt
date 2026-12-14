@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import type { DeclarativeAppInstaller } from '../registry.js';
+import { isRecord } from './plain-object.js';
 
 const MAX_VAULT_BYTES = 512 * 1024;
 const VAULT_LOCK_TIMEOUT_MS = 10_000;
@@ -16,30 +17,43 @@ const SHA256_HEX = /^[a-f0-9]{64}$/;
  * for inference. Keeping this allowlist strict prevents a misconfigured or
  * tampered grant from sending a provider API key to an untrusted host.
  */
-export const PROVIDER_DIRECT_ORIGINS = {
-  beatapi: ['https://api.beatapi.io'],
-  pollinations: ['https://gen.pollinations.ai'],
-  zro: ['https://zro.moonmath.ai'],
-  tokenharbor: ['https://tokenharbor.ai'],
-  runcrate: ['https://api.runcrate.ai'],
-  nvidia: ['https://integrate.api.nvidia.com'],
-  kilo: ['https://api.kilo.ai', 'https://ai-gateway.kilo.ai'],
-  kenari: ['https://kenari.id'],
-  numes: ['https://api.numes.ai'],
-  goedel: ['https://api.goedelmachines.com'],
-  crowllm: ['https://crowllm.com'],
-  fikra: ['https://api.fikraapi.co.ke'],
-  openference: ['https://api.openference.com'],
-  darus: ['https://gtw.ai.id'],
-  'aperture-ai': ['https://www.aperture-ai.run', 'https://aperture-ai.run'],
-  millionseek: ['https://100milionseek.top'],
-  ifm: ['https://api.ifm.ai'],
-  cloudflare: ['https://api.cloudflare.com'],
-  gemini: ['https://generativelanguage.googleapis.com'],
-  groq: ['https://api.groq.com'],
-  cerebras: ['https://api.cerebras.ai'],
-  ccode: ['https://api.ccode.si']
-} as const satisfies Record<string, readonly string[]>;
+interface VaultProviderOrigins {
+  origins: readonly string[];
+  legacyOrigins?: readonly string[];
+  requireEnvOrigin?: boolean;
+}
+
+const vaultProviders = {
+  beatapi: { origins: ['https://api.beatapi.io'] },
+  pollinations: { origins: ['https://gen.pollinations.ai'] },
+  zro: { origins: ['https://zro.moonmath.ai'] },
+  tokenharbor: { origins: ['https://tokenharbor.ai'] },
+  runcrate: { origins: ['https://api.runcrate.ai'] },
+  nvidia: { origins: ['https://integrate.api.nvidia.com'] },
+  kilo: { origins: ['https://api.kilo.ai', 'https://ai-gateway.kilo.ai'] },
+  kenari: { origins: ['https://kenari.id'] },
+  numes: { origins: ['https://api.numes.ai'] },
+  goedel: { origins: ['https://api.goedelmachines.com'] },
+  crowllm: { origins: ['https://crowllm.com'] },
+  fikra: { origins: ['https://api.fikraapi.co.ke'] },
+  openference: { origins: ['https://api.openference.com'] },
+  // Old entries remain listable and replaceable. Grants require the current origin.
+  darus: { origins: ['https://gtw.ai.id'], legacyOrigins: ['https://gateway.darusalfatah.id'], requireEnvOrigin: true },
+  'aperture-ai': { origins: ['https://www.aperture-ai.run', 'https://aperture-ai.run'] },
+  millionseek: { origins: ['https://100milionseek.top'] },
+  ifm: { origins: ['https://api.ifm.ai'] },
+  cloudflare: { origins: ['https://api.cloudflare.com'] },
+  gemini: { origins: ['https://generativelanguage.googleapis.com'] },
+  groq: { origins: ['https://api.groq.com'] },
+  cerebras: { origins: ['https://api.cerebras.ai'] },
+  ccode: { origins: ['https://api.ccode.si'] }
+} as const satisfies Record<string, VaultProviderOrigins>;
+
+export type VaultProvider = keyof typeof vaultProviders;
+const providerOrigins: Readonly<Record<VaultProvider, VaultProviderOrigins>> = vaultProviders;
+export const PROVIDER_DIRECT_ORIGINS = Object.fromEntries<readonly string[]>(
+  Object.entries(vaultProviders).map(([provider, config]) => [provider, config.origins])
+) as Readonly<Record<VaultProvider, readonly string[]>>;
 
 // A downloaded registry can describe the sign-in screen. These local pins
 // control which exact CLI package versions can receive an existing vault key.
@@ -47,11 +61,9 @@ const terminalVaultPackages: Readonly<Partial<Record<VaultProvider, { package: s
   ccode: { package: '@ccode-si/cli', bin: 'ccode', version: '1.12.3' }
 };
 
-// Darus moved gateways. Entries and env keys for the former origin stay
-// listable and replaceable but never resolve to a grant.
-const LEGACY_DARUS_ORIGIN = 'https://gateway.darusalfatah.id';
-const isLegacyDarusOrigin = (provider: VaultProvider, origin: string | undefined) =>
-  provider === 'darus' && origin === LEGACY_DARUS_ORIGIN;
+function isLegacyOrigin(provider: VaultProvider, origin: string | undefined): boolean {
+  return origin !== undefined && providerOrigins[provider].legacyOrigins?.includes(origin) === true;
+}
 
 /**
  * Exact pinned HTTPS origins a provider's local vault key is allowed to call
@@ -65,7 +77,6 @@ export const PROVIDER_VERIFICATION_ORIGINS: Partial<Record<VaultProvider, readon
   runcrate: ['https://www.runcrate.ai']
 };
 
-export type VaultProvider = keyof typeof PROVIDER_DIRECT_ORIGINS;
 export type VaultEntrySource = 'local' | 'squire' | 'import';
 
 export interface VaultEntry {
@@ -93,11 +104,8 @@ interface VaultStore {
   providers: Partial<Record<VaultProvider, VaultEntry>>;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value);
-
 export function isVaultProvider(value: string): value is VaultProvider {
-  return Object.hasOwn(PROVIDER_DIRECT_ORIGINS, value);
+  return Object.hasOwn(vaultProviders, value);
 }
 
 export function assertVaultProvider(value: string): VaultProvider {
@@ -106,7 +114,7 @@ export function assertVaultProvider(value: string): VaultProvider {
 }
 
 export function providerDirectOrigins(provider: VaultProvider): readonly string[] {
-  return PROVIDER_DIRECT_ORIGINS[assertVaultProvider(provider)];
+  return providerOrigins[assertVaultProvider(provider)].origins;
 }
 
 export function providerVerificationOrigins(provider: VaultProvider): readonly string[] {
@@ -227,7 +235,7 @@ function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
   if (!isRecord(value)) throw new Error('Invalid local vault entry');
   const api_key = validateVaultToken(value.api_key);
   const storedOrigin = typeof value.origin === 'string' ? value.origin : '';
-  const origin = isLegacyDarusOrigin(provider, storedOrigin)
+  const origin = isLegacyOrigin(provider, storedOrigin)
     ? storedOrigin : validateDirectOrigin(provider, storedOrigin);
   const source = value.source;
   if (source !== 'local' && source !== 'squire' && source !== 'import') {
@@ -325,8 +333,7 @@ export function readVaultEnvGrant(
   const rawKey = gruntEnv(`VAULT_${slug}_KEY`, env);
   if (rawKey === undefined || rawKey === '') return undefined;
   const rawOrigin = gruntEnv(`VAULT_${slug}_ORIGIN`, env);
-  // An unscoped Darus environment key previously meant the former gateway.
-  if (id === 'darus' && (!rawOrigin || isLegacyDarusOrigin(id, directHttpsOrigin(rawOrigin)))) return undefined;
+  if (rawOrigin ? isLegacyOrigin(id, directHttpsOrigin(rawOrigin)) : providerOrigins[id].requireEnvOrigin) return undefined;
   const token = validateVaultToken(rawKey);
   const base_url = validateDirectOrigin(id, rawOrigin || defaultProviderOrigin(id));
   return { base_url, token, source: 'env' };
@@ -361,7 +368,7 @@ export async function readVaultGrant(
   const fromEnv = readVaultEnvGrant(id, env);
   if (fromEnv) return fromEnv;
   const entry = await readVaultEntry(id, directory);
-  if (!entry || isLegacyDarusOrigin(id, entry.origin)) return undefined;
+  if (!entry || isLegacyOrigin(id, entry.origin)) return undefined;
   return { base_url: entry.origin, token: entry.api_key, source: entry.source };
 }
 
@@ -466,7 +473,7 @@ export async function listVaultEntries(
       updated_at: entry.updated_at
     });
   }
-  for (const provider of Object.keys(PROVIDER_DIRECT_ORIGINS) as VaultProvider[]) {
+  for (const provider of Object.keys(vaultProviders) as VaultProvider[]) {
     const fromEnv = readVaultEnvGrant(provider, env);
     if (fromEnv) {
       summaries.set(provider, {

@@ -412,7 +412,7 @@ describe('dependency-hints', () => {
 
       const status = new SourceStatus(['zro']);
       status.setSetupFailure('zro', 'Squire unavailable');
-      expect(status.routeProblem('zro')).toContain(SQUIRE_CONNECT_COMMAND);
+      expect(status.routeProblem('zro')).toContain('npx usegrunt setup');
       status.setSetupFailure('zro', 'required software unavailable');
       expect(status.routeProblem('zro')).toContain('usegrunt add zro');
 

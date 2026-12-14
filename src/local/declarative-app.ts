@@ -57,6 +57,7 @@ import {
   addUsageCounts,
   completionEnding,
   isHostedSearchToolType,
+  isTimeoutAbortReason,
   noModelRefusal,
   preventReplay,
   replayTimeout,
@@ -238,6 +239,10 @@ export class DeclarativeApp implements Source {
 
   get inferenceOnly(): boolean {
     return this.entry()?.declarativeApp.execution === 'inference';
+  }
+
+  get classifiesAbortError(): boolean {
+    return this.entry()?.declarativeApp.transport.type === 'pty-tui';
   }
 
   signupBackedOff(): Promise<boolean> {
@@ -812,10 +817,16 @@ export class DeclarativeApp implements Source {
         }
       }
     } catch (error) {
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
-      if (signal.aborted && !(transportType === 'pty-tui' && error instanceof SourceError && ['quota', 'logged_out', 'refused'].includes(error.code))) {
-        throw replayTimeout(`${this.id} request timed out`, !dispatched);
+      const ptyTerminalError = transportType === 'pty-tui'
+        && error instanceof SourceError
+        && ['quota', 'logged_out', 'refused'].includes(error.code);
+      if (caller.aborted && !isTimeoutAbortReason(caller.reason)) caller.throwIfAborted();
+      if (!ptyTerminalError) {
+        caller.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
+        if (signal.aborted) {
+          throw replayTimeout(`${this.id} request timed out`, !dispatched);
+        }
       }
       if (execution === 'delegated' && dispatched) throw preventReplay(error, `${this.id} failed after dispatch`);
       if (error instanceof SourceError) throw error;

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { MAX_REASONING_ONLY_MS, readPromotionalStream } from './promotional-api.js';
+import { MAX_REASONING_ONLY_MS, readOpenAiStream } from './openai-stream.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
@@ -44,6 +44,14 @@ const frames = () => [
   { choices: [], usage: { prompt_tokens: 200123, completion_tokens: 2 } }
 ];
 const streamResponse = (body = sse(frames())) => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+
+it.each([true, false])('rejects duplicate IDs across streamed tool-call indexes (strict arguments: %s)', async strictToolArgs => {
+  const tool_calls = [0, 1].map(index => ({ index, id: 'duplicate', type: 'function', function: { name: 'read', arguments: '{}' } }));
+  const response = streamResponse(sse([{ choices: [{ index: 0, delta: { tool_calls }, finish_reason: 'tool_calls' }] }]));
+  const failure = vi.fn();
+  await expect(readOpenAiStream(response, undefined, AbortSignal.timeout(1000), { failure, strictToolArgs })).rejects.toThrow();
+  expect(failure).toHaveBeenCalledWith('response_tools');
+});
 // The incident journal kept HTTP 200 and the model, while the chat kept the notice.
 // Reconstruct the SSE envelope around the available notice excerpt.
 const billingNotice = '# Add credits to continue — Openference.com\n\n'
@@ -154,7 +162,7 @@ it('assembles native tool arguments across UTF-8 and SSE chunk boundaries', asyn
   ]);
   const bytes = new TextEncoder().encode(body);
   const response = new Response(new ReadableStream({ start(controller) { for (const byte of bytes) controller.enqueue(new Uint8Array([byte])); controller.close(); } }), { headers: { 'Content-Type': 'text/event-stream' } });
-  await expect(readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).resolves.toEqual({
+  await expect(readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).resolves.toEqual({
     text: '', calls: [{ id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{"ok":"✓"}' } }], inputTokens: 21, outputTokens: 6
   });
 });
@@ -164,12 +172,12 @@ it.each([
   sse([...frames(), { error: { message: 'synthetic secret error' } }]),
   sse([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { content: 'No' }, finish_reason: 'content_filter' }] }])
 ])('rejects truncated, mismatched and failed SSE', async body => {
-  await expect(readPromotionalStream(streamResponse(body), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
+  await expect(readOpenAiStream(streamResponse(body), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 it('aborts a stalled SSE reader', async () => {
   const controller = new AbortController();
   const response = new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } });
-  const pending = readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, controller.signal);
+  const pending = readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, controller.signal);
   controller.abort();
   await expect(pending).rejects.toBeDefined();
 });
@@ -185,7 +193,7 @@ it('reports meaningful reasoning, content and tool fragments, excluding heartbea
     { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
   ]);
   const observe = { failure: vi.fn(), cleanup: vi.fn(), progress };
-  await expect(readPromotionalStream(streamResponse(body), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(1000), observe))
+  await expect(readOpenAiStream(streamResponse(body), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(1000), observe))
     .resolves.toMatchObject({ text: 'Answer', calls: [{ id: 'call_1' }] });
   expect(progress).toHaveBeenCalledTimes(3);
 });
@@ -308,7 +316,7 @@ it('Openference maintenance retains the free-price guard', async () => {
 it.each(['length', 'tool_calls'])('rejects incomplete function JSON with finish %s', async finish => {
   const response = streamResponse(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0,
     delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write_file', arguments: '{"path":' } }] }, finish_reason: finish }] }]));
-  const reply = readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  const reply = readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
   if (finish === 'length') await expect(reply).resolves.toEqual({ text: '', finishReason: 'length' });
   else await expect(reply).rejects.toBeDefined();
 });
@@ -429,7 +437,7 @@ it('preserves streamed prose with a billing heading and no account notice', asyn
     { model: openference.model, choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] }
   ]));
   const onText = vi.fn();
-  await expect(readPromotionalStream(response, openference.model, AbortSignal.timeout(1000), {
+  await expect(readOpenAiStream(response, openference.model, AbortSignal.timeout(1000), {
     text: onText, failure: vi.fn(), cleanup: vi.fn()
   })).resolves.toMatchObject({ text });
   expect(onText).toHaveBeenCalledExactlyOnceWith(text);
@@ -504,17 +512,17 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
     { choices: [{ index: 0, delta: {}, finish_reason: finish }] },
     { choices: [], usage: { prompt_tokens: 3, completion_tokens: 4, completion_tokens_details: { reasoning_tokens: 2 } } }
   ]), { headers: { 'Content-Type': 'text/event-stream' } });
-  const stopped = await readPromotionalStream(stream('stop'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  const stopped = await readOpenAiStream(stream('stop'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
   expect(endingOf(stopped)).toEqual({ finish: 'stop', providerFinish: 'stop', toolCalls: false, reasoningTokens: 2 });
   expect(stopped).toEqual({ text: 'Hello', inputTokens: 3, outputTokens: 4 });
-  await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
+  await expect(readOpenAiStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 
 it('reports safe streamCause sub-causes for non-SSE headers, post-DONE payloads, upstream error events and invalid terminal finishes', async () => {
   const model = PROMOTIONAL_PROVIDERS.openference.model;
   const captureCause = async (response: Response, allowAnyFinishReason = false) => {
     const failure = vi.fn();
-    await expect(readPromotionalStream(response, model, AbortSignal.timeout(2000), {
+    await expect(readOpenAiStream(response, model, AbortSignal.timeout(2000), {
       failure, cleanup: () => {}, allowAnyFinishReason
     })).rejects.toBeDefined();
     return failure.mock.calls[0];
@@ -623,7 +631,7 @@ it('aborts a stalled stream that emitted only a single reasoning chunk when the 
     controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
       choices: [{ index: 0, delta: { reasoning: 'Initial thought' }, finish_reason: null }] }], false)));
   }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
-  const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+  const error = await readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
     failure, cleanup, maxReasoningOnlyMs: 60
   }).catch(err => err);
   expect(error).toBeInstanceOf(SourceError);
@@ -650,7 +658,7 @@ it.each(['content', 'tool_calls'] as const)('allows reasoning that transitions t
     }
     controller.close();
   } }), { headers: { 'Content-Type': 'text/event-stream' } });
-  const reply = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+  const reply = await readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
     failure: vi.fn(), cleanup: vi.fn(), maxReasoningOnlyMs: 70
   });
   if (mode === 'content') expect(reply).toMatchObject({ text: 'Answer complete.' });
@@ -674,7 +682,7 @@ it('keeps the reasoning-only deadline armed after an index-only or empty tool fr
     }, 15);
   }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
   try {
-    const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+    const error = await readOpenAiStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
       failure, cleanup, maxReasoningOnlyMs: 75
     }).catch(err => err);
     expect(error).toBeInstanceOf(SourceError);
@@ -687,7 +695,7 @@ it('keeps the reasoning-only deadline armed after an index-only or empty tool fr
 });
 
 it('preserves streamed reasoning_content and reasoning on Completion and omits reasoning when absent or empty', async () => {
-  const withReasoningContent = await readPromotionalStream(streamResponse(sse([
+  const withReasoningContent = await readOpenAiStream(streamResponse(sse([
     { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'First ' }, finish_reason: null }] },
     { choices: [{ index: 0, delta: { reasoning_content: 'step.' }, finish_reason: null }] },
     { choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] },
@@ -696,7 +704,7 @@ it('preserves streamed reasoning_content and reasoning on Completion and omits r
   expect(withReasoningContent).toEqual({ text: 'Done.', reasoning: 'First step.', inputTokens: 10, outputTokens: 8 });
   expect(endingOf(withReasoningContent)?.reasoningTokens).toBe(5);
 
-  const withAltFieldAndTools = await readPromotionalStream(streamResponse(sse([
+  const withAltFieldAndTools = await readOpenAiStream(streamResponse(sse([
     { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: '', reasoning: 'Check file.' }, finish_reason: null }] },
     { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_r1', type: 'function', function: { name: 'ready', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }
   ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
@@ -706,13 +714,13 @@ it('preserves streamed reasoning_content and reasoning on Completion and omits r
     calls: [{ id: 'call_r1', type: 'function', function: { name: 'ready', arguments: '{}' } }]
   });
 
-  const withoutReasoning = await readPromotionalStream(streamResponse(sse([
+  const withoutReasoning = await readOpenAiStream(streamResponse(sse([
     { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: '', content: 'Plain' }, finish_reason: 'stop' }] }
   ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
   expect(withoutReasoning).toEqual({ text: 'Plain' });
   expect(withoutReasoning).not.toHaveProperty('reasoning');
 
-  const truncatedWithReasoning = await readPromotionalStream(streamResponse(sse([
+  const truncatedWithReasoning = await readOpenAiStream(streamResponse(sse([
     { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'Half thought' }, finish_reason: null }] },
     { choices: [{ index: 0, delta: { content: 'Partial' }, finish_reason: 'length' }] }
   ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
@@ -762,7 +770,7 @@ it('defers liveness acceptance while buffering a possible quota notice and accep
 
   // 1. Buffered quota notice never calls accept() before throwing completionQuotaError.
   const quotaErr = await withProviderLiveness(hooks, () =>
-    readPromotionalStream(billingStream(), openference.model, controller.signal)
+    readOpenAiStream(billingStream(), openference.model, controller.signal)
   ).catch(error => error);
   expect(quotaErr).toBeInstanceOf(SourceError);
   expect(quotaErr).toMatchObject({ code: 'quota', diagnostics: { httpStatus: 200, failureReason: 'completion_billing' } });
@@ -793,7 +801,7 @@ it('defers liveness acceptance while buffering a possible quota notice and accep
     }), { headers: { 'Content-Type': 'text/event-stream' } });
 
     const pending = withProviderLiveness(hooks, () =>
-      readPromotionalStream(proseStream, openference.model, controller.signal)
+      readOpenAiStream(proseStream, openference.model, controller.signal)
     );
     await vi.advanceTimersByTimeAsync(10);
     expect(accept).toHaveBeenCalledTimes(1);
@@ -810,7 +818,7 @@ it('defers liveness acceptance while buffering a possible quota notice and accep
 
 it('marks pre-output post-200 SSE busy/quota error_event frames replay-safe without poisoning routing', async () => {
   const controller = new AbortController();
-  const busyError = await readPromotionalStream(streamResponse(sse([
+  const busyError = await readOpenAiStream(streamResponse(sse([
     { error: { code: 'upstream_busy', retry_after_s: 12, message: 'PRIVATE_BUSY' } }
   ], false)), openference.model, controller.signal).catch(error => error);
   expect(busyError).toBeInstanceOf(SourceError);
