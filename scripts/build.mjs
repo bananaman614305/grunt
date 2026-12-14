@@ -1,7 +1,8 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 // The write-only PostHog project key for release builds (docs/router.md#4-usage-telemetry).
@@ -26,7 +27,8 @@ async function bundleDaemon(outfile) {
       GRUNT_OPENAI_ROUTES: await readFile('registry/openai-routes.json', 'utf8'),
       GRUNT_DAEMON_BUNDLE: 'true',
       GRUNT_BUNDLED_VERSION: JSON.stringify(version),
-      GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey)
+      GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey),
+      GRUNT_OPENCODE_RUNTIME_PLUGIN: JSON.stringify(await readFile(new URL('../src/local/opencode-runtime-plugin.mjs', import.meta.url), 'utf8'))
     },
     banner: { js: "import { createRequire as gruntCreateRequire } from 'node:module'; const require = gruntCreateRequire(import.meta.url);" },
   });
@@ -39,29 +41,39 @@ if (process.argv[2] === '--daemon-only') {
   process.exit(0);
 }
 
-await rm('dist', { recursive: true, force: true });
-execFileSync(process.execPath, [fileURLToPath(import.meta.resolve('typescript/bin/tsc'))], { stdio: 'inherit' });
-await copyFile('src/local/grunt-session.js', 'dist/local/grunt-session.js');
+const outDir = process.argv[2] === '--out-dir' ? process.argv[3] : 'dist';
+if (!outDir || (process.argv[2] !== undefined && process.argv[2] !== '--out-dir')) {
+  throw new Error('Usage: node scripts/build.mjs [--out-dir <dir> | --daemon-only <outfile>]');
+}
+const distImport = rel => import(pathToFileURL(resolve(outDir, rel)).href);
+
+await rm(outDir, { recursive: true, force: true });
+execFileSync(process.execPath, [
+  fileURLToPath(import.meta.resolve('typescript/bin/tsc')),
+  ...(outDir === 'dist' ? [] : ['--outDir', outDir])
+], { stdio: 'inherit' });
+await copyFile('src/local/grunt-session.js', join(outDir, 'local/grunt-session.js'));
+await copyFile('src/local/opencode-runtime-plugin.mjs', join(outDir, 'local/opencode-runtime-plugin.mjs'));
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.
-if (posthogKey) await writeFile('dist/local/telemetry-key.js', `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
-await bundleDaemon('dist/local/daemon.mjs');
-const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await import('../dist/local/pi-audit-bundle.js');
-await writeFile(`dist/local/${PI_AUDIT_MODULE_FILE}`, await bundlePiAudit());
-const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await import('../dist/local/pi-context-bundle.js');
-await writeFile(`dist/local/${PI_CONTEXT_MODULE_FILE}`, await bundlePiContext());
-const { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } = await import('../dist/local/pi-receipts-bundle.js');
-await writeFile(`dist/local/${PI_RECEIPTS_MODULE_FILE}`, await bundlePiReceipts());
-const { bundlePiTools, copyPiGrammars, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR } = await import('../dist/local/pi-tools-bundle.js');
-await writeFile(`dist/local/${PI_TOOLS_MODULE_FILE}`, await bundlePiTools());
-await copyPiGrammars(`dist/local/${PI_GRAMMARS_DIR}`);
+if (posthogKey) await writeFile(join(outDir, 'local/telemetry-key.js'), `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
+await bundleDaemon(join(outDir, 'local/daemon.mjs'));
+const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await distImport('local/pi-audit-bundle.js');
+await writeFile(join(outDir, 'local', PI_AUDIT_MODULE_FILE), await bundlePiAudit());
+const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await distImport('local/pi-context-bundle.js');
+await writeFile(join(outDir, 'local', PI_CONTEXT_MODULE_FILE), await bundlePiContext());
+const { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } = await distImport('local/pi-receipts-bundle.js');
+await writeFile(join(outDir, 'local', PI_RECEIPTS_MODULE_FILE), await bundlePiReceipts());
+const { bundlePiTools, copyPiGrammars, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR } = await distImport('local/pi-tools-bundle.js');
+await writeFile(join(outDir, 'local', PI_TOOLS_MODULE_FILE), await bundlePiTools());
+await copyPiGrammars(join(outDir, 'local', PI_GRAMMARS_DIR));
 
-await mkdir('dist/registry', { recursive: true });
-await copyFile('registry/models.json', 'dist/registry/models.json');
-await copyFile('registry/mcp-tool-proxies.json', 'dist/registry/mcp-tool-proxies.json');
-await copyFile('registry/openai-routes.json', 'dist/registry/openai-routes.json');
+await mkdir(join(outDir, 'registry'), { recursive: true });
+await copyFile('registry/models.json', join(outDir, 'registry/models.json'));
+await copyFile('registry/mcp-tool-proxies.json', join(outDir, 'registry/mcp-tool-proxies.json'));
+await copyFile('registry/openai-routes.json', join(outDir, 'registry/openai-routes.json'));
 // The packaged registry leaves out offers whose end date has passed (src/registry.ts publishedRegistry).
-const { bundledRegistry, publishedRegistry, validateRegistry } = await import('../dist/registry.js');
-await writeFile('dist/registry/adapters.json', `${JSON.stringify(validateRegistry(publishedRegistry(bundledRegistry)), null, 2)}\n`);
+const { bundledRegistry, publishedRegistry, validateRegistry } = await distImport('registry.js');
+await writeFile(join(outDir, 'registry/adapters.json'), `${JSON.stringify(validateRegistry(publishedRegistry(bundledRegistry)), null, 2)}\n`);
 
-await mkdir('dist/skills/grunt-status', { recursive: true });
-await copyFile('skills/grunt-status/SKILL.md', 'dist/skills/grunt-status/SKILL.md');
+await mkdir(join(outDir, 'skills/grunt-status'), { recursive: true });
+await copyFile('skills/grunt-status/SKILL.md', join(outDir, 'skills/grunt-status/SKILL.md'));

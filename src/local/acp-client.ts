@@ -10,9 +10,10 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError, extractUsageCounts } from './source-contract.js';
 import type { UsageCounts } from './source-contract.js';
 
-export type AcpJson = Record<string, unknown>;
+import { ACP_NATIVE_TOOL_NAMES } from './opencode-runtime-plugin.mjs';
 
-export const ACP_NATIVE_TOOL_NAMES = ['bash', 'edit', 'glob', 'grep', 'read', 'skill', 'task', 'todowrite', 'webfetch', 'websearch', 'write'];
+export { ACP_NATIVE_TOOL_NAMES };
+export type AcpJson = Record<string, unknown>;
 const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
 const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
 

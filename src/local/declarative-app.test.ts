@@ -16,13 +16,16 @@ vi.mock('./freebuff-client.js', async original => ({
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, collectHostRuntimeMounts, detectSandboxBackend, installerFingerprint, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
+import { freebuffRuntimeHook, usesFreebuffClientRoute } from './declarative-app-freebuff.js';
+import { HERMES_FREE_MODEL, hermesRuntimeHook, usesHermesNousRoute } from './declarative-app-hermes.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
+import { PtyMcpAppTransport } from './declarative-app-pty.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { openSandboxPane } from './multiplexer.js';
 import { canReplay, Sources } from './source.js';
@@ -2271,5 +2274,271 @@ process.stdin.on('data', part => {
   } finally {
     vi.unstubAllGlobals();
     await pool.close();
+  }
+}, 25000);
+
+it.skipIf(!realBwrap || !hasTmux)('holds the PTY session lock across paused MCP turns, rejects aborted concurrent waiters without corrupting the paused session, and releases the lock on completion', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, complete, paths } = await setupTransport(
+    { type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+    fixture,
+    realBwrap!,
+    5000,
+    undefined,
+    mcpConfigFile
+  );
+  const tools = [{
+    type: 'function' as const,
+    function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  }];
+  const makeToolReq = (sessionId: string) => ({
+    model: 'local',
+    cwd: '/',
+    stream: false,
+    sessionId,
+    messages: [{ role: 'user' as const, content: 'MCP' }],
+    tools
+  });
+
+  try {
+    // 1. Start session A and pause on its MCP tool call.
+    const pausedA = await source.complete(makeToolReq('sess-a'), AbortSignal.timeout(5000));
+    expect(pausedA.calls).toHaveLength(1);
+
+    // 2. Start a second concurrent tool request (sess-b) and a plain request while sess-a holds the session lock.
+    const abortToolB = new AbortController();
+    const pendingToolB = source.complete(makeToolReq('sess-b'), abortToolB.signal);
+    const abortPlain = new AbortController();
+    const pendingPlain = source.complete({
+      model: 'local',
+      cwd: '/',
+      stream: false,
+      messages: [{ role: 'user', content: 'queued plain' }],
+      tools: []
+    }, abortPlain.signal);
+
+    // Both must block on sess-a's lock rather than corrupting the active session.
+    expect(await settledWithin(pendingToolB, 350)).toBe(false);
+    expect(await settledWithin(pendingPlain, 150)).toBe(false);
+
+    // 3. Aborting queued callers must reject promptly while sess-a remains paused and healthy.
+    abortToolB.abort(new Error('caller b cancelled'));
+    abortPlain.abort(new Error('plain caller cancelled'));
+    await expect(pendingToolB).rejects.toThrow('caller b cancelled');
+    await expect(pendingPlain).rejects.toThrow('plain caller cancelled');
+
+    // 4. Resume sess-a to completion; lock and temp dirs must be released cleanly for subsequent requests.
+    const resumedA = await source.complete({
+      ...makeToolReq('sess-a'),
+      messages: [
+        { role: 'user', content: 'MCP' },
+        { role: 'assistant', content: '', tool_calls: pausedA.calls! },
+        { role: 'tool', tool_call_id: pausedA.calls![0]!.id, content: 'intact-session-a' }
+      ]
+    }, AbortSignal.timeout(5000));
+    expect(resumedA.text).toBe('tool said intact-session-a');
+
+    expect((await complete('after lock release')).text).toBe('after lock release');
+    await expect.poll(() => readdir(paths.tmp), { timeout: 5000 }).toEqual([]);
+  } finally {
+    await source.close();
+  }
+}, 25000);
+
+it.skipIf(!realBwrap || !hasTmux)('drives PtyMcpAppTransport prepareTurn/start/resume/cancel/close directly and cleans up Hermes temp profiles on cancel', async () => {
+  const directory = await makeTemp('grunt-pty-transport-direct-');
+  const installer = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+  const hermesAdapter: DeclarativeAppAdapter = {
+    id: 'hermes',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    model: HERMES_FREE_MODEL,
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer,
+      auth: { type: 'none' },
+      transport: {
+        type: 'pty-tui',
+        args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', HERMES_FREE_MODEL, '--toolsets', 'none'],
+        readyPattern: 'Hermes Agent',
+        promptPattern: '^❯\\s*$',
+        settleMs: 120,
+        submit: 'bracketed-paste',
+        output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+      },
+      seedFiles: { '.hermes/config.yaml': 'model:\n  provider: nous\n' },
+      disclosure: 'Direct PtyMcpAppTransport Hermes fixture.',
+      policyUrl: 'https://portal.nousresearch.com/privacy',
+      policyVersion: '2026-12-03',
+      timeoutMs: 10000
+    }
+  };
+  const freebuffAdapter: DeclarativeAppAdapter = {
+    id: 'freebuff-cli',
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'npm', package: 'freebuff', version: '0.2.38', bin: 'freebuff' },
+      auth: { type: 'none' },
+      transport: { type: 'pty-tui', args: [], output: freebuffOutput },
+      disclosure: 'Direct Freebuff hook check.',
+      policyUrl: 'https://freebuff.example/privacy',
+      policyVersion: '2026-12-03'
+    }
+  };
+
+  expect(usesHermesNousRoute(hermesAdapter)).toBe(true);
+  expect(usesFreebuffClientRoute(freebuffAdapter)).toBe(true);
+
+  const transport = new PtyMcpAppTransport('hermes', [hermesRuntimeHook, freebuffRuntimeHook]);
+  const augmentedHermes = structuredClone(hermesAdapter);
+  const augmentedFreebuff = structuredClone(freebuffAdapter);
+  transport.augmentAdapter(augmentedHermes);
+  transport.augmentAdapter(augmentedFreebuff);
+  expect(augmentedHermes.declarativeApp.mcpToolProxy).toEqual({ type: 'hermes-profile' });
+  expect(augmentedFreebuff.declarativeApp.mcpToolProxy).toEqual({ type: 'freebuff-client' });
+
+  const tools = [{
+    type: 'function' as const,
+    function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  }];
+  expect(transport.prepareTurn({
+    adapter: augmentedHermes,
+    request: { model: 'hermes', cwd: directory, stream: false, tools, messages: [{ role: 'user', content: 'hi' }] },
+    prompt: 'hi'
+  })).toMatchObject({ isolatedSessionHome: true, replayHistory: true });
+  expect(transport.prepareTurn({
+    adapter: augmentedFreebuff,
+    request: { model: 'freebuff-cli', cwd: directory, stream: false, tools, messages: [{ role: 'user', content: 'hi' }] }
+  })).toMatchObject({ includeRequestCwd: false, isolatedSessionHome: false });
+
+  const paths = await prepareAppDirectories('hermes', directory);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeAppState('hermes', {
+    version: 1,
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'hermes',
+    installerFingerprint: installerFingerprint(installer)
+  }, directory);
+  const probe = createServer(socket => socket.resume());
+  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const probePort = (probe.address() as { port: number }).port;
+  const activeSockets = new Set<Socket>();
+  probe.on('connection', socket => {
+    activeSockets.add(socket);
+    socket.once('close', () => activeSockets.delete(socket));
+  });
+  await writeFile(join(paths.pkg, 'hermes'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+process.stdin.setRawMode(true);
+const probeConn = net.connect(${probePort}, '127.0.0.1');
+probeConn.on('error', () => {});
+const cfg = fs.readFileSync(path.join(process.env.HERMES_HOME, 'config.yaml'), 'utf8');
+const mcp = JSON.parse(/^mcp_servers:\\s*(\\{.*\\})$/m.exec(cfg)[1]).grunt;
+process.stdout.write('\\x1b[?2004hHermes Agent\\n❯ ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  (async () => {
+    const rpc = await fetch(mcp.url, {
+      method: 'POST',
+      headers: { ...mcp.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'mcp__grunt__read_file', arguments: { path: 'a.ts' } } })
+    });
+    const toolText = (await rpc.json()).result.content[0].text;
+    process.stdout.write('\\nANSWER: done=' + toolText + '\\n❯ ');
+  })().catch(() => process.exit(1));
+});
+`, { mode: 0o755 });
+
+  const makeRequest = (sessionId: string) => ({
+    model: 'hermes',
+    cwd: directory,
+    stream: false,
+    sessionId,
+    tools,
+    messages: [{ role: 'user' as const, content: 'inspect a.ts' }]
+  });
+  const { mounts } = await collectHostRuntimeMounts();
+  const prepareWorkspace = async () => {
+    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
+    return {
+      adapter: augmentedHermes,
+      transport: augmentedHermes.declarativeApp.transport as Extract<DeclarativeAppTransport, { type: 'pty-tui' }>,
+      paths,
+      reqDir,
+      visibleWork: '/sandbox/work',
+      visiblePkg: '/sandbox/pkg',
+      backend: realBwrap!,
+      spec: { mode: 'run' as const, pkgDir: paths.pkg, homeDir: paths.home, workDir: reqDir, extraRuntimeMounts: mounts, env: {} },
+      program: '/sandbox/pkg/hermes',
+      prompt: 'inspect a.ts',
+      timeoutMs: 10000
+    };
+  };
+
+  try {
+    // 1. Start a paused turn, verify temp Hermes profile + reqDir + child socket exist, then cancel() and verify full cleanup.
+    const req1 = makeRequest('cancel-sess');
+    const paused1 = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: req1,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(paused1.calls).toHaveLength(1);
+    const profilesDir = join(paths.home, '.hermes/profiles');
+    expect((await readdir(profilesDir)).length).toBe(1);
+    expect((await readdir(paths.tmp)).length).toBe(1);
+    expect(activeSockets.size).toBe(1);
+
+    await transport.cancel();
+    expect(await readdir(profilesDir)).toEqual([]);
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
+
+    // 2. Transport remains usable after cancel(): start -> resume -> close succeeds and cleans up.
+    const req2 = makeRequest('resume-sess');
+    const paused2 = await transport.start({
+      lockKey: `${directory}:hermes`,
+      initialAdapter: augmentedHermes,
+      request: req2,
+      signal: AbortSignal.timeout(10000),
+      dispatch() {},
+      prepareWorkspace
+    });
+    expect(paused2.calls).toHaveLength(1);
+    const resumed = await transport.resume({
+      adapter: augmentedHermes,
+      request: {
+        ...req2,
+        messages: [
+          ...req2.messages,
+          { role: 'assistant', content: '', tool_calls: paused2.calls! },
+          { role: 'tool', tool_call_id: paused2.calls![0]!.id, content: 'recovered' }
+        ]
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    expect(resumed?.text).toBe('done=recovered');
+    expect(await readdir(profilesDir)).toEqual([]);
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await expect.poll(() => activeSockets.size, { timeout: 5000 }).toBe(0);
+  } finally {
+    for (const s of activeSockets) s.destroy();
+    probe.close();
+    await transport.close();
   }
 }, 25000);
