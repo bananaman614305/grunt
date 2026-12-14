@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { chmod, link as hardLink, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
@@ -10,7 +9,7 @@ import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
 import { ensurePrivateDirectory, readPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { readBoundedBytes } from './http-transport.js';
-import { killProcessGroup } from './process-utils.js';
+import { runProcessGroup } from './process-utils.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT, AntseedVikey } from './antseed-vikey.js';
 
@@ -58,17 +57,15 @@ export interface AntseedVikeySetupOptions {
   checkPort?: () => Promise<boolean>;
 }
 const command: AntseedSetupCommand = async (binary, args, options) => {
-  options.signal.throwIfAborted();
-  const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: 'ignore', detached: process.platform !== 'win32' });
-  let force: ReturnType<typeof setTimeout> | undefined;
-  const kill = (signal: NodeJS.Signals) => killProcessGroup(child.pid, signal);
-  const abort = () => { kill('SIGTERM'); force ??= setTimeout(() => kill('SIGKILL'), 1000); force.unref(); };
-  options.signal.addEventListener('abort', abort, { once: true });
-  if (options.signal.aborted) abort();
+  let code: number | null;
   try {
-    const code = await new Promise<number | null>((done, reject) => { child.once('error', () => reject(failure())); child.once('close', done); });
-    options.signal.throwIfAborted(); if (code !== 0) throw failure();
-  } finally { options.signal.removeEventListener('abort', abort); if (force) clearTimeout(force); kill('SIGKILL'); }
+    ({ code } = await runProcessGroup(binary, args, { cwd: options.cwd, env: options.env, signal: options.signal, ignoreStdout: true, ignoreStderr: true }));
+  } catch {
+    options.signal.throwIfAborted();
+    throw failure();
+  }
+  options.signal.throwIfAborted();
+  if (code !== 0) throw failure();
 };
 const sameFile = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) => a.dev === b.dev && a.ino === b.ino;
 async function safeAncestors(path: string) {

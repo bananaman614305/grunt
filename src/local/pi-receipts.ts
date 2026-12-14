@@ -1,14 +1,11 @@
-import { execFile } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { promisify, stripVTControlCharacters } from 'node:util';
+import { stripVTControlCharacters } from 'node:util';
+import { runSafeGit } from './git.js';
 
-const execute = promisify(execFile);
 async function runGit(cwd: string, args: string[], timeout = 1500) {
-  return (await execute('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '--no-pager', ...args], {
-    cwd, timeout, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }
-  })).stdout;
+  return (await runSafeGit(args, { cwd, timeoutMs: timeout, optionalLocks: false })).stdout;
 }
 
 function git(cwd: string, args: string[], timeout?: number) {

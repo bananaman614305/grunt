@@ -16,7 +16,6 @@ import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import { parseMaintenanceEntry } from './maintenance.js';
 
-export { OBSERVATION_PATH } from './observe.js';
 
 export function registryDisplayNames(registry: Registry): Record<string, string> {
   return Object.fromEntries(registry.adapters.flatMap(adapter => {

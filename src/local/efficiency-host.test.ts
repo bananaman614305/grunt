@@ -34,7 +34,7 @@ vi.mock('node:fs/promises', async importOriginal => {
     },
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
       const stats = await actual.lstat(...args);
-      return String(args[0]) === finalLinkCheck.path && ++finalLinkCheck.pathStats === 2 ? additionalLink(stats) : stats;
+      return String(args[0]) === finalLinkCheck.path && ++finalLinkCheck.pathStats === 1 ? additionalLink(stats) : stats;
     }
   };
 });
@@ -150,7 +150,7 @@ it('rejects a manifest whose final descriptor and path stats gain a link without
   try {
     await expect(loadExecutionHostPolicy(path)).rejects.toThrow();
     expect(finalLinkCheck.descriptorStats).toBe(2);
-    expect(finalLinkCheck.pathStats).toBe(2);
+    expect(finalLinkCheck.pathStats).toBe(1);
   } finally { finalLinkCheck.path = ''; }
 });
 

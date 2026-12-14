@@ -1,10 +1,10 @@
 /** Offline benchmark: node --import tsx scripts/verification-benchmark.ts [--baseline /absolute/verification.ts] */
 import { randomBytes } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { runSafeGitSync } from '../src/local/git.js';
 import * as current from '../src/local/verification.js';
 import type { VerificationPlan, VerificationReceipt } from '../src/local/verification.js';
 
@@ -15,8 +15,11 @@ const baseline: typeof current | undefined = baselineIndex < 0 ? undefined : awa
 const root = await mkdtemp(join(tmpdir(), 'grunt-verification-benchmark-'));
 const project = join(root, 'project');
 const git = (...args: string[]) => {
-  const result = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: project, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' } });
-  if (result.status !== 0) throw new Error('Synthetic Git fixture failed.');
+  try {
+    runSafeGitSync(args, { cwd: project, isolatedConfig: true, timeoutMs: 60_000 });
+  } catch (error) {
+    throw new Error('Synthetic Git fixture failed.', { cause: error });
+  }
 };
 async function elapsed(work: () => Promise<unknown>) { const start = performance.now(); await work(); return performance.now() - start; }
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;

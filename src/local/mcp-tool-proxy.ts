@@ -15,7 +15,8 @@ import type { DiagnosticSink } from './diagnostic-types.js';
 import { safeRelFilePath } from '../registry.js';
 import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
-import { canonicalJson, compileToolSchemas } from './tool-schema.js';
+import { canonicalJson } from '../model-gate.js';
+import { compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

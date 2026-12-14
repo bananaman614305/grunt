@@ -1,6 +1,7 @@
 import { historicalKilo, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
+import type { ServerResponse } from 'node:http';
 import { cp, mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import type * as FileSystem from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -2057,6 +2058,27 @@ it('reaps a CLI that ignores termination before returning cancellation', async (
   expect(() => process.kill(pid, 0)).toThrow();
 });
 
+it.skipIf(process.platform === 'win32')('reaps a background child that holds the CLI output open after a timeout', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-harness-grandchild-'));
+  const pidFile = join(dir, 'grandchild.pid');
+  const grandchild = "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);";
+  const started = Date.now();
+  const failure = runHarness(process.execPath, ['-e',
+    `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}, process.argv[1]], { stdio: 'inherit' });`, pidFile
+  ], {}, 1500, { cwd: dir }).catch((error: unknown) => error);
+  const outcome = await Promise.race([failure, new Promise(done => setTimeout(() => done('hung'), 8000))]);
+  const pid = Number(await readFile(pidFile, 'utf8').catch(() => '0'));
+  try {
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toContain('did not answer');
+    expect(Date.now() - started).toBeLessThan(6000);
+    expect(pid).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow());
+  } finally {
+    if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch { /* Already reaped. */ }
+  }
+}, 15000);
+
 it('hands off when OpenCode logs a failed main-model request instead of waiting through its retries', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-stream-error-'));
   const opencode = join(dir, 'opencode');
@@ -2260,12 +2282,14 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
   // Mock local Grunt server responses.
   let nextStatus = 200;
   let nextBody: unknown = { choices: [{ message: { content: 'Yes, units are on the road.' } }] };
+  let nextReply: ((res: ServerResponse) => void) | undefined;
   const received: Array<{ headers: Record<string, string | string[] | undefined>; body: unknown }> = [];
   const server = createServer((req, res) => {
     let raw = '';
     req.on('data', chunk => { raw += chunk.toString(); });
     req.on('end', () => {
       received.push({ headers: req.headers, body: JSON.parse(raw) });
+      if (nextReply) return nextReply(res);
       res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(nextBody));
     });
@@ -2325,6 +2349,22 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
       expect(await look.execute('call_err', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
         .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
     }
+    // An oversized answer is refused instead of buffered whole.
+    nextBody = { choices: [{ message: { content: 'x'.repeat(600 * 1024) } }] };
+    nextStatus = 200;
+    expect(await look.execute('call_oversized', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
+      .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+    // A failed status with a body that never ends is released rather than left open.
+    let streamClosed!: Promise<void>;
+    nextReply = res => {
+      streamClosed = new Promise(resolve => res.once('close', () => resolve()));
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.write('{"error":');
+    };
+    expect(await look.execute('call_stream_err', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
+      .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+    await expect(Promise.race([streamClosed.then(() => 'closed'), new Promise(resolve => setTimeout(() => resolve('open'), 2000))])).resolves.toBe('closed');
+    nextReply = undefined;
     nextStatus = 200;
     nextBody = { choices: [{ message: { content: '   ' } }] };
     expect(await look.execute('call_empty', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
