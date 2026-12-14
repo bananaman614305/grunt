@@ -7,7 +7,8 @@ import { SourceError, stripReasoningHistory } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { object as record, selectedReply, selectedStatus } from './selected-chat.js';
 
-const seller = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
+export const ANTSEED_BUYER_PEER = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
+export const ANTSEED_BUYER_PORT = '8381';
 const model = 'deepseek/deepseek-v4.1-flash-free';
 export class AntseedVikey implements Source {
   readonly inferenceOnly = true;
@@ -17,7 +18,7 @@ export class AntseedVikey implements Source {
   private readonly url: string;
   private advertisedQuota: SellerQuota | undefined;
   constructor(private options: { port?: string; fetcher?: typeof fetch } = {}) {
-    const port = options.port ?? '8381';
+    const port = options.port ?? ANTSEED_BUYER_PORT;
     if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid Vikey buyer port');
     this.url = `http://127.0.0.1:${Number(port)}/v1`;
   }
@@ -27,7 +28,7 @@ export class AntseedVikey implements Source {
     const data = record(await res.json()).data;
     if (!Array.isArray(data)) return false;
     const entry = record(data.find(row => record(row).id === model));
-    const peer = Array.isArray(entry.peers) ? entry.peers.map(record).find(peer => peer.peerId === seller && peer.serviceId === model && peer.type === 'text'
+    const peer = Array.isArray(entry.peers) ? entry.peers.map(record).find(peer => peer.peerId === ANTSEED_BUYER_PEER && peer.serviceId === model && peer.type === 'text'
       && peer.inputUsdPerMillion === 0 && peer.cachedInputUsdPerMillion === 0 && peer.outputUsdPerMillion === 0) : undefined;
     const base = record(record(peer?.freeTier).base);
     this.advertisedQuota = sellerQuota({ windowSeconds: typeof base.windowMs === 'number' ? base.windowMs / 1000 : undefined, perAddress: base.maxRequestsPerAddress, perIp: base.maxRequestsPerIp });
@@ -46,19 +47,19 @@ export class AntseedVikey implements Source {
       observeAttemptDispatch({ model, account: 'managed', maxOutputTokens: request.maxTokens });
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${this.url}/chat/completions`, {
         method: 'POST', signal, redirect: 'error', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: `${seller}@${model}`, messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined,
+        body: JSON.stringify({ model: `${ANTSEED_BUYER_PEER}@${model}`, messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined,
           stream: false, max_tokens: request.maxTokens }),
       });
       if (response.status === 429) {
         const body = await readQuotaError(response), allowance = record(body.free_tier);
-        const retry = body.code === 'free_tier_exhausted' && allowance.peerId === seller
+        const retry = body.code === 'free_tier_exhausted' && allowance.peerId === ANTSEED_BUYER_PEER
           && ['address', 'ip', 'stake'].includes(String(allowance.limitedBy)) ? quotaSeconds(allowance.retryAfterSeconds) : undefined;
         const delay = Math.max(retry ?? 0, quotaRetryAfter(response.headers.get('Retry-After')) ?? 0);
         throw new SourceError('quota', 'Antseed Vikey returned HTTP 429', delay || undefined, undefined, { httpStatus: 429, transport: 'http' });
       }
       await selectedStatus(this.id, response);
       const prices = ['input', 'cached-input', 'output'].map(kind => response.headers.get(`x-antseed-${kind}-usd-per-million`));
-      if (response.headers.get('x-antseed-peer-id') !== seller || response.headers.get('x-antseed-unit-priced') !== '0'
+      if (response.headers.get('x-antseed-peer-id') !== ANTSEED_BUYER_PEER || response.headers.get('x-antseed-unit-priced') !== '0'
         || prices.some(price => price === null || !/^0(?:\.0+)?$/.test(price))) {
         await response.body?.cancel();
         throw new SourceError('refused', 'Antseed Vikey did not attest the pinned $0 offer');

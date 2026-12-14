@@ -4,6 +4,10 @@ import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } fr
 import { SourceError } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
+export function hasFreebuffCliRefusal(text: string): boolean {
+  return /\bfree mode is only available through the freebuff CLI\b/i.test(text);
+}
+
 // Freebuff's pinned npm release runs as a patched client whose local tools reach the caller.
 export function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter): boolean {
   const { execution, installer, transport } = adapter.declarativeApp;

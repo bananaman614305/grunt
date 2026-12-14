@@ -1,7 +1,8 @@
 import { readPrivateJson } from './private-file.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { readBoundedJson } from './http-transport.js';
+import { abortable, readBoundedJson } from './http-transport.js';
+import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { configRoot } from '../brand.js';
 import { modelKey, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import type { Registry } from '../registry.js';
@@ -11,11 +12,10 @@ import { join } from 'node:path';
 import { recordVerifiedCredential } from './attempt-context.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
-import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
-import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { clampMaxTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { diagnosticFetch } from './diagnostic-types.js';
+import { observeAvailabilityFailure } from './provider-error.js';
+import { claimsToolCallFinish, clampMaxTokens, endingOf, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -60,11 +60,6 @@ export async function readFreePiToken(directory: string): Promise<string> {
   return credential.token;
 }
 
-export async function readFreePiJson(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
-  if (!response.body) throw new Error('Missing Free-Pi response');
-  return readBoundedJson(response, signal, limit);
-}
-
 export class FreePi implements Source {
   readonly inferenceOnly = true;
   readonly metadataOnlyMaintenance = true;
@@ -100,23 +95,25 @@ export class FreePi implements Source {
     catch { throw new SourceError('logged_out', 'Free-Pi native login is required'); }
   }
   hasConfiguredAccess() { return this.token().then(() => true, () => false); }
-  private async read(path: string, signal: AbortSignal, token?: string, body?: unknown) {
-    const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, path === '/me/stats' ? 'account' : path === '/client-version' ? 'models' : 'chat.completions')(`${FREEPI_BASE}${path}`, {
-      method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'grunt', 'x-client-version': FREEPI_CLIENT_VERSION, 'x-session-id': this.session, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) })
-    });
+  private headers(token?: string): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      'User-Agent': 'grunt',
+      'x-client-version': FREEPI_CLIENT_VERSION,
+      'x-session-id': this.session,
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    };
+  }
+  private async read(path: string, signal: AbortSignal, token?: string) {
+    const endpoint = path === '/me/stats' ? 'account' : 'models';
+    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${FREEPI_BASE}${path}`, {
+      method: 'GET', redirect: 'error', signal, headers: this.headers(token)
+    }), signal);
     if (!response.ok) {
-      await response.body?.cancel();
-      const retry = quotaRetryAfter(response.headers.get('Retry-After'));
-      throw classifyHttpFailure({
-        source: 'Free-Pi',
-        status: response.status,
-        ...(retry === undefined ? {} : { retryAfter: retry }),
-        endpointLabel: path === '/me/stats' ? 'account' : 'chat.completions'
-      });
+      throw await openAiHttpFailure(response, 'Free-Pi', { endpoint });
     }
-    return readFreePiJson(response, signal, path === '/me/stats' ? 65536 : undefined);
+    if (!response.body) throw new Error('Missing Free-Pi response');
+    return readBoundedJson(response, signal, path === '/me/stats' ? 65536 : 4 * 1024 * 1024);
   }
   private async guard(token: string, signal: AbortSignal) {
     const catalog = await this.read('/client-version', signal);
@@ -164,34 +161,56 @@ export class FreePi implements Source {
     try {
       const { model, limits } = await this.guard(token, signal);
       const maxTokens = clampMaxTokens({ messages: prepared.messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
-      observeAttemptDispatch({ model, account: 'local_session', maxOutputTokens: maxTokens });
       const toolChoice = upstreamToolChoice(request);
-      const body = await this.read('/v1/chat/completions', signal, token, { model, messages: prepared.messages,
-        ...(request.tools.length ? { tools: request.tools } : {}),
-        ...(toolChoice ? { tool_choice: toolChoice } : {}),
-        stream: false, max_tokens: maxTokens });
-      // Preserve provider-sponsored text exactly; never hide or rewrite ads.
-      assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
-      // Free-Pi writes v4.1 as v41 in its completion identity.
-      if (typeof body.model !== 'string' || modelKey(body.model.replace(/\bdeepseek-v41-/i, 'deepseek-v4.1-')) !== modelKey(model)
-        || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');
-      observeServedModel(body.model);
-      const choice = object(body.choices[0]), message = object(choice.message), usage = object(body.usage), calls = message.tool_calls;
-      if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');
-      if (message.content !== undefined && message.content !== null && typeof message.content !== 'string') throw new Error('Invalid Free-Pi content');
-      const reasoning = extractReasoningText(message);
-      if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
-      const checkedCalls = validatedCalls(calls, prepared.validators, request);
-      if (!['stop', 'tool_calls'].includes(String(choice.finish_reason))
-        || choice.finish_reason === 'tool_calls' && !checkedCalls.length || typeof message.content !== 'string' && !checkedCalls.length || !message.content && !checkedCalls.length) throw new Error('Invalid Free-Pi completion');
-      const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
-      const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
-      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(checkedCalls.length ? { calls: checkedCalls } : {}),
-        ...(inputTokens === undefined ? {} : { inputTokens }),
-        ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-        ...(outputTokens === undefined ? {} : { outputTokens }) },
-        choice.finish_reason, usage, checkedCalls.length > 0);
+      const reply = await executeOpenAiHttpCompletion({
+        source: this.id,
+        url: `${FREEPI_BASE}/v1/chat/completions`,
+        fetcher: this.options.fetcher ?? fetch,
+        credentialVersion: false,
+        headers: this.headers(token),
+        body: JSON.stringify({
+          model,
+          messages: prepared.messages,
+          ...(request.tools.length ? { tools: request.tools } : {}),
+          ...(toolChoice ? { tool_choice: toolChoice } : {}),
+          stream: false,
+          max_tokens: maxTokens
+        }),
+        dispatch: { model, account: 'local_session', maxOutputTokens: maxTokens },
+        stream: false,
+        readsStream: () => false,
+        errors: 'route',
+        closedMessage: 'Free-Pi source closed',
+        failure: response => openAiHttpFailure(response, 'Free-Pi'),
+        acceptResponse(response) {
+          if (!response.body) throw new Error('Missing Free-Pi response');
+        },
+        decode: {
+          beforeValidate: async () => {
+            try {
+              assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
+            } catch (error) {
+              signal.throwIfAborted();
+              if (error instanceof SourceError) throw error;
+              throw new SourceError('upstream', 'Free-Pi response or free-account guard could not be verified');
+            }
+          },
+          // Free-Pi writes v4.1 as v41 in its completion identity.
+          verifyModel: value => typeof value === 'string' && modelKey(value.replace(/\bdeepseek-v41-/i, 'deepseek-v4.1-')) === modelKey(model),
+          strictJsonFinish: true,
+          requireText: true,
+          requireStringContent: true,
+          rejectEmptyToolFinish: true,
+          finish: completion => {
+            if (claimsToolCallFinish(endingOf(completion)?.finish) && !completion.calls?.length) {
+              throw new Error('Free-Pi tool finish returned no calls');
+            }
+            if (completion.calls?.length) validatedCalls(completion.calls, prepared.validators, request);
+            return completion;
+          }
+        }
+      }, caller, this.shutdown.signal, undefined, { signal, touch() {}, clear() {} });
+      return reply;
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free-Pi source closed');

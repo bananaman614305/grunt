@@ -153,8 +153,29 @@ it.each(['refusal', 'cancellation'])('bounds and sanitizes browser pairing after
       }, 300);
     });
   };
-  await expect(setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } })).rejects.toThrow('browser pairing did not complete');
+  if (kind === 'refusal') {
+    await expect(setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } })).rejects.toThrow('browser pairing did not complete');
+  } else {
+    await expect(setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } })).rejects.toMatchObject({ name: 'AbortError' });
+  }
   expect(JSON.parse(await readFile(join(directory, 'evidence.json'), 'utf8')).alias).toMatch(/^grunt-free-/);
+  await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
+}, 15000);
+
+it('propagates AbortError when cancelled while both native pairing child and browser pairing are pending', async () => {
+  const f = await fixture();
+  const controller = new AbortController();
+  let pairingStarted = false;
+  const signup = vi.fn(async (_service: string, url: string) => {
+    if (!url.includes('/cli/confirm-auth')) return;
+    pairingStarted = true;
+    await new Promise<void>(() => {});
+  });
+  const pending = setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } });
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  await vi.waitFor(() => expect(pairingStarted).toBe(true));
+  controller.abort();
+  await rejected;
   await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
 }, 15000);
 
@@ -163,7 +184,7 @@ it('cancels an initial browser account check without waiting for its pending Squ
   const controller = new AbortController();
   const signup = vi.fn(async () => { await new Promise<void>(() => {}); });
   const pending = setupLiveKit({ directory, nativeDirectory: f.native, install: f.install, signal: controller.signal, squire: { signup } });
-  const rejected = expect(pending).rejects.toThrow('free Build account verification did not complete');
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
   await vi.waitFor(() => expect(signup).toHaveBeenCalledOnce());
   controller.abort();
   await rejected;

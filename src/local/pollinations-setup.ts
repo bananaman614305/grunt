@@ -1,6 +1,6 @@
 import { SetupOwnerAction } from './setup-failure.js';
 import { abortable } from './http-transport.js';
-import { rm } from 'node:fs/promises';
+import { removePrivateFile } from './private-file.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { clearDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import {
@@ -43,7 +43,7 @@ export interface PollinationsSetupOptions {
   background?: boolean;
   exportToVault?: boolean;
 }
-const failure = () => new Error('Pollinations free signup or key guard verification did not complete; rerun usegrunt setup');
+const failure = (cause?: unknown) => new Error('Pollinations free signup or key guard verification did not complete; rerun usegrunt setup', cause !== undefined ? { cause } : undefined);
 const foregroundNeeded = () => new Error('Pollinations needs foreground setup; run usegrunt setup to verify or reconnect access');
 const eligible = (credential: Credential) => credential.service?.trim().toLowerCase() === 'pollinations'
   // Squire's egress grant selects its upstream from the first allowed host.
@@ -73,7 +73,7 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
   const timeout = setTimeout(() => deadline.abort(), 600000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const guards = { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}) };
-  const invalidate = () => rm(pollinationsGrantPath(options.directory), { force: true });
+  const invalidate = () => removePrivateFile(pollinationsGrantPath(options.directory), { trackAttempt: false });
 
   await assertProviderNotRefused(options.directory, 'pollinations');
   const hadDeadKey = await hasDeadKey(options.directory, 'pollinations');
@@ -185,7 +185,6 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
       if (await isDeadReference(options.directory, 'pollinations', item.reference)) continue;
       before.push(item);
     }
-    // A saved Squire key that passes the free-key guard is reused; no signup starts.
     for (const credential of [...before.filter(owned), ...before.filter(item => !owned(item))]) {
       try { await connectCredential(credential); return; }
       catch (error) { if (signal.aborted) throw failure(); if (error instanceof SetupOwnerAction || isAccountRefusal(error)) throw error; }
@@ -206,6 +205,6 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
     if (error instanceof SetupOwnerAction) throw error;
     if (shouldInvalidateSaved) await invalidate().catch(() => {});
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'pollinations', error);
-    throw failure();
+    throw failure(error);
   } finally { clearTimeout(timeout); }
 }

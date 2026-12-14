@@ -24,6 +24,8 @@ import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { randomUUID } from 'node:crypto';
 import { PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { withVerifiedCredentialCapture } from './attempt-context.js';
+import { credentialFingerprint } from './vault.js';
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-beatapi-test-')); await recordDataSharingConsent(directory, ['beatapi']); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); vi.useRealTimers(); });
@@ -94,7 +96,7 @@ function rotatingFixture(respond: (model: string, streaming: boolean) => Respons
   return { source, dispatched, advance: (ms: number) => { now += ms; } };
 }
 function wrapBeatAPI(source: BeatAPI, registry: () => Registry): Source {
-  return new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), registry);
+  return new RegistrySource(new RefusalSource(new ConsentSource(source), directory), registry);
 }
 
 async function routedFixture(respond: Parameters<typeof rotatingFixture>[0], acceptanceMs = 30) {
@@ -551,6 +553,31 @@ it('sanitizes cancellation reasons and times out a stalled inference fetch', asy
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher, timeout: 20 });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
 });
+it('shares a single fixed deadline across preflight and active stream and records the verified credential version', async () => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const encoder = new TextEncoder();
+  const streamFetcher = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/usage')) { await delay(30); return new Response(JSON.stringify(usage())); }
+    if (String(url).endsWith('/models')) return modelsReply();
+    const active = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const tick = setInterval(() => {
+          try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'a' } }] })}\n\n`)); }
+          catch { clearInterval(tick); }
+        }, 10);
+      }
+    });
+    return new Response(active, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const timed = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: streamFetcher, timeout: 60 });
+  await expect(timed.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+
+  const recorded: Array<{ id: string; version: string }> = [];
+  const f = fixture();
+  await withVerifiedCredentialCapture((id, version) => recorded.push({ id, version }), () =>
+    f.source.complete(request(), AbortSignal.timeout(1000)));
+  expect(recorded).toContainEqual({ id: 'beatapi', version: credentialFingerprint(grant()) });
+});
 it('rejects expired account verification before inference', async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(usage())));
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher: withModels(fetcher), loadGrant: async () => ({ ...grant(), verified_at: '2020-01-01T00:00:00.000Z' }) });
@@ -565,9 +592,23 @@ it('configures slowUpstream escalation and detects HTTP 200 error envelopes', as
     diagnostics: { httpStatus: 200, failureReason: 'response_body' }
   });
 });
-it('classifies an HTTP 200 JSON prompt-policy envelope', async () => {
+it('classifies HTTP 200 JSON and plain-text HTTP 400 prompt-policy refusals without fallback', async () => {
   const f = fixture(Response.json({ error: { code: 'content_policy', message: 'prompt rejected' } }));
   await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toBeInstanceOf(PromptPolicyRefusal);
+  await writeBeatAPIGrant(poolGrant(), directory);
+  const plain = rotatingFixture(() => new Response('Prompt policy refused for safety', { status: 400, headers: { 'Content-Type': 'text/plain' } }));
+  const next: Source = { id: 'next', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
+  const pool = new Sources([plain.source, next]);
+  try {
+    await expect(pool.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      replay: 'unsafe',
+      message: expect.stringContaining('BeatAPI refused the prompt')
+    });
+    expect(next.complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+  }
 });
 
 it('forwards the live local limit through the BeatAPI wrappers', async () => {

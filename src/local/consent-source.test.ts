@@ -16,9 +16,9 @@ afterEach(async () => { vi.restoreAllMocks(); await Promise.all(directories.spli
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'hello' }], tools: [], cwd: process.cwd(), stream: false };
 
 it('gates kilo under the setup opt-out before consulting installed credentials and rechecks on every call', async () => {
-  const path = await directory(), id = 'kilo';
+  const id = 'kilo';
   const delegate = { id, supportsFunctionTools: true, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'hello' })), close: vi.fn(async () => {}) };
-  const source = new ConsentSource(delegate, path);
+  const source = new ConsentSource(delegate);
   expect(source.supportsFunctionTools).toBe(true);
   await withDataSharingOptOut(async () => {
     expect(await source.available()).toBe(false);

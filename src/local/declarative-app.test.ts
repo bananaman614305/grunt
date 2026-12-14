@@ -2985,9 +2985,8 @@ process.stdin.on('data', part => {
       prepareWorkspace
     });
     expect(paused2.calls).toHaveLength(1);
-    const resumed = await transport.resume({
-      adapter: augmentedHermes,
-      request: {
+    const resumed = await session.resume(
+      {
         ...req2,
         messages: [
           ...req2.messages,
@@ -2995,8 +2994,9 @@ process.stdin.on('data', part => {
           { role: 'tool', tool_call_id: paused2.calls![0]!.id, content: 'recovered' }
         ]
       },
-      signal: AbortSignal.timeout(10000)
-    });
+      AbortSignal.timeout(10000),
+      { replayHistory: transport.replaysHistory(augmentedHermes) }
+    );
     expect(resumed?.text).toBe('done=recovered');
     expect(await readdir(profilesDir)).toEqual([]);
     expect(await readdir(paths.tmp)).toEqual([]);
@@ -3052,9 +3052,8 @@ process.stdin.on('data', part => {
     // cancelling must resolve once the pre-cancel session and operation settle, even while reqDuringCleanup remains paused.
     expect(await settledWithin(cancelling, 2000)).toBe(true);
 
-    const resumedAfterCancel = await transport.resume({
-      adapter: augmentedHermes,
-      request: {
+    const resumedAfterCancel = await session.resume(
+      {
         ...reqDuringCleanup,
         messages: [
           ...reqDuringCleanup.messages,
@@ -3062,8 +3061,9 @@ process.stdin.on('data', part => {
           { role: 'tool', tool_call_id: pausedDuringCleanup.calls![0]!.id, content: 'independent-epoch' }
         ]
       },
-      signal: AbortSignal.timeout(10000)
-    });
+      AbortSignal.timeout(10000),
+      { replayHistory: transport.replaysHistory(augmentedHermes) }
+    );
     expect(resumedAfterCancel?.text).toBe('done=independent-epoch');
 
     // 4. cancel(reason) rejects active MCP turns with the exact caller-supplied reason while keeping the snapshot guard.

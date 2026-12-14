@@ -1,6 +1,4 @@
-import { attachCredentialFingerprint } from './dead-key.js';
-import { classifyHttpFailure } from './provider-error.js';
-import { dispatchOpenAiCompletion } from './http-completion.js';
+import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
@@ -10,11 +8,10 @@ import { isSquireEgressEndpoint } from '../registry.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptQueue } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaDuration } from './quota-timing.js';
-import { claimsToolCallFinish, clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { claimsToolCallFinish, clampMaxTokens, endingOf, extractCatalogTokenLimits, messageText, withEnding, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import { credentialFingerprint } from './vault.js';
 import type { Completion, Message, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
@@ -45,11 +42,6 @@ const MEMORY_LIMIT = 512;
 const day = 86400000;
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
-
-async function json(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
-  if (!response.body) throw new Error('Missing response');
-  return readBoundedJson(response, signal, limit);
-}
 
 // IFM sends Go-style durations in its reset headers: "1s", "250ms", "1m30s", "24h0m0s".
 export function ifmDuration(value: string | null): number | undefined {
@@ -159,12 +151,9 @@ export class Ifm implements Source {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(10000), ...(caller ? [caller] : [])]);
     const catalog = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}/v1/models`, { redirect: 'error', signal, headers: { Authorization: `Bearer ${grant.token}` } });
     if (!catalog.ok) {
-      await catalog.body?.cancel();
-      throw attachCredentialFingerprint(classifyHttpFailure({
-        source: 'IFM', status: catalog.status, endpointLabel: 'models', httpMethod: 'GET', paymentAsRefusal: true
-      }), grant);
+      throw await openAiHttpFailure(catalog, 'IFM', { endpoint: 'models', grant, paymentAsRefusal: true, readErrorBody: false });
     }
-    const body = await json(catalog, signal, 1024 * 1024);
+    const body = await readBoundedJson(catalog, signal, 1024 * 1024);
     const offers = Array.isArray(body.data) ? body.data.map(object).filter(row => row.id === IFM_MODEL) : [];
     if (offers.length !== 1 || offers[0]!.context_length !== IFM_DOCUMENTED_CONTEXT || offers[0]!.owned_by !== 'MBZUAI') return;
     const limits: ModelTokenLimits = { contextWindow: IFM_DOCUMENTED_CONTEXT, ...extractCatalogTokenLimits(offers[0]) };
@@ -239,74 +228,79 @@ export class Ifm implements Source {
     if (Buffer.byteLength(payload) > 32 * 1024 * 1024) throw new SourceError('refused', 'IFM request is larger than grunt will send');
     let streamFailure: SafeDiagnosticMetadata['failureReason'];
     let streamCause: SafeDiagnosticMetadata['streamCause'];
-    // Token counts must be whole numbers within the effective output budget, and a reported charge refuses the route.
     const usable = (usage: Record<string, unknown>) => {
       if (['cost', 'total_cost', 'credits_charged'].some(k => k in usage && usage[k] !== 0)) throw new SourceError('refused', 'IFM reported a charge; grunt will not continue');
       return integer(usage.prompt_tokens) && integer(usage.completion_tokens) && (maxTokens === undefined || usage.completion_tokens <= maxTokens);
     };
     try {
       await this.admit(signal);
-      const response = await dispatchOpenAiCompletion({
-        source: this.id, grant, fetcher: this.options.fetcher ?? fetch, url: grant.base_url + '/v1/chat/completions', stream: true,
+      let thinking = '';
+      let leading = true;
+      let streamed = false;
+      const reply = await executeOpenAiHttpCompletion({
+        source: this.id,
+        grant,
+        fetcher: this.options.fetcher ?? fetch,
+        url: grant.base_url + '/v1/chat/completions',
+        headers: { Authorization: 'Bearer ' + grant.token, 'Content-Type': 'application/json' },
+        body: payload,
         dispatch: { model: IFM_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
-        headers: { Authorization: 'Bearer ' + grant.token, 'Content-Type': 'application/json' }, body: payload
-      }, signal);
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 404) this.verified = undefined;
-        if (response.status === 402) throw new SourceError('refused', 'IFM reported a payment or billing requirement; grunt will not continue', undefined, undefined, { httpStatus: 402, transport: 'http', endpointLabel: 'chat.completions' });
-        // A request IFM refuses for its shape (400, 413, 422) is not provider health: no cooldown, no retirement, and the
-        // router moves this task to another source. The error body is never read or kept.
-        if ([400, 413, 422].includes(response.status)) throw new SourceError('refused', `IFM rejected the request shape (HTTP ${response.status})`, undefined, undefined,
-          { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions', failureReason: response.status === 413 ? 'request_size' : 'request_body' });
-        const retry = response.status === 429 ? ifmRetryAfter(response.headers, this.now) : quotaRetryAfter(response.headers.get('retry-after'), this.now);
-        if (response.status === 429 && response.headers.get('x-ratelimit-remaining-tokens-daily') === '0') this.markExhausted();
-        throw attachCredentialFingerprint(classifyHttpFailure({
-          source: 'IFM', status: response.status, endpointLabel: 'chat.completions', httpMethod: 'POST',
-          ...(retry !== undefined ? { retryAfter: retry } : {})
-        }), grant);
-      }
-      const served = response.headers.get('ifm-served-model');
-      if (served !== null && served !== IFM_MODEL) throw new Error('Unexpected model');
-      let reply: Completion, reasoning: string | undefined;
-      if (response.headers.get('content-type')?.includes('text/event-stream')) {
-        let thinking = '', leading = true;
-        const onText = request.stream ? (delta: string) => {
-          const text = leading ? delta.replace(/^\n+/, '') : delta;
-          if (!text) return;
-          leading = false;
-          emitStreamText(text);
-        } : undefined;
-        reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; },
-          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_STANDALONE_REASONING_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
-          // A stream without usage is not accepted: the token counts and the zero-charge check need it.
-          result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
-        reasoning = thinking;
-      } else {
-        // A host that ignores `stream` answers with one JSON body.
-        const body = await json(response, signal), usage = object(body.usage);
-        if (body.model !== IFM_MODEL || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected completion');
-        if (!usable(usage)) throw new Error('Invalid completion');
-        const choice = object(body.choices[0]), message = object(choice.message);
-        if (message.refusal) throw new SourceError('refused', 'IFM refused the request');
-        // IFM's documents call the field reasoning_content; live responses named it reasoning. Keep whichever arrives.
-        reasoning = extractReasoningText(message);
-        if (lengthLimited(choice.finish_reason)) reply = truncatedCompletion(message.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
-        else {
-          if (!['stop', 'tool_calls'].includes(String(choice.finish_reason)) || !(message.content === undefined || message.content === null || typeof message.content === 'string')) throw new Error('Invalid completion');
-          if (message.tool_calls !== undefined && message.tool_calls !== null && !Array.isArray(message.tool_calls)) throw new Error('Invalid tools');
-          const raw = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-          const calls = raw.map((value): ToolCall => {
-            const call = object(value), fn = object(call.function);
-            if (typeof call.id !== 'string' || call.type !== 'function' || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') throw new Error('Invalid tools');
-            return { id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } };
+        stream: true,
+        closedMessage: 'IFM source closed',
+        errors: 'route',
+        onHttpFailure: status => { if (status === 404) this.verified = undefined; },
+        failure: async response => {
+          if (response.status === 402) {
+            await response.body?.cancel();
+            return new SourceError('refused', 'IFM reported a payment or billing requirement; grunt will not continue', undefined, undefined, { httpStatus: 402, transport: 'http', endpointLabel: 'chat.completions' });
+          }
+          // A request IFM refuses for its shape (400, 413, 422) is not provider health: no cooldown, no retirement, and the
+          // router moves this task to another source. The error body is never read or kept.
+          if ([400, 413, 422].includes(response.status)) {
+            await response.body?.cancel();
+            return new SourceError('refused', `IFM rejected the request shape (HTTP ${response.status})`, undefined, undefined,
+              { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions', failureReason: response.status === 413 ? 'request_size' : 'request_body' });
+          }
+          if (response.status === 429 && response.headers.get('x-ratelimit-remaining-tokens-daily') === '0') this.markExhausted();
+          return openAiHttpFailure(response, 'IFM', {
+            grant,
+            readErrorBody: false,
+            parseQuotaDelay: async res => res.status === 429 ? ifmRetryAfter(res.headers, this.now) : quotaRetryAfter(res.headers.get('retry-after'), this.now)
           });
-          const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
-          const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-          reply = withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
-            completionEnding(choice.finish_reason, usage, calls.length > 0));
+        },
+        acceptResponse: response => {
+          const served = response.headers.get('ifm-served-model');
+          if (served !== null && served !== IFM_MODEL) throw new Error('Unexpected model');
+        },
+        readsStream: eventStream => {
+          streamed = eventStream;
+          return eventStream;
+        },
+        decode: {
+          expectedModel: IFM_MODEL,
+          singleChoice: true,
+          strictJsonFinish: true,
+          toolCalls: 'shape',
+          classifyQuotaNotice: false,
+          requireStringContent: true,
+          stream: { maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_STANDALONE_REASONING_MS },
+          onStreamText: request.stream ? delta => {
+            const text = leading ? delta.replace(/^\n+/, '') : delta;
+            if (!text) return;
+            leading = false;
+            emitStreamText(text);
+          } : undefined,
+          onStreamReasoning: delta => {
+            if (thinking.length < IFM_REASONING_CHARS) thinking += delta;
+            if (request.stream) emitStreamReasoning(delta);
+          },
+          usage: usage => {
+            // A stream without usage is not accepted: the token counts and the zero-charge check need it.
+            if (!usable(usage)) throw new Error('Invalid completion');
+          }
         }
-      }
+      }, caller, this.shutdown.signal, progress, { signal, touch() {}, clear() {} });
+      const reasoning = streamed ? thinking : reply.reasoning;
       // A reply cut off by its token budget keeps its visible text; an unfinished tool call is dropped. The template's
       // newline before the answer is not part of it.
       if (reply.finishReason === 'length') {

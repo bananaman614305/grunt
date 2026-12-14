@@ -2813,3 +2813,55 @@ it('rejects a multi-choice refusal under strictJsonFinish as upstream before rea
     await expect(source.complete(sampleRequest(adapter.id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
   } finally { await source.close(); }
 });
+
+it('preserves fallback and Retry-After on plain-text HTTP 429 throttle responses containing rejection prose', async () => {
+  const before = Date.now();
+  const zro = new DeclarativeApi('zro', {
+    directory,
+    loadGrant: async () => ({
+      version: 1,
+      base_url: 'https://zro.moonmath.ai',
+      token: 'zro-synthetic-key',
+      upstream_origin: 'https://zro.moonmath.ai',
+      model: 'deepseek-v4.1-flash',
+      verified_at: new Date().toISOString(),
+      free_account_verified: true
+    }),
+    fetcher: async () => new Response('Your prompt was rejected due to temporary rate limiting', {
+      status: 429,
+      headers: { 'Content-Type': 'text/plain', 'Retry-After': '37' }
+    })
+  });
+  const backup = {
+    id: 'backup',
+    supportsFunctionTools: true,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: 'backup-ok' }))
+  };
+  const pool = new Sources([zro, backup]);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ choices: [{ message: { content: 'backup-ok' } }] });
+    expect(backup.complete).toHaveBeenCalledOnce();
+    const zroStatus = pool.status().sources.find(source => source.id === 'zro');
+    expect(zroStatus).toMatchObject({ errorCode: 'quota' });
+    expect(zroStatus?.retryAt).toBeGreaterThanOrEqual(before + 36_000);
+
+    const soloApp = createLocalApp(new Sources([zro]));
+    const solo = await soloApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zro', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(solo.status).toBe(429);
+    expect(solo.headers.get('retry-after')).toBe('37');
+  } finally {
+    await pool.close();
+  }
+});

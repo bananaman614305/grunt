@@ -20,7 +20,7 @@ const request = (): ModelRequest => ({ model: 'grunt', publicContext: true, mess
 const token = `x.${Buffer.from(JSON.stringify({ sub: 'synthetic-account' })).toString('base64url')}.x`;
 let lockDirectory: string;
 beforeEach(async () => { lockDirectory = await mkdtemp(join(tmpdir(), 'grunt-freepi-')); vi.mocked(dataSharingAccepted).mockReturnValue(true); });
-afterEach(async () => { await rm(lockDirectory, { recursive: true, force: true }); });
+afterEach(async () => { vi.restoreAllMocks(); await rm(lockDirectory, { recursive: true, force: true }); });
 function fixture(overrides: { account?: Record<string, unknown>; catalog?: unknown; reply?: unknown; postAccount?: Record<string, unknown> } = {}) {
   const calls: string[] = []; let stats = 0;
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
@@ -78,6 +78,22 @@ describe('Free-Pi guarded official API', () => {
     const f = fixture({ reply: { ...reply(), choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [tool] } }] } });
     expect((await f.source.complete({ ...request(), tools: [{ type: 'function', function: { name: 'echo', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } } }] }, AbortSignal.timeout(1000))).calls).toEqual([tool]);
     const wrong = fixture({ reply: { ...reply(), model: 'unapproved-model' } }); await expect(wrong.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
+    const wrongWithCharge = fixture({ reply: { ...reply(), model: 'unapproved-model' }, postAccount: { ...account(), credit_credits: 2 } });
+    await expect(wrongWithCharge.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+    const emptyToolFinish = fixture({ reply: { ...reply(), choices: [{ finish_reason: 'tool_calls', message: { content: 'text without calls', tool_calls: [] } }] } });
+    await expect(emptyToolFinish.source.complete({ ...request(), tools: [{ type: 'function', function: { name: 'echo', parameters: { type: 'object' } } }] }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
+  });
+  it('enforces its fixed request deadline on stalled Free-Pi POST requests', async () => {
+    const f = fixture();
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => realTimeout(ms === 180000 ? 25 : ms));
+    const base = f.fetcher.getMockImplementation()!;
+    f.fetcher.mockImplementation((url, init) => new URL(String(url)).pathname === '/v1/chat/completions'
+      ? new Promise<Response>(() => {})
+      : base(url, init));
+    try {
+      await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+    } finally { timeoutSpy.mockRestore(); }
   });
   it('fails closed on a postflight wallet change', async () => {
     const f = fixture({ postAccount: { ...account(), credit_credits: 2 } }); await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });

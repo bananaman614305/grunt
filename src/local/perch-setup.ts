@@ -7,7 +7,7 @@ import { PerchPlanRequired, runPerchCommand, verifyPerchCoreFiles } from './perc
 import type { PerchProcesses } from './perch-process.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { removeGroupWrite, removePrivateFile, removePrivateFileIfCurrent } from './private-file.js';
-import { abortable } from './http-transport.js';
+import { abortable, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import { stripAnsi, writeBrowserOpenerShims } from './process-utils.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import type { StagedCredentialFile } from './signup-attempt.js';
@@ -23,7 +23,7 @@ export interface PerchInstallOptions {
   fetcher?: typeof fetch;
   command?: typeof runPerchCommand;
 }
-const setupFailure = () => new Error('Perch active Starter verification or native login did not complete; rerun usegrunt setup');
+const setupFailure = (cause?: unknown) => new Error('Perch active Starter verification or native login did not complete; rerun usegrunt setup', cause !== undefined ? { cause } : undefined);
 // Upstream error text never leaves this module; plan, refusal and abort
 // errors keep their type so callers can tell them apart.
 async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -37,21 +37,16 @@ async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Pro
 }
 async function archiveBytes(response: Response, signal: AbortSignal) {
   const limit = 32 * 1024 * 1024;
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) throw new Error('Perch official package download failed');
-  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
-  let size = 0;
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Perch official package download failed');
+  }
   try {
-    for (;;) {
-      const chunk = await bounded(() => reader.read(), signal);
-      if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > limit) throw new Error('Perch official package exceeded its supported size');
-      chunks.push(chunk.value);
-    }
-    return Buffer.concat(chunks);
-  } finally {
-    void reader.cancel().catch(() => {});
-    try { reader.releaseLock(); } catch { /* A cancelled body can still be closing. */ }
+    return await readBoundedBytes(response, signal, limit);
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) throw new Error('Perch official package exceeded its supported size');
+    if (error instanceof PerchPlanRequired || error instanceof SetupRefusal || (error instanceof Error && error.name === 'AbortError')) throw error;
+    throw setupFailure(error);
   }
 }
 
@@ -184,8 +179,6 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 const isAbortError = (error: unknown) => (error as { name?: unknown } | undefined)?.name === 'AbortError';
 // Stops that must end setup as they are, never be retried through the browser.
 const isTypedStop = (error: unknown) => isAbortError(error) || error instanceof SetupRefusal || error instanceof PerchPlanRequired;
-// Squire browser refusals this setup recognizes, by error code, with the
-// fixed reason each reports. Any other code gets the generic fallback.
 const SQUIRE_REFUSAL_REASONS: Readonly<Record<string, string>> = {
   broker_upgrade_required: 'Squire unavailable',
   broker_execution_failed: 'Squire unavailable',
@@ -201,10 +194,6 @@ function squireRefusalReason(reason: string): string | undefined {
   return code && Object.hasOwn(SQUIRE_REFUSAL_REASONS, code) ? SQUIRE_REFUSAL_REASONS[code] : undefined;
 }
 
-/**
- * Keeps a refusal's type but never its upstream text: recognized reasons map
- * to their fixed local form and anything else to a fixed fallback.
- */
 function sanitizedRefusal(error: SetupRefusal): SetupRefusal {
   const ownerAction = classifyOwnerActionStop(error.reason);
   if (ownerAction === SIGNUP_CAPTCHA_REQUIRED) return new SignupCaptchaRequired();
@@ -299,14 +288,12 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     completed = true;
     options.notify?.('Perch: active Starter verified, with the Data Program and native memory enabled');
   } catch (error) {
-    // The stage names a fixed step; upstream error text never reaches the output.
     options.notify?.(`Perch: setup stopped at ${stage}`);
-    // Cancellation and typed refusals keep their type; their messages are fixed.
     if (options.signal?.aborted || (isAbortError(error) && !deadline.signal.aborted)) throw new DOMException('Perch setup was cancelled', 'AbortError');
     if (error instanceof SetupRefusal) throw sanitizedRefusal(error);
     if (error instanceof PerchPlanRequired) throw new SetupRefusal('Starter selection required', error.message);
     if (stage === 'startup isolation check') throw new SetupRefusal('startup isolation check failed', 'Perch needs an isolated workspace; inspect external startup configuration and rerun usegrunt setup');
-    throw setupFailure();
+    throw setupFailure(error);
   } finally {
     clearTimeout(timer);
     if (!completed && !options.background) {

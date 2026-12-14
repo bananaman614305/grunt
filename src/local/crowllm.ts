@@ -3,11 +3,10 @@ import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
+import { openAiHttpFailure } from './http-completion.js';
 import { readBoundedJson } from './http-transport.js';
-import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { attachCredentialFingerprint } from './dead-key.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 import { validatePinnedProviderGrant } from './provider-grant.js';
-import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
@@ -21,17 +20,6 @@ function unconfiguredRefusal() {
 interface Offer {
   model_name?: unknown; quota_type?: unknown; model_ratio?: unknown; model_price?: unknown;
   completion_ratio?: unknown; enable_groups?: unknown; supported_endpoint_types?: unknown;
-}
-
-function preflightStatusError(response: Response, endpointLabel: 'account' | 'models') {
-  const retry = response.status === 429 ? quotaRetryAfter(response.headers.get('retry-after')) : undefined;
-  return classifyHttpFailure({
-    source: 'CrowLLM',
-    status: response.status,
-    endpointLabel,
-    httpMethod: 'GET',
-    ...(retry === undefined ? {} : { retryAfter: retry })
-  });
 }
 
 export class CrowLLM implements Source {
@@ -62,7 +50,7 @@ export class CrowLLM implements Source {
       if (timeout.aborted) throw new SourceError('timeout', 'CrowLLM verification timed out', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
       throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
     }
-    if (!response.ok) { await response.body?.cancel(); throw attachCredentialFingerprint(preflightStatusError(response, endpointLabel), grant); }
+    if (!response.ok) throw await openAiHttpFailure(response, 'CrowLLM', { grant, endpoint: endpointLabel });
     try { return await readBoundedJson(response, combined, 1024 * 1024) as T; }
     catch {
       signal?.throwIfAborted();

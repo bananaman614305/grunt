@@ -627,8 +627,14 @@ it('does not move on after a request timeout', async () => {
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 });
 it('stops the Kilo rotation on a gateway rate limit and lets the pool fall back', async () => {
-  const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => new Response(null, { status: 429, headers: { 'ratelimit-reset': '600' } }) });
+  let cancelled = false;
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 429, headers: { 'ratelimit-reset': '600' } }) });
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 600 });
+  expect(cancelled).toBe(true);
+  let catalogCancelStarted = false;
+  const pendingCancel = new ReadableStream({ cancel() { catalogCancelStarted = true; return new Promise(() => {}); } });
+  await expect(verifyKiloCatalog({ fetcher: async () => new Response(pendingCancel, { status: 429, headers: { 'retry-after': '12' } }), signal: AbortSignal.timeout(150) })).rejects.toMatchObject({ code: 'quota', retryAfter: 12 });
+  expect(catalogCancelStarted).toBe(true);
   expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_FIXTURE_MODEL]);
   const next: Source = { id: 'next', supportsFunctionTools: true, available: async () => true, complete: async (): Promise<Completion> => ({ text: 'fallback' }) };
   const pool = new Sources([f.source, next]);

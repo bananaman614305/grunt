@@ -145,7 +145,6 @@ export async function prepareFreebuffClient(options: { home: string; pkg: string
     await writeFile(join(staging, '.complete'), '', { mode: 0o600 });
     await rename(staging, hostDir);
   } finally {
-    // After a successful rename this path no longer exists.
     await rm(staging, { recursive: true, force: true });
   }
   return { bundle };
@@ -299,7 +298,6 @@ export class FreebuffToolMap {
     const path = this.path(input.path);
     const content = typeof input.content === 'string' ? input.content : '';
     const failed = (message: string) => [{ type: 'json', value: { file: path, errorMessage: message, patch: content } }] satisfies Part[];
-    // Freebuff hears the change was made only when the client says so.
     const done = (texts: string[]) => texts.every(text => confirmed(text, path))
       ? [{ type: 'json', value: { file: path, message: texts.join('\n') } }] satisfies Part[]
       : failed(texts.join('\n') || 'Failed to apply patch.');
@@ -317,7 +315,6 @@ export class FreebuffToolMap {
     const path = this.path(operation.path);
     const diff = typeof operation.diff === 'string' ? fencedDiff(operation.diff) : '';
     const fail = (message: string) => ({ calls: [], finish: () => [{ type: 'json', value: { errorMessage: message } }] satisfies Part[] });
-    // An operation counts as applied only when the client confirms it.
     const applied = (action: string) => (texts: string[]) => texts.every(text => confirmed(text, path))
       ? [{ type: 'json', value: { message: texts.join('\n'), applied: [{ file: path, action }] } }] satisfies Part[]
       : [{ type: 'json', value: { errorMessage: texts.join('\n') || `Failed to ${action} ${path}` } }] satisfies Part[];
@@ -377,7 +374,6 @@ export class FreebuffToolMap {
     const command = typeof input.command === 'string' ? input.command : '';
     const cwd = typeof input.cwd === 'string' && input.cwd.trim() && this.path(input.cwd) !== '.' ? this.path(input.cwd) : undefined;
     const shell = this.pick('shell');
-    // The whole command runs only after the directory change succeeds.
     const inCwd = (line: string) => cwd ? `cd -- ${quote(cwd)} && ${line}` : line;
     if (input.process_type === 'BACKGROUND') {
       if (!shell) return FreebuffToolMap.unavailable('run_terminal_command');
@@ -610,11 +606,6 @@ function patchBody(diff: string): string[] {
   }
 }
 
-// Whether a client's reply confirms a write or edit. Grunt gets tool results
-// as plain text with no error status, so the reply must acknowledge success
-// ("ok", "done", or a word such as "wrote" or "replaced") and must not read as
-// an error: open with one, name a known edit-tool failure, say the change was
-// not made, or report a nonzero exit code. An empty reply is not a success.
 const confirmed = (reply: string, path: string) => {
   const text = reply.split(path).join('').trim();
   return (/^(?:ok|okay|done)\b/i.test(text) || /\b(?:success(?:ful|fully)?|succeeded|wrote|written|replaced|updated|created|applied|saved|edited)\b/i.test(text))
@@ -727,7 +718,6 @@ export async function withFreebuffBridge<T>(endpoint: NativeToolEndpoint, projec
       else chunks.push(chunk);
     });
     req.on('end', () => {
-      // An oversized body was already refused by destroying the request.
       if (req.destroyed) return;
       void (async () => {
         const body = record(JSON.parse(Buffer.concat(chunks).toString('utf8')));

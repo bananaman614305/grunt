@@ -10,20 +10,20 @@ import { gunzipSync } from 'node:zlib';
 import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
 import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { readBoundedBytes } from './http-transport.js';
 import { killProcessGroup } from './process-utils.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
-import { AntseedVikey } from './antseed-vikey.js';
+import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT, AntseedVikey } from './antseed-vikey.js';
 
 export const ANTSEED_CLI_VERSION = '0.1.253';
 export const ANTSEED_ROUTER_VERSION = '0.1.53';
-export const ANTSEED_BUYER_PEER = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
-export const ANTSEED_BUYER_PORT = '8381';
+export { ANTSEED_BUYER_PEER, ANTSEED_BUYER_PORT };
 export const ANTSEED_BUYER_UNIT = 'grunt-antseed-vikey.service';
 const receiptVersion = 1;
 const criticalFiles = ['node_modules/@antseed/cli/dist/cli/index.js', 'node_modules/@antseed/cli/dist/cli/commands/buyer/start.js',
   'node_modules/@antseed/cli/dist/plugins/drift.js', 'node_modules/@antseed/cli/dist/plugins/loader.js',
   'node_modules/@antseed/router-local/dist/index.js', 'node_modules/better-sqlite3/build/Release/better_sqlite3.node'];
-const failure = () => new Error('Antseed free buyer setup did not complete; existing services were preserved');
+const failure = (cause?: unknown) => new Error('Antseed free buyer setup did not complete; existing services were preserved', cause === undefined ? undefined : { cause });
 const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const nativeAssets = {
   '127': { sha256: '94ce113ea2d9347fcd1cf8e46445cc271d1dbd02d05a64aa460442222f023b11', size: 1089479 },
@@ -129,12 +129,8 @@ async function download(asset: NonNullable<ReturnType<typeof antseedNativeAsset>
   const response = await fetcher(asset.url, { signal, redirect: 'follow' });
   // GitHub release assets redirect to its object store; the reviewed content
   // digest, rather than the redirect destination, authenticates every byte.
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > asset.size) { await response.body?.cancel(); throw failure(); }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0;
-  try {
-    for (;;) { signal.throwIfAborted(); const item = await reader.read(); if (item.done) break; size += item.value.length; if (size > asset.size) throw failure(); chunks.push(item.value); }
-  } finally { await reader.cancel().catch(() => {}); }
-  const bytes = Buffer.concat(chunks);
+  if (!response.ok || !response.body) { await response.body?.cancel(); throw failure(); }
+  const bytes = await readBoundedBytes(response, signal, asset.size).catch(() => { throw failure(); });
   if (bytes.length !== asset.size || sha(bytes) !== asset.sha256) throw failure();
   return bytes;
 }
@@ -226,9 +222,6 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
       const current = await lstat(pluginModules);
       if (current.isSymbolicLink() && sameFile(current, link)) await rm(pluginModules);
     });
-    // Atomic and exclusive: an existing config or receipt is never replaced.
-    // Each published file is removed only while it is still that same file
-    // (dev/inode) with the same contents, so a replacement is left alone.
     const create = async (path: string, content: string) => {
       await writeAtomicPrivateFileUnlocked(path, content, { exclusive: true, createDirectory: false,
         onRenamed: published => created.push(async () => {
@@ -239,13 +232,10 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
     await create(paths.config, JSON.stringify(antseedBuyerConfig()) + '\n');
     await create(paths.receipt, JSON.stringify({ version: receiptVersion, lockSha256: ANTSEED_LOCK_SHA256, unitSha256: sha(antseedBuyerUnit(options.directory)), files }) + '\n');
     return await verifyInstallation(options.directory);
-  } catch {
-    // This function never starts the service. Remove only what this attempt
-    // created, so existing files and protocol identity in state/ stay intact.
-    // One failed removal does not stop the rest.
+  } catch (error) {
     for (const undo of created.reverse()) await undo().catch(() => {});
     signal.throwIfAborted();
-    throw failure();
+    throw failure(error);
   }
   finally { await rm(temporary, { recursive: true, force: true }); }
 }
@@ -257,10 +247,9 @@ export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
   const env: NodeJS.ProcessEnv = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir(),
     ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
     ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}) };
-  // Check ownership before installing anything or changing an existing unit.
   let existing: string | undefined;
   try { existing = await privateRead(unit); if (existing !== antseedBuyerUnit(options.directory)) throw failure(); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw failure(error); }
   if (existing === undefined) {
     const free = await (options.checkPort?.() ?? new Promise<boolean>(done => {
       const server = createServer(); server.once('error', () => done(false));

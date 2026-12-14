@@ -1,7 +1,6 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
@@ -149,8 +148,7 @@ it.each(['removed', 'foreground'] as const)('rechecks %s eligibility after async
 
 it('honors the setup opt-out through the same source wrapper without signup or fallback', async () => {
   await withDataSharingOptOut(async () => {
-    const path = await mkdtemp(join(tmpdir(), 'grunt-maintenance-consent-')); directories.push(path);
-    const source = fake(), sources = new Sources([new ConsentSource(source, path)]);
+    const source = fake(), sources = new Sources([new ConsentSource(source)]);
     expect(await sources.check('kilo', signal())).toEqual({ outcome: 'failed', code: 'refused' });
     expect(source.complete).not.toHaveBeenCalled();
   });
@@ -265,7 +263,7 @@ it('uses a recent user reply from a wrapped metadata-only route during local pac
     localLimit: () => now > lastSuccessAt && now < retryAt ? { reason: 'local_pacing' as const, retryAt } : undefined
   };
   vi.mocked(source.healthCheck).mockImplementation(async () => !source.localLimit());
-  const sources = new Sources([new ConsentSource(source, tmpdir())], { registry: () => legacyKiloRegistry, now: () => now });
+  const sources = new Sources([new ConsentSource(source)], { registry: () => legacyKiloRegistry, now: () => now });
   const app = createLocalApp(sources);
   try {
     const reply = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
