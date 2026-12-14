@@ -25,24 +25,18 @@ export type BenchmarkBoard = typeof BENCHMARK_BOARDS[number];
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
 export interface ModelScoreSource {
   board?: string;
-  // Raw percentage resolved on a public benchmark board.
   raw?: number;
-  // DeepSeek V4.1 Flash percentage on the same board.
   reference?: number;
   url?: string;
   checkedAt: string;
-  // Adapter ID where a one-time qualification was recorded.
   route?: string;
 }
 export interface ModelRecord {
   family: string;
-  // < 0 rejected, 0 unscored, > 0 admitted & ranked descending.
   score: number;
-  // Optional per-route score overrides (e.g. -1 for gateway-specific breakage).
   routeScores?: Record<string, number>;
   source?: ModelScoreSource;
   context?: ModelContext;
-  // Optional explicit provider model IDs (e.g. bespoke single-model aliases).
   aliases?: string[];
   publishers?: string[];
 }
@@ -265,13 +259,7 @@ export function effectiveModelScore(
   served?: number,
   contextUnknown = false
 ): number {
-  const record = findModelRecord(model, records);
-  const baseScore = rawRecordScore(routeId, record);
-  if (baseScore < 0) return baseScore;
-  const context = contextUnknown ? undefined : served ?? record?.context?.tokens;
-  if (context !== undefined && context < MIN_SERVED_CONTEXT) return -1;
-  if (baseScore === 0 || context === undefined) return 0;
-  return baseScore;
+  return evaluateModel(routeId, model, records, served, contextUnknown).score;
 }
 
 export function evaluateModel(

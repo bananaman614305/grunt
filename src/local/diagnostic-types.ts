@@ -349,7 +349,7 @@ export function recordTransport(input: SafeDiagnosticMetadata & { source: string
   catch { /* Observation cannot alter an HTTP or CLI operation. */ }
 }
 
-/** Observe metadata only; the fetch input and payload never enter diagnostics. */
+/** Track provider liveness and record timing without logging request or response bodies. */
 export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointLabel: SafeDiagnosticMetadata['endpointLabel'], streaming = false): typeof fetch {
   return async (input, init) => {
     const started = performance.now(), rawMethod = init?.method ?? (input instanceof Request ? input.method : 'GET');

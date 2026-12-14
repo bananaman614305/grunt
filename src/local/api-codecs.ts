@@ -1,3 +1,4 @@
+import { httpsUrl } from '../model-gate.js';
 import { randomUUID } from 'node:crypto';
 import { codexProjectPrefix, userText } from './harness.js';
 import {
@@ -121,11 +122,7 @@ function imageFields(field: 'input' | 'messages') {
   };
 }
 function supportedImageUrl(url: string): boolean {
-  if (IMAGE_DATA_URL.test(url)) return true;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
-  } catch { return false; }
+  return IMAGE_DATA_URL.test(url) || httpsUrl(url);
 }
 function imagePart(block: unknown): ImageContentPart | undefined {
   const b = object(block);

@@ -98,8 +98,8 @@ it.each([
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'millionseek', messages: req().messages })
     });
     expect(response.status).toBe(429);
-    if (hint) expect(response.headers.get('retry-after')).toBe(hint);
-    else expect((await response.json()).error.message).not.toContain('earliest reset');
+    expect(response.headers.get('retry-after')).toBe(hint ?? String((Date.parse(reset) - now) / 1000));
+    if (!hint) expect((await response.json()).error.message).toContain('earliest reset in 9h');
   } finally { await sources.close(); }
 });
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {

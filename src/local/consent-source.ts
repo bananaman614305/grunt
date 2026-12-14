@@ -5,10 +5,10 @@ import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export class ConsentSource extends DelegatingSource {
-  private registry?: () => Registry;
-  constructor(source: Source, registry?: (() => Registry) | string) {
+  private registry: (() => Registry) | undefined;
+  constructor(source: Source, registry?: () => Registry) {
     super(source);
-    if (typeof registry === 'function') this.registry = registry;
+    this.registry = registry;
   }
   private approved() {
     return dataSharingAccepted(this.id, this.registry && registryDataSharingPolicies(this.registry()));

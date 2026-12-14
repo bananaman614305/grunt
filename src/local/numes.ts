@@ -102,8 +102,6 @@ export class Numes implements Source {
       return undefined;
     }
     const { data } = await readBoundedJson(response, deadline, 4 * 1024 * 1024) as { data?: Key };
-    // Owner, 22 Nov: an uncapped key is fine. Every request still pins zero
-    // prices and is rejected unless Numes reports a zero cost.
     if (data?.disabled === false && data.is_management_key === false
       && ((data.limit === 0 && data.limit_remaining === 0) || (data.limit === null && data.limit_remaining === null))) return data;
     return undefined;

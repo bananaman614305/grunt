@@ -1,5 +1,4 @@
-import { rm } from 'node:fs/promises';
-import { ensurePrivateDirectory, readPrivateJson, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateJson, removePrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -258,7 +257,7 @@ export async function persistResolvedGrant(id: VaultProvider, grant: ResolvedSqu
     if (!grant.storedInVault) {
       await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
     }
-    await rm(join(directory, id + '.json'), { force: true });
+    await removePrivateFile(join(directory, id + '.json'));
     return;
   }
   await writePrivateProviderGrant(id, { base_url: grant.base_url, token: grant.token }, directory, signal);
@@ -294,6 +293,20 @@ export async function readDeclarativeProviderGrant(id: string, location: string)
 
 export async function writeDeclarativeProviderGrant(id: string, value: Record<string, unknown> | ProviderGrant, location: string) {
   await writeGrantFile(declarativeProviderName(id), value, location);
+}
+
+export const RECEIPT_MAX_AGE_MS = 30 * 86400000;
+
+export function assertFreshReceipt(
+  checkedAt: unknown,
+  maxAgeMs = RECEIPT_MAX_AGE_MS,
+  createError: () => Error = () => new ProviderGrantError('Verification receipt is missing or expired')
+): asserts checkedAt is string {
+  const checked = typeof checkedAt === 'string' ? Date.parse(checkedAt) : NaN;
+  const now = Date.now();
+  if (!Number.isFinite(checked) || checked > now + 60000 || now - checked > maxAgeMs) {
+    throw createError();
+  }
 }
 
 export function validateGrantReceipt(id: string, config: DeclarativeGrantReceipt, value: unknown, proofRequired = false) {

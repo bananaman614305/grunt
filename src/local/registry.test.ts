@@ -99,7 +99,7 @@ it('upgrades the previous default URL cache at the same publication time', async
   expect(sync.current.adapters.find(adapter => adapter.id === 'runcrate')?.install).toBe('declarative:openai');
   await sync.sync();
   expect(fetcher).toHaveBeenCalledWith(REGISTRY_URL, expect.objectContaining({ headers: {} }));
-  expect(JSON.parse(await readFile(cache, 'utf8'))).toEqual({ registry: latest, feed: 10 });
+  expect(JSON.parse(await readFile(cache, 'utf8'))).toEqual({ registry: latest, feed: 10, appPinsConfirmed: true });
   expect(sync.current).toEqual(resolveRegistryMigrations(latest));
 });
 
@@ -281,7 +281,7 @@ it.each([9, 10])('exposes the same runtime adapters from the bundle, v%s sync an
   await sync.sync();
   expect(sync.current.adapters).toEqual(publishedRegistry(bundledRuntimeRegistry).adapters);
   expect(changed.mock.calls[0]?.[0]).toBe(sync.current);
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toEqual({ feed, registry: wire });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toEqual({ feed, registry: wire, appPinsConfirmed: true });
   expect(readEffectiveRegistry(path)).toEqual(sync.current);
   const offline = new RegistrySync({ directory: path });
   await offline.load();

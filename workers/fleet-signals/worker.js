@@ -119,7 +119,7 @@ export class FleetSignalsDO {
       routes[route] = { fast: { distinctInstalls, transientFail, toolFault }, fleetMultiplier: Math.min(1, 2 * alpha / (alpha + beta)),
         toolMultiplier: Math.min(1, 2 * toolAlpha / (toolAlpha + toolBeta)), signupWeight: 1,
         prior: { alpha, beta, toolAlpha, toolBeta, distinctInstalls,
-          ttftP50Ms: median(ttft, 1000), tpsP50: median(tps, 20) } };
+          ttftP50Ms: median(ttft, 4000), tpsP50: median(tps, 15) } };
     }
     const body = JSON.stringify({ generatedAt: new Date(now).toISOString(), routes });
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));

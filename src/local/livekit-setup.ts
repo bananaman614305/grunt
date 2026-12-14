@@ -1,4 +1,5 @@
-import { ensurePrivateDirectory, hasOwnerMode } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, removePrivateFile } from './private-file.js';
+import { killProcessGroup, shellQuote, writeBrowserOpenerShims } from './process-utils.js';
 import { abortable, readBoundedBytes } from './http-transport.js';
 import { SetupOwnerAction } from './setup-failure.js';
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
@@ -21,7 +22,6 @@ const archives: Record<string, string> = {
   linux_amd64: 'cb0f769201faa13956a3999bee078ec63fd5f22b855a79c09d648283e50debae',
   linux_arm64: '368b12e35fff71ff14867800f747da3714ec2a56b61b855d552c3d79ef4a9586'
 };
-const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 async function privateDirectory(path: string) {
   await ensurePrivateDirectory(path, { create: true, message: `LiveKit setup requires a private directory owned by this user with mode 0700. Run: ${privateDirFixCommand(path)} && usegrunt add livekit` });
 }
@@ -87,13 +87,16 @@ interface SetupOptions {
 async function browserSignup(operation: () => Promise<void>, signal: AbortSignal, message: string) {
   try { await abortable(operation, signal); }
   catch (error) {
-    if (error instanceof SetupOwnerAction) throw error;
-    throw new Error(message);
+    if (error instanceof SetupOwnerAction || (error instanceof Error && error.name === 'AbortError')) throw error;
+    if (signal.aborted && error instanceof Error && error.name !== 'TimeoutError') {
+      throw new DOMException('LiveKit setup was cancelled', 'AbortError');
+    }
+    throw new Error(message, { cause: error });
   }
 }
 async function verifyAccount(options: SetupOptions) {
   const deadline = new AbortController();
-  const timeout = setTimeout(() => deadline.abort(), 600000);
+  const timeout = setTimeout(() => deadline.abort(new DOMException('LiveKit account verification timed out', 'TimeoutError')), 600000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   try {
     await browserSignup(() => options.squire.signup('livekit', 'https://cloud.livekit.io', 'Use the personal Google identity already connected to Squire to sign up for LiveKit Cloud, or reuse its existing account. Do not open billing pages to audit the plan. Reuse the owned empty grunt project, or create that one ordinary empty free project named grunt if absent. Turn on optional Agent observability on this owned grunt project, leaving unrelated projects unchanged. Do not create rooms, deploy agents, enable hosting or billing, buy credits, inspect API secrets, switch accounts or alter other projects. Finish once the free project is ready; native CLI pairing follows separately if needed. Required human verification needs browser handoff; stop on refusal.'), signal, 'LiveKit free Build account verification did not complete; rerun usegrunt setup');
@@ -108,8 +111,8 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   // pkg/browser ignores BROWSER and directly executes these platform openers.
   // Suppress only that unmanaged launch; Squire visits the real pairing URL.
   const openers = await mkdtemp(join(livekitPaths(options.directory).home, '.openers-'));
-  for (const name of ['open', 'xdg-open', 'x-www-browser', 'www-browser']) await writeFile(join(openers, name), '#!/bin/sh\nexit 0\n', { mode: 0o700, flag: 'wx' });
-  const shell = `stty rows 40 cols 120 && exec ${quote(binary)} --config ${quote(join(work, 'livekit.toml'))} cloud auth --timeout 600`;
+  await writeBrowserOpenerShims(openers, '#!/bin/sh\nexit 0\n', 0o700);
+  const shell = `stty rows 40 cols 120 && exec ${shellQuote(binary)} --config ${shellQuote(join(work, 'livekit.toml'))} cloud auth --timeout 600`;
   const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', shell] : ['-qefc', shell, '/dev/null'];
   const child = spawn('script', args, { cwd: work, env: { ...livekitEnvironment(), PATH: `${openers}:${process.env.PATH ?? '/usr/bin:/bin'}`, TERM: 'xterm-256color', NO_COLOR: '1', LK_NO_SKILLS_PROMPT: '1' }, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
   let buffer = '', failure: Error | undefined, paired = false;
@@ -118,7 +121,7 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   let force: ReturnType<typeof setTimeout> | undefined;
   const timeoutController = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutController.signal]) : timeoutController.signal;
-  const stop = (hard = false) => { try { if (child.pid) process.kill(-child.pid, hard ? 'SIGKILL' : 'SIGTERM'); } catch { /* Owned process already exited. */ } };
+  const stop = (hard = false) => killProcessGroup(child.pid, hard ? 'SIGKILL' : 'SIGTERM');
   const abort = () => { stop(); force ??= setTimeout(() => stop(true), 1000); force.unref(); };
   const deadline = setTimeout(() => { failure = new Error('LiveKit native login timed out; rerun usegrunt setup'); timeoutController.abort(); }, 600000);
   signal.addEventListener('abort', abort, { once: true });
@@ -147,7 +150,8 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   if (signal.aborted) abort();
   try {
     const code = await new Promise<number | null>((resolve, reject) => { child.once('error', () => reject(new Error('LiveKit native login requires the standard script PTY utility'))); child.once('close', resolve); });
-    if (signal.aborted) throw new Error('LiveKit native login was cancelled or timed out; rerun usegrunt setup');
+    if (options.signal?.aborted) throw new DOMException('LiveKit setup was cancelled', 'AbortError');
+    if (signal.aborted) throw failure ?? new Error('LiveKit native login was cancelled or timed out; rerun usegrunt setup');
     if (failure || code !== 0 || !paired) throw failure ?? new Error('LiveKit native login did not complete');
     await pairing;
   } finally {
@@ -175,7 +179,7 @@ export async function setupLiveKit(options: SetupOptions) {
       }
     } catch { options.signal?.throwIfAborted(); }
     // A fresh browser check replaces any previous billing approval immediately.
-    await rm(paths.receipt, { force: true });
+    await removePrivateFile(paths.receipt, { trackAttempt: false });
     await verifyAccount(options);
     const existing = before.filter(project => /^wss:\/\/grunt-[a-z0-9-]+\.livekit\.cloud$/.test(project.url));
     if (existing.length && existing.some(project => project.id !== existing[0]!.id || project.url !== existing[0]!.url)) throw new Error('Multiple LiveKit grunt projects need an explicit selection before setup can continue');

@@ -4,7 +4,6 @@ import { createServer as createHttpServer } from 'node:http';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
-import { StringDecoder } from 'node:string_decoder';
 import { readBoundedJson } from './http-transport.js';
 import type { UsageTracker } from './mcp-tool-proxy.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
@@ -14,11 +13,7 @@ import { cliUserMessage } from './harness.js';
 import { extractUsageCounts, messageText } from './source-contract.js';
 import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
-import { createJsonUsageScanner, isStreamOptionsRejection, peekResponsePrefix } from './wire-inspection.js';
-import type { ResponsePrefix } from './wire-inspection.js';
-
-export { isStreamOptionsRejection, peekResponsePrefix };
-export type { ResponsePrefix };
+import { createWireUsageTap, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse, peekResponsePrefix } from './wire-inspection.js';
 
 export interface CliConversation {
   marker: string;
@@ -70,7 +65,6 @@ interface CliToolChoiceOptions {
 }
 
 const maxRequestBytes = 16 * 1024 * 1024;
-const maxUsageLineChars = 256 * 1024;
 const maxErrorInspectBytes = 65536;
 const hopHeaders = new Set(['accept-encoding', 'connection', 'content-length', 'host', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
 const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -123,39 +117,25 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       if (expected && !tools.length) { response.writeHead(400).end(); return; }
       body.tools = tools.length ? tools : undefined;
       body.tool_choice = expected ? 'required' : undefined;
-      let injectedStreamOptions = false;
-      let hadStreamOptions = false;
-      let originalStreamOptions: unknown;
-      if (body.stream === true) {
-        const currentStreamOptions = record(body.stream_options);
-        if (currentStreamOptions.include_usage !== false && currentStreamOptions.include_usage !== true) {
-          hadStreamOptions = Object.hasOwn(body, 'stream_options');
-          originalStreamOptions = body.stream_options;
-          body.stream_options = { ...currentStreamOptions, include_usage: true };
-          injectedStreamOptions = true;
-        }
-      }
+      const restoreStreamOptions = injectIncludeUsage(body);
       const headers = new Headers();
       for (const [key, value] of Object.entries(request.headers)) {
         if (!hopHeaders.has(key) && typeof value === 'string') headers.set(key, value);
       }
       if (body.stream === true) liveness()?.awaitAcceptance();
-      let upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
-        method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: active
-      });
-      let inspected: ResponsePrefix | undefined;
-      if (upstream.status === 400 && injectedStreamOptions) {
-        inspected = await peekResponsePrefix(upstream, maxErrorInspectBytes, { signal: active, ignoreBOM: true }).catch(() => undefined);
-        if (inspected && isStreamOptionsRejection(inspected)) {
-          void inspected.cancel();
-          inspected = undefined;
-          if (hadStreamOptions) body.stream_options = originalStreamOptions;
-          else delete body.stream_options;
-          upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
+      const { response: upstream, inspected: initialInspected } = await fetchWithStreamOptionsFallback({
+        injected: Boolean(restoreStreamOptions),
+        maxInspectBytes: maxErrorInspectBytes,
+        signal: active,
+        ignoreBOM: true,
+        send: withIncludeUsage => {
+          if (!withIncludeUsage) restoreStreamOptions?.();
+          return fetcher(`${options.upstreamBase}/chat/completions`, {
             method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: active
           });
         }
-      }
+      });
+      let inspected = initialInspected;
       if (upstream.status === 200) liveness()?.accept();
       if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 429) {
         inspected ??= await peekResponsePrefix(upstream, maxErrorInspectBytes, { signal: active, ignoreBOM: true }).catch(() => undefined);
@@ -171,12 +151,6 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       const upstreamBody = inspected ? inspected.toStream() : upstream.body;
       if (upstreamBody) {
         const captureUsage = upstream.status === 200 && Boolean(options.beginUsage || options.onUsage);
-        const contentType = upstream.headers.get('content-type')?.toLowerCase() ?? '';
-        const isSse = contentType.includes('text/event-stream') || (body.stream === true && !contentType.includes('application/json'));
-        const decoder = captureUsage ? new StringDecoder('utf8') : undefined;
-        const jsonScanner = captureUsage && !isSse ? createJsonUsageScanner() : undefined;
-        let lineBuffer = '';
-        let lineOversized = false;
         let latestUsage: UsageCounts | undefined;
         let emittedUsage = false;
         const tracker = captureUsage ? options.beginUsage?.() : undefined;
@@ -186,70 +160,27 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
           if (tracker) tracker.record(usage);
           else options.onUsage?.(usage);
         };
-        const parseSseLine = (rawLine: string) => {
-          const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-          if (!line.startsWith('data:')) return;
-          const payload = line.slice(5).trim();
-          if (!payload) return;
-          if (payload === '[DONE]') {
-            emitUsage(latestUsage);
-            return;
-          }
-          try {
-            const parsed = record(JSON.parse(payload));
-            const usage = extractUsageCounts(parsed.usage ?? record(parsed.response).usage);
+        const tap = captureUsage ? createWireUsageTap({
+          isSse: isSseResponse(upstream.headers.get('content-type') ?? '', body.stream === true),
+          onSseEvent(parsed) {
+            const event = record(parsed);
+            const usage = extractUsageCounts(event.usage ?? record(event.response).usage);
             if (usage) latestUsage = usage;
-          } catch { /* Never fail the stream on malformed SSE chunks. */ }
-        };
+          },
+          onSseDone: () => emitUsage(latestUsage),
+          onJsonResult(scanned) {
+            if (scanned) emitUsage(extractUsageCounts(scanned.usage ?? scanned.response?.usage));
+          },
+          onFlush: () => emitUsage(latestUsage)
+        }) : undefined;
         const activity = new Transform({
           transform(chunk: Buffer, _encoding, callback) {
             if (chunk.length && upstream.status === 200) liveness()?.activity();
-            if (captureUsage && chunk.length && decoder) {
-              const text = decoder.write(chunk);
-              if (text) {
-                if (isSse) {
-                  const parts = text.split('\n');
-                  if (parts.length === 1) {
-                    if (!lineOversized) {
-                      lineBuffer += parts[0]!;
-                      if (lineBuffer.length > maxUsageLineChars) {
-                        lineBuffer = '';
-                        lineOversized = true;
-                      }
-                    }
-                  } else {
-                    if (!lineOversized) parseSseLine(lineBuffer + parts[0]!);
-                    lineBuffer = '';
-                    lineOversized = false;
-                    for (let i = 1; i < parts.length - 1; i++) parseSseLine(parts[i]!);
-                    const tail = parts.at(-1)!;
-                    if (tail.length > maxUsageLineChars) lineOversized = true;
-                    else lineBuffer = tail;
-                  }
-                } else {
-                  jsonScanner?.write(text);
-                }
-              }
-            }
+            if (chunk.length) tap?.pushBytes(chunk);
             callback(null, chunk);
           },
           flush(callback) {
-            if (captureUsage && decoder) {
-              const remaining = decoder.end();
-              if (isSse) {
-                if (!lineOversized) {
-                  const full = lineBuffer + remaining;
-                  if (full) {
-                    for (const part of full.split('\n')) parseSseLine(part);
-                  }
-                }
-                emitUsage(latestUsage);
-              } else if (jsonScanner) {
-                if (remaining) jsonScanner.write(remaining);
-                const scanned = jsonScanner.result();
-                if (scanned) emitUsage(extractUsageCounts(scanned.usage ?? scanned.response?.usage));
-              }
-            }
+            tap?.finish();
             callback();
           }
         });

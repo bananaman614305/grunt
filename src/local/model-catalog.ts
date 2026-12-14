@@ -1,5 +1,5 @@
 import { dispatchGate, effectiveModelScore, servedContextReading } from '../model-gate.js';
-import { adapterModels, admittedModels, bundledModels, bundledRuntimeRegistry, selectableModels, type Adapter, type Registry } from '../registry.js';
+import { adapterModels, admittedModels, bundledModels, bundledRuntimeRegistry, type Adapter, type Registry } from '../registry.js';
 import { extractCatalogTokenLimits, type ModelTokenLimits, SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
@@ -21,7 +21,7 @@ export function catalogModelOrder(
   if (!adapter) return [];
   const automatic = dispatchGate.getStore() !== undefined;
   const records = registry.modelScores ?? bundledModels;
-  const pool = adapter.model || adapter.models ? new Set(selectableModels(adapter)) : undefined;
+  const pool = adapter.model || adapter.models ? new Set(adapterModels(adapter)) : undefined;
   const eligible = live.flatMap(model => {
     if (pool && !pool.has(model)) return [];
     const probeContext = contexts && typeof contexts[model] === 'number' ? contexts[model] : undefined;

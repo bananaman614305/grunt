@@ -152,7 +152,6 @@ export async function runTui(
             if (typeof reported === 'string' && reported.trim()) reportedError = reported;
             const value = getByDotPath(parsed, out.textPath, true);
             const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
-            // A saved error report takes precedence over any text in the same record.
             if (reportedError === undefined && complete && typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
@@ -323,16 +322,6 @@ export class PtyMcpAppTransport {
       if (prepared) return prepared;
     }
     return {};
-  }
-
-  resume(options: {
-    adapter: DeclarativeAppAdapter;
-    request: ModelRequest;
-    signal: AbortSignal;
-  }): Promise<Completion> | undefined {
-    return this.session.resume(options.request, options.signal, {
-      replayHistory: this.replaysHistory(options.adapter)
-    });
   }
 
   async start(options: PtyTransportStartOptions): Promise<Completion> {

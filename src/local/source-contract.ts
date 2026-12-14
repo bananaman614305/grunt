@@ -128,14 +128,13 @@ export function preventReplay(error: unknown, message: string): SourceError {
   return failure;
 }
 
-// The request's own shape (tools, schema, tool conversation, or context size) was refused before any provider was reached.
-// failureReason 'request_*' marks it so routing never counts it as provider health.
 // Without a reset time a rate limit is a transient wait.
 export function rateLimit(error: SourceError) {
   error.rateLimited = true;
   if (error.retryAfter === undefined) error.failureCause = 'transient';
   return error;
 }
+// Routing excludes request_* refusals from provider health.
 export const requestRefusal = (message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 // Inside a model-gate dispatch a pool can have no live model passing the gate.
@@ -694,8 +693,8 @@ export type AccountParkingReason = 'banned' | 'no_credit';
 export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
-  // Optional maximum serialized request payload size in UTF-8 bytes accepted by this route.
   acceptanceTimeoutMs?: number | undefined;
+  // Maximum serialized request size in UTF-8 bytes.
   maxRequestBytes?: number | undefined;
   // Optional verified input-token ceiling used as a conservative automatic-routing guard.
   maxInputTokens?: number | undefined;
