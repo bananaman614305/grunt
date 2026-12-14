@@ -132,9 +132,12 @@ export function start(env = process.env) {
     sessionRead = result.catch(() => {});
     return result;
   };
-  const port = parsePort(gruntEnv('PORT', env) ?? '8788', {
-    errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
-  });
+  const rawPort = gruntEnv('PORT', env);
+  const port = rawPort === undefined
+    ? 8788
+    : parsePort(rawPort.trim(), {
+      errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
+    });
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
   const listedAndSupported = (id: string) => isEligibleRegistryProvider(registry, id) && !sources.retired(id);
   const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);

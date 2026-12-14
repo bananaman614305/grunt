@@ -1,11 +1,12 @@
 import { diagnosticErrors } from './diagnostic-types.js';
+import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { readBoundedJson } from './http-transport.js';
-import { readPrivateJson } from './private-file.js';
+import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
@@ -69,24 +70,42 @@ export function parsePort(
   return port;
 }
 
+const MAX_INSTALLED_PORT_BYTES = 32;
+
 export async function installedPort(env: NodeJS.ProcessEnv): Promise<number> {
-  let opened = false;
-  let port: unknown;
+  let file;
   try {
-    port = await readPrivateJson(join(configRoot(env), 'installed-port.json'), {
-      maxBytes: 32,
-      afterOpen: async () => { opened = true; }
-    });
+    file = await openPrivateFile(
+      join(configRoot(env), 'installed-port.json'),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788;
+    throw new Error('Cannot read installed Grunt port; use --port explicitly');
+  }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > MAX_INSTALLED_PORT_BYTES) {
+      throw new Error('Invalid installed Grunt port');
+    }
+    const buffer = Buffer.alloc(MAX_INSTALLED_PORT_BYTES + 1);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const chunk = await file.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+    }
+    if (bytesRead > MAX_INSTALLED_PORT_BYTES) throw new Error('Invalid installed Grunt port');
+    const port: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Invalid installed Grunt port');
+    }
+    return port;
   } catch {
-    throw new Error(opened
-      ? 'Invalid saved Grunt port; use --port explicitly or rerun setup'
-      : 'Cannot read installed Grunt port; use --port explicitly');
-  }
-  if (port === undefined) return 8788;
-  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('Invalid saved Grunt port; use --port explicitly or rerun setup');
+  } finally {
+    await file.close();
   }
-  return port;
 }
 
 export async function fetchBoundedJson(

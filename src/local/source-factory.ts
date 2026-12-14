@@ -58,9 +58,14 @@ export function configure(
   const directory = configDir(env);
   const built = new Map<string, Source>();
   const liveCatalogs = new Set<string>();
+  const selfConsented = new Set<string>();
   // Some clients fetch live offers even when their registry entry pins a model.
   const liveCatalog = (source: Source) => {
     liveCatalogs.add(source.id);
+    return source;
+  };
+  const enforceOwnConsent = (source: Source) => {
+    selfConsented.add(source.id);
     return source;
   };
   const factories = new Map<string, () => Source>([
@@ -72,9 +77,9 @@ export function configure(
     ['pollinations', () => new Pollinations({ directory })],
     ['beatapi', () => new BeatAPI({ directory, registry })],
     ['perch', () => new Perch({ directory })],
-    ['nous', () => new Nous({ directory, env, registry })],
+    ['nous', () => enforceOwnConsent(new Nous({ directory, env, registry }))],
     ['numes', () => new Numes({ directory, deepSeekFlash, registry })],
-    ['crowllm', () => new CrowLLM({ directory })],
+    ['crowllm', () => enforceOwnConsent(new CrowLLM({ directory }))],
     ['ifm', () => liveCatalog(new Ifm({ directory }))],
     ['gemini', () => new GeminiApi(directory)],
     ['freepi', () => new FreePi({ directory, registry })],
@@ -162,7 +167,7 @@ export function configure(
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory, registry: routingRegistry });
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
     const synced = !knownAdapters.has(id) && (declarative || declarativeApp);
-    const consent = synced || !declarative && requiresDataSharing(id)
+    const consent = (synced || !declarative && requiresDataSharing(id)) && !selfConsented.has(id)
       ? new ConsentSource(source, registry) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, directory);

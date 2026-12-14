@@ -1,4 +1,4 @@
-import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, readPrivateJson, restorePrivateFileIfCurrent, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hasOwnerMode, publishPrivateFileIfCurrent, readPrivateJson, restorePrivateFileIfCurrent, writePrivateFileAtomic } from './private-file.js';
 import { constants, lstatSync, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { join } from 'node:path';
@@ -89,8 +89,10 @@ export async function migrateAutomaticPool(directory: string, serviceSources: re
   if (!ids(installed) || !same(installed, serviceSources)) return;
   const effective = registry ?? readEffectiveRegistry(directory);
   const selectedSources = serviceSources.filter(id => supported(id, effective));
-  await writeAutomaticPool(directory, serviceSources, selectedSources, effective);
-  const writtenHash = hashFileBuffer(Buffer.from(serialized(serviceSources, selectedSources, effective)));
+  const content = Buffer.from(serialized(serviceSources, selectedSources, effective));
+  await ensurePrivateDirectory(directory, { create: true, message: 'Automatic pool selection requires private owned state' });
+  if (!await publishPrivateFileIfCurrent(poolPath, undefined, content)) return;
+  const writtenHash = hashFileBuffer(content);
   return async () => {
     await restorePrivateFileIfCurrent(poolPath, writtenHash, undefined);
   };
