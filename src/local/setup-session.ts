@@ -1,5 +1,4 @@
-import { hasOwnerMode, openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
-import { constants } from 'node:fs';
+import { hasOwnerMode, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { mkdir, lstat, readdir, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -63,13 +62,9 @@ async function claims(directory: string) {
   return result;
 }
 async function readState(claim: Claim, allowExpired = false): Promise<State | undefined> {
-  let file;
   try {
-    file = await openPrivateFile(join(claim.path, 'state.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32768) return;
-    const state = JSON.parse(await file.readFile('utf8')) as Partial<State>;
-    if (state.version !== 1 || state.id !== claim.id || state.pid !== claim.pid || typeof state.expires !== 'number'
+    const state = await readPrivateJson(join(claim.path, 'state.json'), { maxBytes: 32768 }) as Partial<State> | undefined;
+    if (!state || state.version !== 1 || state.id !== claim.id || state.pid !== claim.pid || typeof state.expires !== 'number'
       || !Number.isFinite(state.expires) || (!allowExpired && state.expires <= Date.now()) || state.expires > Date.now() + ttl + 60000
       || !Array.isArray(state.owned) || state.owned.length > 100 || state.owned.some(id => typeof id !== 'string' || !sourceId.test(id))
       || new Set(state.owned).size !== state.owned.length || !Array.isArray(state.pending)
@@ -78,7 +73,6 @@ async function readState(claim: Claim, allowExpired = false): Promise<State | un
       || new Set(state.verifying).size !== state.verifying.length) return;
     return state as State;
   } catch { return; }
-  finally { await file?.close(); }
 }
 async function blockingClaim(claim: Claim) {
   const state = await readState(claim, true);
@@ -93,14 +87,10 @@ async function blockingClaim(claim: Claim) {
 // so routing keeps using the verified anonymous route instead of an older grant.
 const kiloRouteFile = (directory: string) => join(directory, 'kilo-route.json');
 export async function readKiloRoute(directory: string): Promise<'anonymous' | 'account'> {
-  let file;
   try {
-    file = await openPrivateFile(kiloRouteFile(directory), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0, 0) || stat.size > 1024) return 'account';
-    return (JSON.parse(await file.readFile('utf8')) as { route?: unknown }).route === 'anonymous' ? 'anonymous' : 'account';
+    const saved = await readPrivateJson(kiloRouteFile(directory), { maxBytes: 1024, mode: 0, mask: 0 }) as { route?: unknown } | undefined;
+    return saved?.route === 'anonymous' ? 'anonymous' : 'account';
   } catch { return 'account'; }
-  finally { await file?.close(); }
 }
 async function writeKiloRoute(directory: string, anonymous: boolean) {
   if (!anonymous) { await rm(kiloRouteFile(directory), { force: true }); return; }

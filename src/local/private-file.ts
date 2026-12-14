@@ -322,15 +322,21 @@ export async function ensurePrivateDirectory(
  * permission the file must carry (default 0600); pass `mask: 0o077` with
  * `mode: 0` to accept any owner-only mode.
  */
+/**
+ * Reads a small owner-only JSON file without following symlinks. A missing
+ * file reads as undefined and other open failures throw `message`, unless
+ * `rawOpenErrors` rethrows every open failure unchanged.
+ */
 export async function readPrivateJson(
   path: string,
-  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined } = {}
+  options: { maxBytes?: number | undefined; mode?: number | undefined; mask?: number | undefined; message?: string | undefined; rawOpenErrors?: boolean | undefined } = {}
 ): Promise<unknown> {
   const message = options.message ?? 'Unsafe private file';
   let file;
   try {
     file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
+    if (options.rawOpenErrors) throw error;
     if (isMissing(error)) return undefined;
     throw new Error(message, { cause: error });
   }

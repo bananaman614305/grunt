@@ -1,7 +1,6 @@
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { readPrivateJson, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registry.js';
@@ -231,12 +230,7 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   return undefined;
 }
 async function readGrantFile(id: string, location: string): Promise<unknown> {
-  const file = await openPrivateFile(join(location, `${id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw new Error('Unsafe private provider grant file');
-    return JSON.parse(await file.readFile('utf8'));
-  } finally { await file.close(); }
+  return readPrivateJson(join(location, `${id}.json`), { maxBytes: Infinity, message: 'Unsafe private provider grant file', rawOpenErrors: true });
 }
 export async function readPrivateProviderGrant(
   provider: Provider,

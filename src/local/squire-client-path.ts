@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, 
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { hasOwnerMode, openPrivateFile, removeGroupWrite, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -402,16 +402,9 @@ async function ensurePrivateDir(dirPath: string): Promise<void> {
 async function readManifestFromPackageDir(packageDir: string, strictOwned: boolean): Promise<{ name?: unknown; version?: unknown }> {
   const manifestPath = join(packageDir, 'package.json');
   if (strictOwned) {
-    const file = await openPrivateFile(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || !hasOwnerMode(info, 0o000, 0o022) || info.size > MAX_MANIFEST_BYTES) {
-        throw new Error('Managed Squire package manifest is unsafe');
-      }
-      return JSON.parse(await file.readFile('utf8')) as { name?: unknown; version?: unknown };
-    } finally {
-      await file.close();
-    }
+    return await readPrivateJson(manifestPath, {
+      maxBytes: MAX_MANIFEST_BYTES, mode: 0o000, mask: 0o022, message: 'Managed Squire package manifest is unsafe', rawOpenErrors: true
+    }) as { name?: unknown; version?: unknown };
   }
   const info = await stat(manifestPath);
   if (!info.isFile() || info.size > MAX_MANIFEST_BYTES) {

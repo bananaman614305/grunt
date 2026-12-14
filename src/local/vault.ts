@@ -1,8 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, withSqliteLockFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateJson, withSqliteLockFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import type { DeclarativeAppInstaller } from '../registry.js';
@@ -271,21 +270,16 @@ function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
 }
 
 async function readVaultStore(directory = configRoot()): Promise<VaultStore | undefined> {
-  let file;
+  let raw: unknown;
   try {
-    file = await openPrivateFile(vaultPath(directory), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    raw = await readPrivateJson(vaultPath(directory), { maxBytes: MAX_VAULT_BYTES, message: 'Unsafe local vault file' });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
-    throw new Error('Unsafe local vault file');
+    if (error instanceof Error && error.message === 'Unsafe local vault file') throw error;
+    throw new Error('Invalid local vault format');
   }
+  if (raw === undefined) return undefined;
   try {
     await assertPrivateDirectory(directory, false);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > MAX_VAULT_BYTES) {
-      throw new Error('Unsafe local vault file');
-    }
-    const raw: unknown = JSON.parse(await file.readFile('utf8'));
     if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.providers)) {
       throw new Error('Invalid local vault format');
     }
@@ -300,8 +294,6 @@ async function readVaultStore(directory = configRoot()): Promise<VaultStore | un
       throw error;
     }
     throw new Error('Invalid local vault format');
-  } finally {
-    await file.close();
   }
 }
 
