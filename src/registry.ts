@@ -1493,7 +1493,7 @@ export function projectPublishedRegistry(registry: Registry, keep: (adapter: Ada
 const expiry = ({ expires }: Pick<Adapter, 'expires'>) => expires === undefined ? Infinity : Date.parse(expires) + 24 * 60 * 60 * 1000;
 const ended = (adapter: Pick<Adapter, 'status' | 'expires'>, now: number) => adapter.status === 'inactive' || now >= expiry(adapter);
 export function scoutRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
-  return adapter.status === 'expiring' || ended(adapter, now);
+  return adapter.status === 'expiring' || adapter.expires !== undefined && (!exactDayValid(adapter.expires) || Number.isNaN(Date.parse(adapter.expires))) || ended(adapter, now);
 }
 export function isRegistryRetired(registry: Registry, id: string, now = Date.now()): boolean {
   const adapter = registry.adapters.find(entry => entry.id === id);

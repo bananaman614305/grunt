@@ -180,7 +180,7 @@ managed paths and autonomous feature acceptance remain outside this instrumentat
 pnpm benchmark:workload --baseline /absolute/trusted-baseline \
   --repetitions 5 --tasks 20 --seed 20261122 --concurrency 1,2,4
 pnpm benchmark:efficiency --replay --baseline /absolute/trusted-baseline --iterations 5
-pnpm benchmark:metadata --baseline /absolute/trusted-baseline
+pnpm benchmark:metadata --iterations 5 --callers 8
 ```
 
 The workload benchmark also runs from a compiled, source-free package:
@@ -257,7 +257,7 @@ The JSON policy has `version: 1` and these fields:
 | Field | Required value |
 | --- | --- |
 | `projectRoot`, `stateDirectory`, `channelDirectory` | Canonical absolute, separate directories; none may contain another. |
-| `workerPort` | Legacy (formerly the subworker port): still required from 1024 to 65535 but unused. |
+| `workerPort` | Optional legacy subworker port, if present must be from 1024 to 65535; unused. |
 | `gitConfigSha256` | SHA-256 of the approved project's `.git/config` bytes. |
 | `plans` | Release plans with `version: 1`, `id`, `mode: "release"` and fixed `checks` containing `id`, `command`, optional `timeoutSeconds` and `artifactPaths`. Check IDs must be unique across plans. |
 | `sandboxArgv` | Operator-defined `/usr/bin/bwrap` argument array with `--unshare-all`, `--die-with-parent`, `--new-session`, `--clearenv` and exactly one `--bind $WORKSPACE $PROJECT`. `$WORKSPACE`, `$PROJECT` and `$COMMAND` substitutions must each occupy a whole argument. Include the required runtime/dependencies through permitted read-only mounts. |

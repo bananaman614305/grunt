@@ -1,12 +1,42 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { acquireExecutionHostLease, createPublicationFileChannel, executionHostCommand, executionHostExec, executionHostPolicy, loadExecutionHostChannels, loadExecutionHostPolicy, openExecutionHost } from './efficiency-host.js';
 import type { ExecutionHostPolicy, HostExec } from './efficiency-host.js';
 import { createVerificationBrokerFileClient } from './verification-broker-client.js';
+
+const finalLinkCheck = vi.hoisted(() => ({ path: '', descriptorStats: 0, pathStats: 0 }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof FsPromises>();
+  const additionalLink = <T extends { nlink: number }>(stats: T) => new Proxy(stats, {
+    get(target, property) { return property === 'nlink' ? 2 : Reflect.get(target, property, target); }
+  });
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const file = await actual.open(...args);
+      if (String(args[0]) !== finalLinkCheck.path) return file;
+      return new Proxy(file, {
+        get(target, property) {
+          if (property === 'stat') return async (...statArgs: Parameters<typeof file.stat>) => {
+            const stats = await file.stat(...statArgs);
+            return ++finalLinkCheck.descriptorStats === 2 ? additionalLink(stats) : stats;
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+      });
+    },
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      const stats = await actual.lstat(...args);
+      return String(args[0]) === finalLinkCheck.path && ++finalLinkCheck.pathStats === 2 ? additionalLink(stats) : stats;
+    }
+  };
+});
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
@@ -102,6 +132,25 @@ it('rejects writable policy, symlink manifests, authority mounts, arbitrary comm
   expect(() => executionHostPolicy({ ...f.policy, sandboxArgv: ['/bin/sh', '-lc', '$COMMAND'] })).toThrow();
   const path = join(f.root, 'policy.json'); await writeFile(path, JSON.stringify(f.policy), { mode: 0o644 }); await expect(loadExecutionHostPolicy(path)).rejects.toThrow(); await chmod(path, 0o600); expect(await loadExecutionHostPolicy(path)).toEqual(f.policy);
   const manifest = join(f.root, 'channel.json'); await symlink(path, manifest); await expect(loadExecutionHostChannels(manifest)).rejects.toThrow();
+});
+
+it('loads trusted host manifests that are owner-readable only', async () => {
+  const f = await fixture(), path = join(f.root, 'host-policy.json');
+  await writeFile(path, JSON.stringify(f.policy), { mode: 0o400 });
+  expect(await loadExecutionHostPolicy(path)).toEqual(executionHostPolicy(f.policy));
+});
+
+it('rejects a manifest whose final descriptor and path stats gain a link without timestamp changes', async () => {
+  const f = await fixture(), path = join(f.root, 'linked-during-read.json');
+  await writeFile(path, JSON.stringify(f.policy), { mode: 0o600 });
+  finalLinkCheck.path = path;
+  finalLinkCheck.descriptorStats = 0;
+  finalLinkCheck.pathStats = 0;
+  try {
+    await expect(loadExecutionHostPolicy(path)).rejects.toThrow();
+    expect(finalLinkCheck.descriptorStats).toBe(2);
+    expect(finalLinkCheck.pathStats).toBe(2);
+  } finally { finalLinkCheck.path = ''; }
 });
 
 it('does not accept forged verification authority from the worker channel or start checks for malformed intents', async () => {
@@ -356,6 +405,13 @@ it('keeps a policy without maxScreenedCommits byte-identical and bounds the scre
   for (const bad of [0, -1, 1.5, 100001, '10', null]) expect(() => executionHostPolicy({ ...plain.policy, publication: { ...plain.policy.publication, maxScreenedCommits: bad } })).toThrow();
   const host = await openExecutionHost(bounded.policy, { exec: bounded.exec, runner: bounded.runner });
   await expect(host.queue.prepare({ head: git(bounded.projectRoot, 'rev-parse', 'HEAD'), branch: 'grunt/fixture', title: 'Synthetic release', body: 'Fixture', verificationIds: [randomUUID()] })).rejects.toThrow('maxScreenedCommits');
+});
+
+it('accepts policies without the legacy workerPort while preserving it when present', async () => {
+  const f = await fixture();
+  const { workerPort: _legacyPort, ...withoutLegacyPort } = f.policy;
+  expect(executionHostPolicy(withoutLegacyPort)).not.toHaveProperty('workerPort');
+  expect(executionHostPolicy(f.policy).workerPort).toBe(f.policy.workerPort);
 });
 
 it('tells the builder through release status why a release was refused, without leaking other errors', async () => {

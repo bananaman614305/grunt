@@ -7,12 +7,13 @@ import {
 } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
+import { readBoundedJson } from './http-transport.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
 // V10 carries unified modelScores alongside legacy v10 compatibility fields for older clients.
 export const REGISTRY_URL = 'https://grunt.run/v10/registry.json';
-const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v8/registry.json';
+const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v9/registry.json';
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => {
@@ -28,6 +29,23 @@ export function previousCanonicalRegistry(registry: Registry): Registry {
     const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
     return { ...adapter, declarativeApp };
   }) };
+}
+
+// v9 published legacy OpenAI route declarations and model pins that predate
+// the current trusted route definitions. Keep feed-owned status/expiry and
+// scoring data, but take executable route details from the bundled registry.
+function projectPreviousFeed(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || !Array.isArray((value as { adapters?: unknown }).adapters)) return value;
+  const source = value as { adapters: unknown[] };
+  const adapters = source.adapters.map(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const legacy = item as Record<string, unknown>;
+    const trusted = bundledRegistry.adapters.find(adapter => adapter.id === legacy.id);
+    if (!trusted || legacy.install !== 'declarative:openai' || !findBundledOpenAiRoute(trusted.id)) return item;
+    return { ...trusted, ...Object.fromEntries(['tier', 'weight', 'status', 'expires', 'score', 'toolQualified']
+      .filter(key => Object.hasOwn(legacy, key)).map(key => [key, legacy[key]])) };
+  });
+  return { ...value, adapters };
 }
 function readRegistryCache(directory: string) {
   let fd: number | undefined;
@@ -59,7 +77,7 @@ export class RegistrySync {
   private feed = bundledRegistry;
   current = bundledRuntimeRegistry;
   private etag: string | undefined;
-  private etagFeed: 8 | 10 = 10;
+  private etagFeed: 9 | 10 = 10;
   // Permit one same-timestamp upgrade from a previous canonical cache projection.
   private legacyFeed: 'canonical' | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -97,8 +115,8 @@ export class RegistrySync {
     if (!isDeepStrictEqual(registry, this.feed)) this.current = resolveRegistryMigrations(registry);
     this.feed = registry;
     this.legacyFeed = !this.options.url && saved.feed === 'canonical' ? 'canonical' : undefined;
-    this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
-    this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 10;
+    this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 10 || saved.feed === 9) && typeof saved.etag === 'string' ? saved.etag : undefined;
+    this.etagFeed = !this.options.url && saved.feed === 9 ? 9 : 10;
   }
   // Setup can install a newer feed while the daemon is running.
   load() {
@@ -113,18 +131,19 @@ export class RegistrySync {
   private async refresh() {
     try {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)]);
-      const request = (url: string, feed: 8 | 10) => (this.options.fetcher ?? fetch)(url, {
+      const request = (url: string, feed: 9 | 10) => (this.options.fetcher ?? fetch)(url, {
         headers: this.etag && this.etagFeed === feed ? { 'If-None-Match': this.etag } : {}, redirect: 'error', signal
       });
-      let feed: 8 | 10 = 10;
+      let feed: 9 | 10 = 10;
       let response = await request(this.options.url ?? REGISTRY_URL, feed);
       if (!this.options.url && response.status === 404) {
         await response.body?.cancel();
-        feed = 8;
+        feed = 9;
         response = await request(PREVIOUS_REGISTRY_URL, feed);
       }
       if (response.status === 200) {
-        const source = validateRegistry(await response.json());
+        const payload = await readBoundedJson(response, signal, 1024 * 1024);
+        const source = validateRegistry(feed === 9 ? projectPreviousFeed(payload) : payload);
         if (!source.modelScores) throw new Error('Missing global model allowlist');
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');

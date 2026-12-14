@@ -132,3 +132,21 @@ it('replaces failure-only worker fallback speeds with conservative defaults whil
     expect(provenWins).toBeGreaterThanOrEqual(16);
   } finally { vi.unstubAllGlobals(); }
 });
+
+it('accepts Fleet Signals outcomes for routes published in v5-apps.json', async () => {
+  const rows = new Map();
+  let initialized: Promise<void>;
+  const storage = { list: async () => new Map(rows), put: async (key: string, value: unknown) => rows.set(key, structuredClone(value)),
+    getAlarm: async () => null, setAlarm: async () => {} };
+  const collector = new FleetSignalsDO({ storage, blockConcurrencyWhile: (fn: () => Promise<void>) => { initialized = fn(); } });
+  await initialized!;
+  const env = { FLEET: { get: () => collector, idFromName: () => 'fleet' } };
+  for (const id of ['a', 'b', 'c']) {
+    const response = await worker.fetch(new Request('https://signals.grunt.run/v4/ping', { method: 'POST', body: JSON.stringify({
+      installHash: id.repeat(64), outcomes: [{ route: 'hermes', ok: true, tools: true }]
+    }) }), env, { waitUntil: () => {} });
+    expect(response.status).toBe(204);
+  }
+  await collector.alarm();
+  expect((await (await collector.fetch(new Request('https://signals.grunt.run/v4/signals.json'))).json()).routes.hermes).toBeDefined();
+});

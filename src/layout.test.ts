@@ -22,6 +22,7 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("scripts/build.mjs");
   files.add("scripts/build-signals.mjs");
   files.add("scripts/fleet-report.mjs");
+  files.add("scripts/posthog-query.mjs");
   files.add("scripts/registry-drift-check.mjs");
   files.add("scripts/registry-pages.mjs");
   files.add("scripts/smoke-daemon.mjs");

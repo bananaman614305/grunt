@@ -324,6 +324,20 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
       usage: { prompt_tokens: 400, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 250 } }
     }, req, () => true)).toEqual({ text: 'cut', finishReason: 'length', inputTokens: 400, cachedInputTokens: 250, outputTokens: 10 });
   });
+
+  it('selectedReply classifies malformed tool-call JSON as an upstream failure', () => {
+    const request = baseRequest('vikey', { tools: [sampleTool] });
+    expect(() => selectedReply('vikey', { model: 'deepseek-v4.1-flash', choices: [{ finish_reason: 'tool_calls', message: {
+      content: '', tool_calls: [{ ...sampleCall, function: { ...sampleCall.function, arguments: '{' } }]
+    } }] }, request, () => true)).toThrowError(expect.objectContaining({ code: 'upstream' }));
+  });
+
+  it('accepts text replies without compiling unsupported tool schema dialects', () => {
+    const request = baseRequest('vikey', { tools: [{ ...sampleTool, function: { ...sampleTool.function,
+      parameters: { ...sampleTool.function.parameters, $schema: 'https://json-schema.org/draft/2099-01/schema' }
+    } }] });
+    expect(selectedReply('vikey', { model: 'deepseek-v4.1-flash', choices: [{ finish_reason: 'stop', message: { content: 'plain answer' } }] }, request, () => true)).toMatchObject({ text: 'plain answer' });
+  });
 });
 
 describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard coverage', () => {

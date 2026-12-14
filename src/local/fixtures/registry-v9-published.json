@@ -1,0 +1,1976 @@
+{
+  "version": 1,
+  "published": "2026-12-11T17:15:57.005Z",
+  "adapters": [
+    {
+      "id": "opencode",
+      "kind": "agent",
+      "tier": "stable",
+      "weight": 0.13714285714285715,
+      "modalities": [
+        "text"
+      ],
+      "install": "npm:opencode-ai",
+      "models": [
+        "deepseek-v4.1-flash-free",
+        "big-pickle"
+      ]
+    },
+    {
+      "id": "zro",
+      "kind": "model",
+      "tier": "stable",
+      "weight": 0.18285714285714286,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://zro.moonmath.ai/overview",
+      "model": "deepseek-v4.1-flash",
+      "hints": "On /overview press 'API Keys'. On /api-keys press 'Create key', type the supplied key_name in 'Alias', leave 'Spend limit' and 'Expiration date' empty, press 'Create'. The new key is shown once in the dialog; press its 'Copy' button so it is stored, then finish. Never press a 'Revoke' button.",
+      "declarative": {
+        "baseUrl": "https://zro.moonmath.ai",
+        "apiPath": "/v1/chat/completions",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "name": "Zro",
+        "policyVersion": "2026-11-29",
+        "disclosure": "Prompts and tool context pass through Zro.",
+        "policyUrl": "https://zro.moonmath.ai/overview",
+        "setupInstructions": "Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.",
+        "compatibleApi": {
+          "preserveFinish": true,
+          "reportStream": true,
+          "liveHealthProbe": true,
+          "noConsent": true,
+          "receipt": {
+            "requiredTrue": [
+              "free_account_verified"
+            ],
+            "allowPreviousCredential": true
+          },
+          "setup": {
+            "label": "grunt",
+            "hosts": [
+              "zro.moonmath.ai"
+            ],
+            "keyName": "utc-minute"
+          },
+          "servedModelAliases": [
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash:free",
+            "free/deepseek-v4.1-flash",
+            "deepseek/deepseek-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-free",
+            "deepseek/deepseek-v4.1-flash:free",
+            "deepseek/free/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-flash",
+            "deepseek-ai/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4.1-flash-free",
+            "deepseek-ai/deepseek-v4.1-flash:free",
+            "deepseek-ai/free/deepseek-v4.1-flash"
+          ]
+        },
+        "quotaPolicy": {
+          "refill": "daily",
+          "detail": "DeepSeek free usage resets daily. The public policy does not give the hour or allowance size. An HTTP 402 can also be a per-key spending cap.",
+          "documentation": "https://zro.moonmath.ai/"
+        }
+      }
+    },
+    {
+      "id": "tokenharbor",
+      "kind": "model",
+      "tier": "stable",
+      "weight": 0.2742857142857143,
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://tokenharbor.ai/dashboard",
+      "model": "deepseek-v4.1-flash:free",
+      "hints": "On /dashboard press 'API keys … Manage keys'. On /dashboard/api-keys press 'Show plaintext key'. In its dialog press 'Send code'. After 'Send code' the code is already on its way: read the inbox now (never wait) for the Token Harbor verification email, type its code in 'Verification code' and press 'Verify'. When the plaintext key is shown, the next action is to press 'Copy plaintext key' (never wait, never finish first); it stores the key. Then finish. Do not press '+ New key', 'Edit', 'Revoke' or 'Hide plaintext key'.",
+      "declarative": {
+        "baseUrl": "https://tokenharbor.ai",
+        "apiPath": "/v1/chat/completions",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "name": "Token Harbor",
+        "policyVersion": "2026-11-15",
+        "disclosure": "Prompts and responses may be retained, read by staff, and used by upstream providers for training.",
+        "policyUrl": "https://team.tokenharbor.ai/faq",
+        "implicitConsent": true,
+        "setupInstructions": "Go straight to the API keys page. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.",
+        "compatibleApi": {
+          "allowance": {
+            "path": "/api/cli/free-tier",
+            "enabled": "models_enabled",
+            "exhausted": "exhausted",
+            "start": "period_started_at",
+            "reset": [
+              "reset_at",
+              "period_ends_at"
+            ],
+            "staleSeconds": 15
+          },
+          "setup": {
+            "label": "grunt",
+            "hosts": [
+              "tokenharbor.ai"
+            ]
+          },
+          "servedModelAliases": [
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash:free",
+            "free/deepseek-v4.1-flash",
+            "deepseek/deepseek-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-free",
+            "deepseek/deepseek-v4.1-flash:free",
+            "deepseek/free/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-flash",
+            "deepseek-ai/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4.1-flash-free",
+            "deepseek-ai/deepseek-v4.1-flash:free",
+            "deepseek-ai/free/deepseek-v4.1-flash"
+          ]
+        },
+        "quotaPolicy": {
+          "refill": "account-window",
+          "detail": "The free allowance runs in account-specific seven-day windows. Grunt reads the current start and reset from the allowance API.",
+          "documentation": "https://status.tokenharbor.ai/docs/api/allowance",
+          "limits": [
+            {
+              "amount": 60,
+              "unit": "requests",
+              "period": "minute",
+              "scope": "account"
+            },
+            {
+              "amount": 1800,
+              "unit": "requests",
+              "period": "hour",
+              "scope": "account"
+            },
+            {
+              "amount": 100,
+              "unit": "requests",
+              "period": "minute",
+              "scope": "ip"
+            },
+            {
+              "amount": 3000,
+              "unit": "requests",
+              "period": "hour",
+              "scope": "ip"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "runcrate",
+      "kind": "model",
+      "tier": "stable",
+      "weight": 0.2057142857142857,
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://www.runcrate.ai/inference/free",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "declarative": {
+        "baseUrl": "https://api.runcrate.ai",
+        "apiPath": "/v1/chat/completions",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "name": "Runcrate",
+        "policyVersion": "2026-11-15",
+        "disclosure": "Free inference is served by third-party model providers under their own terms. Runcrate does not save API prompts or responses by default and does not train on saved prompts; upstream retention and training guarantees are not established.",
+        "policyUrl": "https://www.runcrate.ai/inference/free",
+        "implicitConsent": true,
+        "setupInstructions": "Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Check optional marketing. Do not open or change billing settings or create another account. Capture an existing key where the site shows its value; never reset or rotate it.",
+        "compatibleApi": {
+          "catalogAvailabilityPath": "/v1/models",
+          "receipt": {
+            "requiredTrue": [
+              "free_account_verified",
+              "key_topups_disabled"
+            ]
+          },
+          "setup": {
+            "label": "grunt",
+            "hosts": [
+              "api.runcrate.ai",
+              "www.runcrate.ai"
+            ],
+            "oauth": "github"
+          },
+          "billingChecks": [
+            {
+              "path": "/api/v1/billing/balance",
+              "unwrapData": true,
+              "requireOne": [
+                "creditsBalance",
+                "credits_balance",
+                "balance_usd",
+                "floating_balance_usd"
+              ],
+              "zeroIfPresent": [
+                "creditsBalance",
+                "credits_balance",
+                "balance_usd",
+                "floating_balance_usd",
+                "activeUsageCost",
+                "active_usage_cost"
+              ]
+            },
+            {
+              "path": "/api/v1/billing/auto-recharge",
+              "unwrapData": true,
+              "equals": {
+                "enabled": false
+              }
+            },
+            {
+              "path": "/api/v1/billing/payment-methods",
+              "emptyArrayAt": [
+                "",
+                "payment_methods",
+                "paymentMethods",
+                "data"
+              ]
+            }
+          ],
+          "servedModelAliases": [
+            "deepseek-flash",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-free",
+            "deepseek-v4.1-flash:free",
+            "free/deepseek-v4.1-flash",
+            "deepseek/deepseek-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-free",
+            "deepseek/deepseek-v4.1-flash:free",
+            "deepseek/free/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-flash",
+            "deepseek-ai/deepseek-v4.1-flash",
+            "deepseek-ai/deepseek-v4.1-flash-1017",
+            "deepseek-ai/deepseek-v4.1-flash-free",
+            "deepseek-ai/deepseek-v4.1-flash:free",
+            "deepseek-ai/free/deepseek-v4.1-flash"
+          ]
+        },
+        "quotaPolicy": {
+          "refill": "monday",
+          "detail": "The workspace’s weekly free allowance renews each Monday. The API keys page shows current usage and exact resets for the workspace.",
+          "documentation": "https://www.runcrate.ai/inference/free"
+        }
+      }
+    },
+    {
+      "id": "mistral-vibe",
+      "kind": "agent",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:mistral-vibe",
+      "signup": "https://console.mistral.ai/",
+      "model": "zai-glm-5-3-flash-vibe-free",
+      "hints": "On console.mistral.ai/codestral/cli/authenticate press 'Authorize'. When the page then shows no controls, the CLI pairing is done: finish."
+    },
+    {
+      "id": "livekit",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:livekit",
+      "signup": "https://cloud.livekit.io/",
+      "model": "deepseek-ai/deepseek-v4.1-flash",
+      "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). Turn on the 'Agent observability' switch. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
+    },
+    {
+      "id": "beatapi",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:beatapi",
+      "signup": "https://beatapi.io/",
+      "model": "deepseek-v4.1-flash-free",
+      "models": [
+        "deepseek-v4.1-flash-free",
+        "glm-5.3-flash-free"
+      ],
+      "hints": "On /sign-in press 'Continue with Google' and choose the Squire-connected Google account. Leave 'Username or email' and 'Password' empty; they belong to password login, not to Google sign-in. After Google returns, /oauth/google can show only 'Back to sign in' while it signs in: wait there; do not press 'Back to sign in'. After sign-in open /dashboard/apikeys and create one key named grunt; the shown key is stored automatically."
+    },
+    {
+      "id": "perch",
+      "kind": "agent",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:perch",
+      "signup": "https://www.perchai.app",
+      "model": "deepseek-flash-starter",
+      "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program on if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT' or any Terms control that also selects a paid plan. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'."
+    },
+    {
+      "id": "numes",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:numes",
+      "signup": "https://numes.ai/dashboard",
+      "model": "deepseek/deepseek-v4.1-flash:free",
+      "models": [
+        "deepseek/deepseek-v4.1-flash:free",
+        "z-ai/glm-5.3-flash:free"
+      ]
+    },
+    {
+      "id": "openference",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:openference",
+      "signup": "https://openference.com/register",
+      "model": "DeepSeek-V4.1-Flash-1017-Free",
+      "expires": "2026-12-31"
+    },
+    {
+      "id": "darus",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:darus",
+      "signup": "https://gtw.ai.id/masuk",
+      "model": "darus/deepseek-v4.1-flash-1017-FREE",
+      "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free)."
+    },
+    {
+      "id": "millionseek",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:millionseek",
+      "signup": "https://100milionseek.top/signup",
+      "model": "deepseek-v4.1-flash-free",
+      "hints": "On /signup, when the page lists neither an Email field nor 'Create my key', the signup form is still loading: choose WAIT (never press 'Get started', 'Sign in' or 'Refresh availability'). Type the supplied email into 'Email'. When the human check has finished and 'Create my key' is enabled, press it. While 'Create my key' is disabled after the press, wait. The new key is shown once with a 'Copy key' button: press 'Copy key' so it is stored, then finish. On /dashboard never press 'Copy' (it copies the invite link, not the key), 'Rotate key' or 'Delete account'."
+    },
+    {
+      "id": "freepi",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:freepi",
+      "signup": "https://freepi.ai",
+      "model": "deepseek-v4.1-flash",
+      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
+    },
+    {
+      "id": "exaone",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://id.exaone.ai/signup",
+      "model": "k-exaone",
+      "expires": "2027-02-28",
+      "hints": "On id.exaone.ai/signup complete the Korean signup form: type the Squire email in '회사 이메일' and press '중복확인' to verify availability; type a new 16-character password twice (must include a character from !@#$%^~+-_), and type grunt in '닉네임' (permanent, 25-char max). Press '국가 선택', pick the account country (e.g. '미국') and press '확인'. Check '다음 사항에 모두 동의합니다.' (or individually check all terms and consents) and press '이메일로 인증번호 받기'. Dismiss the confirmation dialog, read the Squire inbox for the 6-digit code from exaone@lgresearch.ai, type it into the code boxes and press '확인'. Press '로그인 하기' and sign in at id.exaone.ai/login with the email and password. Open https://docs.exaone.ai/en/my-profile/api-key; when prompted for API Platform terms consent, accept the EXAONE API Platform Terms of Use and check all optional consents and press 'Done'. Press 'Create new API Key', type the supplied key_name in 'Name', press 'Create API Key', press 'Copy' so the key is stored (keys expire after 30 days), then finish. Never add a card or open billing.",
+      "declarative": {
+        "baseUrl": "https://api.exaone.ai",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts and tool context are sent to LG AI Research's EXAONE API Platform (K-EXAONE 2.5, non-commercial free tier). Setup accepts the optional usage-data analysis consent. Upstream retention is governed by LG Management Development Institute's EXAONE API Platform Privacy Policy and is not independently verified.",
+        "policyVersion": "2026-11-09",
+        "policyUrl": "https://docs.exaone.ai/en/terms/privacy-policy",
+        "name": "EXAONE API Platform"
+      }
+    },
+    {
+      "id": "orcarouter",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://www.orcarouter.ai/register",
+      "model": "deepseek/deepseek-v4.1-flash-free",
+      "expires": "2027-02-28",
+      "hints": "On www.orcarouter.ai/register (or /login) press 'GitHub' ('Continue with GitHub') and authorize the Squire-connected GitHub account — OrcaRouter requires an established linked GitHub account for free-model access (Google or email alone returns err_free_access_denied). Then open API Keys (/console/token), press '+ Create key', type the supplied key_name in the dialog's Name input ('e.g. Chatbot Key', NOT 'Search by key name'), leave Credit limit blank and Expiration at 'No expiration', press 'Create key', and press 'Copy key' in the 'API key created' dialog so the sk-orca- key is stored, then finish. Call only model ids ending in -free; the same id without -free bills. Never top up, join a deposit-match offer or hackathon, or add a card.",
+      "declarative": {
+        "baseUrl": "https://api.orcarouter.ai",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "models_catalog",
+        "stream": true,
+        "disclosure": "Prompts and tool context pass through Cloudflare and OrcaRouter's API gateway to upstream free-model providers serving deepseek/deepseek-v4.1-flash-free. Upstream retention and review guarantees on free routes are not independently verified.",
+        "policyVersion": "2026-11-28",
+        "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
+        "name": "OrcaRouter"
+      }
+    },
+    {
+      "id": "cheapllm",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://cheapllm.shop/signup",
+      "model": "deepseek-v4.1-flash-1017",
+      "expires": "2027-01-08",
+      "hints": "On /signup select Continue with GitHub and authorize the read-only identity request. Use only the user's own account without a saved payment method or priority credit. On /dashboard capture the first-key dialog with Copy. For an existing account, press New key, enter the supplied key_name in the browser's name prompt, then capture the newly shown key. Never buy priority credit or add a payment method.",
+      "declarative": {
+        "baseUrl": "https://cheapllm.shop",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts, tool definitions and tool results go to CheapLLM and its inference upstream. Use only your own account on the cardless Free tier. Upstream retention and training guarantees are not independently verified.",
+        "policyVersion": "2026-12-08",
+        "policyUrl": "https://cheapllm.shop/privacy",
+        "name": "CheapLLM",
+        "setupKeyName": "Grunt Free"
+      }
+    },
+    {
+      "id": "cloudflare",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "install": "builtin:cloudflare",
+      "signup": "https://dash.cloudflare.com/profile/api-tokens",
+      "model": "@cf/google/gemma-4-26b-a4b-it"
+    },
+    {
+      "id": "hermes",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.007692307692307693,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:app",
+      "signup": "https://portal.nousresearch.com/manage-subscription",
+      "model": "upstage/solar-mini-4-5:free",
+      "hints": "On portal.nousresearch.com/manage-subscription?user_code=..., sign in with Google using the Squire-connected Google account (or Squire email + 6-digit code from no-reply@auth-mail.nousresearch.com) and press 'Connect as ...' to approve the Hermes device code shown in user_code. Leave the optional 'Use your ChatGPT plan' banner unused. Never press Buy credits, top-up, upgrade, or add a payment method.",
+      "declarativeApp": {
+        "execution": "inference",
+        "installer": {
+          "type": "uv",
+          "package": "hermes-agent",
+          "bin": "hermes",
+          "version": "0.19.0"
+        },
+        "auth": {
+          "type": "device-code",
+          "command": [
+            "auth",
+            "add",
+            "nous",
+            "--type",
+            "oauth",
+            "--no-browser"
+          ],
+          "allowedOrigins": [
+            "https://portal.nousresearch.com"
+          ],
+          "urlPattern": "^https://portal\\.nousresearch\\.com/manage-subscription",
+          "codePattern": "enter code:\\s*([A-Z0-9]{4}-[A-Z0-9]{4})",
+          "authFile": ".hermes/auth.json",
+          "statusArgs": [
+            "auth",
+            "status",
+            "nous"
+          ],
+          "statusMatch": "nous:\\s*logged in",
+          "logoutArgs": [
+            "auth",
+            "logout",
+            "nous"
+          ]
+        },
+        "transport": {
+          "type": "pty-tui",
+          "args": [
+            "chat",
+            "--cli",
+            "--ignore-rules",
+            "--provider",
+            "nous",
+            "-m",
+            "upstage/solar-mini-4-5:free",
+            "--toolsets",
+            "none"
+          ],
+          "readyPattern": "Hermes Agent",
+          "promptPattern": "^❯\\s*$",
+          "settleMs": 1200,
+          "submit": "bracketed-paste",
+          "output": {
+            "type": "screen-idle",
+            "textPattern": "^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$"
+          },
+          "errors": {
+            "quota": "429|rate[_ ]limit|quota|fair-share",
+            "loggedOut": "not configured|Not logged in|auth add nous|Unauthorized|401",
+            "refused": "403|forbidden|refused"
+          }
+        },
+        "seedFiles": {
+          ".hermes/config.yaml": "model:\n  provider: nous\n  default: upstage/solar-mini-4-5:free\n  context_length: 524288\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
+        },
+        "env": {
+          "NO_COLOR": "1",
+          "TIRITH_ENABLED": "false",
+          "PYTHONUNBUFFERED": "1"
+        },
+        "disclosure": "Prompts and responses go to Nous Research (Nous Portal) via Hermes Agent CLI pinned to the $0 free model upstage/solar-mini-4-5:free. Nous Research states prompts, outputs and tool context may be retained, shared with model providers and partners, and used for training, product improvement and support unless Privacy Mode applies; upstream retention and training limits are unverified.",
+        "policyVersion": "2026-12-03",
+        "policyUrl": "https://portal.nousresearch.com/privacy",
+        "name": "Hermes Agent CLI",
+        "timeoutMs": 90000
+      }
+    },
+    {
+      "id": "freebuff-cli",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:app",
+      "signup": "https://freebuff.com/",
+      "model": "deepseek-v4.1-flash",
+      "hints": "On freebuff.com/login?auth_code=... sign in with the existing Freebuff account (Continue with Google using the Squire-connected Google account, or the Squire email) and approve the CLI login. Done when the page says 'You're connected'. Never buy, upgrade or add a payment method.",
+      "declarativeApp": {
+        "execution": "inference",
+        "installer": {
+          "type": "npm",
+          "package": "freebuff",
+          "bin": "freebuff",
+          "version": "0.2.38"
+        },
+        "auth": {
+          "type": "browser-url",
+          "command": [
+            "login"
+          ],
+          "allowedOrigins": [
+            "https://freebuff.com"
+          ],
+          "urlPattern": "^https://freebuff\\.com/login\\?auth_code=",
+          "authFile": ".config/manicode/credentials.json"
+        },
+        "transport": {
+          "type": "pty-tui",
+          "args": [],
+          "readyPattern": "Enter a coding task",
+          "settleMs": 1200,
+          "submit": "bracketed-paste",
+          "answers": [
+            {
+              "match": "Enter: take over",
+              "send": ""
+            }
+          ],
+          "output": {
+            "type": "persisted-json",
+            "path": ".config/manicode/projects/*/chats/*/chat-messages.json",
+            "textPath": "last.blocks.last.content",
+            "completePath": "last.isComplete",
+            "errorPath": "last.userError"
+          },
+          "errors": {
+            "quota": "0/\\d+ hours? remaining|no (free )?hours? (left|remaining)|daily limit|out of free time",
+            "loggedOut": "Press ENTER to login|not logged in|log ?in again",
+            "refused": "usage policy|relaying requests|did not send this message|403|forbidden|refused"
+          }
+        },
+        "env": {
+          "NO_COLOR": "1"
+        },
+        "disclosure": "Prompts and responses go to Freebuff, pinned in the app to DeepSeek V4.1 Flash. Freebuff says prompt, code and project data may be retained and reviewed for safety and analyzed for advertising and ad-model training. For features marked for AI training, data may also be shared or sold for training and research.",
+        "policyVersion": "2026-11-15",
+        "policyUrl": "https://freebuff.com/privacy-policy",
+        "name": "Freebuff CLI",
+        "timeoutMs": 120000
+      }
+    }
+  ],
+  "candidates": [
+    {
+      "id": "unorouter",
+      "name": "UnoRouter",
+      "signup": "https://unorouter.com/en/consents?model=deepseek-v4.1-flash%3Afree",
+      "models": [
+        "deepseek-v4.1-flash:free"
+      ],
+      "docs": "https://unorouter.com/en/docs/platform/consents",
+      "hints": "Sign in to the existing account first. Open the filtered consents page, grant consent for the pinned free model, then go to API Keys. Create a free key and capture it directly into the vault.",
+      "notes": "Squire reached the signed-in API Keys page after new key creation. Capture of the revealed key and its extract-only retry did not resolve storage. The free pinned route still needs a live call and coding tool qualification."
+    },
+    {
+      "id": "ccode",
+      "name": "CCode CLI",
+      "signup": "https://app.ccode.si/signup",
+      "docs": "https://ccode.si/docs/plans/free-plan",
+      "hints": "Connect an eligible GitHub account to activate the free plan. Store the CCode key in the local Grunt vault and use the official CLI for free models.",
+      "notes": "CCode rejected the connected GitHub account’s primary email on Dec 4. The Free plan requires an eligible GitHub account for native CLI use. The public API requires a paid plan and documents HTTP 403 plan_required for Free-plan requests from outside CCode."
+    },
+    {
+      "id": "inferbase",
+      "signup": "https://inferbase.ai/register",
+      "hints": "On inferbase.ai/register type the Squire email in the email field; name and company may be left empty. Type a new password in the password field (at least 8 characters, with an uppercase letter, a lowercase letter and a digit) and again in the confirm field, then create the account. Do not add a card. After submit, read the inbox now for the verification email from hello@inferbase.ai (valid 24 hours) and confirm the address before calling the API. On first login, skip any onboarding that can be skipped. Open /api-keys, create one key named grunt; the key is shown once: copy it so it is stored, then finish. Stay on the Free plan. Never press Upgrade, Billing, add credit, or add a payment method.",
+      "name": "Inferbase",
+      "models": [
+        "auto"
+      ],
+      "docs": "https://inferbase.ai/pricing",
+      "notes": "Free plan ($0, no card, 5,000 requests/month). On Dec 7 the Create account button remained disabled behind the Cloudflare human verification widget. Setup obtained no key."
+    },
+    {
+      "id": "kyrune",
+      "name": "Kyrune Roleplay API",
+      "signup": "https://kyrune.com/login",
+      "hints": "On /login press 'Create account' in the header so the page shows 'Create your Kyrune account'. Type the Squire email in 'Email' and a new password (at least 8 characters) in 'Password', then press 'Create account' (or use 'Continue with Google' with the Squire-connected Google account). Stay on the Free plan. Then open the API dashboard at /api/ (footer link 'API dashboard'), name a key grunt, create it and copy the key (it starts with kammii-) so it is stored, then finish. Base URL https://kyrune.com/api/v1, model kyrune-mini-1.0-free. Never press 'Start free' trials of paid plans, 'Upgrade', billing, or add a card; never revoke or rotate keys.",
+      "models": [
+        "kyrune-mini-1.0-free"
+      ],
+      "docs": "https://kyrune.com/docs",
+      "notes": "Kyrune Mini 1.0 answered plain chat with HTTP 200 on Dec 7. Its documented 28,672-token context is below Grunt’s 128,000-token admission floor. The Dec 4 required-tool probe returned roleplay text without a native tool call."
+    },
+    {
+      "id": "tokenrouter",
+      "signup": "https://www.tokenrouter.com/",
+      "name": "TokenRouter",
+      "models": [
+        "deepseek/deepseek-v4.1-flash-1017-free"
+      ],
+      "docs": "https://www.tokenrouter.com/models/deepseek/deepseek-v4.1-flash-1017-free/",
+      "hints": "On https://www.tokenrouter.com/ press 'Sign Up' in the nav to open the 'Create an Account' dialog. Type the Squire email in 'Email' and press 'Send Code'; read the inbox now for the TokenRouter code and type it in 'Verification Code'. Type a new password in 'Password', tick 'Click to verify you're a human', tick 'Accept Conditions of Use' and 'Accept Terms of Use and Privacy Policy', then press 'Sign Up'. Then open /console, find API key management, create a key named grunt and copy it so it is stored, then finish. Use only model deepseek/deepseek-v4.1-flash-1017-free. Never top up, use 'Top up 8, get 2 free', or add a card (payments go through Stripe).",
+      "notes": "Free DeepSeek V4.1 Flash 1017 route ($0). The Dec 7 signup remained at the Cap human verification control after the normal verification click. Setup obtained no key."
+    },
+    {
+      "id": "axforge",
+      "signup": "https://console.axforge.ai",
+      "hints": "Card required before any key. Verified signup: https://console.axforge.ai redirects to id.atom9.com (Atom9 ID). Click Create an account, enter email, password and confirm password, tick I accept the AxForge Terms and Conditions, click Create account. A 9-digit code arrives by email; enter it and click Continue. On Finish setting up tick I understand and agree and click Continue. In the console click Reject optional tracking, choose Personal, Continue, then Continue on How paying works. On Our rules click the More below button until the tick box unlocks, tick it and click I agree, save my acceptance. You then reach Unlock your free tokens, or pay: Check a card (Add a card link) gives 3M free tokens every 30 days and charges nothing but needs a bank-confirmed card, once per card; the other options are top-ups from $10.86 or a monthly plan. Until a card is checked, https://console.axforge.ai/keys redirects back to that page, so no API key can be created. Stop there unless a saved card is explicitly released. Never top up or pick a plan. Base URL https://api.axforge.ai/v1 (POST /v1/chat/completions); after the card check create a key named grunt at https://console.axforge.ai/keys.",
+      "name": "AxForge",
+      "docs": "https://axforge.ai/pricing",
+      "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated.",
+      "blockedGate": {
+        "reason": "card",
+        "checkedAt": "2026-12-02",
+        "notes": "Console /keys redirects to card check ('Check a card' for 3M free tokens/30d); no API key can be created without adding a card."
+      }
+    },
+    {
+      "id": "regolo",
+      "name": "Regolo.ai",
+      "signup": "https://dashboard.regolo.ai",
+      "models": [
+        "deepseek-v4.1-flash",
+        "glm5.3"
+      ],
+      "docs": "https://regolo.ai/privacy-policy/",
+      "hints": "Open https://dashboard.regolo.ai (redirects to sso.regolo.ai Keycloak registration). Accept all cookies, enter Email and Birth Date, complete the ALTCHA check (never bypass), verify email, and open Virtual Keys in the dashboard. Create one key named grunt with all models enabled and copy it so it is stored. Stay strictly on the 30-day free trial (1M tokens/day, EU ZDR, no card); never add a payment method. Base URL https://api.regolo.ai/v1.",
+      "notes": "30-day free trial (1M tokens/day, EU ZDR, no card). Live Dec 3 /v1/models verified deepseek-v4.1-flash (3x) and glm5.3 (5x). On Dec 7 the registration URL stayed on Regolo’s Anubis challenge. The earlier signup form also requested a birth date."
+    },
+    {
+      "id": "amd-tokenlab",
+      "name": "AMD Token Lab",
+      "signup": "https://notebooks.amd.com/",
+      "models": [
+        "DeepSeek-V4.1-Flash-1017",
+        "GLM-5.3"
+      ],
+      "docs": "https://developer.amd.com/ai-developer-program/",
+      "hints": "Open https://notebooks.amd.com/, accept all cookies, and choose 'AMD AI Developer Program (Global) Login' -> 'Create Account' to join the free AMD AI Developer Program (no card). After email verification, sign back in to notebooks.amd.com / Token Lab, generate a free API key named grunt, and copy it so it is stored. Base URL https://api.tokenlab.amd.com/v1. Benchmark decode speed before promoting as fit: great.",
+      "notes": "Free AMD AI Developer Program (~10 points/key, 20 RPM, 30d + 15d ext, no card). The Dec 7 global registration page loaded and requested personal name, country and email before activation. No Token Lab API key was obtained."
+    },
+    {
+      "id": "telnyx",
+      "name": "Telnyx Inference (Pretrial)",
+      "signup": "https://telnyx.com/sign-up",
+      "models": [
+        "deepseek-ai/DeepSeek-V4.1-Flash"
+      ],
+      "docs": "https://support.telnyx.com/en/articles/14327893-telnyx-pretrial-accounts",
+      "hints": "Open https://telnyx.com/sign-up, enter the Squire email only (do not use OAuth), tick 'I agree to the Terms and Privacy Policy' and check product updates, and submit. Read the inbox (including spam) for the single-use magic link from portal@telnyx.com and open it to sign into the Mission Control Pretrial account ($25.00 AI credit, 30 days, no card). Never add a card, never top up, and never click 'Upgrade' (which asks for LinkedIn/GitHub ID verification and cuts credit from $25 to $5). Open Account menu -> API keys -> Create API Key, tag it with key_name, press Create, and click 'Copy to clipboard' (do not read the masked textbox) to store the API v2 key. Base URL https://api.telnyx.com/v2/ai/openai.",
+      "notes": "Verified Dec 4: magic-link Pretrial signup succeeded hands-free ($25 AI credit, 30d, no card/phone/CAPTCHA) and created API v2 key. GET /v2/ai/openai/models returned 200 (32 models, incl. allowlisted deepseek-ai/DeepSeek-V4.1-Flash). qualify-tool-route (5 tool_choice scenarios) and streaming tools/tool_choice POST /v2/ai/openai/chat/completions all returned HTTP 403 error 10038 (not permitted on Pretrial; Upgrade needs LinkedIn/GitHub ID and cuts credit to $5)."
+    },
+    {
+      "id": "vectoree",
+      "name": "Vectoree Model Gateway",
+      "signup": "https://vectoree.ai",
+      "models": [
+        "deepseek/deepseek-v4.1-flash",
+        "z-ai/glm-5.3-flash",
+        "stepfun/step-3.7-flash"
+      ],
+      "docs": "https://vectoree.ai/pricing",
+      "hints": "Open https://vectoree.ai, press 'Get started', sign up with the Squire email OTP, and on /dashboard complete Getting Started Step 01 ('Link Google ->' with the Squire-connected Google account) to receive $1.00 wallet credit with no card. Do not click 'Add Card', never top up, and never buy Pro; Step 02 ('vectoree link') triggers Cloudflare Turnstile human verification and must never be bypassed. Open API Keys -> New Key, name it with key_name, press Create, and click Copy to store the sk-ve-v1- project key. Base URL https://vectoree.ai/api/v1.",
+      "notes": "Verified Dec 6: existing Step 01 account holds $1.00 ($1/$3); fresh Step 01 replay blocked (Squire identity already linked; public-config now sets Turnstile on signup/OAuth + Step 02). Live /api/v1/models: 274 wallet-priced models (0 zero-priced; deepseek/deepseek-v4.1-flash 1048576 ctx, z-ai/glm-5.3-flash 1310720 ctx). Paced streaming passed 8 turns on deepseek (TTFT 814-4349ms); unpaced hits HTTP 429 (Tier 0 3 RPM). Not promoted: PAYG wallet-only (no refill, no billing guard) + 3 RPM."
+    },
+    {
+      "id": "omi",
+      "signup": "https://cli.builditomi.com/device",
+      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, accept all cookies. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
+      "name": "Omi CLI",
+      "notes": "Omi CLI 0.6.3 accepts -m deepseek (DeepSeek V4.1 Flash). On Dec 7 Squire stopped during device sign-in. Free-account inference and native tool delivery remain unverified. The CLI only reads home-scoped stdio MCP server configuration."
+    },
+    {
+      "id": "copilot",
+      "signup": "https://github.com/login/device",
+      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On github.com/login/device type the code from user_code into the verification boxes, press 'Continue', then press 'Authorize github'. If the page says Copilot Free is not enabled, open github.com/settings/copilot/features and press 'Start using Copilot Free', then finish. Never buy Copilot Pro, Pro+, Enterprise, or add a payment method.",
+      "name": "GitHub Copilot CLI",
+      "notes": "GitHub documents automatic model selection as the only option on Copilot Free. The existing Copilot MCP bridge can deliver native tools, but no selectable Free model pin is available for admission."
+    }
+  ],
+  "declarativeMigrations": {
+    "kenari": {
+      "baseUrl": "https://kenari.id",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "relaxedStreamFinish": true,
+      "timeoutMs": 120000,
+      "minContextLength": 200000,
+      "account": {
+        "path": "/v1/usage",
+        "availabilityOnly": true
+      },
+      "catalog": {
+        "equals": {
+          "pricing.free": true,
+          "tool_call": true
+        }
+      },
+      "dailyQuotaError": "free_quota_daily",
+      "setupKeyName": "grunt",
+      "setupInstructions": "Use the connected Google identity. Disable paid capabilities on the dedicated key.",
+      "disclosure": "Kenari records model and usage metadata and says it does not store prompt or response content. It forwards request and tool context to the upstream model provider. Upstream retention, review and training policies are unverified.",
+      "policyVersion": "2026-11-18",
+      "policyUrl": "https://kenari.id/privacy",
+      "name": "Kenari ERNIE 5.5 Flash Free",
+      "requirePrimaryHost": true,
+      "vaultHosts": [
+        "www.kenari.id"
+      ]
+    },
+    "goedel": {
+      "baseUrl": "https://api.goedelmachines.com",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "streamFallback": true,
+      "relaxedStreamFinish": true,
+      "publicContextOnly": true,
+      "directKeyPrefix": "sk-gm-free-",
+      "account": {
+        "path": "/v1/key",
+        "equals": {
+          "data.tier": "free"
+        },
+        "headers": {
+          "x-data-policy": "retained",
+          "x-goedel-credit-remaining": null
+        }
+      },
+      "vaultHosts": [
+        "goedelmachines.com",
+        "*.goedelmachines.com"
+      ],
+      "legacyCredential": {
+        "service": "goedel machines",
+        "label": "Grunt free diagnostics"
+      },
+      "setupKeyName": "grunt",
+      "setupInstructions": "Verify the key type is Free and the shown prefix is sk-gm-free-. Keep the Free · prompts kept option. Never use a student or paid key.",
+      "disclosure": "The free tier stores prompts and responses in India, permits staff review and training, and retains content until deletion is requested. It forbids sending secrets, confidential business information, or other people’s personal data. Grunt requires the client to confirm the entire request is safe to share.",
+      "policyVersion": "2026-11-19",
+      "policyUrl": "https://inference.goedelmachines.com/legal#free-tier",
+      "name": "Gödel Machines DeepSeek V4.1 Flash Free",
+      "requirePrimaryHost": true
+    },
+    "aperture-ai": {
+      "baseUrl": "https://www.aperture-ai.run",
+      "apiPath": "/api/v1/chat/completions",
+      "modelsEndpoint": "/api/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "minContextLength": 204096,
+      "account": {
+        "path": "/auth/me",
+        "equals": {
+          "valid": true,
+          "plan": "free"
+        },
+        "maxBytes": 8192
+      },
+      "catalog": {
+        "equals": {
+          "id": "nvidia/nemotron-3.5-lightning:free",
+          "expiration_date": null
+        },
+        "includes": {
+          "supported_parameters": "tools"
+        },
+        "zero": [
+          "pricing.prompt",
+          "pricing.completion"
+        ],
+        "includesIfPresent": {
+          "endpoints": "/api/v1/chat/completions"
+        }
+      },
+      "dailyQuotaError": "daily_quota_exceeded",
+      "vaultHosts": [
+        "aperture-ai.run",
+        "*.aperture-ai.run"
+      ],
+      "setupInstructions": "After signing in, open /chat.html and its ordinary Dashboard control. Capture the existing account API key and complete any verification the account requests. Verify the Free plan and leave paid routing and BYOK disabled.",
+      "disclosure": "Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://www.aperture-ai.run/privacy.html",
+      "name": "Aperture Free Nemotron 3.5 Lightning",
+      "strictJsonFinish": true,
+      "reuseAccountKey": true
+    },
+    "openference": {
+      "baseUrl": "https://api.openference.com",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "minContextLength": 204096,
+      "catalog": {
+        "equals": {
+          "is_free": true,
+          "free_until": "2027-01-31",
+          "quota_multiplier": 0,
+          "capabilities.tool_calling": true
+        },
+        "zero": [
+          "pricing.prompt",
+          "pricing.completion",
+          "pricing.cache_read"
+        ]
+      },
+      "setupInstructions": "Use the connected Google or GitHub identity and follow the authorization popup. Leave paid BYOK routing disabled. Openference requires an existing plan or credit balance even for the free alias. Stop if the account asks for a plan or a top-up. This offer is temporary.",
+      "disclosure": "Prompts, code and tool context pass through Openference and its inference providers. Upstream training is permitted without an opt-out. Retention and review guarantees are unverified. This offer ends December 31, 2026 UTC. Grunt uses the exact zero-priced on-demand free alias, independently of subscription allowances, and stops when the offer ends.",
+      "policyVersion": "2026-11-20-on-demand",
+      "policyUrl": "https://openference.com/terms-of-service",
+      "name": "Openference temporary free DeepSeek V4.1 Flash"
+    },
+    "darus": {
+      "baseUrl": "https://gtw.ai.id",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": false,
+      "streamFallback": true,
+      "strictJsonFinish": true,
+      "account": {
+        "path": "/v1/tpd",
+        "equals": {
+          "status.eligible": true,
+          "status.protectBalance": true,
+          "status.tier.key": "FREE",
+          "status.tier.minBalance": 0,
+          "status.tier.tpd": 10000000,
+          "status.multiplier": 1
+        },
+        "minInteger": {
+          "status.balance": 0
+        }
+      },
+      "catalog": {
+        "equals": {
+          "id": "gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE",
+          "free": true,
+          "owned_by": "GatewayAI"
+        }
+      },
+      "dailyQuota": {
+        "from": "account",
+        "limit": "status.allowance",
+        "used": "status.used",
+        "remaining": "status.remaining",
+        "reset": "status.day",
+        "tokens": 10000000,
+        "boundedRequest": true
+      },
+      "rejectResponseHeaders": [
+        "x-darus-model-failover",
+        "x-gatewayai-model-failover"
+      ],
+      "legacyCredential": {
+        "service": "darus",
+        "label": "personal-free"
+      },
+      "setupInstructions": "If the connected email already has an account but its password is unknown, use the site's own email reset ('Lupa password?' on /masuk) instead of registering again. Create an account only if the reset finds none. In dashboard AI turn Simpan Saldo / Protect Balance ON and keep it on. Reuse the existing API key when available. Stop if access needs payment, SMS, Discord or Telegram. Do not perform check-in, referral or wallet reward actions.",
+      "disclosure": "Prompts, code, tool definitions and tool results pass through GatewayAI (Darus) and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the exact -FREE route with Protect Balance enabled and stops when daily free tokens run out.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://gtw.ai.id/dokumentasi",
+      "name": "GatewayAI (Darus) daily free DeepSeek V4.1 Flash",
+      "reuseAccountKey": true
+    },
+    "millionseek": {
+      "baseUrl": "https://100milionseek.top",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "strictJsonFinish": true,
+      "timeoutMs": 300000,
+      "verifyToolSchema": true,
+      "verifyTokenUsage": true,
+      "maxRequestBytes": 4194304,
+      "streamTiming": {
+        "firstOutputMs": 90000,
+        "idleMs": 45000,
+        "slowUpstream": {
+          "baseSeconds": 1800,
+          "maxSeconds": 7200
+        }
+      },
+      "preflightCacheMs": 60000,
+      "account": {
+        "path": "/api/status",
+        "freshness": {
+          "path": "updated_at",
+          "maxAgeMs": 60000
+        },
+        "equals": {
+          "base_daily_tokens": 100000000,
+          "model.id": "deepseek-v4.1-flash-free",
+          "model.context_length": 198000,
+          "model.max_output_tokens": 65536,
+          "model.tools": true,
+          "allowance.reset": "00:00 UTC",
+          "allowance.session_limit": 5
+        },
+        "minInteger": {
+          "allowance.daily_tokens": 100000000
+        }
+      },
+      "catalog": {
+        "equals": {
+          "owned_by": "100milionseek",
+          "context_length": 198000,
+          "max_output_tokens": 65536,
+          "quota_multiplier": 1
+        }
+      },
+      "dailyQuota": {
+        "from": "modelsHeaders",
+        "limit": "x-quota-limit",
+        "used": "x-quota-used",
+        "remaining": "x-quota-remaining",
+        "reset": "x-quota-reset",
+        "tokens": 100000000
+      },
+      "dailyQuotaError": "daily_quota_exceeded",
+      "vaultService": "100milionseek",
+      "setupInstructions": "Use the email of the identity connected to Squire. If an existing key is lost, recover access to that same account by email through the site. Do not create aliases, redeem token-reset vouchers or resell access. Stop if access needs payment, SMS, Discord or Telegram, or if new sign-ups are closed and the account does not already exist.",
+      "disclosure": "The relay says prompts and replies are not stored, logged, trained on or sold. An unnamed model provider receives prompts without email or account ID; that provider’s retention and training practices remain unverified. Account and quota metadata are retained separately.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://100milionseek.top/privacy",
+      "name": "100milionseek DeepSeek V4.1 Flash",
+      "implicitConsent": true,
+      "reuseAccountKey": true
+    }
+  },
+  "openAiMigrations": {
+    "zro": {
+      "baseUrl": "https://zro.moonmath.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Zro",
+      "policyVersion": "2026-11-29",
+      "disclosure": "Prompts and tool context pass through Zro.",
+      "policyUrl": "https://zro.moonmath.ai/overview",
+      "setupInstructions": "Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "preserveFinish": true,
+        "reportStream": true,
+        "liveHealthProbe": true,
+        "noConsent": true,
+        "receipt": {
+          "requiredTrue": [
+            "free_account_verified"
+          ],
+          "allowPreviousCredential": true
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "zro.moonmath.ai"
+          ],
+          "keyName": "utc-minute"
+        }
+      }
+    },
+    "tokenharbor": {
+      "baseUrl": "https://tokenharbor.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Token Harbor",
+      "policyVersion": "2026-11-15",
+      "disclosure": "Prompts and responses may be retained, read by staff, and used by upstream providers for training.",
+      "policyUrl": "https://team.tokenharbor.ai/faq",
+      "implicitConsent": true,
+      "setupInstructions": "Go straight to the API keys page. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "allowance": {
+          "path": "/api/cli/free-tier",
+          "enabled": "models_enabled",
+          "exhausted": "exhausted",
+          "start": "period_started_at",
+          "reset": [
+            "reset_at",
+            "period_ends_at"
+          ],
+          "staleSeconds": 15
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "tokenharbor.ai"
+          ]
+        }
+      }
+    },
+    "runcrate": {
+      "baseUrl": "https://api.runcrate.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Runcrate",
+      "policyVersion": "2026-11-15",
+      "disclosure": "Free inference is served by third-party model providers under their own terms. Runcrate does not save API prompts or responses by default and does not train on saved prompts; upstream retention and training guarantees are not established.",
+      "policyUrl": "https://www.runcrate.ai/inference/free",
+      "implicitConsent": true,
+      "setupInstructions": "Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Check optional marketing. Do not open or change billing settings or create another account. Capture an existing key where the site shows its value; never reset or rotate it.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "catalogAvailabilityPath": "/v1/models",
+        "receipt": {
+          "requiredTrue": [
+            "free_account_verified",
+            "key_topups_disabled"
+          ]
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "api.runcrate.ai",
+            "www.runcrate.ai"
+          ],
+          "oauth": "github"
+        },
+        "billingChecks": [
+          {
+            "path": "/api/v1/billing/balance",
+            "unwrapData": true,
+            "requireOne": [
+              "creditsBalance",
+              "credits_balance",
+              "balance_usd",
+              "floating_balance_usd"
+            ],
+            "zeroIfPresent": [
+              "creditsBalance",
+              "credits_balance",
+              "balance_usd",
+              "floating_balance_usd",
+              "activeUsageCost",
+              "active_usage_cost"
+            ]
+          },
+          {
+            "path": "/api/v1/billing/auto-recharge",
+            "unwrapData": true,
+            "equals": {
+              "enabled": false
+            }
+          },
+          {
+            "path": "/api/v1/billing/payment-methods",
+            "emptyArrayAt": [
+              "",
+              "payment_methods",
+              "paymentMethods",
+              "data"
+            ]
+          }
+        ]
+      }
+    },
+    "cloudflare": {
+      "baseUrl": "https://api.cloudflare.com",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Cloudflare Workers AI Gemma 4",
+      "policyVersion": "2026-11-29",
+      "disclosure": "Prompts, images, code and tool results go to Cloudflare Workers AI on your own Cloudflare account. Cloudflare says it does not train models on this content and keeps it only as long as needed to answer; it keeps operational metadata such as model, size, Neuron counts and status. Grunt does not check the account plan: on Workers Free the daily 10,000-Neuron allocation is a hard stop, but on Workers Paid usage past it is billed to the account.",
+      "policyUrl": "https://developers.cloudflare.com/workers-ai/platform/data-usage/",
+      "implicitConsent": true,
+      "compatibleApi": {
+        "reportStream": true,
+        "dailyAllocationError": 3036,
+        "accountPath": {
+          "prefix": "/client/v4/accounts",
+          "suffix": "/ai",
+          "field": "account_id",
+          "discoveryPath": "/client/v4/accounts",
+          "catalogPath": "/models/search",
+          "catalogQuery": "search",
+          "catalogSearch": "gemma-4-26b-a4b-it"
+        }
+      }
+    },
+    "fikra": {
+      "baseUrl": "https://api.fikraapi.co.ke",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": false,
+      "name": "Fikra temporary free DeepSeek V4.1 Flash Economy",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://fikraapi.co.ke/privacy",
+      "disclosure": "Prompts, code and tool context go through Fikra and upstream inference providers. Fikra caches responses briefly and retains operational metadata. Upstream retention, training and review policies vary. This temporary free offer ends at the earlier live gate deadline or shared budget limit.",
+      "catalog": {
+        "equals": {
+          "pricing.unit": "USD_PER_1M_TOKENS",
+          "pricing.input": 0,
+          "pricing.output": 0
+        },
+        "equalsIfPresent": {
+          "pricing.input_cached": 0
+        },
+        "minInteger": {
+          "context_window": 204096
+        }
+      },
+      "freeOfferGate": {
+        "url": "https://fikraapi.co.ke/free-deepseek-api/status.json",
+        "active": "active",
+        "model": "model_id",
+        "checkedAt": "checked_at",
+        "expiresAt": "expires_at",
+        "maxAgeMs": 60000,
+        "budgets": [
+          {
+            "used": "used_usd",
+            "cap": "cap_usd"
+          },
+          {
+            "used": "tokens_used",
+            "cap": "tokens_cap",
+            "integer": true
+          }
+        ]
+      },
+      "setupInstructions": "Leave paid BYOK routing disabled. Complete and follow a Google or GitHub authorization popup instead of repeatedly clicking the product login page. This is a temporary offer. Do not call paid quote endpoints or impersonate another client."
+    },
+    "reflection-beam": {
+      "baseUrl": "https://ai-gateway.kilo.ai",
+      "apiPath": "/api/v1/chat/completions",
+      "modelsEndpoint": "/api/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "name": "Reflection Beam through Kilo Gateway",
+      "policyVersion": "2026-11-18",
+      "disclosure": "Prompts, code, and tool results pass through Kilo Gateway and the upstream hosting Reflection Beam. Their retention, review, and training practices for this route have not been verified.",
+      "policyUrl": "https://kilo.ai/docs/getting-started/using-kilo-for-free",
+      "anonymousGateway": "kilo"
+    }
+  },
+  "nativeBrowserAuth": {
+    "mistral-vibe": {
+      "url": "https://console.mistral.ai/codestral/cli/authenticate",
+      "goal": "Finish the Mistral Vibe CLI browser pairing started by this setup process, using the same Free account. Authorize only this pairing. Do not create a general API key or enable API or Vibe Code pay-as-you-go. No paid plan, card, credits, account switching or extra account. Stop if the account is paid or signup is refused. Report human verification for browser handoff; do not bypass it. Never reveal, copy or store the native CLI key: the CLI owns its credential exchange."
+    },
+    "livekit": {
+      "url": "https://cloud.livekit.io/cli/confirm-auth",
+      "query": {
+        "field": "t"
+      },
+      "goal": "Approve only the LiveKit native CLI pairing started by Grunt. Select exactly the owned grunt project. Do not select another existing or paid project. Keep the $2.50 monthly inference hard stop and no payment method, paid credits or automatic billing. Never view, copy or reveal an API secret. Do not enable agent hosting, create rooms, buy credits, change another project, or switch accounts. Report any human verification for browser handoff; stop on refusal."
+    },
+    "perch": {
+      "url": "https://app.perchai.app/api/perch-terminal/cli-auth/start",
+      "goal": "Complete only the Perch native CLI Google sign-in started by this Grunt process, using the same personal Starter account{identity}. Authorize this native pairing only. Do not create/copy/reveal an API key or native auth token; the official CLI owns its callback and credential storage. Do not switch accounts, create a duplicate, buy a plan, enable a trial, add a card, pay for credits, enable overage, or opt in to the optional Starter Data Program. Stop on refusal; stop on CAPTCHA, passkey, phone or email verification without bypassing it."
+    },
+    "nous": {
+      "url": "https://portal.nousresearch.com/manage-subscription",
+      "query": {
+        "field": "user_code",
+        "only": true,
+        "pattern": "^[A-Z0-9]{4}-[A-Z0-9]{4}$"
+      },
+      "goal": "Approve the Hermes device login for this exact code at {url}. Sign in to Nous Portal with the user's existing account or the Google identity already connected to Squire; create one ordinary free account only if none exists. Approve only the shown device code with the inference:invoke scope. No paid plan, upgrade, payment method, top-up, credits purchase, extra account or account switching. Stop for human verification. Stop if the code is expired, unknown or asks for any other scope."
+    },
+    "freepi": {
+      "url": "https://github.com/login/device",
+      "goal": "Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code {deviceCode}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow."
+    }
+  },
+  "retired": [
+    "goedel",
+    "alysis-code",
+    "reflection-beam",
+    "fikra",
+    "pollinations",
+    "gemini",
+    "zai",
+    "kenari",
+    "aperture-ai",
+    "inferall",
+    "anyapi",
+    "opper",
+    "kilo",
+    "nous"
+  ],
+  "modelFamilies": [
+    {
+      "family": "DeepSeek V4.1 Flash",
+      "aliases": [
+        "deepseek-v4.1-flash-free",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash:free",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepseek-ai/deepseek-v4.1-flash",
+        "deepseek-flash-starter",
+        "deepseek-v4-1-flash-economy-free",
+        "deepseek-v4.1-flash-1017",
+        "DeepSeek-V4.1-Flash-1017-Free",
+        "darus/deepseek-v4.1-flash-1017-FREE",
+        "gtw/deepseek-v4.1-flash-1017-FREE",
+        "gtw/deepseek-v4.1-flash-1017-eco-FREE",
+        "gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE"
+      ],
+      "publishers": [
+        "deepseek",
+        "deepseek-ai"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 38.5,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Particle 1",
+      "aliases": [
+        "particle-ai/particle-1:free"
+      ],
+      "publishers": [
+        "particle-ai"
+      ],
+      "context": {
+        "tokens": 1048576,
+        "url": "https://api.kilo.ai/api/openrouter/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "GLM 5.3 Flash",
+      "aliases": [
+        "zai-glm-5-3-flash-vibe-free",
+        "community/morriszdweck/glm-5.3-flash-free",
+        "z-ai/glm-5.3-flash:free"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 37,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Qwen4 Max",
+      "aliases": [
+        "qwen/qwen4-max:free"
+      ],
+      "publishers": [
+        "qwen"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 45.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Step 3.7 Flash",
+      "aliases": [
+        "stepfun/step-3.7-flash:free"
+      ],
+      "publishers": [
+        "stepfun"
+      ],
+      "context": {
+        "tokens": 256000,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Big Pickle",
+      "aliases": [
+        "big-pickle"
+      ]
+    },
+    {
+      "family": "GLM 5.3",
+      "aliases": [
+        "z-ai/glm-5.3"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 41.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "GLM 5.4",
+      "aliases": [
+        "z-ai/glm-5.4"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 44.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Kimi K3.1 Pro",
+      "aliases": [
+        "moonshotai/kimi-k3.1-pro"
+      ],
+      "publishers": [
+        "moonshotai"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 59.7,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "DeepSeek V4 Pro 0813",
+      "aliases": [
+        "deepseek/deepseek-v4-pro-0813"
+      ],
+      "publishers": [
+        "deepseek"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 6.7,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Nemotron 3.5 Super VL",
+      "aliases": [
+        "nvidia/nemotron-3.5-super-vl:free"
+      ],
+      "publishers": [
+        "nvidia"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 0.3,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://api.kilo.ai/api/openrouter/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "MiniMax M2.5",
+      "aliases": [
+        "minimax/minimax-m2.5"
+      ],
+      "publishers": [
+        "minimax"
+      ],
+      "context": {
+        "tokens": 65536,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Solar Mini 4.5",
+      "aliases": [
+        "upstage/solar-mini-4-5:free"
+      ],
+      "publishers": [
+        "upstage"
+      ],
+      "context": {
+        "tokens": 524288,
+        "url": "https://inference-api.nousresearch.com/v1/models",
+        "checkedAt": "2026-12-06"
+      }
+    },
+    {
+      "family": "Hy4 Preview",
+      "aliases": [
+        "tencent/hy4-preview",
+        "tencent/hy4-preview-free"
+      ],
+      "publishers": [
+        "tencent"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 19.1,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/?version=4.1",
+        "checkedAt": "2026-12-07"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://www.orcarouter.ai/providers/tencent/",
+        "checkedAt": "2026-12-07"
+      }
+    },
+    {
+      "family": "Nemotron 3.5 Lightning",
+      "aliases": [
+        "nvidia/nemotron-3.5-lightning:free"
+      ],
+      "publishers": [
+        "nvidia"
+      ]
+    },
+    {
+      "family": "ERNIE 5.5 Flash Preview",
+      "aliases": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ],
+      "publishers": [
+        "baidu"
+      ],
+      "context": {
+        "tokens": 1048576,
+        "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#model-overview",
+        "checkedAt": "2026-12-08"
+      }
+    },
+    {
+      "family": "Nemotron 3 Ultra 550B A55B",
+      "aliases": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "publishers": [
+        "nvidia"
+      ]
+    },
+    {
+      "family": "Bienenelfe 1.1",
+      "aliases": [
+        "alephalpha/bienenelfe-1.1"
+      ],
+      "publishers": [
+        "alephalpha"
+      ]
+    }
+  ],
+  "versionedModelFamilies": [
+    {
+      "family": "DeepSeek V4.1 Flash",
+      "aliases": [
+        "deepseek-v4.1-flash-free",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash:free",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepseek-ai/deepseek-v4.1-flash",
+        "deepseek-flash-starter",
+        "deepseek-v4-1-flash-economy-free",
+        "deepseek-v4.1-flash-1017",
+        "DeepSeek-V4.1-Flash-1017-Free",
+        "darus/deepseek-v4.1-flash-1017-FREE",
+        "gtw/deepseek-v4.1-flash-1017-FREE",
+        "gtw/deepseek-v4.1-flash-1017-eco-FREE",
+        "gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE"
+      ],
+      "publishers": [
+        "deepseek",
+        "deepseek-ai"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 38.5,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Particle 1",
+      "aliases": [
+        "particle-ai/particle-1:free"
+      ],
+      "publishers": [
+        "particle-ai"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 79.93,
+        "reference": 90.6,
+        "url": "https://particle.ai/blog/introducing-particle-1",
+        "checkedAt": "2026-12-08"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://api.kilo.ai/api/openrouter/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "GLM 5.3 Flash",
+      "aliases": [
+        "zai-glm-5-3-flash-vibe-free",
+        "community/morriszdweck/glm-5.3-flash-free",
+        "z-ai/glm-5.3-flash:free"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 37,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Qwen4 Max",
+      "aliases": [
+        "qwen/qwen4-max:free"
+      ],
+      "publishers": [
+        "qwen"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 45.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Step 3.7 Flash",
+      "aliases": [
+        "stepfun/step-3.7-flash:free"
+      ],
+      "publishers": [
+        "stepfun"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 59.6,
+        "reference": 90.6,
+        "url": "https://static.stepfun.com/blog/step-3.7-flash/",
+        "checkedAt": "2026-12-08"
+      },
+      "context": {
+        "tokens": 256000,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Big Pickle",
+      "aliases": [
+        "big-pickle"
+      ]
+    },
+    {
+      "family": "GLM 5.3",
+      "aliases": [
+        "z-ai/glm-5.3"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 41.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "GLM 5.4",
+      "aliases": [
+        "z-ai/glm-5.4"
+      ],
+      "publishers": [
+        "z-ai",
+        "zai-org"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 44.2,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Kimi K3.1 Pro",
+      "aliases": [
+        "moonshotai/kimi-k3.1-pro"
+      ],
+      "publishers": [
+        "moonshotai"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 59.7,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "DeepSeek V4 Pro 0813",
+      "aliases": [
+        "deepseek/deepseek-v4-pro-0813"
+      ],
+      "publishers": [
+        "deepseek"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 6.7,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Nemotron 3.5 Super VL",
+      "aliases": [
+        "nvidia/nemotron-3.5-super-vl:free"
+      ],
+      "publishers": [
+        "nvidia"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 0.3,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/leaderboard",
+        "checkedAt": "2026-12-04"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://api.kilo.ai/api/openrouter/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "MiniMax M2.5",
+      "aliases": [
+        "minimax/minimax-m2.5"
+      ],
+      "publishers": [
+        "minimax"
+      ],
+      "context": {
+        "tokens": 65536,
+        "url": "https://openrouter.ai/api/v1/models",
+        "checkedAt": "2026-12-04"
+      }
+    },
+    {
+      "family": "Solar Mini 4.5",
+      "aliases": [
+        "upstage/solar-mini-4-5:free"
+      ],
+      "publishers": [
+        "upstage"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 82.4,
+        "reference": 90.6,
+        "url": "https://www.upstage.ai/blog/en/solar-mini-4-5",
+        "checkedAt": "2026-12-08"
+      },
+      "context": {
+        "tokens": 524288,
+        "url": "https://inference-api.nousresearch.com/v1/models",
+        "checkedAt": "2026-12-06"
+      }
+    },
+    {
+      "family": "Hy4 Preview",
+      "aliases": [
+        "tencent/hy4-preview",
+        "tencent/hy4-preview-free"
+      ],
+      "publishers": [
+        "tencent"
+      ],
+      "benchmark": {
+        "board": "terminal-bench",
+        "score": 19.1,
+        "reference": 38.5,
+        "url": "https://www.tbench.ai/?version=4.1",
+        "checkedAt": "2026-12-07"
+      },
+      "context": {
+        "tokens": 1000000,
+        "url": "https://www.orcarouter.ai/providers/tencent/",
+        "checkedAt": "2026-12-07"
+      }
+    },
+    {
+      "family": "Nemotron 3.5 Lightning",
+      "aliases": [
+        "nvidia/nemotron-3.5-lightning:free"
+      ],
+      "publishers": [
+        "nvidia"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 24.58,
+        "reference": 90.6,
+        "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+        "checkedAt": "2026-12-08"
+      }
+    },
+    {
+      "family": "ERNIE 5.5 Flash Preview",
+      "aliases": [
+        "baidu/ernie-5.5-flash-preview:free"
+      ],
+      "publishers": [
+        "baidu"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-4.0",
+        "score": 46.5,
+        "reference": 42.3,
+        "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#evaluation",
+        "checkedAt": "2026-12-08"
+      },
+      "context": {
+        "tokens": 1048576,
+        "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#model-overview",
+        "checkedAt": "2026-12-08"
+      }
+    },
+    {
+      "family": "Nemotron 3 Ultra 550B A55B",
+      "aliases": [
+        "nvidia/nemotron-3-ultra-550b-a55b"
+      ],
+      "publishers": [
+        "nvidia"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 56.4,
+        "reference": 90.6,
+        "url": "https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Ultra-Technical-Report.pdf#page=38",
+        "checkedAt": "2026-12-08"
+      }
+    },
+    {
+      "family": "Bienenelfe 1.1",
+      "aliases": [
+        "alephalpha/bienenelfe-1.1"
+      ],
+      "publishers": [
+        "alephalpha"
+      ],
+      "benchmark": {
+        "board": "terminal-bench-2.1",
+        "score": 35.6,
+        "reference": 90.6,
+        "url": "https://aleph-alpha.com/en/blog/bienenelfe-1-1/",
+        "checkedAt": "2026-12-08"
+      }
+    }
+  ]
+}

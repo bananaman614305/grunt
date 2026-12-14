@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, open, readdir, realpath, rm } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { privateProjectPath } from './project-paths.js';
 import { VerificationBroker } from './verification-broker.js';
 import type { VerificationBrokerRunner } from './verification-broker.js';
@@ -17,6 +17,7 @@ import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessS
 import type { ProcessLease } from './lease-lock.js';
 import { runtimeWorkTiming } from './work-timing-store.js';
 import type { WorkTimingObserver } from './work-timing.js';
+import { ensurePrivateDirectory, hasOwnerMode, writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 const HOME_SECRET_DIRS = ['.ssh', '.config', '.aws', '.codex', '.gnupg', '.local/state'] as const;
 const protectedHostPaths = (policy: Pick<ExecutionHostPolicy, 'stateDirectory' | 'channelDirectory'>) => [
@@ -31,29 +32,37 @@ const canonical = (path: unknown): path is string => typeof path === 'string' &&
 const failure = () => new Error('Invalid trusted execution host policy or unsafe private channel.');
 async function directory(path: string) {
   if (!canonical(path)) throw failure();
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || process.getuid && st.uid !== process.getuid() || st.mode & 0o077 || await realpath(path) !== path) throw failure();
+  await ensurePrivateDirectory(path, { create: true, message: 'Invalid trusted execution host policy or unsafe private channel.' });
+  if (await realpath(path) !== path) throw failure();
 }
 async function read(path: string, limit = 128 * 1024): Promise<unknown> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let file;
   try {
-    const st = await file.stat(); if (!st.isFile() || st.nlink !== 1 || st.size > limit || process.getuid && st.uid !== process.getuid() || st.mode & 0o077) throw failure();
-    const buffer = Buffer.alloc(limit + 1); let size = 0;
-    for (;;) { const part = await file.read(buffer, size, buffer.length - size, null); size += part.bytesRead; if (size > limit) throw failure(); if (!part.bytesRead) break; }
-    const after = await file.stat();
-    if (after.size !== st.size || size !== st.size || after.ctimeMs !== st.ctimeMs || after.mtimeMs !== st.mtimeMs || after.nlink !== 1) throw failure();
-    return JSON.parse(buffer.subarray(0, size).toString('utf8')) as unknown;
-  }
-  finally { await file.close(); }
+    const before = await lstat(path);
+    if (!before.isFile() || before.isSymbolicLink()) throw failure();
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const initial = await file.stat();
+    if (!initial.isFile() || initial.nlink !== 1 || !hasOwnerMode(initial, 0, 0o077) || initial.size > limit) throw failure();
+    const bytes = Buffer.alloc(limit + 1);
+    let bytesRead = 0;
+    while (bytesRead < bytes.length) {
+      const result = await file.read(bytes, bytesRead, bytes.length - bytesRead, bytesRead);
+      if (!result.bytesRead) break;
+      bytesRead += result.bytesRead;
+    }
+    const after = await file.stat(), current = await lstat(path);
+    if (bytesRead !== initial.size || bytesRead > limit || !current.isFile() || current.isSymbolicLink()
+      || after.nlink !== 1 || current.nlink !== 1 || current.dev !== initial.dev || current.ino !== initial.ino || after.dev !== initial.dev || after.ino !== initial.ino
+      || after.size !== initial.size || after.mtimeMs !== initial.mtimeMs || after.ctimeMs !== initial.ctimeMs
+      || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) throw failure();
+    return JSON.parse(bytes.subarray(0, bytesRead).toString('utf8')) as unknown;
+  } finally { await file?.close(); }
 }
 async function atomic(path: string, value: unknown) {
-  const temporary = join(dirname(path), '.host-' + randomUUID());
-  try { await writeFile(temporary, JSON.stringify(value) + '\n', { mode: 0o600, flag: 'wx' }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  await writeAtomicPrivateFileUnlocked(path, JSON.stringify(value) + '\n', { mode: 0o600 });
 }
 export interface ExecutionHostPolicy {
-  version: 1; projectRoot: string; stateDirectory: string; channelDirectory: string; /** Legacy subworker port: still required in existing policy files, otherwise unused. */ workerPort: number; gitConfigSha256: string; holdFiles?: string[];
+  version: 1; projectRoot: string; stateDirectory: string; channelDirectory: string; /** Legacy subworker port, retained when present. */ workerPort?: number; gitConfigSha256: string; holdFiles?: string[];
   plans: VerificationPlan[];
   /** Host-owned bwrap argv. Only whole-argument substitutions are supported. */
   sandboxArgv: string[];
@@ -63,10 +72,10 @@ export interface ExecutionHostPolicy {
 export interface ExecutionHostChannels { version: 1; projectRoot: string; channelDirectory: string }
 export function executionHostPolicy(input: unknown): ExecutionHostPolicy {
   const p = object(input);
-  if (Object.keys(p).filter(key => key !== 'holdFiles').sort().join(',') !== 'channelDirectory,gitConfigSha256,plans,projectRoot,publication,sandboxArgv,stateDirectory,version,workerPort'
+  if (Object.keys(p).filter(key => key !== 'holdFiles' && key !== 'workerPort').sort().join(',') !== 'channelDirectory,gitConfigSha256,plans,projectRoot,publication,sandboxArgv,stateDirectory,version'
     || p.version !== 1 || !canonical(p.projectRoot) || !canonical(p.stateDirectory) || !canonical(p.channelDirectory)
     || typeof p.gitConfigSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(p.gitConfigSha256)
-    || !Number.isSafeInteger(p.workerPort) || Number(p.workerPort) < 1024 || Number(p.workerPort) > 65535
+    || p.workerPort !== undefined && (!Number.isSafeInteger(p.workerPort) || Number(p.workerPort) < 1024 || Number(p.workerPort) > 65535)
     || !Array.isArray(p.plans) || !p.plans.length || p.plans.length > 16 || !Array.isArray(p.sandboxArgv)
     || p.sandboxArgv.length < 8 || p.sandboxArgv.length > 256 || p.sandboxArgv.some(x => typeof x !== 'string' || !x || x.includes('\0'))) throw failure();
   if (p.holdFiles !== undefined && (!Array.isArray(p.holdFiles) || p.holdFiles.length > 16 || p.holdFiles.some(path => !canonical(path)))) throw failure();

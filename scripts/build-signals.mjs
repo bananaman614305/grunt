@@ -1,5 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { POSTHOG_QUERY_URL } from './posthog-query.mjs';
 
 const fields = { ok: 'ok', okTool: 'ok_tool', toolFault: 'tool_fault', transientFail: 'transient_fail',
   authRefused: 'auth_or_refused', quota: 'quota', signupOk: 'signup_ok', signupFailed: 'signup_failed' };
@@ -50,7 +51,7 @@ export function buildSignals(rows, listed, now = new Date()) {
 }
 
 async function queryRows(key, daily) {
-  const response = await fetch('https://us.posthog.com/api/projects/440416/query/', {
+  const response = await fetch(POSTHOG_QUERY_URL, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query: { kind: 'HogQLQuery', query: fleetQuery(daily) } })
@@ -63,6 +64,7 @@ async function queryRows(key, daily) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [output, fixture] = process.argv.slice(2).filter(arg => arg !== '--daily');
   const rows = fixture ? JSON.parse(await readFile(fixture)) : process.env.POSTHOG_READ_KEY ? await queryRows(process.env.POSTHOG_READ_KEY, process.argv.includes('--daily')) : [];
-  const registry = JSON.parse(await readFile('registry/adapters.json'));
-  await writeFile(output, JSON.stringify(buildSignals(rows, new Set(registry.adapters.map(a => a.id)))) + '\n');
+  const [registry, apps] = await Promise.all([readFile('registry/adapters.json'), readFile('registry/v5-apps.json')]);
+  const listed = [...JSON.parse(registry).adapters, ...JSON.parse(apps).adapters];
+  await writeFile(output, JSON.stringify(buildSignals(rows, new Set(listed.map(a => a.id)))) + '\n');
 }

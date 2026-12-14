@@ -3,6 +3,7 @@ import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { classifyHttpFailure, hasAccountNoCreditSignal } from './provider-error.js';
 import { observeServedModel } from './diagnostic-types.js';
 import { quotaRetryAfter, readQuotaError } from './quota-timing.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 
 export const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -32,20 +33,13 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   observeServedModel(body.model);
   const reasoning = extractReasoningText(message);
   if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
-  const functions = new Set(request.tools.map(tool => object(tool.function).name));
-  const ids = new Set(request.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []));
-  const calls: ToolCall[] = [];
-  if (Array.isArray(message.tool_calls)) for (const raw of message.tool_calls) {
-    const call = object(raw), fn = object(call.function);
-    const args: unknown = typeof fn.arguments === 'string' ? JSON.parse(fn.arguments) : null;
-    if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || ids.has(call.id)
-      || typeof fn.name !== 'string' || !functions.has(fn.name) || typeof fn.arguments !== 'string'
-      || args === null || typeof args !== 'object' || Array.isArray(args)) {
-      throw new SourceError('upstream', `${id} returned an invalid native tool call`);
-    }
-    ids.add(call.id);
-    calls.push({ id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
-  }
+  const invalidCalls = () => { throw new SourceError('upstream', `${id} returned an invalid native tool call`); };
+  const validators = Array.isArray(message.tool_calls) && message.tool_calls.length
+    ? compileToolSchemas(request.tools, `${id} returned an invalid native tool schema`) : new Map();
+  const calls: ToolCall[] = validateReturnedToolCalls(message.tool_calls, validators, {
+    historyMessages: [request.messages], onInvalidCalls: invalidCalls,
+    onInvalidArguments: () => { throw new SourceError('upstream', `${id} returned malformed tool-call JSON`); }
+  });
   const text = typeof message.content === 'string' ? message.content : '';
   if (!text && !calls.length) throw new SourceError('upstream', `${id} returned an empty completion`);
   const inputTokens = tokens(usage.prompt_tokens), outputTokens = tokens(usage.completion_tokens);

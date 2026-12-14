@@ -10,6 +10,7 @@ import { serve } from '@hono/node-server';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
+import { piProfilePath } from './pi-setup.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, getPiSessionExtensionSource, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness, writeConfig } from './harnesses.js';
@@ -62,6 +63,9 @@ vi.mock('node:timers/promises', () => ({
     options?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal?.reason); }, { once: true });
   })
 }));
+it('resolves Pi profile paths from the supplied environment', () => {
+  expect(piProfilePath({ PI_CODING_AGENT_DIR: '/tmp/custom-pi-agent' })).toBe('/tmp/custom-pi-agent/models.json');
+});
 
 let dir: string;
 let auditTestRoot: string;

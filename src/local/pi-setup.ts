@@ -1,3 +1,14 @@
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
+import { SetupRefusal } from './setup-failure.js';
+import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource, stampPiModuleReferences } from './pi-bundles.js';
+
 export const PI_WORKING_CONTEXT_TOKENS = 262144;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
 export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 65536, keepRecentTokens: 28672 } as const;
@@ -88,8 +99,8 @@ async function readPiProfile(directory: string, name: PiProfileFile) {
     throw fail(error instanceof SyntaxError ? 'is not valid JSON' : 'is unreadable or not a JSON object');
   }
 }
-const readPiConfig = (env: NodeJS.ProcessEnv) =>
-  readPiProfile(resolve(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent')), 'models.json');
+export const piProfilePath = (env: NodeJS.ProcessEnv = process.env) => join(env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'), 'models.json');
+const readPiConfig = (env: NodeJS.ProcessEnv) => readPiProfile(resolve(piProfilePath(env), '..'), 'models.json');
 const readPiSettings = (directory: string) => readPiProfile(directory, 'settings.json');
 
 async function writePiConfig(current: Awaited<ReturnType<typeof readPiProfile>>, saved: Record<string, unknown>): Promise<Change> {
@@ -106,18 +117,13 @@ async function writePiConfig(current: Awaited<ReturnType<typeof readPiProfile>>,
   };
   await checkCurrent();
   const suffix = `${process.pid}-${randomUUID()}`;
-  const temporary = `${current.path}.${suffix}.tmp`;
   let backup: string | undefined;
-  try {
-    if (current.text !== undefined) {
-      backup = `${current.path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${suffix}`;
-      await writeFile(backup, current.data!, { mode: 0o600, flag: 'wx' });
-    }
-    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
-    await checkCurrent();
-    await rename(temporary, current.path);
-    return { changed: true, backup };
-  } finally { await rm(temporary, { force: true }); }
+  if (current.text !== undefined) {
+    backup = `${current.path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${suffix}`;
+    await writeFile(backup, current.data!, { mode: 0o600, flag: 'wx' });
+  }
+  const published = await writeAtomicPrivateFileUnlocked(current.path, text, { mode: 0o600, beforeRename: async () => { await checkCurrent(); return true; } });
+  return { changed: published, ...(backup ? { backup } : {}) };
 }
 function localPiProvider(value: unknown, port?: number) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -166,9 +172,6 @@ const piBundles = new Map<string, () => Promise<string>>(Object.entries(PI_BUNDL
 const piBundleFiles = new Set<string>(Object.values(PI_BUNDLES).map(bundle => bundle.file));
 const developmentBundles = new Map<string, Promise<string>>();
 const piGrammarFiles = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
-async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
-  return readPrivatePiFile(path, label);
-}
 async function piRuntimeFiles() {
   const files = new Map<string, Buffer>();
   for (const [name, bundle] of piBundles) {
@@ -223,7 +226,7 @@ async function validGeneration(path: string, id: string, names: Iterable<string>
     const files = new Map<string, Buffer>();
     let valid = true;
     for (const name of layout) {
-      const data = await readPiBinaryFile(join(path, name), name);
+      const data = await readPrivatePiFile(join(path, name), name);
       if (!data || (piBundleFiles.has(name) && !data.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader))) { valid = false; break; }
       files.set(name, data);
     }
@@ -268,7 +271,7 @@ async function lockPiRuntime(root: string) {
   const next = { ownerPid: process.pid, token: randomUUID(), ...(startTicks ? { startTicks } : {}) };
   const invalidLease = () => piFailure('invalid Pi runtime installer lock');
   const readJson = async (path: string) => {
-    const data = await readPiBinaryFile(path, 'runtime installer lock');
+    const data = await readPrivatePiFile(path, 'runtime installer lock');
     return data && JSON.parse(data.toString());
   };
   const deadline = Date.now() + 30_000;
@@ -310,7 +313,7 @@ async function generationInUse(path: string) {
     const match = /^\.grunt-session-([1-9]\d*)$/.exec(name);
     if (!match) continue;
     const file = join(path, name);
-    const marker = await readPiBinaryFile(file, 'session marker');
+    const marker = await readPrivatePiFile(file, 'session marker');
     if (marker?.toString() !== '// Managed by Grunt: active Pi session') continue;
     if (await isProcessLeaseAlive({ ownerPid: Number(match[1]), token: name })) return true;
     await rm(file);
@@ -358,7 +361,7 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
   const hasGrammars = await piDirectory(oldGrammars, false);
   for (const [name, data] of files) {
     if (!piBundles.has(name) && !hasGrammars) continue;
-    const old = await readPiBinaryFile(join(current.extensionsDir, name), name);
+    const old = await readPrivatePiFile(join(current.extensionsDir, name), name);
     if (!old) continue;
     if (piBundles.has(name) && !old.toString('utf8', 0, piManagedHeader.length).startsWith(piManagedHeader)) throw piFailure(`Pi ${name} is not managed by Grunt`);
     if (piBundles.has(name) || old.equals(data)) legacy.set(name, old);
@@ -394,7 +397,7 @@ async function publishPiRuntime(directory: string, root: string): Promise<Change
   if (legacySafe) {
     for (const [name, old] of legacy) {
       const path = join(current.extensionsDir, name);
-      if ((await readPiBinaryFile(path, name))?.equals(old)) {
+      if ((await readPrivatePiFile(path, name))?.equals(old)) {
         await rm(path);
         cleaned = true;
       }
@@ -496,24 +499,13 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   if (primary.length !== 1 || !managedPiModel(primary[0]!)) return { changed: false };
   return updatePiProfile(current, selected, models, port, env, options, true);
 }
-import { createHash, randomInt, randomUUID } from 'node:crypto';
-import { openPrivateFile } from './private-file.js';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
-import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { SetupRefusal } from './setup-failure.js';
-import { bundlePiModule, PI_BUNDLES, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, buildPiGrammarsLicenseNotice, resolvePiGrammarSource, stampPiModuleReferences } from './pi-bundles.js';
-
 type Change = { changed: boolean; backup?: string | undefined };
-const objectOrEmpty = (value: unknown, what: string) => {
+export const objectOrEmpty = (value: unknown, what: string) => {
   if (value === undefined) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${what}`);
   return value as Record<string, unknown>;
 };
-const combine = (...changes: Change[]): Change => {
+export const combine = (...changes: Change[]): Change => {
   const written = changes.filter(change => change.changed);
   return written.length ? { changed: true, backup: written.find(change => change.changed && change.backup)?.backup } : { changed: false };
 };
