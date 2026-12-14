@@ -353,9 +353,9 @@ export async function readPrivateJson(
 export async function writeAtomicPrivateFileUnlocked(
   path: string,
   content: string | Uint8Array,
-  options: { mode?: number | undefined; signal?: AbortSignal | undefined } = {}
+  options: { mode?: number | undefined; signal?: AbortSignal | undefined; createDirectory?: boolean | undefined } = {}
 ): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx' });

@@ -27,6 +27,14 @@ it('owns the full batch while releasing providers independently without exposing
   await session.close(); expect(await readSetupSession(path)).toBeUndefined();
 });
 
+it.skipIf(process.platform === 'win32')('fails closed when the configuration directory is not private', async () => {
+  const path = await directory(); await begin(path);
+  await chmod(path, 0o770);
+  await expect(readSetupSession(path)).rejects.toThrow('Cannot coordinate provider setup safely');
+  await chmod(path, 0o700);
+  expect(await readSetupSession(join(path, 'missing'))).toBeUndefined();
+});
+
 it('rejects a second installer without changing the active lease', async () => {
   const path = await directory(); await begin(path);
   const before = await readFile(await statePath(path));
