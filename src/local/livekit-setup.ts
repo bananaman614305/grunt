@@ -10,8 +10,9 @@ import { access, chmod, lstat, mkdtemp, rename, rm, writeFile } from 'node:fs/pr
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { cleanLiveKitOutput as clean, createLiveKitToken, validateLiveKitNativeConfig, LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
+import { createLiveKitToken, isGruntLiveKitProject, liveKitFreeBuildReceipt, validateLiveKitNativeConfig, LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
 import { privateDirFixCommand, privateFileFixCommand, tarInstallCommand, withRunHint } from './dependency-hints.js';
+import { stripTerminalAnsi } from './declarative-app-session.js';
 
 const exec = promisify(execFile);
 // Official v2.19.4 checksums.txt, pinned with the release rather than fetched as
@@ -56,7 +57,7 @@ export async function installLiveKit(directory: string, options: { signal?: Abor
     const stat = await lstat(paths.binary);
     if (!stat.isFile() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0, 0o077)) throw new Error('unsafe');
     await access(paths.binary, constants.X_OK);
-    if (clean(await command(paths.binary, ['--version'], work, options.signal)).trim() === `lk version ${LIVEKIT_CLI_VERSION}`) return paths.binary;
+    if (stripTerminalAnsi(await command(paths.binary, ['--version'], work, options.signal)).trim() === `lk version ${LIVEKIT_CLI_VERSION}`) return paths.binary;
   } catch { options.signal?.throwIfAborted(); }
   const temporary = await mkdtemp(join(paths.home, '.install-'));
   try {
@@ -73,7 +74,7 @@ export async function installLiveKit(directory: string, options: { signal?: Abor
     const stat = await lstat(binary);
     if (!stat.isFile() || stat.isSymbolicLink() || !hasOwnerMode(stat, 0, 0)) throw new Error('Invalid LiveKit release binary');
     await chmod(binary, 0o700);
-    if (clean(await command(binary, ['--version'], work, options.signal)).trim() !== `lk version ${LIVEKIT_CLI_VERSION}`) throw new Error('LiveKit release version did not match');
+    if (stripTerminalAnsi(await command(binary, ['--version'], work, options.signal)).trim() !== `lk version ${LIVEKIT_CLI_VERSION}`) throw new Error('LiveKit release version did not match');
     await rename(binary, paths.binary);
     return paths.binary;
   } finally { await rm(temporary, { recursive: true, force: true }); }
@@ -128,7 +129,7 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   const pairingAuth = nativeBrowserAuth('livekit');
   const read = (chunk: Buffer) => {
     buffer = (buffer + chunk.toString()).slice(-65536);
-    const text = clean(buffer);
+    const text = stripTerminalAnsi(buffer);
     // lk's huh forms run the terminal in raw mode: Enter is \r (a \n never submits),
     // and a yes/no prompt takes its y/n key as the answer.
     const answer = (key: string, value: string) => { if (!answered.has(key)) { answered.add(key); child.stdin.write(value); } };
@@ -181,7 +182,7 @@ export async function setupLiveKit(options: SetupOptions) {
     // A fresh browser check replaces any previous billing approval immediately.
     await removePrivateFile(paths.receipt, { trackAttempt: false });
     await verifyAccount(options);
-    const existing = before.filter(project => /^wss:\/\/grunt-[a-z0-9-]+\.livekit\.cloud$/.test(project.url));
+    const existing = before.filter(isGruntLiveKitProject);
     if (existing.length && existing.some(project => project.id !== existing[0]!.id || project.url !== existing[0]!.url)) throw new Error('Multiple LiveKit grunt projects need an explicit selection before setup can continue');
     if (existing.length) {
       const project = existing[0]!;
@@ -189,7 +190,7 @@ export async function setupLiveKit(options: SetupOptions) {
       try { await verifyProject(binary, project.selector, work, options.signal); usable = true; }
       catch { options.signal?.throwIfAborted(); }
       if (usable) {
-        await writeLiveKitFreeBuildReceipt(options.directory, { version: 1, plan: 'Build', payAsYouGo: false, paymentMethodPresent: false, purchasedCredits: 0, projectSelector: project.selector, projectId: project.id, projectURL: project.url, checkedAt: new Date().toISOString() });
+        await writeLiveKitFreeBuildReceipt(options.directory, liveKitFreeBuildReceipt(project));
         options.notify?.('LiveKit: verified free Build project reused with its existing native login');
         return;
       }
@@ -203,9 +204,9 @@ export async function setupLiveKit(options: SetupOptions) {
     const added = after.filter(project => !before.some(old => old.selector === project.selector));
     if (added.length !== 1) throw new Error('LiveKit native login did not identify exactly one newly authorized free project');
     const project = added[0]!;
-    if (!/^wss:\/\/grunt-[a-z0-9-]+\.livekit\.cloud$/.test(project.url)) throw new Error('LiveKit authorized a different project than the verified grunt project');
+    if (!isGruntLiveKitProject(project)) throw new Error('LiveKit authorized a different project than the verified grunt project');
     await verifyProject(binary, project.selector, work, options.signal);
-    await writeLiveKitFreeBuildReceipt(options.directory, { version: 1, plan: 'Build', payAsYouGo: false, paymentMethodPresent: false, purchasedCredits: 0, projectSelector: project.selector, projectId: project.id, projectURL: project.url, checkedAt: new Date().toISOString() });
+    await writeLiveKitFreeBuildReceipt(options.directory, liveKitFreeBuildReceipt(project));
     options.notify?.('LiveKit: native free Build project connected for DeepSeek V4.1 Flash');
   } finally { await rm(work, { recursive: true, force: true }); }
 }

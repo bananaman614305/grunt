@@ -2,8 +2,9 @@ import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { LiveKit, LIVEKIT_DEEPSEEK, LIVEKIT_GATEWAY, LIVEKIT_RECEIPT_MAX_AGE_MS, LIVEKIT_TOKEN_TTL_MS, livekitEnvironment, livekitPaths, parseLiveKitProjects, readLiveKitFreeBuildReceipt, validateLiveKitNativeConfig, writeLiveKitFreeBuildReceipt } from './livekit.js';
+import { LiveKit, LIVEKIT_DEEPSEEK, LIVEKIT_GATEWAY, LIVEKIT_TOKEN_TTL_MS, livekitEnvironment, livekitPaths, parseLiveKitProjects, readLiveKitFreeBuildReceipt, validateLiveKitNativeConfig, writeLiveKitFreeBuildReceipt } from './livekit.js';
 import type { LiveKitFreeBuildReceipt } from './livekit.js';
+import { RECEIPT_MAX_AGE_MS } from './provider-grant.js';
 import { Sources } from './source.js';
 import { createLocalApp } from './api.js';
 
@@ -126,7 +127,7 @@ it.each([[401, 'logged_out'], [402, 'quota'], [429, 'quota']] as const)('fails c
 
 it.each([
   { payAsYouGo: true }, { paymentMethodPresent: true }, { purchasedCredits: 1 }, { plan: 'Scale' },
-  { checkedAt: new Date(Date.now() - LIVEKIT_RECEIPT_MAX_AGE_MS - 10000).toISOString() },
+  { checkedAt: new Date(Date.now() - RECEIPT_MAX_AGE_MS - 10000).toISOString() },
   { checkedAt: new Date(Date.now() + 120000).toISOString() },
   { projectSelector: '--api-secret=unsafe' }, { projectURL: 'wss://project.livekit.cloud.evil.example' },
   { projectURL: 'wss://user:password@project.livekit.cloud' }, { projectURL: 'wss://project.livekit.cloud/?secret=x' },
