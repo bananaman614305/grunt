@@ -603,8 +603,10 @@ const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_us
 const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
 
 const policyTargetRe = /(?:prompt|content)[ _-]policy\b/;
+const policySubjectNounRe = /(?:request|prompt|message|input|submission)/;
+const policyRefusalVerbRe = /(?:refus(?:al|e[ds]?|ing)|block(?:ed|ing|s)?|reject(?:ed|ing|s)?|den(?:y|ies|ied)|prohibit(?:ed|ing|s)?|disallow(?:ed|ing|s)?)/;
 const policyBreachRe = new RegExp(
-  `(?:violat(?:e|ed|es|ing|ion)\\s+(?:of\\s+)?|(?:does\\s+not|doesn't|did\\s+not|didn't|failed\\s+to)\\s+comply\\s+with\\s+|non[- ]?complian(?:t|ce)\\s+with\\s+|against\\s+)(?:the\\s+|our\\s+|this\\s+|a\\s+)?${policyTargetRe.source}`,
+  `(?:(?:violat(?:e|ed|es|ing|ion)|breach(?:e[ds]|ing)?)(?:\\s+of)?\\s+|in\\s+breach\\s+of\\s+|(?:does\\s+not|doesn't|did\\s+not|didn't|failed\\s+to)\\s+comply\\s+with\\s+|non[- ]?complian(?:t|ce)\\s+with\\s+|against\\s+)(?:the\\s+|our\\s+|this\\s+|a\\s+)?${policyTargetRe.source}`,
   'i'
 );
 const policyOutcomeRe = new RegExp(
@@ -612,7 +614,9 @@ const policyOutcomeRe = new RegExp(
   'i'
 );
 const requestPolicyRefusalRe = new RegExp(
-  `\\b(?:request|prompt|message|input|submission)\\b[^\\n.;,{}]{0,30}\\b(?:refused|blocked|rejected|denied|prohibited|disallowed)\\b[^\\n.;,{}]{0,40}\\b(?:by|under|due\\s+to|for|because)\\b[^\\n.;,{}]{0,40}\\b${policyTargetRe.source}`,
+  `\\b(?:${policySubjectNounRe.source}[^\\n.;,{}]{0,30}\\b${policyRefusalVerbRe.source}`
+  + `|${policyRefusalVerbRe.source}[^\\n.;,{}]{0,20}\\b${policySubjectNounRe.source})\\b`
+  + `[^\\n.;,{}]{0,40}\\b(?:by|under|due\\s+to|for|because)\\b[^\\n.;,{}]{0,40}\\b${policyTargetRe.source}`,
   'i'
 );
 const directPolicyPassiveRe = new RegExp(

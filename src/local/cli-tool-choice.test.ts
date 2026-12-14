@@ -444,7 +444,7 @@ it('does not retry a 400 error that merely echoes stream_options in the request 
 it('ignores echoed prompt text in truncated 400s, handles malformed validation arrays and structured policy refusals without retry, retries string-valued error rejections, and parses escaped SSE usage keys', async () => {
   const seenUsage: unknown[] = [];
   const calls: Record<string, unknown>[] = [];
-  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'policy-doc-plain' | 'policy-doc-param' | 'content-policy-doc-plain' | 'content-policy-doc-param' | 'field-rejected-policy-plain' | 'field-rejected-policy-param' | 'string-error' = 'truncated-echo';
+  let mode: 'truncated-echo' | 'malformed-detail' | 'malformed-loc' | 'malformed-complete-context' | 'malformed-complete-json-ct' | 'bom-json' | 'policy-code' | 'policy-type' | 'policy-breach' | 'policy-object-blocked' | 'policy-doc-plain' | 'policy-doc-param' | 'content-policy-doc-plain' | 'content-policy-doc-param' | 'field-rejected-policy-plain' | 'field-rejected-policy-param' | 'string-error' = 'truncated-echo';
   const malformedCompleteContextBody = '{"error":{"message":"Maximum context length exceeded"},"echo":"Unknown field: stream_options"';
   const malformedCompleteJsonCtBody = 'malformed: context length exceeded (Unknown field: stream_options)';
   const bomJsonBody = '\uFEFF{"error":{"param":"stream_options","message":"Unknown field: stream_options"}}';
@@ -489,6 +489,12 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     }
     if (mode === 'policy-type') {
       return Response.json({ error: { type: 'content_policy', message: 'stream_options is unsupported' } }, { status: 400 });
+    }
+    if (mode === 'policy-breach') {
+      return Response.json({ error: { message: 'This request breaches our content policy (stream_options)' } }, { status: 400 });
+    }
+    if (mode === 'policy-object-blocked') {
+      return Response.json({ error: { message: 'We blocked this request under our content policy (stream_options)' } }, { status: 400 });
     }
     if (mode === 'policy-doc-plain' && body.stream_options?.include_usage === true) {
       return new Response(policyDocText, { status: 400, headers: { 'content-type': 'text/plain' } });
@@ -590,7 +596,7 @@ it('ignores echoed prompt text in truncated 400s, handles malformed validation a
     { inputTokens: 77, outputTokens: 11 }
   ]);
 
-  for (const policyMode of ['policy-code', 'policy-type'] as const) {
+  for (const policyMode of ['policy-code', 'policy-type', 'policy-breach', 'policy-object-blocked'] as const) {
     mode = policyMode;
     const before = calls.length;
     await expect(withCliToolChoice({
