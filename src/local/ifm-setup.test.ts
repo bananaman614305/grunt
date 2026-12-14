@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { readVaultGrant } from './vault.js';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -34,8 +35,8 @@ it('connects a key the person stored, verifies the sealed grant and saves it pri
   await setupIfm(options);
   expect(squire.call).toHaveBeenCalledWith('list_credentials', { service: 'ifm', fields: 'summary' });
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://synthetic/key');
-  expect(JSON.parse(await readFile(join(directory, 'ifm.json'), 'utf8'))).toEqual({ base_url: 'https://api.ifm.ai', token: 'synthetic' });
-  expect((await stat(join(directory, 'ifm.json'))).mode & 0o777).toBe(0o600);
+  expect(await readVaultGrant('ifm', directory)).toMatchObject({ base_url: 'https://api.ifm.ai', token: 'synthetic' });
+  await expect(stat(join(directory, 'ifm.json'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('never signs up: without a stored key it stops and says so', async () => {

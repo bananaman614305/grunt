@@ -3,11 +3,12 @@
 // modes (compatible and promotional) describe their differences as a policy
 // and run the same steps here.
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, recordVerifiedCredential } from './attempt-context.js';
+import type { ProviderGrant as HttpCredential } from './provider-grant.js';
 import { attachCredentialFingerprint } from './dead-key.js';
 import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { createActivityTimeout, readBoundedJson, readBoundedText } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
@@ -22,7 +23,7 @@ export const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
 type StreamCause = SafeDiagnosticMetadata['streamCause'];
 type StreamObserver = NonNullable<Parameters<typeof readPromotionalStream>[3]>;
-export interface HttpCredential { base_url: string; token: string }
+export type { HttpCredential };
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -69,7 +70,7 @@ export interface HttpCompletionDecode {
   toolCalls?: 'strict' | 'unique' | 'shape';
   requireText?: boolean;
   requireMessage?: boolean;
-  jsonLimit?: number | 'unbounded';
+  jsonLimit?: number;
   stream?: Pick<StreamObserver, 'strictToolArgs' | 'allowAnyFinishReason' | 'allowEmptyFinishReason' | 'allowPostDoneMetadata' | 'maxReasoningOnlyMs' | 'quotaDelay'>;
   clientStream?: boolean;
   // Not applied to truncated JSON replies.
@@ -83,10 +84,9 @@ export interface OpenAiHttpCompletion {
   grant?: HttpCredential | undefined;
   credentialVersion?: string | false | undefined;
   headers: Record<string, string>;
-  // Serialized JSON string (from buildOpenAiChatBody) or OpenAiChatBodyOptions (which carries extraBody without double-parsing).
-  body: string | OpenAiChatBodyOptions;
+  body: string;
   stream: boolean;
-  dispatch?: { model: string; account: 'configured' | 'vaulted'; maxOutputTokens?: number | undefined } | undefined;
+  dispatch?: Parameters<typeof observeAttemptDispatch>[0] | undefined;
   timeoutMs?: number | undefined;
   closedMessage: string;
   // 'route' is the DeclarativeApi contract. 'probe' keeps the standalone
@@ -101,6 +101,7 @@ export interface OpenAiHttpCompletion {
   // error to report. Cancellation still wins after it settles.
   recover?: (error: SourceError, signal: AbortSignal) => Promise<Error>;
   beforeDispatch?: () => void;
+  onHttpFailure?: ((status: number) => void) | undefined;
   failure?: (response: Response) => Promise<Error>;
   parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
   // Checks response headers before the body is read. Throwing rejects the reply.
@@ -255,11 +256,19 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   return decode.finish ? decode.finish(reply) : reply;
 }
 
-async function readJson(response: Response, signal: AbortSignal, limit: HttpCompletionDecode['jsonLimit']) {
-  if (limit !== 'unbounded') return readBoundedJson(response, signal, limit ?? COMPLETION_MAX_BYTES);
-  // No size cap, but the read still stops when the attempt is cancelled.
-  // Like Response.json(), skip one leading UTF-8 byte order mark.
-  return object(JSON.parse((await readBoundedText(response, signal, Infinity)).replace(/^\uFEFF/u, '')));
+// Some providers verify balances or rotate models between dispatch and decoding.
+export function dispatchOpenAiCompletion(spec: Pick<OpenAiHttpCompletion,
+  'source' | 'url' | 'fetcher' | 'grant' | 'credentialVersion' | 'headers' | 'body' | 'stream' | 'dispatch' | 'beforeDispatch'
+>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (spec.dispatch) observeAttemptDispatch(spec.dispatch);
+  spec.beforeDispatch?.();
+  const version = spec.credentialVersion === false ? undefined
+    : spec.credentialVersion ?? (spec.grant ? credentialFingerprint(spec.grant) : undefined);
+  if (version) recordVerifiedCredential(spec.source, version);
+  return diagnosticFetch(spec.fetcher, spec.source, 'chat.completions', spec.stream)(spec.url, {
+    method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
+  });
 }
 
 export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void): Promise<Completion> {
@@ -288,15 +297,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   try {
     let response: Response;
     try {
-      if (spec.dispatch) observeAttemptDispatch(spec.dispatch);
-      spec.beforeDispatch?.();
-      const version = spec.credentialVersion === false ? undefined
-        : spec.credentialVersion ?? (spec.grant ? credentialFingerprint(spec.grant) : undefined);
-      if (version) recordVerifiedCredential(source, version);
-      const body = typeof spec.body === 'string' ? spec.body : buildOpenAiChatBody(spec.body);
-      response = await diagnosticFetch(spec.fetcher, source, 'chat.completions', spec.stream)(spec.url, {
-        method: 'POST', redirect: 'error', signal, headers: spec.headers, body
-      });
+      response = await dispatchOpenAiCompletion(spec, signal);
     } catch (error) {
       stopped();
       if (!probe) {
@@ -313,6 +314,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
     let completionStreamCause: StreamCause;
     try {
       if (!response.ok) {
+        spec.onHttpFailure?.(response.status);
         throw await (spec.failure ?? (failed => openAiHttpFailure(failed, source, {
           grant: spec.grant, parseQuotaDelay: spec.parseQuotaDelay
         })))(response);
@@ -341,7 +343,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
         signal.throwIfAborted();
         return finishStream(reply, decode);
       }
-      const body = await readJson(response, signal, decode.jsonLimit);
+      const body = await readBoundedJson(response, signal, decode.jsonLimit ?? COMPLETION_MAX_BYTES);
       signal.throwIfAborted();
       return decodeJson(body, response, source, decode);
     } catch (error) {
@@ -419,7 +421,8 @@ export function compatibleHttpCompletion(options: {
   timeoutMs: number;
   closedMessage: string;
   errors: OpenAiHttpCompletion['errors'];
-  jsonLimit: number | 'unbounded';
+  onHttpFailure?: ((status: number) => void) | undefined;
+  jsonLimit: number;
   extraBody?: Record<string, unknown> | undefined;
   expectedModel?: string | undefined;
   verifyModel?: ((model: unknown, response: Response) => boolean) | undefined;
@@ -462,6 +465,7 @@ export function compatibleHttpCompletion(options: {
     timeoutMs: options.timeoutMs,
     closedMessage: options.closedMessage,
     errors: options.errors,
+    onHttpFailure: options.onHttpFailure,
     ...(options.parseQuotaDelay ? { parseQuotaDelay: options.parseQuotaDelay } : {}),
     decode: {
       ...(options.expectedModel !== undefined ? { expectedModel: options.expectedModel } : {}),

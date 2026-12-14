@@ -1,3 +1,4 @@
+import { DeclarativeApi } from './declarative-api.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -157,7 +158,7 @@ it('reports the default timing windows', () => {
 });
 
 it.each([
-  { id: 'millionseek', acceptanceMs: 120_000 },
+  { id: 'millionseek', acceptanceMs: 120_000, acceptanceTimeoutMs: new DeclarativeApi('millionseek').acceptanceTimeoutMs },
   { id: 'opencode', acceptanceMs: 30_000 },
   { id: 'custom', acceptanceMs: 45_000, acceptanceTimeoutMs: 45_000 }
 ])('$id allows $acceptanceMs ms to accept without extending the silence deadline', async ({ id, acceptanceMs, acceptanceTimeoutMs }) => {

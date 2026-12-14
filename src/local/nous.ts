@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { recordVerifiedCredential, withVerifiedCredentialCapture } from './attempt-context.js';
+import { recordVerifiedCredential } from './attempt-context.js';
 import { hasOwnerMode, readPrivateFileSnapshotUnlocked } from './private-file.js';
 import { spawn } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
@@ -13,10 +13,10 @@ import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
 import { providerLiveness } from './provider-liveness.js';
-import { createActivityTimeout } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { preferredLiveModel } from './model-catalog.js';
-import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
+import { quotaBodyDelay, quotaRetryAfter, quotaSeconds, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 import type { FreeApiGrant } from './free-api.js';
 import type { ModelRequest, Source } from './source-contract.js';
@@ -738,7 +738,7 @@ export class Nous implements Source {
         await response.body?.cancel();
         throw new Error('Nous catalog unavailable');
       }
-      const catalog: { data?: CatalogModel[] } | null = await response.json();
+      const catalog = await readBoundedJson(response, signal, 4 * 1024 * 1024) as { data?: CatalogModel[] };
       signal.throwIfAborted();
       const rows = Array.isArray(catalog?.data) ? catalog.data : [];
       const candidates = rows.flatMap(row => {
@@ -784,11 +784,8 @@ export class Nous implements Source {
     }
     let hermesVersion: string | undefined;
     const injectedBefore = this.options.fetcher ? await readNousCredentialVersion(this.directory, this.options.env) : undefined;
-    const reply = await withVerifiedCredentialCapture(() => {}, () =>
-      hermesCredentialStorage.run(version => { hermesVersion = version; }, () =>
-        this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model)),
-      { forward: false }
-    );
+    const reply = await hermesCredentialStorage.run(version => { hermesVersion = version; }, () =>
+      this.source.completeWithGrant({ ...request, model: this.id }, signal, undefined, output, undefined, model, { credentialVersion: false }));
     if (!hermesVersion && this.options.fetcher && injectedBefore) {
       const injectedAfter = await readNousCredentialVersion(this.directory, this.options.env);
       if (injectedAfter === injectedBefore) hermesVersion = injectedBefore;
@@ -801,4 +798,10 @@ export class Nous implements Source {
     this.shutdown.abort();
     await this.source.close();
   }
+}
+
+export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
+  return Math.max(quotaRetryAfter(headers.get('Retry-After'), now) ?? 0,
+    quotaSeconds(headers.get('x-ratelimit-reset-requests-1h')) ?? 0, quotaSeconds(headers.get('x-ratelimit-reset-requests')) ?? 0,
+    quotaBodyDelay(body, now) ?? 0) || undefined;
 }

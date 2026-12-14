@@ -1,3 +1,5 @@
+import { dispatchOpenAiCompletion } from './http-completion.js';
+import { catalogTokenLimits } from './model-catalog.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { dispatchGate, MIN_SERVED_CONTEXT, noteLiveOffers, noteServedContext } from '../model-gate.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
@@ -7,14 +9,14 @@ import { attachCredentialFingerprint, clearDeadKeys, hasDeadKeySync, isAuthRejec
 import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
-import { abortable, createActivityTimeout } from './http-transport.js';
+import { abortable, createActivityTimeout, readBoundedJson, readBoundedBytes, ResponseTooLarge } from './http-transport.js';
 import { catalogModelOrder, modelNotFound } from './model-catalog.js';
 import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
-import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, recordVerifiedCredential, resetUncommittedStreamReply } from './attempt-context.js';
+import { noModelRefusal, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
+import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
-import { currentDiagnosticContext, diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
+import { currentDiagnosticContext, diagnosticFetch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
@@ -28,19 +30,6 @@ export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const minPositive = (a?: number, b?: number) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
-function kiloTokenLimits(row: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
-  if (!row) return undefined;
-  const modelLimits = extractCatalogTokenLimits(row);
-  const providerLimits = extractCatalogTokenLimits(object(row.top_provider));
-  const contextWindow = minPositive(modelLimits?.contextWindow, providerLimits?.contextWindow);
-  const maxOutputTokens = minPositive(modelLimits?.maxOutputTokens, providerLimits?.maxOutputTokens);
-  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
-  return {
-    ...(contextWindow === undefined ? {} : { contextWindow }),
-    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
-  };
-}
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
   // No transport or HTTP status: these checks reject locally before dispatch.
   return new SourceError('refused', message, undefined, undefined, { failureReason });
@@ -51,20 +40,14 @@ function responseFailure(response: Response, endpointLabel: 'models' | 'chat.com
 }
 async function json(response: Response, signal: AbortSignal, limit: number, endpointLabel: 'models' | 'chat.completions') {
   const oversized = () => responseFailure(response, endpointLabel, 'upstream', 'Kilo response exceeded the supported size', 'response_body');
-  if (!response.body || Number(response.headers.get('content-length')) > limit) { void response.body?.cancel().catch(() => {}); throw oversized(); }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let bytes = 0;
-  const readFailure = endpointLabel === 'models' ? 'Kilo free model metadata is unavailable' : 'Kilo request failed';
-  try {
-    for (;;) {
-      const part = await abortable(reader.read(), signal); signal.throwIfAborted(); if (part.done) break;
-      bytes += part.value.byteLength; if (bytes > limit) throw oversized(); chunks.push(part.value);
-    }
-  } catch (error) {
-    if (error instanceof SourceError || signal.aborted) throw error;
-    throw responseFailure(response, endpointLabel, 'upstream', readFailure, 'response_body');
-  } finally { void reader.cancel().catch(() => {}); }
-  try { return object(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-  catch { throw responseFailure(response, endpointLabel, 'upstream', readFailure, 'response_json'); }
+  if (!response.body) throw oversized();
+  try { return await readBoundedJson(response, signal, limit); }
+  catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ResponseTooLarge) throw oversized();
+    const message = endpointLabel === 'models' ? 'Kilo free model metadata is unavailable' : 'Kilo request failed';
+    throw responseFailure(response, endpointLabel, 'upstream', message, error instanceof SyntaxError ? 'response_json' : 'response_body');
+  }
 }
 function status(response: Response) {
   if (response.ok) return;
@@ -79,19 +62,8 @@ function status(response: Response) {
   throw error;
 }
 async function readBoundedErrorText(response: Response): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) return '';
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (size < 4096) {
-      const part = await reader.read();
-      if (part.done) break;
-      chunks.push(part.value.subarray(0, 4096 - size));
-      size += part.value.byteLength;
-    }
-  } catch { return ''; } finally { void reader.cancel().catch(() => {}); }
-  return Buffer.concat(chunks).toString('utf8');
+  try { return (await readBoundedBytes(response, AbortSignal.timeout(1000), 4096, 'prefix')).toString('utf8'); }
+  catch { return ''; }
 }
 async function checkStatus(response: Response) {
   if (response.ok) return;
@@ -170,7 +142,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     });
     const modelLimits: Record<string, ModelTokenLimits> = {};
     for (const id of models) {
-      const limits = kiloTokenLimits(rowById.get(id));
+      const limits = catalogTokenLimits(rowById.get(id));
       if (limits) modelLimits[id] = limits;
     }
     return { models, imageModels, toolChoiceModels, reasoningModels, modelLimits };
@@ -268,7 +240,6 @@ export class Kilo implements Source {
   readonly reportsOutput = true;
   readonly reportsProgress = true;
   readonly id: string; readonly supportsFunctionTools = true;
-  // The model that answered last is tried first.
   private preferred: string | undefined;
   // In-memory only: the saved token Kilo answered with HTTP 401, so it is not resent.
   private rejectedToken: string | undefined;
@@ -478,10 +449,11 @@ export class Kilo implements Source {
   private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { base_url: string; token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
-    observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
-    if (grant) recordVerifiedCredential(this.id, credentialFingerprint(grant));
-    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(endpoint, { method: 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal);
+    const response = await abortable(dispatchOpenAiCompletion({
+      source: this.id, grant, fetcher: this.options.fetcher ?? fetch, url: endpoint, stream: true,
+      dispatch: { model, constrained, account: grant ? 'vaulted' : 'anonymous', maxOutputTokens: limit },
+      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: 'Bearer ' + grant.token } : {}) }, body
+    }, signal), signal);
     try { await checkStatus(response); } catch (error) {
       if (grant && error instanceof Error) attachCredentialFingerprint(error, grant);
       throw error;
@@ -537,12 +509,11 @@ export class Kilo implements Source {
         reply = await readPromotionalStream(response, model, signal, {
           strictToolArgs: false,
           allowAnyFinishReason: true,
-          chunk: checkBillingContainer,
+          event: checkBillingContainer,
           ...(output ? { progress: output } : {}),
           ...(request.stream ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
           result: u => { streamUsage = u; },
-          failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; },
-          cleanup: () => {}
+          failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; }
         });
       } catch (error) {
         if (signal.aborted) throw error;

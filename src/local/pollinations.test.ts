@@ -218,6 +218,9 @@ it('rechecks stale verification before network requests without a saved consent 
 
 it('rejects unsafe receipt files, endpoint substitutions, invented verification and future receipts', async () => {
   const path = await directory(), file = pollinationsGrantPath(path);
+  await chmod(path, 0o755);
+  await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });
+  await chmod(path, 0o700);
   await chmod(file, 0o644); await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });
   await rm(file); const target = join(path, 'target'); await writeFile(target, JSON.stringify(receipt()), { mode: 0o600 }); await symlink(target, file);
   await expect(readPollinationsGrant(path)).rejects.toMatchObject({ code: 'logged_out' });

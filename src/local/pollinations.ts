@@ -1,27 +1,12 @@
-import { recordVerifiedCredential } from './attempt-context.js';
-import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
+import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { configRoot } from '../brand.js';
-import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
-import { constants } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { join } from 'node:path';
-import { readBoundedJson } from './http-transport.js';
-import { quotaRetryAfter } from './quota-timing.js';
+import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { registerAdapterGrantReader } from './provider-grant.js';
-import {
-  credentialFingerprint,
-  isCredentialFingerprint,
-  readVaultEnvGrant,
-  readVaultGrant,
-  validateProviderEndpoint,
-  validateVaultToken,
-  writeVaultEntry
-} from './vault.js';
-import { classifyHttpFailure, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { clampMaxTokens, extractCachedInputTokens, extractCatalogTokenLimits, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
+import { createVaultReceiptStore, validatePinnedProviderGrant, type ProviderGrant } from './provider-grant.js';
+import { credentialFingerprint } from './vault.js';
+import { PromptPolicyRefusal } from './provider-error.js';
+import { clampMaxTokens, extractCatalogTokenLimits, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -32,11 +17,8 @@ export const POLLINATIONS_MODEL = 'community/morriszdweck/glm-5.3-flash-free';
 export const POLLINATIONS_WIRE_MODEL = `${POLLINATIONS_MODEL},`;
 export const POLLINATIONS_RETURNED_MODEL = 'poe/GLM-5.3-Flash-T';
 export const POLLINATIONS_ORIGIN = 'https://gen.pollinations.ai';
-export const POLLINATIONS_GRANT_ORIGIN = SQUIRE_EGRESS_ORIGIN;
 export const POLLINATIONS_RECEIPT_MAX_AGE_MS = 30 * 86400000;
-const directory = () => configRoot();
-export const pollinationsGrantPath = (location = directory()) => join(location, 'pollinations.json');
-interface AccessGrant { base_url: string; token: string }
+type AccessGrant = ProviderGrant;
 export interface PollinationsGrant extends AccessGrant {
   version: 1;
   upstream_origin: typeof POLLINATIONS_ORIGIN;
@@ -51,13 +33,8 @@ const invalidCompletion = (message: string, failureReason: SafeDiagnosticMetadat
   new SourceError('upstream', message, undefined, undefined, { transport: 'http', endpointLabel: 'chat.completions', ...(failureReason ? { failureReason } : {}) });
 const rejected = () => new SourceError('logged_out', 'Pollinations private free-access verification is missing or expired; rerun usegrunt setup');
 function accessGrant(value: unknown): AccessGrant {
-  const grant = object(value);
-  if (typeof grant.base_url !== 'string') throw rejected();
-  try {
-    const token = validateVaultToken(grant.token);
-    const endpoint = validateProviderEndpoint('pollinations', grant.base_url, { strictEgressLength: true });
-    return { base_url: endpoint.base_url, token };
-  } catch { throw rejected(); }
+  try { return validatePinnedProviderGrant('pollinations', value, { strictEgressLength: true }); }
+  catch { throw rejected(); }
 }
 function validateGrant(value: unknown): PollinationsGrant {
   const grant = object(value), access = accessGrant(value);
@@ -68,80 +45,11 @@ function validateGrant(value: unknown): PollinationsGrant {
   return { ...access, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL, verified_at: grant.verified_at as string,
     free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true };
 }
-// The grant plus where its key came from, from one read of the receipt and vault.
-export async function resolvePollinationsGrant(
-  location = directory(),
-  env: NodeJS.ProcessEnv = process.env
-): Promise<{ grant: PollinationsGrant; source: 'env' | 'vault' | 'file' }> {
-  let file;
-  try {
-    file = await openPrivateFile(pollinationsGrantPath(location), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32768) throw rejected();
-    const raw = object(JSON.parse(await file.readFile('utf8')));
-    const vaulted = await readVaultGrant('pollinations', location, env);
-    if (raw.credential_source === 'vault') {
-      if (raw.token !== undefined || raw.base_url !== POLLINATIONS_ORIGIN || !isCredentialFingerprint(raw.credential_sha256)
-        || !vaulted || credentialFingerprint(vaulted) !== raw.credential_sha256) {
-        throw rejected();
-      }
-      return { grant: validateGrant({ ...raw, base_url: vaulted.base_url, token: vaulted.token }), source: vaulted.source === 'env' ? 'env' : 'vault' };
-    }
-    // Direct provider keys live exclusively in the local vault or env, never copied into pollinations.json.
-    if (typeof raw.base_url !== 'string' || validateProviderEndpoint('pollinations', raw.base_url, { strictEgressLength: true }).transport !== 'egress') {
-      throw rejected();
-    }
-    const saved = validateGrant(raw);
-    if (vaulted) throw rejected();
-    return { grant: saved, source: 'file' };
-  } catch { throw rejected(); }
-  finally { await file?.close(); }
-}
-export async function readPollinationsGrant(
-  location = directory(),
-  env: NodeJS.ProcessEnv = process.env
-): Promise<PollinationsGrant> {
-  return (await resolvePollinationsGrant(location, env)).grant;
-}
-async function persistPollinationsFile(payload: Record<string, unknown>, location: string): Promise<void> {
-  await writePrivateFileAtomic(pollinationsGrantPath(location), JSON.stringify(payload));
-}
-// Refusal tracking reads the active Pollinations key through this receipt-aware reader.
-registerAdapterGrantReader('pollinations', resolvePollinationsGrant);
-/**
- * Persists verification metadata and a SHA-256 credential fingerprint for a
- * direct Pollinations key stored in the local Grunt vault or environment,
- * without copying the raw API key into pollinations.json.
- */
-export async function writePollinationsVaultReceipt(grant: PollinationsGrant, location = directory()): Promise<void> {
-  const value = validateGrant(grant);
-  if (validateProviderEndpoint('pollinations', value.base_url, { strictEgressLength: true }).transport !== 'direct') throw rejected();
-  const { token, ...metadata } = value;
-  await persistPollinationsFile({
-    ...metadata,
-    credential_source: 'vault',
-    credential_sha256: credentialFingerprint({ base_url: value.base_url, token })
-  }, location);
-}
-// Setup supplies these facts only after ordinary browser verification and a
-// successful read-only access check. Direct keys stay in vault.json or env.
-export async function writePollinationsGrant(
-  grant: PollinationsGrant,
-  location = directory(),
-  env: NodeJS.ProcessEnv = process.env
-): Promise<void> {
-  const value = validateGrant(grant);
-  const endpoint = validateProviderEndpoint('pollinations', value.base_url, { strictEgressLength: true });
-  if (endpoint.transport === 'direct') {
-    const envGrant = readVaultEnvGrant('pollinations', env);
-    if (!envGrant || credentialFingerprint(envGrant) !== credentialFingerprint(value)) {
-      await writeVaultEntry('pollinations', { api_key: value.token, origin: POLLINATIONS_ORIGIN, source: 'local' }, location);
-    }
-    await writePollinationsVaultReceipt(value, location);
-    return;
-  }
-  await persistPollinationsFile(value as unknown as Record<string, unknown>, location);
-}
+export const {
+  path: pollinationsGrantPath, resolve: resolvePollinationsGrant, read: readPollinationsGrant,
+  writeReceipt: writePollinationsVaultReceipt, write: writePollinationsGrant
+} = createVaultReceiptStore('pollinations', validateGrant, rejected);
+
 async function readJSON(response: Response, signal: AbortSignal, limit: number): Promise<unknown> {
   if (signal.aborted) { void response.body?.cancel().catch(() => {}); signal.throwIfAborted(); }
   if (Number(response.headers.get('content-length')) > limit || !response.body) {
@@ -150,22 +58,11 @@ async function readJSON(response: Response, signal: AbortSignal, limit: number):
   }
   try { return await readBoundedJson(response, signal, limit); }
   catch (error) {
-    if (error instanceof Error && error.message === 'Response body too large') {
+    if (error instanceof ResponseTooLarge) {
       throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
     }
     throw error;
   }
-}
-function status(response: Response, policyRefusal = false) {
-  if (response.ok) return;
-  const retry = quotaRetryAfter(response.headers.get('retry-after'));
-  void response.body?.cancel().catch(() => {});
-  const failure = classifyHttpFailure({
-    source: 'Pollinations',
-    status: response.status,
-    ...(retry !== undefined ? { retryAfter: retry } : {})
-  });
-  throw policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics, retry) : failure;
 }
 // Nonbillable metadata only. The authoritative server's zero-budget rule
 // rejects every non-free model even when account funds exist. Quest-only keys
@@ -180,7 +77,7 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
       const response = await diagnosticFetch(options.fetcher ?? fetch, 'pollinations', path.startsWith('/v1/models/') ? 'models' : 'account')(`${access.base_url}${path}`, {
         headers: { Authorization: `Bearer ${access.token}` }, redirect: 'error', signal: combined
       });
-      status(response);
+      if (!response.ok) throw await openAiHttpFailure(response, 'Pollinations', { grant: access, endpoint: path.startsWith('/v1/models/') ? 'models' : 'account' });
       return object(await readJSON(response, combined, 131072));
     };
     const pending = [get('/account/key'), get('/account/balance'), get(`/v1/models/${POLLINATIONS_MODEL}`)];
@@ -224,6 +121,24 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
 export function stripPollinationsThinking(text: string): string {
   return text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/, '');
 }
+function verifyReply(body: Record<string, unknown>) {
+  const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
+  if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal('Pollinations refused the prompt');
+  if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
+    throw new SourceError('refused', 'Pollinations attempted unsupported native API tools', undefined, undefined,
+      { transport: 'http', endpointLabel: 'chat.completions', failureReason: 'response_tools' });
+  }
+  const usage = object(body.usage);
+
+  if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
+    || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0) {
+    throw invalidCompletion('Pollinations returned an invalid completion or usage', 'completion_usage');
+  }
+  if (!lengthLimited(choice.finish_reason) && (typeof message.content !== 'string' || !stripPollinationsThinking(message.content).trim())) {
+    throw invalidCompletion('Pollinations returned an invalid completion or usage', 'response_content');
+  }
+}
+
 export class Pollinations implements Source {
   readonly inferenceOnly = true;
   readonly id = 'pollinations';
@@ -239,7 +154,7 @@ export class Pollinations implements Source {
   private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>): Promise<T> { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private verifyAccess(grant: PollinationsGrant, signal: AbortSignal): Promise<ModelTokenLimits | undefined> {
-    const key = createHash('sha256').update(JSON.stringify([grant.base_url, grant.token])).digest('hex');
+    const key = credentialFingerprint(grant);
     return this.metadata.run(key, async shared => {
       let limits: ModelTokenLimits | undefined;
       await verifyPollinationsAccess(grant, {
@@ -282,43 +197,31 @@ export class Pollinations implements Source {
       const limits = await this.verifyAccess(grant, signal);
       const messages = stripReasoningHistory(request.messages);
       const maxTokens = clampMaxTokens({ messages, tools: [], maxTokens: request.maxTokens }, limits);
-      observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens });
-      recordVerifiedCredential(this.id, credentialFingerprint({ base_url: grant.base_url, token: grant.token }));
-      const response = await diagnosticFetch(this.options.fetcher ?? fetch, 'pollinations', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-        body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages,
-          tools: [], stream: false, max_tokens: maxTokens })
-      });
-      const policyRefusal = response.status === 403 && hasPromptPolicySignal(await readBoundedJson(response, signal, 16384).catch(() => ({})));
-      status(response, policyRefusal);
-      if (response.headers.get('x-model-requested') !== POLLINATIONS_MODEL || response.headers.get('x-model-used') !== POLLINATIONS_MODEL) {
-        void response.body?.cancel().catch(() => {});
-        throw invalidCompletion('Pollinations did not acknowledge the pinned community route', 'completion_model');
-      }
-      const body = object(await readJSON(response, signal, 2 * 1024 * 1024));
-      signal.throwIfAborted();
-      if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
-      observeServedModel(body.model);
-      const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
-      if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal('Pollinations refused the prompt');
-      if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
-        throw new SourceError('refused', 'Pollinations attempted unsupported native API tools', undefined, undefined,
-          { transport: 'http', endpointLabel: 'chat.completions', failureReason: 'response_tools' });
-      }
-      const usage = object(body.usage);
-
-      if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
-        || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0) {
-        throw invalidCompletion('Pollinations returned an invalid completion or usage', 'completion_usage');
-      }
-      const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
-      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-      const cachedField = cachedInputTokens === undefined ? {} : { cachedInputTokens };
-      if (lengthLimited(choice.finish_reason)) return { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens };
-      const text = typeof message.content === 'string' ? stripPollinationsThinking(message.content) : '';
-      if (!text.trim()) throw invalidCompletion('Pollinations returned an invalid completion or usage', 'response_content');
-      return { text, inputTokens, ...cachedField, outputTokens };
+      return await executeOpenAiHttpCompletion({
+        source: this.id, grant, fetcher: this.options.fetcher ?? fetch,
+        url: grant.base_url + '/v1/chat/completions',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + grant.token },
+        body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages, tools: [], stream: false, max_tokens: maxTokens }),
+        dispatch: { model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
+        stream: false, readsStream: () => false, errors: 'route', closedMessage: 'Pollinations request cancelled during shutdown',
+        failure: response => openAiHttpFailure(response, 'Pollinations', { grant }),
+        acceptResponse(response) {
+          if (Number(response.headers.get('content-length')) > 2 * 1024 * 1024 || !response.body) {
+            void response.body?.cancel().catch(() => {});
+            throw new SourceError('upstream', 'Pollinations returned an unsupported response');
+          }
+          if (response.headers.get('x-model-requested') !== POLLINATIONS_MODEL || response.headers.get('x-model-used') !== POLLINATIONS_MODEL) {
+            void response.body?.cancel().catch(() => {});
+            throw invalidCompletion('Pollinations did not acknowledge the pinned community route', 'completion_model');
+          }
+        },
+        decode: {
+          expectedModel: POLLINATIONS_RETURNED_MODEL, jsonLimit: 2 * 1024 * 1024,
+          modelMismatch: () => invalidCompletion('Pollinations returned an unverified model identity', 'completion_model'),
+          body: verifyReply, singleChoice: true,
+          finish: reply => ({ ...reply, text: stripPollinationsThinking(reply.text) })
+        }
+      }, signal, this.shutdown.signal);
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Pollinations request cancelled during shutdown');

@@ -215,6 +215,17 @@ it.each([PROMO_MODEL, 'deepseek-v4.1-flash-free'])('serves verified zero-price t
   await source.close();
 });
 
+it('asks for setup when the vault-backed verification receipt has no matching key', async () => {
+  const id = 'runcrate', fetcher = vi.fn<typeof fetch>();
+  await approve(bundledDeclarativeEntry(id)!);
+  await writeDeclarativeProviderGrant(id, { credential_source: 'vault', credential_sha256: 'invalid' }, directory);
+  const source = new DeclarativeApi(id, { directory, fetcher });
+  await expect(source.complete(sampleRequest(id), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'logged_out', failureCause: 'unconfigured'
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 it('supports SSE streaming transport with tool calls and rejects non-zero cost in streamed usage', async () => {
   const adapter = promoAdapter({
     declarative: withoutCatalog({ stream: true })

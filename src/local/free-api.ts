@@ -1,14 +1,12 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { validateProviderGrant as validateGrant, vaultThenFile } from './provider-grant.js';
+import type { ProviderGrant as FreeApiGrant } from './provider-grant.js';
+export type { FreeApiGrant };
 import { configRoot } from '../brand.js';
 import { bundledRegistry, findBundledOpenAiRoute } from '../registry.js';
-import { constants } from 'node:fs';
-
-import { join } from 'node:path';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source, UpstreamReasoningCapabilities } from './source-contract.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { compatibleHttpCompletion, executeOpenAiHttpCompletion } from './http-completion.js';
-import { isVaultProvider, readVaultGrant } from './vault.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
 // receipts, quota checks and data-sharing consent before enabling a route.
@@ -31,7 +29,6 @@ const standalonePins = {
 } as const;
 export const FREE_API_PROVIDERS = Object.assign({}, registryPins, standalonePins);
 export type FreeApiProvider = string;
-export interface FreeApiGrant { base_url: string; token: string }
 // Official API metadata maps deepseek-flash to DeepSeek-V4.1-Flash:
 // https://api-docs.deepseek.com/api/list-models/ . Other aliases below are the
 // explicit V4.1 IDs used by these providers, not loose family-name matches.
@@ -45,30 +42,12 @@ function providerName(value: string): FreeApiProvider {
   if (!Object.hasOwn(FREE_API_PROVIDERS, value)) throw new Error('Unsupported free API provider');
   return value;
 }
-function validateGrant(value: unknown): FreeApiGrant {
-  const grant = value as Partial<FreeApiGrant> | null;
-  if (!grant || typeof grant.base_url !== 'string' || typeof grant.token !== 'string' || !grant.token.trim()) throw new Error('Invalid free API grant');
-  let url: URL;
-  try { url = new URL(grant.base_url); } catch { throw new Error('Invalid free API grant endpoint'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('Invalid free API grant endpoint');
-  return { base_url: grant.base_url.replace(/\/$/, ''), token: grant.token };
-}
 export async function readFreeApiGrant(
   provider: FreeApiProvider,
   location = directory(),
   env: NodeJS.ProcessEnv = process.env
 ): Promise<FreeApiGrant> {
-  const name = providerName(provider);
-  if (isVaultProvider(name)) {
-    const vaulted = await readVaultGrant(name, location, env);
-    if (vaulted) return validateGrant({ base_url: vaulted.base_url, token: vaulted.token });
-  }
-  const file = await openPrivateFile(join(location, `${name}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600)) throw new Error('Unsafe free API grant file');
-    return validateGrant(JSON.parse(await file.readFile('utf8')));
-  } finally { await file.close(); }
+  return (await vaultThenFile(providerName(provider), location, env)).grant;
 }
 
 export class FreeApi implements Source {
@@ -104,7 +83,14 @@ export class FreeApi implements Source {
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void) {
     return this.completeWithGrant(request, caller, undefined, output);
   }
-  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void, limits?: ModelTokenLimits, selectedModel?: string) {
+  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void, limits?: ModelTokenLimits, selectedModel?: string,
+    call: {
+      extraBody?: Record<string, unknown>;
+      verifyModel?: (model: unknown, response: Response) => boolean;
+      modelMismatch?: () => Error;
+      credentialVersion?: string | false;
+      onHttpFailure?: (status: number) => void;
+    } = {}) {
     caller.throwIfAborted();
     if (![this.id, 'grunt'].includes(request.model)) throw new SourceError('upstream', 'Free API probe requires an explicit provider');
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
@@ -138,16 +124,18 @@ export class FreeApi implements Source {
       timeoutMs: this.options.timeout ?? 180000,
       closedMessage: 'Free API probe closed',
       errors: 'probe',
-      jsonLimit: 'unbounded',
+      jsonLimit: 16 * 1024 * 1024,
+      modelMismatch: call.modelMismatch,
+      onHttpFailure: call.onHttpFailure,
       mismatchMessage: 'returned a different model',
       expectedModel: this.options.expectedModel,
-      verifyModel: this.options.verifyModel,
+      verifyModel: call.verifyModel ?? this.options.verifyModel,
       verifyUsage: this.options.verifyUsage,
       parseQuotaDelay: this.options.parseQuotaDelay,
       preserveFinish: this.options.preserveFinish,
       emitClientStream: this.options.emitClientStream,
-      extraBody: this.options.extraBody,
-      credentialVersion: this.options.credentialVersion
+      extraBody: { ...this.options.extraBody, ...call.extraBody },
+      credentialVersion: call.credentialVersion ?? this.options.credentialVersion
     }), caller, this.shutdown.signal, output);
   }
   async close() { this.shutdown.abort(); }

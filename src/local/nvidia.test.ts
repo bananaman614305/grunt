@@ -64,6 +64,8 @@ it('stores only a private grant and rejects an unsafe grant file', async () => {
   expect(await readNvidiaGrant(path)).toEqual(grant);
   expect((await stat(join(path, 'nvidia.json'))).mode & 0o777).toBe(0o600);
   expect(await readdir(path)).toEqual(['nvidia.json']);
+  await writeFile(join(path, 'nvidia.json'), JSON.stringify(grant) + ' '.repeat(1024 * 1024));
+  await expect(readNvidiaGrant(path)).rejects.toThrow('Unsafe');
   await rm(join(path, 'nvidia.json'));
   await writeFile(join(path, 'nvidia.json'), JSON.stringify(grant), { mode: 0o644 });
   await expect(readNvidiaGrant(path)).rejects.toThrow('Unsafe');
