@@ -30,15 +30,31 @@ export const DEFAULT_TUI_TIMEOUT_MS = 30000;
 
 const MODAL_LINE_START = String.raw`^\s*(?:│\s*)?`;
 const MODAL_LINE_END = String.raw`(?:\s*│)?\s*$`;
-const EXPLICIT_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*|error:\\s+)`;
-const OPTIONAL_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*)?(?:error:\\s*)?`;
+const EXPLICIT_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*|error:\\s+|status:\\s+)`;
+const OPTIONAL_STATUS_START = `${MODAL_LINE_START}(?:⚠\\s*)?(?:(?:error|status):\\s*)?`;
 const WRAPPED_GAP = String.raw`(?:\s*│?\s*\n\s*│?\s*|\s+)`;
 
-// Match full provider modals or explicit status/error lines while a persisted-json TUI is
-// running so delayed replies containing phrases like "relaying requests", "please log in
-// again to refresh the session", "not logged in", "daily limit", or "HTTP 403" complete
-// cleanly while genuine modals and policy blocks still fail fast.
-const LIVE_QUOTA_MODAL_PATTERN = new RegExp(
+const BOX_TOP_RE = /^\s*[┌╭╔┏]([^┐╮╗┓\n]*)[┐╮╗┓]\s*$/;
+const BOX_BOTTOM_RE = /^\s*[└╰╚┗][^┘╯╝┛\n]*[┘╯╝┛]\s*$/;
+const BOX_BODY_RE = /^\s*[│║┃](.*)[│║┃]\s*$/;
+const BOX_STATUS_HEADER_RE = /^(?:⚠\s*)?(?:error|warning|status|auth(?:entication)?|login|sign[- ]?in|quota|limit|refused|blocked)(?:\b|:)/i;
+const CHROME_OR_PROMPT_LINE_RE = /^(?:[>❯$%•]+|[┌┐└┘╭╮╰╯╔╗╚╝┏┓┗┛─━═│║┃█▀▄▌▐░▒▓\s]+|freebuff|codebuff)$/i;
+
+// Provider modal/status patterns used only inside verified provider status regions
+// (boxed error/status panels, full-screen modal takeovers, or unmixed explicit status
+// banners) so quoted CLI output inside an assistant reply never aborts a pending transcript.
+const LIVE_QUOTA_METER_LINE = new RegExp(`${OPTIONAL_STATUS_START}0\\/\\d+\\s+hours?\\s+remaining[.!]?${MODAL_LINE_END}`, 'i');
+const LIVE_QUOTA_PANEL_PATTERN = new RegExp(
+  [
+    `${OPTIONAL_STATUS_START}0\\/\\d+\\s+hours?\\s+remaining[.!]?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}(?:you have )?no (?:free )?hours? (?:left|remaining)[.!]?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}(?:you are )?out of free time[.!]?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}(?:you(?:'ve| have)\\s+)?(?:reached|exceeded|hit)\\s+(?:your\\s+|the\\s+)?daily limit[.!]?${MODAL_LINE_END}`,
+    `${OPTIONAL_STATUS_START}daily limit (?:reached|exceeded)[.!]?${MODAL_LINE_END}`
+  ].join('|'),
+  'im'
+);
+const LIVE_QUOTA_EXPLICIT_PATTERN = new RegExp(
   [
     `${OPTIONAL_STATUS_START}0\\/\\d+\\s+hours?\\s+remaining[.!]?${MODAL_LINE_END}`,
     `${EXPLICIT_STATUS_START}(?:you have )?no (?:free )?hours? (?:left|remaining)[.!]?${MODAL_LINE_END}`,
@@ -48,22 +64,72 @@ const LIVE_QUOTA_MODAL_PATTERN = new RegExp(
   ].join('|'),
   'im'
 );
-const LIVE_LOGGED_OUT_MODAL_PATTERN = new RegExp(
-  [
-    `${MODAL_LINE_START}press enter to login(?:\\.{3})?${MODAL_LINE_END}`,
-    `${OPTIONAL_STATUS_START}(?:we${WRAPPED_GAP})?found${WRAPPED_GAP}an?${WRAPPED_GAP}api${WRAPPED_GAP}key${WRAPPED_GAP}but${WRAPPED_GAP}it(?:'s|${WRAPPED_GAP}appears${WRAPPED_GAP}to${WRAPPED_GAP}be)${WRAPPED_GAP}invalid\\.${WRAPPED_GAP}please${WRAPPED_GAP}log${WRAPPED_GAP}?in${WRAPPED_GAP}again(?:${WRAPPED_GAP}to${WRAPPED_GAP}continue)?\\.?${MODAL_LINE_END}`,
-    `${EXPLICIT_STATUS_START}(?:you are )?(?:not logged in|please log ?in again(?:\\s+to continue)?)[.!]?${MODAL_LINE_END}`
-  ].join('|'),
+const LIVE_INVALID_KEY_BANNER_PATTERN = new RegExp(
+  `${OPTIONAL_STATUS_START}(?:we${WRAPPED_GAP})?found${WRAPPED_GAP}an?${WRAPPED_GAP}api${WRAPPED_GAP}key${WRAPPED_GAP}but${WRAPPED_GAP}it(?:'s|${WRAPPED_GAP}appears${WRAPPED_GAP}to${WRAPPED_GAP}be)${WRAPPED_GAP}invalid\\.${WRAPPED_GAP}please${WRAPPED_GAP}log${WRAPPED_GAP}?in${WRAPPED_GAP}again(?:${WRAPPED_GAP}to${WRAPPED_GAP}continue)?\\.?${MODAL_LINE_END}`,
   'im'
 );
-const LIVE_REFUSED_STATUS_PATTERN = new RegExp(
+const LIVE_LOGIN_CTA_LINE = new RegExp(`${MODAL_LINE_START}press enter to login(?:\\.{3})?${MODAL_LINE_END}`, 'i');
+const LIVE_LOGIN_MODAL_AUX_LINE = new RegExp(
+  `${MODAL_LINE_START}(?:press enter to login(?:\\.{3})?|open this url(?: in your browser)? to login:|loading\\.{3}|please(?: restart the cli and)? try again)${MODAL_LINE_END}`,
+  'i'
+);
+const LIVE_LOGGED_OUT_EXPLICIT_PATTERN = new RegExp(
+  `${EXPLICIT_STATUS_START}(?:you are )?(?:not logged in|please log ?in again(?:\\s+to continue)?)[.!]?${MODAL_LINE_END}`,
+  'im'
+);
+const LIVE_LOGGED_OUT_PANEL_PATTERN = new RegExp(
+  `${OPTIONAL_STATUS_START}(?:press enter to login(?:\\.{3})?|(?:you are )?(?:not logged in|please log ?in again(?:\\s+to continue)?)[.!]?)${MODAL_LINE_END}`,
+  'im'
+);
+const LIVE_FREEBUFF_REFUSAL_PATTERN = new RegExp(
+  `${OPTIONAL_STATUS_START}freebuff${WRAPPED_GAP}did${WRAPPED_GAP}not${WRAPPED_GAP}send${WRAPPED_GAP}this${WRAPPED_GAP}message\\b[\\s\\S]{0,160}\\busage${WRAPPED_GAP}policy(?:\\s*\\([^)]{1,80}\\))?\\.?${MODAL_LINE_END}`,
+  'im'
+);
+const LIVE_REFUSED_PANEL_PATTERN = new RegExp(
   [
     `${OPTIONAL_STATUS_START}(?:(?:your |this )?(?:request|message|prompt)\\s+(?:was\\s+)?)?(?:blocked by|breaks|violat\\w*|against)\\s+(?:the\\s+|our\\s+)?usage policy(?:\\s*\\([^)\\n]+\\))?[.!]?${MODAL_LINE_END}`,
-    `${OPTIONAL_STATUS_START}freebuff${WRAPPED_GAP}did${WRAPPED_GAP}not${WRAPPED_GAP}send${WRAPPED_GAP}this${WRAPPED_GAP}message\\b[\\s\\S]{0,160}\\busage${WRAPPED_GAP}policy\\b`
+    LIVE_FREEBUFF_REFUSAL_PATTERN.source
   ].join('|'),
   'im'
 );
-const EXPLICIT_STATUS_LINE_PATTERN = /^\s*(?:│\s*)?(?:⚠|error:|free mode is only available through the freebuff cli)/i;
+const LIVE_REFUSED_EXPLICIT_PATTERN = new RegExp(
+  [
+    `${EXPLICIT_STATUS_START}(?:(?:your |this )?(?:request|message|prompt)\\s+(?:was\\s+)?)?(?:blocked by|breaks|violat\\w*|against)\\s+(?:the\\s+|our\\s+)?usage policy(?:\\s*\\([^)\\n]+\\))?[.!]?${MODAL_LINE_END}`,
+    LIVE_FREEBUFF_REFUSAL_PATTERN.source
+  ].join('|'),
+  'im'
+);
+const EXPLICIT_STATUS_LINE_PATTERN = /^\s*(?:│\s*)?(?:⚠\s*\S|(?:error|status):\s+\S|free mode is only available through the freebuff cli)/i;
+
+function extractBoxedStatusPanels(text: string): string[] {
+  const lines = text.split('\n');
+  const panels: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const topMatch = BOX_TOP_RE.exec(lines[i]!);
+    if (!topMatch) continue;
+    const title = topMatch[1]!.replace(/[─━═]+/g, ' ').trim();
+    const body: string[] = [];
+    let closed = false;
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      if (BOX_BOTTOM_RE.test(lines[j]!)) {
+        closed = true;
+        break;
+      }
+      const bodyMatch = BOX_BODY_RE.exec(lines[j]!);
+      if (!bodyMatch) break;
+      body.push(bodyMatch[1]!.trim());
+    }
+    if (!closed || body.length === 0) continue;
+    const firstNonEmpty = body.find(line => line.length > 0) ?? '';
+    if (BOX_STATUS_HEADER_RE.test(title) || BOX_STATUS_HEADER_RE.test(firstNonEmpty)) {
+      const content = [title, ...body].filter(Boolean).join('\n');
+      if (content) panels.push(content);
+    }
+    i = j;
+  }
+  return panels;
+}
 
 export type {
   PreparedProviderTurn,
@@ -185,6 +251,8 @@ export async function runTui(
     return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
   };
   let transcriptTexts: string[] = [];
+  const baselineLines = new Set<string>();
+  let baselineHadReady = false;
   const errorLeaf = out.type === 'persisted-json' && out.errorPath ? out.errorPath.split('.').at(-1) : undefined;
   const stripConversationText = (sample: string): string => {
     let cleaned = replySpans ? sample.replace(replySpans, '') : sample;
@@ -194,31 +262,65 @@ export async function runTui(
   };
   const terminalError = (sample: string) =>
     classifyCliError(id, stripConversationText(sample).slice(-16384), transport.errors, hooks);
-  // Live persisted-json screen checks match specific provider status/modal banners outside
-  // conversation text; broad prose keywords ("not logged in", "daily limit", "403") wait for
-  // errorPath, process exit, or deadline teardown so healthy replies are never misclassified.
-  const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
-    const statusText = stripConversationText(sample);
-    const statusLines = statusText.split('\n').filter(line => EXPLICIT_STATUS_LINE_PATTERN.test(line)).join('\n');
-    if (statusLines) {
-      if (hasPromptPolicySignal(statusLines)) return new PromptPolicyRefusal(`${id} refused the prompt`);
-      for (const hook of hooks) {
-        const classified = hook.classifyCliError?.(id, statusLines);
-        if (classified) return classified;
-      }
+  const classifyLiveStatusRegion = (
+    region: string,
+    context: { inStatusPanel: boolean; allowModalCta: boolean }
+  ): SourceError | undefined => {
+    if (hasPromptPolicySignal(region)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+    for (const hook of hooks) {
+      const classified = hook.classifyCliError?.(id, region);
+      if (classified) return classified;
     }
     const patterns = transport.errors;
     if (!patterns) return undefined;
-    if (patterns.quota && new RegExp(patterns.quota, 'i').test(statusText) && LIVE_QUOTA_MODAL_PATTERN.test(statusText)) {
+    const quotaRe = context.inStatusPanel ? LIVE_QUOTA_PANEL_PATTERN : LIVE_QUOTA_EXPLICIT_PATTERN;
+    if (patterns.quota && new RegExp(patterns.quota, 'i').test(region) && quotaRe.test(region)) {
       return new SourceError('quota', `${id} reported quota exhaustion`);
     }
-    if (patterns.loggedOut && new RegExp(patterns.loggedOut, 'i').test(statusText) && LIVE_LOGGED_OUT_MODAL_PATTERN.test(statusText)) {
-      return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+    if (patterns.loggedOut && new RegExp(patterns.loggedOut, 'i').test(region)) {
+      const matchedLoggedOut = LIVE_INVALID_KEY_BANNER_PATTERN.test(region)
+        || (context.inStatusPanel ? LIVE_LOGGED_OUT_PANEL_PATTERN.test(region) : LIVE_LOGGED_OUT_EXPLICIT_PATTERN.test(region))
+        || (context.allowModalCta && LIVE_LOGIN_CTA_LINE.test(region));
+      if (matchedLoggedOut) {
+        return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+      }
     }
-    if (patterns.refused && new RegExp(patterns.refused, 'i').test(statusText) && LIVE_REFUSED_STATUS_PATTERN.test(statusText)) {
+    const refusedRe = context.inStatusPanel ? LIVE_REFUSED_PANEL_PATTERN : LIVE_REFUSED_EXPLICIT_PATTERN;
+    if (patterns.refused && new RegExp(patterns.refused, 'i').test(region) && refusedRe.test(region)) {
       return preventReplay(new SourceError('refused', `${id} refused the request`), '');
     }
     return undefined;
+  };
+  // Live persisted-json screen checks require provider status context (boxed error/status
+  // panels, full-screen modal takeover, or unmixed explicit status banners) so quoted CLI
+  // output inside an assistant reply never aborts a healthy delayed transcript.
+  const classifyLiveScreenStatus = (sample: string): SourceError | undefined => {
+    const statusText = stripConversationText(sample);
+    for (const panel of extractBoxedStatusPanels(statusText)) {
+      const panelError = classifyLiveStatusRegion(panel, { inStatusPanel: true, allowModalCta: true });
+      if (panelError) return panelError;
+    }
+    const addedLines = statusText.split('\n')
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !baselineLines.has(line) && !CHROME_OR_PROMPT_LINE_RE.test(line));
+    if (addedLines.length === 0) return undefined;
+    const addedText = addedLines.join('\n');
+    const modalTakeover = !dispatched || (ready instanceof RegExp && baselineHadReady && !ready.test(sample));
+    const hasInvalidKeyBanner = LIVE_INVALID_KEY_BANNER_PATTERN.test(addedText);
+    const allowModalCta = modalTakeover || hasInvalidKeyBanner;
+    const remainder = addedText
+      .replace(new RegExp(LIVE_INVALID_KEY_BANNER_PATTERN.source, 'gim'), '')
+      .replace(new RegExp(LIVE_FREEBUFF_REFUSAL_PATTERN.source, 'gim'), '')
+      .split('\n')
+      .map(line => line.trim())
+      .filter(Boolean);
+    const allRecognizedStatusLines = remainder.every(line =>
+      EXPLICIT_STATUS_LINE_PATTERN.test(line)
+      || LIVE_QUOTA_METER_LINE.test(line)
+      || (allowModalCta && LIVE_LOGIN_MODAL_AUX_LINE.test(line))
+    );
+    if (!allRecognizedStatusLines) return undefined;
+    return classifyLiveStatusRegion(addedText, { inStatusPanel: false, allowModalCta });
   };
   const classifyTerminal = () => {
     const fromScreen = screen ? terminalError(screen) : undefined;
@@ -251,6 +353,11 @@ export async function runTui(
       await delay(50, undefined, { signal: active });
     }
     const baseline = screen;
+    for (const line of baseline.split('\n')) {
+      const trimmed = line.trim();
+      if (trimmed) baselineLines.add(trimmed);
+    }
+    baselineHadReady = ready instanceof RegExp && ready.test(baseline);
     const initialOutput = await readOutput();
     active.throwIfAborted();
     dispatched = true;

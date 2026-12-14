@@ -3386,9 +3386,41 @@ process.stdin.on('data', chunk => {
     }, 250);
     return;
   }
-  if (prompt === 'LIVE_POLICY_REFUSAL') {
+  if (prompt === 'QUOTE_LOGIN_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nSample CLI output:\\nPress ENTER to login...\\n');
     setTimeout(() => {
-      process.stdout.write('\\nRequest blocked by usage policy\\n');
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Sample CLI output:\\nPress ENTER to login...' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'QUOTE_REFUSAL_REPLY') {
+    process.stdout.write('\\n> ' + prompt + '\\nExample error output:\\nRequest blocked by usage policy\\n');
+    setTimeout(() => {
+      writeChat([
+        { variant: 'user', content: prompt },
+        { variant: 'ai', content: '', blocks: [{ type: 'text', content: 'Example error output:\\nRequest blocked by usage policy' }], isComplete: true }
+      ]);
+    }, 250);
+    return;
+  }
+  if (prompt === 'MODAL_LOGIN_ONLY') {
+    setTimeout(() => {
+      process.stdout.write('\\x1b[2J\\x1b[HFreebuff\\nPress ENTER to login...\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL_BOX') {
+    setTimeout(() => {
+      process.stdout.write('\\n┌─────────────────────────────────┐\\n│ Error                           │\\n│ Request blocked by usage policy │\\n└─────────────────────────────────┘\\n');
+    }, 80);
+    return;
+  }
+  if (prompt === 'LIVE_POLICY_REFUSAL_STATUS') {
+    setTimeout(() => {
+      process.stdout.write('\\nError: Request blocked by usage policy\\n');
     }, 80);
     return;
   }
@@ -3432,7 +3464,8 @@ process.stdin.on('data', chunk => {
   }, fixture, realBwrap!, 120000, undefined, { mcpToolProxy: { type: 'freebuff-client' } });
   const readTool = [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
   try {
-    // 1) Delayed healthy replies mentioning provider-like prose ("HTTP 403 Forbidden",
+    // 1) Delayed healthy replies mentioning provider-like prose or quoting CLI lines
+    // ("Press ENTER to login...", "Request blocked by usage policy", "HTTP 403 Forbidden",
     // "not logged in", "daily limit", "relaying requests", "please log in again to refresh")
     // must succeed without false-positiving as refused, logged_out, or quota.
     for (const [prompt, expected] of [
@@ -3440,7 +3473,9 @@ process.stdin.on('data', chunk => {
       ['EXPLAIN_NOT_LOGGED_IN', 'not logged in'],
       ['EXPLAIN_DAILY_LIMIT', 'daily limit'],
       ['EXPLAIN_RELAYING', 'relaying requests'],
-      ['EXPLAIN_LOGIN_AGAIN', 'Please log in again to refresh the session']
+      ['EXPLAIN_LOGIN_AGAIN', 'Please log in again to refresh the session'],
+      ['QUOTE_LOGIN_REPLY', 'Press ENTER to login...'],
+      ['QUOTE_REFUSAL_REPLY', 'Request blocked by usage policy']
     ] as const) {
       const explained = await source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
@@ -3449,8 +3484,8 @@ process.stdin.on('data', chunk => {
       expect(explained.text, prompt).toContain(expected);
     }
 
-    // 1b) Genuine live provider refusal banners fast-fail as refused (unsafe replay).
-    for (const prompt of ['LIVE_POLICY_REFUSAL', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
+    // 1b) Paired provider status/error panels and banners fast-fail as refused (unsafe replay).
+    for (const prompt of ['LIVE_POLICY_REFUSAL_BOX', 'LIVE_POLICY_REFUSAL_STATUS', 'LIVE_FREEBUFF_RELAY_REFUSAL']) {
       const refusalStarted = performance.now();
       await expect(source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
@@ -3466,8 +3501,8 @@ process.stdin.on('data', chunk => {
     );
     expect(normal.text).toBe('echoed ok');
 
-    // 3) Invalid-key login modal fast-fails as logged_out (fresh, with partial transcript, and when prompt mentions login wording).
-    for (const prompt of ['EXPIRED_LOGIN', 'PARTIAL_THEN_LOGIN', 'Why does my app say Please log in again? EXPIRED']) {
+    // 3) Paired login modal screens fast-fail as logged_out (modal takeover, invalid-key modal, partial transcript, and login-worded prompt).
+    for (const prompt of ['MODAL_LOGIN_ONLY', 'EXPIRED_LOGIN', 'PARTIAL_THEN_LOGIN', 'Why does my app say Please log in again? EXPIRED']) {
       const started = performance.now();
       await expect(source.complete(
         { model: 'local', cwd: '/', stream: false, tools: [], messages: [{ role: 'user', content: prompt }] },
