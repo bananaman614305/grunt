@@ -104,11 +104,13 @@ export function activeDeadKeysSync(directory: string, provider: string): DeadKey
 }
 
 export async function readDeadKeys(directory: string, provider: string): Promise<DeadKeyRecord | undefined> {
-  try { return parseRecord(JSON.parse(await readFile(markerPath(directory, provider), 'utf8'))); }
+  let raw: string;
+  try { raw = await readFile(markerPath(directory, provider), 'utf8'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    return undefined;
+    throw error;
   }
+  return parseRecord(JSON.parse(raw));
 }
 
 export function hasDeadKeySync(directory: string, provider: string): boolean {

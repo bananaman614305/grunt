@@ -1,10 +1,11 @@
-import { chmod, mkdtemp, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, resolveBeatAPIGrant, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { attachCredentialFingerprint, isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
+import { attachCredentialFingerprint, deadKeyMarkerPath, isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
+import { readPrivateFileHash } from './private-file.js';
 import { DeclarativeApi, bundledDeclarativeEntry } from './declarative-api.js';
 import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
@@ -205,4 +206,11 @@ it('records the file token of a file-only declarative route as dead even when th
   const error = await source.complete(request(path), AbortSignal.timeout(5000)).then(() => undefined, (failure: unknown) => failure);
   expect(isStaleAuthRejection(error)).toBe(false);
   expect((await readDeadKeys(path, 'groq'))?.fingerprints).toEqual([credentialFingerprint(sent)]);
+});
+
+it('surfaces an unreadable dead-key marker instead of treating it as absent', async () => {
+  const path = await directory();
+  await mkdir(deadKeyMarkerPath(path, 'kilo'), { recursive: true });
+  await expect(readDeadKeys(path, 'kilo')).rejects.toMatchObject({ code: 'EISDIR' });
+  await expect(readPrivateFileHash(deadKeyMarkerPath(path, 'kilo'))).rejects.toMatchObject({ code: 'EISDIR' });
 });
