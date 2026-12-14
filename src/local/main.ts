@@ -246,7 +246,8 @@ export function start(env = process.env) {
       void recovery.demandCheck();
     }
   });
-  const pingTimer = setInterval(() => { void signals.flush(); }, 15_000);
+  let activePing: Promise<unknown> = Promise.resolve();
+  const pingTimer = setInterval(() => { activePing = signals.flush(); }, 15_000);
   pingTimer.unref();
   const telemetryTimer = setInterval(() => { void telemetry.exchange(false); }, 15 * 60_000);
   telemetryTimer.unref();
@@ -259,18 +260,21 @@ export function start(env = process.env) {
   // pass above provisions accounts, in the background, after each registry sync
   // and when no source can answer. It never hands a browser to a person.
   // Routes decide data sharing from the current policy, so serving never waits on the wizard's receipt.
+  let closing = false;
+  const catalogWarmups: Promise<unknown>[] = [];
   const ready = Promise.all([diagnosticReady, routingHistory.ready]).then(() => refreshSession());
   let readiness: NonNullable<ObservationRuntime['readiness']> = 'starting';
   void ready.then(() => { readiness = 'ready'; }, () => { readiness = 'failed'; });
-  void ready.then(() => sync.start()).catch(() => console.error('Registry sync could not start; using the bundled list'));
+  void ready.then(() => { if (!closing) return sync.start(); }).catch(() => console.error('Registry sync could not start; using the bundled list'));
   void ready.then(() => {
+    if (closing) return;
     for (const source of sources.sources) {
       const adapter = registry.adapters.find(entry => entry.id === source.id);
       const catalog = sources.liveCatalogs.has(source.id) || adapter && ((!adapter.model && !adapter.models) || isCatalogBackedAdapter(adapter, registry));
-      if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
+      if (catalog && routable(source.id)) catalogWarmups.push(sources.available(source).catch(() => {}));
     }
   }).catch(() => {});
-  void ready.then(() => maintenance.start()).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
+  void ready.then(() => { if (!closing) return maintenance.start(); }).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
   const redactedSettings = ['OPENCODE_URL', 'CONFIG_DIR']
     .filter(name => gruntEnv(name, env) !== undefined);
   if (env.GRUNT_REGISTRY_URL) redactedSettings.push('REGISTRY_URL');
@@ -295,8 +299,23 @@ export function start(env = process.env) {
     }
     return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
-  let closing = false;
-  const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    clearInterval(fleetTimer);
+    clearInterval(pingTimer);
+    clearInterval(telemetryTimer);
+    await ready.catch(() => {});
+    await Promise.all([maintenance.close(), sync.close(), recovery.close()]);
+    await sessionRead;
+    await Promise.all([telemetry.close(), activePing.catch(() => {})]);
+    await sources.close();
+    await Promise.allSettled(catalogWarmups);
+    await routingHistory.close();
+    await diagnosticReady;
+    await diagnostics?.close();
+    server.close();
+  };
   process.once('SIGINT', close); process.once('SIGTERM', close);
   return { server, close };
 }
