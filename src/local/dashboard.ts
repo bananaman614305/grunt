@@ -6,6 +6,7 @@ import type { PoolSnapshot, PoolState, SourceSnapshot } from './source-status.js
 import type { Harness } from './harnesses.js';
 import {
   fetchStatus,
+  fetchStatusObservation,
   installedPort,
   isSnapshotStale,
   parsePort,
@@ -187,6 +188,13 @@ export interface DashboardOptions {
   input?: DashboardInput; output?: DashboardOutput; interactive?: boolean;
 }
 export interface DashboardHandle { stop(): Promise<void>; done: Promise<void>; pause(): void; resume(): void }
+async function resolveWatchSnapshot(snapshot: PoolSnapshot, port: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<PoolSnapshot> {
+  if (snapshot.pool || snapshot.poolState || isSnapshotStale(snapshot)) return snapshot;
+  const observation = await fetchStatusObservation(port, fetcher, signal);
+  const pool = resolvePoolState(snapshot, observation, Date.now());
+  return { ...snapshot, pool, poolState: pool.state };
+}
+
 export function startDashboard(options: DashboardOptions): DashboardHandle {
   const input = options.input ?? process.stdin, output = options.output ?? process.stdout;
   if (!output.isTTY || (options.env ?? process.env).TERM === 'dumb' || options.signal?.aborted) return { done: Promise.resolve(), stop: async () => {}, pause: () => {}, resume: () => {} };
@@ -258,7 +266,11 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
   if (interactive) { if (previousFlowing !== true) input.ref?.(); input.setRawMode?.(true); input.on('data', key); input.on('end', close); input.on('close', close); input.resume(); }
   const poll = (async () => {
     while (!closed) {
-      try { snapshot = await fetchStatus({ port: options.port, ...(options.fetcher ? { fetcher: options.fetcher } : {}), signal: controller.signal }); offline = false; }
+      try {
+        const status = await fetchStatus({ port: options.port, ...(options.fetcher ? { fetcher: options.fetcher } : {}), signal: controller.signal });
+        snapshot = await resolveWatchSnapshot(status, options.port, options.fetcher, controller.signal);
+        offline = false;
+      }
       catch { if (closed) break; offline = true; }
       paint();
       if (!closed) await new Promise<void>(resolve => {
@@ -300,6 +312,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
     return;
   }
   if (watch) {
+    snapshot = await resolveWatchSnapshot(snapshot, port, options.fetcher, options.signal);
     output.write(renderDashboard(snapshot, { width: output.columns ?? 80, color: output.isTTY === true && env.NO_COLOR === undefined && env.TERM !== 'dumb', interactive: false }) + '\n');
   } else {
     const { statusReport } = await import('./status-report.js');

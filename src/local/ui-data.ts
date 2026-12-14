@@ -4,7 +4,7 @@ import type { DiagnosticTimeBucket as UiTimeBucket, DiagnosticTokenCounts as UiT
 import { providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
-import { fetchBoundedJson, OBSERVATION_PATH, parseStatus, PROVIDER_DISPLAY_NAMES, resolvePoolState } from './daemon-client.js';
+import { fetchBoundedJson, isStatusRouteRoutable, OBSERVATION_PATH, parseStatus, PROVIDER_DISPLAY_NAMES, resolvePoolState } from './daemon-client.js';
 import type { PoolSnapshot, PoolState, SourceSnapshot, SourceState } from './source-status.js';
 
 export type UiWindow = '1h' | '24h' | '7d' | '30d';
@@ -267,12 +267,8 @@ export async function collectUiSnapshot(options: {
     const quotaResetAt = source.quotaWindow?.resetAt ?? source.scheduledQuotaRefillAt ?? scheduledQuotaRefill(source.id, now) ?? null;
     const actionCmd = actionCommandFor(source);
 
-    // Derive routable faithfully whether running on new or older daemon snapshots.
     const retired = obs?.retired ?? false;
-    const stateAllowsRoute = source.state === 'ready' || source.state === 'available' || source.state === 'answering';
-    const routable = source.routable !== undefined && stateAllowsRoute
-      ? (source.routable || (source.probeFresh === undefined && !retired))
-      : stateAllowsRoute && !retired && (retryAt === null || retryAt <= now);
+    const routable = isStatusRouteRoutable(source, now, obs);
     const checkedAgo = source.checkedAgoSeconds ?? null;
     const probeFresh = source.probeFresh !== undefined
       ? source.probeFresh
@@ -327,7 +323,7 @@ export async function collectUiSnapshot(options: {
 
   const inFlight = (observation?.inFlight ?? []).map(req => mapObservedRequest(req, true));
   const completed = (observation?.completed ?? []).map(req => mapObservedRequest(req, false));
-  const pool = resolvePoolState(parsedStatus, observation);
+  const pool = resolvePoolState(parsedStatus, observation, now);
 
   const waiting = routes
     .filter(r => r.retryAt !== null && r.retryAt > now)

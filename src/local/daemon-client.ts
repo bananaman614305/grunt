@@ -306,18 +306,35 @@ export function parseStatus(value: unknown): PoolSnapshot {
   return snapshot;
 }
 
+export async function fetchStatusObservation(port: number, fetcher: typeof fetch = fetch, signal?: AbortSignal): Promise<Observation | null> {
+  const report = await fetchBoundedJson(
+    `http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=0`, fetcher, 2 * 1024 * 1024, signal
+  ).catch(() => null) as Observation | null;
+  return report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report : null;
+}
+
+export function isStatusRouteRoutable(source: SourceSnapshot, now: number, observed?: Observation['routes'][number]): boolean {
+  if (source.state !== 'ready' && source.state !== 'available' && source.state !== 'answering') return false;
+  if (source.routable !== undefined) {
+    return source.routable || (source.probeFresh === undefined && !observed?.retired);
+  }
+  const retryAt = source.retryAt ?? observed?.cooldown?.until;
+  return !observed?.retired && (retryAt == null || retryAt <= now);
+}
+
 /** Legacy status has no switch metadata. Use live retry evidence when observation is available. */
-export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observation | null): PoolStateInfo {
+export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observation | null, now = snapshot.updatedAt): PoolStateInfo {
   if (snapshot.pool) return snapshot.pool;
 
   const enabled = snapshot.sources.filter(source => source.state !== 'disabled');
-  const cooldowns = new Map(observation?.routes?.filter(route => route && typeof route.id === 'string')
-    .map(route => [route.id, route.cooldown?.until]));
+  const observedRoutes = new Map(observation?.routes?.filter(route => route && typeof route.id === 'string')
+    .map(route => [route.id, route]));
   let readyCount = 0, exhaustedCount = 0, unconfiguredCount = 0, errorCount = 0;
   let pending = false;
   let earliestResetAt: number | undefined;
   for (const source of enabled) {
-    if (source.routable !== false && (source.state === 'ready' || source.state === 'available' || source.state === 'answering')) readyCount++;
+    const observed = observedRoutes.get(source.id);
+    if (isStatusRouteRoutable(source, now, observed)) readyCount++;
     else if (source.state === 'connecting' || source.state === 'verifying' || source.state === 'unknown') pending = true;
     else if (source.state === 'limited') exhaustedCount++;
     else if (source.state === 'error') errorCount++;
@@ -326,8 +343,8 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
       else errorCount++;
     }
     if (source.state === 'limited' || source.state === 'error') {
-      const retryAt = source.retryAt ?? cooldowns.get(source.id);
-      if (typeof retryAt === 'number' && retryAt > snapshot.updatedAt) {
+      const retryAt = source.retryAt ?? observed?.cooldown?.until;
+      if (typeof retryAt === 'number' && retryAt > now) {
         earliestResetAt = Math.min(earliestResetAt ?? retryAt, retryAt);
       }
     }
@@ -338,8 +355,8 @@ export function resolvePoolState(snapshot: PoolSnapshot, observation?: Observati
   };
   if (snapshot.poolState) return { ...counts, state: snapshot.poolState, detail: snapshot.poolState.replaceAll('_', ' ') };
   if (!readyCount && !pending) {
-    if (earliestResetAt !== undefined && earliestResetAt - snapshot.updatedAt <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
-      const wait = formatResetCountdown((earliestResetAt - snapshot.updatedAt) / 1000);
+    if (earliestResetAt !== undefined && earliestResetAt - now <= TRANSIENT_RETRY_WINDOW_SECONDS * 1000) {
+      const wait = formatResetCountdown((earliestResetAt - now) / 1000);
       return { ...counts, state: 'transient_error', detail: `All routes temporarily rate-limited or recovering; next retry in ${wait}.` };
     }
     return {

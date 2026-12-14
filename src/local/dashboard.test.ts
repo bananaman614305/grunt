@@ -114,10 +114,14 @@ it('prints one structured snapshot, honors explicit ports, and never starts watc
   await expect(statusCommand(['--watch', '--json'], { input, output, fetcher: stub })).rejects.toThrow('one snapshot');
 });
 it('cleans up raw mode, screen, handlers and paused stdin when the user quits', async () => {
-  const output = new Output(), input = new Input(), stub = fetcher();
+  const output = new Output(), input = new Input();
+  const stub: typeof fetch = async url => Response.json(String(url).includes('/v1/observe')
+    ? { version: 1, inFlight: [{ kind: 'user', state: 'routing', attempts: [{}] }], routes: [] }
+    : snapshot());
   const before = process.listenerCount('SIGINT');
   const dashboard = startDashboard({ port: 8792, input, output, fetcher: stub, interactive: true, env: { NO_COLOR: '1' } });
   await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
+  expect(output.write.mock.calls.some(([line]) => line.includes('switching provider'))).toBe(true);
   input.emit('data', '\u001b'); input.emit('data', '[B'); input.emit('data', '\r');
   expect(output.write.mock.calls.some(([line]) => line.includes('OpenCode'))).toBe(true);
   input.emit('data', 'q'); await dashboard.done;

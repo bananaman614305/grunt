@@ -517,7 +517,12 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     // while raw summary retains only 1 measured tokenharbor attempt + all 2 runcrate attempts (3 total).
     // Mismatched populations (tokenharbor and overall) must stay unknown instead of claiming 3/3 or 5/5.
     // Also check a summary with all five attempts but stale input totals after delayed usage.
-    for (const summaryAttempts of [3, 5]) {
+    // Matching overall counts are insufficient when a different provider supplied some attempts.
+    for (const { summaryAttempts, summaryInput, summarySource } of [
+      { summaryAttempts: 3, summaryInput: 3000, summarySource: 'tokenharbor' },
+      { summaryAttempts: 5, summaryInput: 3000, summarySource: 'tokenharbor' },
+      { summaryAttempts: 5, summaryInput: 5000, summarySource: 'other' }
+    ]) {
       const differingSnap = await collectUiSnapshot({
         daemonPort: 8788,
         window: '24h',
@@ -542,14 +547,14 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
           requests: { total: summaryAttempts, succeeded: summaryAttempts, failed: 0, cancelled: 0 },
           attempts: {
             total: summaryAttempts, succeeded: summaryAttempts, failed: 0, cancelled: 0,
-            inputTokens: 3000, cachedInputTokens: 2300, uncachedInputTokens: 700,
+            inputTokens: summaryInput, cachedInputTokens: 2300, uncachedInputTokens: summaryInput - 2300,
             outputTokens: 300, reasoningTokens: 30,
             unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
           },
           providers: [
             {
-              source: 'tokenharbor', total: summaryAttempts - 2, succeeded: summaryAttempts - 2, failed: 0, cancelled: 0,
-              inputTokens: 1000, cachedInputTokens: 800, uncachedInputTokens: 200,
+              source: summarySource, total: summaryAttempts - 2, succeeded: summaryAttempts - 2, failed: 0, cancelled: 0,
+              inputTokens: summaryInput - 2000, cachedInputTokens: 800, uncachedInputTokens: summaryInput - 2800,
               outputTokens: 100, reasoningTokens: 10,
               unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
             },

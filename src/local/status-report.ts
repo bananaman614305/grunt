@@ -1,4 +1,4 @@
-import { fetchBoundedJson, isSnapshotStale, OBSERVATION_PATH, resolvePoolState } from './daemon-client.js';
+import { fetchBoundedJson, fetchStatusObservation, isSnapshotStale, resolvePoolState } from './daemon-client.js';
 import { isDiagnosticModel } from './diagnostic-types.js';
 import { aggregateDiagnosticMetrics, parseDiagnosticMetrics } from './diagnostic-metrics.js';
 import type { Observation } from './observe.js';
@@ -6,7 +6,6 @@ import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js
 import type { RemainingUsage } from './quota-usage.js';
 import type { PoolSnapshot, SourceSnapshot } from './source-status.js';
 
-const observationLimitBytes = 2 * 1024 * 1024;
 const metricsLimitBytes = 8 * 1024 * 1024;
 const providerId = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const servingStates = new Set(['waiting_for_output', 'receiving_output']);
@@ -94,15 +93,13 @@ export async function statusReport(snapshot: PoolSnapshot, port: number, fetcher
     const start = requiredPolicyWindowStart(source, undefined, now);
     if (start !== null) since = Math.min(since, start);
   }
-  const [rawObservation, rawMetrics] = await Promise.all([
-    fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=0`, fetcher, observationLimitBytes, signal).catch(() => null),
+  const [observation, rawMetrics] = await Promise.all([
+    fetchStatusObservation(port, fetcher, signal),
     since < now ? fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, metricsLimitBytes, signal).catch(() => null) : null
   ]);
-  const report = rawObservation as Observation | null;
-  const observation = report?.version === 1 && Array.isArray(report.inFlight) && Array.isArray(report.routes) ? report : null;
   const cooldowns = new Map(observation?.routes.filter(route => route && typeof route.id === 'string').map(route => [route.id, route.cooldown]));
   const metrics = aggregateDiagnosticMetrics(parseDiagnosticMetrics(rawMetrics, now));
-  const { state } = resolvePoolState(snapshot, observation);
+  const { state } = resolvePoolState(snapshot, observation, now);
   const last = snapshot.sources.reduce<SourceSnapshot | undefined>((latest, source) =>
     (source.lastSuccessAt ?? -1) > (latest?.lastSuccessAt ?? -1) ? source : latest, undefined);
 

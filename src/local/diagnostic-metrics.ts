@@ -352,9 +352,13 @@ function tokenCounters(entry: LegacyTokenCounters, count: number) {
   };
 }
 
+function matchesAttemptCohort(target: DiagnosticTokenCounts, entry: ReadableAttemptSummary): boolean {
+  return entry.total === target.attempts && entry.inputTokens === target.input && entry.unknownInput === target.unknownInput;
+}
+
 function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: ReadableAttemptSummary, fields: ReturnType<typeof legacySummaryFields>) {
   // Summary rows can have been pruned or received a delayed usage update.
-  if (entry.total !== target.attempts || entry.inputTokens !== target.input || entry.unknownInput !== target.unknownInput) return;
+  if (!matchesAttemptCohort(target, entry)) return;
   const counters = tokenCounters(entry, entry.total);
   if (fields.cache) {
     target.cachedInput = counters.cachedInput;
@@ -438,7 +442,13 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
     totals.medianLatencyMs = medianFromHistogram(histogram);
     if (summary) {
       const fields = legacySummaryFields(metrics);
-      mergeLegacyTokenCounters(totals, summary.attempts, fields);
+      const providers = new Map(summary.providers.map(provider => [provider.source, provider]));
+      const matchingProviders = providers.size === summary.providers.length && providers.size === routeTokens.size
+        && [...routeTokens].every(([source, counts]) => {
+          const provider = providers.get(source);
+          return provider !== undefined && matchesAttemptCohort(counts, provider);
+        });
+      if (matchingProviders) mergeLegacyTokenCounters(totals, summary.attempts, fields);
       for (const provider of summary.providers) {
         const target = routeTokens.get(provider.source);
         if (target) mergeLegacyTokenCounters(target, provider, fields);
