@@ -60,8 +60,14 @@ export function start(env = process.env) {
   });
   let registry: Registry = sync.current;
   let anonymousKilo = false;
+  let activeInstallWrite: Promise<unknown> = Promise.resolve();
+  const trackInstallId = () => {
+    const read = anonymousId(directory);
+    activeInstallWrite = read.catch(() => {});
+    return read;
+  };
   const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
-    postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
+    postHogKey(env) && !env.GRUNT_REGISTRY_URL ? trackInstallId : undefined);
   // A custom registry can define its own route IDs and fleet overlay.
   const refreshSignals = () => env.GRUNT_REGISTRY_URL && !env.GRUNT_SIGNALS_URL ? Promise.resolve() : signals.refresh();
   const sources = configure(env, () => registry, () => anonymousKilo, id => signals.prior(id));
@@ -133,11 +139,9 @@ export function start(env = process.env) {
     return result;
   };
   const rawPort = gruntEnv('PORT', env);
-  const port = rawPort === undefined
-    ? 8788
-    : parsePort(rawPort.trim(), {
-      errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
-    });
+  const port = parsePort(rawPort === undefined ? '8788' : String(Number(rawPort)), {
+    errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
+  });
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
   const listedAndSupported = (id: string) => isEligibleRegistryProvider(registry, id) && !sources.retired(id);
   const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);
@@ -246,8 +250,7 @@ export function start(env = process.env) {
       void recovery.demandCheck();
     }
   });
-  let activePing: Promise<unknown> = Promise.resolve();
-  const pingTimer = setInterval(() => { activePing = signals.flush(); }, 15_000);
+  const pingTimer = setInterval(() => { void signals.flush(); }, 15_000);
   pingTimer.unref();
   const telemetryTimer = setInterval(() => { void telemetry.exchange(false); }, 15 * 60_000);
   telemetryTimer.unref();
@@ -285,6 +288,7 @@ export function start(env = process.env) {
     } }) });
 
   const server = serve({ fetch: async request => {
+    if (closing) return new Response(null, { status: 503, headers: { Connection: 'close' } });
     const path = new URL(request.url).pathname;
     // Observation stays available during startup and stalled session refreshes.
     if (request.method !== 'GET' || path !== OBSERVATION_PATH) {
@@ -305,16 +309,17 @@ export function start(env = process.env) {
     clearInterval(fleetTimer);
     clearInterval(pingTimer);
     clearInterval(telemetryTimer);
+    server.close();
+    (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
     await ready.catch(() => {});
     await Promise.all([maintenance.close(), sync.close(), recovery.close()]);
     await sessionRead;
-    await Promise.all([telemetry.close(), activePing.catch(() => {})]);
+    await Promise.all([telemetry.close(), activeInstallWrite]);
     await sources.close();
     await Promise.allSettled(catalogWarmups);
     await routingHistory.close();
     await diagnosticReady;
     await diagnostics?.close();
-    server.close();
   };
   process.once('SIGINT', close); process.once('SIGTERM', close);
   return { server, close };

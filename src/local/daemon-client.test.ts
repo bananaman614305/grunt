@@ -1,5 +1,6 @@
 import { once } from 'node:events';
-import { appendFile, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { installedPort, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { DeclarativeApi } from './declarative-api.js';
 import { start } from './main.js';
+import { SourceError } from './source-contract.js';
 
 const directories: string[] = [];
 async function directory() {
@@ -106,37 +109,99 @@ it('falls back to 8788 only when installed-port.json is absent, rejects file con
   await expect(installedPort({ GRUNT_CONFIG_DIR: dir })).rejects.toThrow('Invalid saved Grunt port');
 });
 
-it('accepts whitespace-padded numeric GRUNT_PORT at daemon startup while rejecting blank values', async () => {
+it('accepts whitespace-padded and integral-decimal GRUNT_PORT values at startup while rejecting blank or fractional values', async () => {
   const dir = await directory();
-  expect(() => start({
-    GRUNT_CONFIG_DIR: dir,
-    GRUNT_PORT: '   ',
-    GRUNT_SOURCES: '',
-    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
-    GRUNT_POSTHOG_KEY: ''
-  })).toThrow('Invalid GRUNT_PORT');
+  for (const invalid of ['   ', '18801.5']) {
+    expect(() => start({
+      GRUNT_CONFIG_DIR: dir,
+      GRUNT_PORT: invalid,
+      GRUNT_SOURCES: '',
+      GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
+      GRUNT_POSTHOG_KEY: ''
+    })).toThrow('Invalid GRUNT_PORT');
+  }
+
+  for (const format of [(port: number) => `  ${port}\n`, (port: number) => `${port}.0`]) {
+    const probe = createServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>(resolve => probe.close(() => resolve()));
+
+    const subDir = await directory();
+    const running = start({
+      GRUNT_CONFIG_DIR: subDir,
+      GRUNT_PORT: format(port),
+      GRUNT_SOURCES: '',
+      GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
+      GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
+      GRUNT_POSTHOG_KEY: ''
+    });
+    try {
+      const response = await vi.waitFor(async () => {
+        const res = await fetch(`http://127.0.0.1:${port}/v1/observe`);
+        expect(res.ok).toBe(true);
+        return res;
+      });
+      expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
+    } finally {
+      await running.close();
+    }
+  }
+});
+
+it('stops accepting new HTTP requests immediately when close begins during a stalled fleet upload and drains install-id writes', async () => {
+  const dir = await directory();
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(true);
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValueOnce(new SourceError('upstream', 'HTTP 503'));
+
+  let pingStarted!: () => void;
+  const stalledPing = new Promise<void>(resolve => { pingStarted = resolve; });
+  const uploadServer = createHttpServer((req, res) => {
+    if (req.url?.startsWith('/v4/ping')) {
+      pingStarted();
+      return;
+    }
+    res.writeHead(304).end();
+  });
+  uploadServer.listen(0, '127.0.0.1');
+  await once(uploadServer, 'listening');
+  const uploadPort = (uploadServer.address() as { port: number }).port;
 
   const probe = createServer().listen(0, '127.0.0.1');
   await once(probe, 'listening');
   const port = (probe.address() as { port: number }).port;
   await new Promise<void>(resolve => probe.close(() => resolve()));
 
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const running = start({
     GRUNT_CONFIG_DIR: dir,
-    GRUNT_PORT: `  ${port}\n`,
-    GRUNT_SOURCES: '',
-    GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
-    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0',
-    GRUNT_POSTHOG_KEY: ''
+    GRUNT_PORT: String(port),
+    GRUNT_SOURCES: 'zro',
+    GRUNT_SIGNALS_URL: `http://127.0.0.1:${uploadPort}/v4/signals.json`,
+    GRUNT_POSTHOG_KEY: 'phc_test_stalled_fleet',
+    GRUNT_POSTHOG_HOST: `http://127.0.0.1:${uploadPort}`,
+    GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0'
   });
   try {
-    const response = await vi.waitFor(async () => {
+    await vi.waitFor(async () => {
       const res = await fetch(`http://127.0.0.1:${port}/v1/observe`);
       expect(res.ok).toBe(true);
-      return res;
     });
-    expect(await response.json()).toMatchObject({ daemon: { config: { port } } });
+    await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'zro', cwd: dir, stream: false, messages: [{ role: 'user', content: 'hi' }] })
+    });
+    vi.advanceTimersByTime(15_000);
+    await stalledPing;
+
+    const closing = running.close();
+    await expect(fetch(`http://127.0.0.1:${port}/v1/observe`)).rejects.toThrow();
+    await closing;
+    expect(await readFile(join(dir, 'registry-install'), 'utf8')).toMatch(/^[0-9a-f]{32}$/);
   } finally {
-    await running.close();
+    vi.useRealTimers();
+    uploadServer.closeAllConnections();
+    await new Promise<void>(resolve => uploadServer.close(() => resolve()));
   }
 });

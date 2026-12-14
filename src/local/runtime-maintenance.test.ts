@@ -97,3 +97,38 @@ it('defers when foreground setup claims the provider during consent evaluation, 
   expect(refresh).toHaveBeenCalledTimes(2);
   expect(f.check).toHaveBeenCalledExactlyOnceWith('numes', expect.any(AbortSignal));
 });
+
+it('gives a foreground setup claim precedence over a data-sharing opt-out with a single session refresh', async () => {
+  let directory = '';
+  const refresh = vi.fn(() => readSetupSession(directory));
+  const f = await fixture(['numes'], refresh);
+  directory = f.directory;
+  const claimId = randomUUID();
+  const claimPath = join(f.directory, `.setup-session-${process.pid}-${claimId}`);
+  mkdirSync(claimPath, { mode: 0o700 });
+  writeFileSync(join(claimPath, 'state.json'), JSON.stringify({
+    version: 1,
+    id: claimId,
+    pid: process.pid,
+    expires: Date.now() + 90000,
+    owned: ['numes'],
+    pending: ['numes'],
+    verifying: []
+  }), { mode: 0o600 });
+
+  await withDataSharingOptOut(async () => {
+    await f.queue.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await settled(() => f.queue.snapshot().numes?.outcome === 'deferred');
+    expect(f.queue.snapshot().numes).toMatchObject({ code: 'foreground' });
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(f.check).not.toHaveBeenCalled();
+
+    await rm(claimPath, { recursive: true, force: true });
+    await vi.advanceTimersByTimeAsync(5 * 60000);
+    await settled(() => f.queue.snapshot().numes?.code === 'consent');
+    expect(f.queue.snapshot().numes).toMatchObject({ outcome: 'deferred', code: 'consent' });
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(f.check).not.toHaveBeenCalled();
+  });
+});
