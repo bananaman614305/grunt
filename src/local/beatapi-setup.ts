@@ -5,7 +5,8 @@ import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, readBeatAPIGrant, verify
 import type { BeatAPIGrant } from './beatapi.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
-import { isApiKeyFieldName, readVaultGrant, writeVaultEntry } from './vault.js';
+import { matchApiKeyCredential } from './setup-squire.js';
+import { readVaultGrant, writeVaultEntry } from './vault.js';
 import { assertProviderNotRefused, isAccountRefusal, isAccountRefusalText, recordProviderRefusal } from './provider-refusal.js';
 export const BEATAPI_STORE = { service: 'beatapi', label: 'grunt', api_hosts: [new URL(BEATAPI_ORIGIN).hostname], auth_shape: 'bearer' };
 interface Credential { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null; label?: string; allowed_hosts?: string[] }
@@ -18,10 +19,9 @@ export interface BeatAPISetupOptions { directory: string; squire: BeatAPISetupSq
 const failure = (cause?: unknown) => new Error('BeatAPI free account or key verification did not complete; rerun usegrunt setup', cause === undefined ? undefined : { cause });
 const connected = 'BeatAPI: verified free-only models connected; one successful request per minute';
 const deepseekOnly = 'BeatAPI: free DeepSeek V4.1 Flash connected; GLM 5.3 Flash is unavailable on this key';
-const ownedKey = (c: Credential) => typeof c?.service === 'string' && c.service.trim().toLowerCase() === 'beatapi'
+const ownedKey = (c: Credential) => typeof c?.service === 'string'
+  && matchApiKeyCredential(c, 'beatapi') !== undefined
   && c.label === BEATAPI_STORE.label && typeof c.reference === 'string' && Boolean(c.reference)
-  && (c.auth_strategy == null || c.auth_strategy === 'api_key')
-  && Array.isArray(c.field_names) && c.field_names.some(field => isApiKeyFieldName(field, 'beatapi'))
   && Array.isArray(c.allowed_hosts) && c.allowed_hosts[0] === BEATAPI_STORE.api_hosts[0];
 export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reused' | void> {
   if (!dataSharingAccepted('beatapi')) throw new Error('BeatAPI data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)');

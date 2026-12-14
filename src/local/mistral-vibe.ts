@@ -1,13 +1,12 @@
 import { recordVerifiedCredential } from './attempt-context.js';
-import { hashPrivateFiles, hasOwnerMode, openPrivateFile, readPrivateJson, writePrivateFileAtomic } from './private-file.js';
-import { killProcessGroup } from './process-utils.js';
+import { hashPrivateFiles, hasOwnerMode, readPrivateFile, readPrivateJson, writePrivateFileAtomic } from './private-file.js';
+import { runProcessGroup } from './process-utils.js';
 import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { nativeMcpToolProxy } from '../registry.js';
 import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
-import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -76,36 +75,38 @@ export async function runMistralVibeProcess(binary: string, args: string[], opti
 }): Promise<MistralVibeProcessResult> {
   options.signal.throwIfAborted();
   const started = performance.now();
-  return await new Promise((resolveResult, reject) => {
-    const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-    let stdout = '', bytes = 0, oversized = false, failed = false;
-    let force: ReturnType<typeof setTimeout> | undefined;
-    const kill = (signal: NodeJS.Signals) => killProcessGroup(child.pid, signal);
-    const abort = () => { kill('SIGTERM'); force ??= setTimeout(() => kill('SIGKILL'), 1000); };
-    options.signal.addEventListener('abort', abort, { once: true });
-    if (options.signal.aborted) abort();
-    child.stdout.on('data', (chunk: Buffer) => {
-      bytes += chunk.length;
-      if (bytes > (options.maxOutputBytes ?? 16 * 1024 * 1024)) { oversized = true; stdout = ''; kill('SIGKILL'); return; }
-      const text = chunk.toString(); stdout += text; options.onStdout?.(text);
+  let result;
+  try {
+    result = await runProcessGroup(binary, args, {
+      cwd: options.cwd,
+      env: options.env,
+      signal: options.signal,
+      maxStdoutBytes: options.maxOutputBytes ?? 16 * 1024 * 1024,
+      // Never relay native stderr: authentication URLs and provider error payloads
+      // can contain credentials. The structured export gives sanitized outcomes.
+      maxStderrBytes: 0,
+      ...(options.onStdout ? { onStdout: (chunk: Buffer) => options.onStdout!(chunk.toString()) } : {})
     });
-    // Never relay native stderr: authentication URLs and provider error payloads
-    // can contain credentials. The structured export gives sanitized outcomes.
-    child.stderr.resume();
-    child.once('error', () => { failed = true; });
-    child.once('close', code => {
-      options.signal.removeEventListener('abort', abort); if (force) clearTimeout(force);
-      // A wrapper may exit before its child. Reap only the group we launched.
-      if (options.signal.aborted) kill('SIGKILL');
-      recordTransport({ source: 'mistral-vibe', transport: 'cli', endpointLabel: 'cli', durationMs: Math.max(0, performance.now() - started),
-        outcome: options.signal.aborted ? 'cancelled' : failed || oversized || code !== 0 ? 'failed' : 'passed',
-        ...(Number.isInteger(code) ? { exitCode: code! } : {}) });
-      if (options.signal.aborted) reject(options.signal.reason);
-      else if (failed) reject(new SourceError('not_installed', 'Mistral Vibe CLI could not start; rerun usegrunt setup'));
-      else if (oversized) reject(new SourceError('upstream', 'Mistral Vibe output exceeded the supported size'));
-      else resolveResult({ stdout, code });
+  } catch {
+    const cancelled = options.signal.aborted;
+    recordTransport({
+      source: 'mistral-vibe', transport: 'cli', endpointLabel: 'cli',
+      durationMs: Math.max(0, performance.now() - started),
+      outcome: cancelled ? 'cancelled' : 'failed'
     });
+    if (cancelled) throw options.signal.reason;
+    throw new SourceError('not_installed', 'Mistral Vibe CLI could not start; rerun usegrunt setup');
+  }
+  const cancelled = options.signal.aborted || result.aborted;
+  recordTransport({
+    source: 'mistral-vibe', transport: 'cli', endpointLabel: 'cli',
+    durationMs: Math.max(0, performance.now() - started),
+    outcome: cancelled ? 'cancelled' : result.oversized || result.code !== 0 ? 'failed' : 'passed',
+    ...(Number.isInteger(result.code) ? { exitCode: result.code! } : {})
   });
+  if (cancelled) throw options.signal.reason;
+  if (result.oversized) throw new SourceError('upstream', 'Mistral Vibe output exceeded the supported size');
+  return { stdout: result.stdout, code: result.code };
 }
 type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
@@ -273,14 +274,16 @@ export class MistralVibe implements Source {
       if (endpoint) {
         // Start with the CLI's native login in a fresh home, without other
         // configured servers or hooks.
-        const login = await openPrivateFile(join(paths.home, '.env'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        try {
-          const stat = await login.stat();
-          if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || !stat.size || stat.size > 65536) {
-            throw new SourceError('logged_out', 'Mistral Vibe Free login is unavailable; rerun usegrunt setup');
-          }
-          await writeFile(join(temporary, '.env'), await login.readFile(), { mode: 0o600, flag: 'wx' });
-        } finally { await login.close(); }
+        const loginEnv = await readPrivateFile(join(paths.home, '.env'), {
+          maxBytes: 65536,
+          rawOpenErrors: true,
+          message: 'Mistral Vibe Free login is unavailable; rerun usegrunt setup'
+        }).catch(error => {
+          if ((error as NodeJS.ErrnoException).code) throw error;
+          throw new SourceError('logged_out', 'Mistral Vibe Free login is unavailable; rerun usegrunt setup');
+        });
+        if (!loginEnv?.length) throw new SourceError('logged_out', 'Mistral Vibe Free login is unavailable; rerun usegrunt setup');
+        await writeFile(join(temporary, '.env'), loginEnv, { mode: 0o600, flag: 'wx' });
       }
       const env: NodeJS.ProcessEnv = { ...mistralVibeEnvironment(this.options.directory),
         VIBE_ACTIVE_MODEL: MISTRAL_VIBE_MODEL, VIBE_ALLOWED_MODELS: JSON.stringify([MISTRAL_VIBE_WIRE_MODEL]),
@@ -319,9 +322,7 @@ export class MistralVibe implements Source {
       signal.throwIfAborted();
       let exported: unknown;
       try {
-        const file = await openPrivateFile(join(output, 'export.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
-        try { if ((await file.stat()).size > 1024 * 1024) throw new Error('Oversized export'); exported = JSON.parse(await file.readFile('utf8')); }
-        finally { await file.close(); }
+        exported = await readPrivateJson(join(output, 'export.json'), { maxBytes: 1024 * 1024, mode: 0, mask: 0o022, rawOpenErrors: true });
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
       const finalTurnUsage = endpoint ? endpoint.currentUsage?.() : proxyUsage;

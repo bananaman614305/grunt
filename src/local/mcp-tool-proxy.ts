@@ -24,6 +24,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+export const HERMES_MCP_TOOL_PREFIX = 'mcp__grunt__';
+export const MCP_STRIPPED_TOOL_PREFIXES = [HERMES_MCP_TOOL_PREFIX, 'grunt-'] as const;
+export const MCP_RESERVED_TOOL_PREFIXES = ['grunt_alias_', ...MCP_STRIPPED_TOOL_PREFIXES] as const;
+const reservedToolPrefixRe = new RegExp(`^(?:${MCP_RESERVED_TOOL_PREFIXES.join('|')})`);
+const strippedToolPrefixRe = new RegExp(`^(?:${MCP_STRIPPED_TOOL_PREFIXES.join('|')})`);
+
 const mismatch = () => requestRefusal('Tool results do not match the paused CLI turn');
 export interface UsageTracker {
   record(usage: UsageCounts): void;
@@ -214,7 +220,7 @@ class Session {
     const validToolName = options?.identifierToolNames ? /^[A-Za-z_]\w{0,57}$/ : /^[\w-]{1,58}$/;
     this.tools = allowed.map(({ function: fn }, index) => {
       // Leave room for the prefix the CLI adds before passing names to the model.
-      const name = fn.name.length <= (options?.maxToolNameLength ?? 58) && validToolName.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
+      const name = fn.name.length <= (options?.maxToolNameLength ?? 58) && validToolName.test(fn.name) && !reservedToolPrefixRe.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
       return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
@@ -393,7 +399,7 @@ class Session {
           ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
       }));
       server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-        const name = params.name.replace(/^(?:mcp__grunt__|grunt-)/, '');
+        const name = params.name.replace(strippedToolPrefixRe, '');
         return { content: [{ type: 'text', text: await this.callTool(name, params.arguments ?? {}) }] };
       });
       try {

@@ -602,16 +602,38 @@ const streamOptionsBeforeRe = /(?:unknown|unrecognized|unsupported|unexpected|in
 const streamOptionsAfterRe = /\b(?:stream_options(?:\.include_usage)?|include_usage)\b[^\n.{}]{0,60}(?:unknown|unrecognized|unsupported|unexpected|invalid|forbidden|disallowed|extra(?:\s+inputs?)?|additional\s+propert(?:y|ies)|not\s+(?:permitted|allowed|supported)|does\s+not\s+support|cannot\s+(?:be\s+used|use)|rejected?)/i;
 const structuredPolicyCodeRe = /^(?:content[ _-](?:policy(?:[ _-](?:refused|violation))?|filter(?:ed)?|safety)|prompt[ _-]policy(?:[ _-](?:refused|violation))?|ContentFilterError|PolicyError|policy[ _-](?:refused|violation))$/i;
 
+const policyTargetRe = /(?:prompt|content)[ _-]policy\b/;
+const policySubjectNounRe = /(?:request|prompt|message|input|submission)/;
+const policyRefusalVerbRe = /(?:refus(?:al|e[ds]?|ing)|block(?:ed|ing|s)?|reject(?:ed|ing|s)?|den(?:y|ies|ied)|prohibit(?:ed|ing|s)?|disallow(?:ed|ing|s)?)/;
+const policyBreachRe = new RegExp(
+  `(?:(?:violat(?:e|ed|es|ing|ion)|breach(?:e[ds]|ing)?)(?:\\s+of)?\\s+|in\\s+breach\\s+of\\s+|(?:does\\s+not|doesn't|did\\s+not|didn't|failed\\s+to)\\s+comply\\s+with\\s+|non[- ]?complian(?:t|ce)\\s+with\\s+|against\\s+)(?:the\\s+|our\\s+|this\\s+|a\\s+)?${policyTargetRe.source}`,
+  'i'
+);
+const policyOutcomeRe = new RegExp(
+  `\\b(?:prompt|content)[ _-]policy[ _-]+(?:violation|violated|breach|breached|refusal|refused|blocked|rejected|denied|prohibits|disallows)\\b`,
+  'i'
+);
+const requestPolicyRefusalRe = new RegExp(
+  `\\b(?:${policySubjectNounRe.source}[^\\n.;,{}]{0,30}\\b${policyRefusalVerbRe.source}`
+  + `|${policyRefusalVerbRe.source}[^\\n.;,{}]{0,20}\\b${policySubjectNounRe.source})\\b`
+  + `[^\\n.;,{}]{0,40}\\b(?:by|under|due\\s+to|for|because)\\b[^\\n.;,{}]{0,40}\\b${policyTargetRe.source}`,
+  'i'
+);
+const directPolicyPassiveRe = new RegExp(
+  `(?:^|[:.\\n]\\s*|\\b(?:was|is)\\s+)(?:refused|blocked|rejected|denied)\\s+(?:by|under|due\\s+to)\\s+(?:the\\s+|our\\s+|this\\s+)?${policyTargetRe.source}`,
+  'i'
+);
+
 export function hasPromptPolicySignal(value: unknown): boolean {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
+  return /\b(?:ContentFilterError|PolicyError|content[ _-]filter(?:ed)?)\b/i.test(text)
+    || policyBreachRe.test(text)
+    || policyOutcomeRe.test(text)
+    || requestPolicyRefusalRe.test(text)
+    || directPolicyPassiveRe.test(text)
     || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
-    || /^content_policy$/i.test(text.trim())
-    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
-}
-
-export interface StreamOptionsRejectionOptions {
-  hasExtraPolicySignal?: (value: unknown) => boolean;
+    || /^(?:content|prompt)_policy$/i.test(text.trim())
+    || /"(?:code|type)"\s*:\s*"(?:content|prompt)_policy"/i.test(text);
 }
 
 function matchesStreamOptionsMessage(text: string): boolean {
@@ -623,11 +645,9 @@ function matchesStreamOptionsMessage(text: string): boolean {
  * rather than refusing a prompt policy or echoing user text.
  */
 export function isStreamOptionsRejection(
-  prefix: Pick<ResponsePrefix, 'text' | 'json' | 'complete' | 'isJsonContentType'>,
-  options?: StreamOptionsRejectionOptions
+  prefix: Pick<ResponsePrefix, 'text' | 'json' | 'complete' | 'isJsonContentType'>
 ): boolean {
-  const isPolicySignal = (value: unknown): boolean =>
-    hasPromptPolicySignal(value) || (options?.hasExtraPolicySignal?.(value) ?? false);
+  const isPolicySignal = (value: unknown): boolean => hasPromptPolicySignal(value);
   const isStructuredPolicyCode = (value: string): boolean => {
     const trimmed = value.trim();
     return structuredPolicyCodeRe.test(trimmed) || isPolicySignal(trimmed);
@@ -689,7 +709,6 @@ export interface StreamOptionsFallbackOptions {
   maxInspectBytes?: number | undefined;
   signal?: AbortSignal | undefined;
   ignoreBOM?: boolean | undefined;
-  rejectionOptions?: StreamOptionsRejectionOptions | undefined;
 }
 
 export async function fetchWithStreamOptionsFallback(
@@ -701,7 +720,7 @@ export async function fetchWithStreamOptionsFallback(
     ...(options.signal ? { signal: options.signal } : {}),
     ...(options.ignoreBOM !== undefined ? { ignoreBOM: options.ignoreBOM } : {})
   }).catch(() => undefined);
-  if (inspected && isStreamOptionsRejection(inspected, options.rejectionOptions)) {
+  if (inspected && isStreamOptionsRejection(inspected)) {
     void inspected.cancel();
     return { response: await options.send(false) };
   }

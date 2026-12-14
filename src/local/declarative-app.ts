@@ -48,7 +48,7 @@ import {
   isPtyNativeToolRequest,
   ptyMcpProxyOptions
 } from './declarative-app-pty.js';
-import { classifyCliError, getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
+import { getByDotPath, McpSessionManager, stripTerminalAnsi } from './declarative-app-session.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
@@ -547,7 +547,7 @@ export class DeclarativeApp implements Source {
               hasProjectInstructions: ws.hasProjectInstructions,
               dispatch,
               retainWorkspace: () => { retained = true; },
-              classify: sample => classifyCliError(this.id, sample, transport.errors)
+              classify: sample => this.pty.classifyCliError(sample, transport.errors)
             });
           } finally {
             if (!retained) await rm(ws.reqDir, { recursive: true, force: true }).catch(() => {});
@@ -612,7 +612,7 @@ export class DeclarativeApp implements Source {
               ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
               backend
             });
-            if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
+            if (res.code !== 0) throw this.pty.classifyCliError(res.stdout + '\n' + res.stderr, transport.errors);
             return extractOneshotReply(res.stdout, transport.output);
           };
           dispatch();
@@ -664,7 +664,7 @@ export class DeclarativeApp implements Source {
             ...(endpoint ? { liveness: endpoint.liveness } : {}),
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
-            ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
+            ...(transport.errors ? { classifyError: sample => this.pty.classifyCliError(sample, transport.errors) } : {}),
             onUsageStart: id => {
               if (!dispatched) return;
               if (endpoint?.beginUsage) {
@@ -701,7 +701,7 @@ export class DeclarativeApp implements Source {
               if (!dispatched) return;
               const diagnostic = acpDiagnosticError(this.id, sample);
               if (diagnostic || !transport.errors) return diagnostic;
-              const error = classifyCliError(this.id, sample, transport.errors);
+              const error = this.pty.classifyCliError(sample, transport.errors);
               return error.code === 'upstream' ? undefined : error;
             },
             spawnChild: () => child

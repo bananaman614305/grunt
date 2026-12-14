@@ -101,9 +101,13 @@ export interface AcpClientOptions {
   liveness?: () => ProviderLiveness | undefined;
 }
 
-function killGroup(child: ChildProcess) {
-  if (process.platform === 'win32') { try { child.kill('SIGKILL'); } catch { /* Already exited. */ } }
-  else killProcessGroup(child.pid, 'SIGKILL');
+// On Windows, child.kill avoids process.kill on exited PIDs that may be reused.
+function terminateChild(child: ChildProcess) {
+  if (process.platform === 'win32') {
+    try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
+  } else {
+    killProcessGroup(child.pid, 'SIGKILL');
+  }
 }
 
 /** Shared newline-delimited JSON-RPC 2.0 ACP client over stdio. Never exposes stderr or raw protocol text. */
@@ -130,7 +134,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     failure ??= error;
     for (const operation of pending.values()) operation.reject(error);
     pending.clear();
-    killGroup(child);
+    terminateChild(child);
   };
   const abort = () => fail(options.signal.reason);
   const timer = options.timeoutMs === false ? undefined : setTimeout(
@@ -296,7 +300,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       if (!closed) {
         expectedClose = true;
         child.stdin?.end();
-        killGroup(child);
+        terminateChild(child);
       }
       await exited;
     }

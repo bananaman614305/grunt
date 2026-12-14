@@ -1,7 +1,7 @@
 import type { DeclarativeAppAdapter, DeclarativeAppTransport } from '../registry.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
-import type { Completion, ModelRequest, UsageCounts } from './source-contract.js';
+import type { Completion, ModelRequest, SourceError, UsageCounts } from './source-contract.js';
 
 export type PtyTransportConfig = Extract<DeclarativeAppTransport, { type: 'pty-tui' }>;
 
@@ -45,6 +45,7 @@ export interface ProviderRuntimeHook {
   mcpProxyOptions?(appId: string): McpToolProxyOptions | undefined;
   augmentAdapter?(adapter: DeclarativeAppAdapter): void;
   replaysHistory?(adapter: DeclarativeAppAdapter): boolean;
+  classifyCliError?(id: string, sample: string): SourceError | undefined;
   prepareTurn?(options: {
     adapter: DeclarativeAppAdapter;
     request: ModelRequest;

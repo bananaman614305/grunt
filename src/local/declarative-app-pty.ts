@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { DeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppErrorPatterns } from '../registry.js';
 import {
   readAppHomeOutput,
   registerAppTransport,
@@ -45,7 +45,8 @@ export async function runTui(
   prompt: string,
   signal: AbortSignal,
   dispatch: () => void,
-  fallbackTimeoutMs?: number
+  fallbackTimeoutMs?: number,
+  hooks: readonly ProviderRuntimeHook[] = DEFAULT_PROVIDER_RUNTIME_HOOKS
 ): Promise<string> {
   if (terminalPasteText(prompt) !== prompt) {
     throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
@@ -83,7 +84,7 @@ export async function runTui(
     }
     return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
   };
-  const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors);
+  const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors, hooks);
   try {
     unregister = registerAppTransport(paths, stop);
     const startup = performance.now();
@@ -157,7 +158,7 @@ export async function runTui(
         }
       }
       if (reportedError !== undefined) {
-        const classified = classifyCliError(id, reportedError, transport.errors);
+        const classified = classifyCliError(id, reportedError, transport.errors, hooks);
         throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
       }
       if (idle >= settle || state.exited) {
@@ -312,6 +313,10 @@ export class PtyMcpAppTransport {
     return this.hooks.some(hook => hook.replaysHistory?.(adapter) === true);
   }
 
+  classifyCliError(sample: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
+    return classifyCliError(this.id, sample, patterns, this.hooks);
+  }
+
   prepareTurn(options: {
     adapter: DeclarativeAppAdapter;
     request: ModelRequest;
@@ -402,7 +407,8 @@ export class PtyMcpAppTransport {
           tuiOptions.prompt,
           tuiOptions.signal,
           options.dispatch,
-          fallbackTimeoutMs
+          fallbackTimeoutMs,
+          this.hooks
         );
 
         const startHttpMcpSession = (launch: (endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>) =>

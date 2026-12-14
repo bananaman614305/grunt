@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it, expect, vi } from 'vitest';
 import { AntseedVikey } from './antseed-vikey.js';
+import { createLocalApp } from './api.js';
 import { Kilo, KILO_BEAM, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setup } from './setup.js';
 import { configure } from './source-factory.js';
 import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
+import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
@@ -141,6 +143,67 @@ it.each([[seller, 'address', 720], [seller, 'stake_required', undefined], ['othe
     await expect(new AntseedVikey({ fetcher }).complete(req, signal)).rejects.toMatchObject({ code: 'quota', retryAfter });
   }
 );
+
+it('forwards tool_choice and rejects oversized JSON bodies in AntseedVikey', async () => {
+  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(Response.json({
+      model: vik,
+      choices: [{ finish_reason: 'tool_calls', message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }]
+    }, { headers: priceHeaders }))
+    .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } }))
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { ...priceHeaders, 'content-length': String(5 * 1024 * 1024) } }));
+  const source = new AntseedVikey({ fetcher });
+  const reply = await source.complete({ ...req, tools: [tool], expectedFunctionCall: { name: 'read_file' } }, signal);
+  expect(reply.calls).toEqual([{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]);
+  const sentBody = JSON.parse(String(fetcher.mock.calls[1]![1]?.body));
+  expect(sentBody.tool_choice).toEqual({ type: 'function', function: { name: 'read_file' } });
+  await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'upstream' });
+  await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'response_body' } });
+});
+
+it('preserves reasoning-token usage on tool replies and keeps quota-shaped assistant text through the API', async () => {
+  const quotaText = 'Quota exceeded\nYour API key has exhausted its quota.';
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(Response.json({
+      model: vik,
+      choices: [{ finish_reason: 'tool_calls', message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }],
+      usage: { prompt_tokens: 10, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 7 } }
+    }, { headers: priceHeaders }))
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(Response.json({
+      model: vik,
+      choices: [{ finish_reason: 'stop', message: { content: quotaText } }],
+      usage: { prompt_tokens: 8, completion_tokens: 9 }
+    }, { headers: priceHeaders }));
+  const source = new AntseedVikey({ fetcher });
+  const app = createLocalApp(new Sources([source]));
+
+  const toolRes = await app.request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-cwd': '/tmp' },
+    body: JSON.stringify({
+      model: 'antseed-vikey',
+      messages: [{ role: 'user', content: 'hello' }],
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }]
+    })
+  });
+  expect(toolRes.status).toBe(200);
+  const toolBody = await toolRes.json();
+  expect(toolBody.choices[0].message.tool_calls).toHaveLength(1);
+  expect(toolBody.usage.completion_tokens_details).toEqual({ reasoning_tokens: 7 });
+
+  const textRes = await app.request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-cwd': '/tmp' },
+    body: JSON.stringify({ model: 'antseed-vikey', messages: [{ role: 'user', content: 'say quota' }] })
+  });
+  expect(textRes.status).toBe(200);
+  expect((await textRes.json()).choices[0].message.content).toBe(quotaText);
+});
 
 it('uses a validated Kilo model pool in setup and inference when Particle is absent', async () => {
   const promoted = 'example/promoted:free';

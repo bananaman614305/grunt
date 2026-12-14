@@ -1,11 +1,10 @@
 import { providerLiveness } from './provider-liveness.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { userTurns } from './harness.js';
 import { executable } from './multiplexer.js';
-import { killProcessGroup } from './process-utils.js';
+import { runProcessGroup } from './process-utils.js';
 import { preventReplay, replayTimeout, SourceError } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
@@ -24,35 +23,27 @@ export class Codex {
     signal.throwIfAborted();
     const binary = await executable('codex');
     signal.throwIfAborted();
-    return await new Promise<string>((resolve, reject) => {
-      // A private process group lets cancellation reach Codex's own children.
-      const child = spawn(binary, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-      let stdout = '', stderr = '', oversized = false;
-      let force: ReturnType<typeof setTimeout> | undefined;
-      const abort = () => { killProcessGroup(child.pid, 'SIGTERM'); force ??= setTimeout(() => killProcessGroup(child.pid), 1000); };
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-      child.stdout.on('data', (chunk: Buffer) => {
-        if (input && chunk.length) providerLiveness()?.activity();
-        stdout += chunk.toString();
-        if (stdout.length > 8 * 1024 * 1024) { oversized = true; stdout = ''; killProcessGroup(child.pid); }
+    let result;
+    try {
+      result = await runProcessGroup(binary, args, {
+        ...(cwd ? { cwd } : {}),
+        ...(input !== undefined ? { input } : {}),
+        signal,
+        onStdout: chunk => {
+          if (input !== undefined && chunk.length) providerLiveness()?.activity();
+        }
       });
-      child.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-65536); });
-      child.stdin.on('error', () => {});
-      child.stdin.end(input);
-      child.once('error', () => {
-        signal.removeEventListener('abort', abort); if (force) clearTimeout(force);
-        reject(new SourceError('not_installed', 'Codex CLI could not start. Install Codex, then run: codex login'));
-      });
-      child.once('close', code => {
-        signal.removeEventListener('abort', abort); if (force) clearTimeout(force);
-        // A wrapper may exit before its children; reap only the group we launched.
-        if (signal.aborted || oversized) killProcessGroup(child.pid);
-        if (signal.aborted) reject(new SourceError('timeout', 'Codex request timed out or was cancelled'));
-        else if (code !== 0 || oversized) reject(failure(stdout + stderr));
-        else resolve(stdout + (args[0] === 'login' ? stderr : ''));
-      });
-    });
+    } catch {
+      signal.throwIfAborted();
+      throw new SourceError('not_installed', 'Codex CLI could not start. Install Codex, then run: codex login');
+    }
+    if (result.aborted || result.timedOut || signal.aborted) {
+      throw new SourceError('timeout', 'Codex request timed out or was cancelled');
+    }
+    if (result.code !== 0 || result.oversized) {
+      throw failure(result.stdout + result.stderr);
+    }
+    return result.stdout + (args[0] === 'login' ? result.stderr : '');
   }
   async available() {
     try { return /Logged in using ChatGPT/i.test(await this.run(['login', 'status'], undefined, AbortSignal.timeout(10000))); }

@@ -1,4 +1,5 @@
 import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { providerLiveness } from './provider-liveness.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readBoundedJson, ResponseTooLarge } from './http-transport.js';
@@ -169,7 +170,7 @@ export class Pollinations implements Source {
     return this.track(this.completeOnce(request, caller));
   }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(this.options.timeout ?? 180000)])]);
     try {
       signal.throwIfAborted();
       if (request.imageInput) throw new SourceError('refused', 'Pollinations supports text inputs through this route');

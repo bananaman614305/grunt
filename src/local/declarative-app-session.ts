@@ -4,7 +4,7 @@ import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-too
 import type { McpToolEndpoint, McpToolProxyOptions, NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { hasFreebuffCliRefusal } from './declarative-app-freebuff.js';
+import type { ProviderRuntimeHook } from './declarative-app-hook.js';
 import { SourceError, preventReplay } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 
@@ -24,9 +24,18 @@ export function getByDotPath(root: unknown, path: string, allowArrays = false): 
   return cur;
 }
 
-export function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
+export function classifyCliError(
+  id: string,
+  combined: string,
+  patterns?: DeclarativeAppErrorPatterns,
+  hooks?: readonly ProviderRuntimeHook[]
+): SourceError {
   const sample = stripTerminalAnsi(combined).slice(0, 16384);
-  if (hasPromptPolicySignal(sample) || hasFreebuffCliRefusal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
+  for (const hook of hooks ?? []) {
+    const classified = hook.classifyCliError?.(id, sample);
+    if (classified) return classified;
+  }
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
@@ -180,13 +189,10 @@ export class McpSessionManager {
         if (mcp === 'copilot-http') {
           return reply(await withCopilotMcpConfig(options.reqDir, options.visibleWork, endpoint, lifetime, options.run));
         }
-        if (typeof mcp !== 'object') {
-          throw new SourceError('upstream', 'MCP entry does not match its transport');
-        }
-        if (mcp.type === 'config-file') {
+        if (typeof mcp === 'object' && mcp.type === 'config-file') {
           return reply(await withMcpConfigFile(options.reqDir, mcp.path, endpoint, lifetime, runSignal => options.run([], runSignal)));
         }
-        throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
+        throw new SourceError('upstream', 'MCP entry does not match its transport');
       }, cleanupOnce);
     } catch (error) {
       return cleanupOnce().then(() => Promise.reject(error));
