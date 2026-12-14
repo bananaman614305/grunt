@@ -1,3 +1,4 @@
+import * as squireConnect from './squire-connect.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, RuncrateVerificationError, readRuncrateGrant, writeRuncrateGrant, readZroGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -1251,4 +1252,19 @@ it('materializes a direct local vault grant from Squire passkey-approved credent
   const error = await squire.materializeDirectVaultGrant('beatapi', 'vault://beatapi', { directory }).then(() => null, e => e as Error);
   expect(error?.message).toContain('Could not export beatapi key to local Grunt vault');
   expect(error?.message).not.toContain(secret);
+});
+
+it('exports the remote key over an existing local entry in the selected config directory', async () => {
+  const selected = await mkdtemp(join(directory, 'selected-'));
+  vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+  await writeVaultEntry('groq', { api_key: 'sk-existing', origin: 'https://api.groq.com', source: 'squire' }, selected);
+  const call = vi.fn(async (name: string) => name === 'list_credentials'
+    ? { credentials: [{ service: 'groq', reference: 'vault://groq', field_names: ['api_key'] }] }
+    : { status: 'credential_fetched', fields: { api_key: 'sk-replacement' } });
+  const connect = vi.spyOn(squireConnect, 'connectSignupBrowser').mockResolvedValue({
+    state: 'existing', openSession: vi.fn(), openVault: async () => ({ call, close: vi.fn() })
+  });
+  await vaultCommand(['export', 'groq'], { env: { GRUNT_CONFIG_DIR: selected }, log: vi.fn() });
+  expect(connect).toHaveBeenCalledWith(expect.objectContaining({ directory: selected }));
+  expect(await readVaultEntry('groq', selected)).toMatchObject({ api_key: 'sk-replacement' });
 });

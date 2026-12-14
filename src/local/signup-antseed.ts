@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { readBoundedText } from './http-transport.js';
 import { killProcessGroup } from './process-utils.js';
-import { object } from './selected-chat.js';
+import { asRecord } from './plain-object.js';
 import { logRecoveredError } from './debug-log.js';
 import { resolveNpmCommand } from './isolated-npm.js';
 import { withNamedLock } from './vault.js';
@@ -159,15 +159,15 @@ export class SignupAntseed {
     };
     try {
       const [catalog, directory] = await Promise.all([read('/v1/models'), read('/_antseed/peers')]);
-      const listings = object(catalog).data;
-      const peers = Array.isArray(directory) ? directory : object(directory).peers;
+      const listings = asRecord(catalog)?.data;
+      const peers = Array.isArray(directory) ? directory : asRecord(directory)?.peers;
       if (!Array.isArray(listings) || !Array.isArray(peers)) return;
       return seeds.flatMap(({ seller, model }) => {
-        const matching = peers.map(object).filter(peer => peer.displayName === seller);
+        const matching = peers.map(asRecord).filter(peer => peer?.displayName === seller);
         const peerId = matching.length === 1 ? matching[0]?.peerId : undefined;
         if (typeof peerId !== 'string' || !/^[a-f0-9]{40}$/i.test(peerId)) return [];
-        const verified = listings.map(object).flatMap(entry => Array.isArray(entry.peers) ? entry.peers.map(object) : [])
-          .find(offer => offer.peerId === peerId && offer.serviceId === model && offer.type === 'text'
+        const verified = listings.map(asRecord).flatMap(entry => Array.isArray(entry?.peers) ? entry.peers.map(asRecord) : [])
+          .find(offer => offer?.peerId === peerId && offer.serviceId === model && offer.type === 'text'
             && offer.inputUsdPerMillion === 0 && offer.outputUsdPerMillion === 0 && (offer.cachedInputUsdPerMillion ?? 0) === 0);
         return verified ? [{ model, endpoint: endpoint + '/v1/chat/completions', headers: { 'x-antseed-pin-peer': peerId } }] : [];
       });

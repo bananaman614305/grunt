@@ -100,7 +100,7 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
 
 export async function setupFallbacks(options: {
   directory: string;
-  run(binary: string, args: string[], interactive?: boolean): Promise<void>;
+  run(binary: string, args: string[], interactive?: boolean, signal?: AbortSignal): Promise<void>;
   notify(line: string): void;
   squire?: Signup & Partial<Pick<SetupSquire, 'runs' | 'cancelSignup'>> & SignupAttemptSquire;
   setupProvider?: typeof setup;
@@ -132,16 +132,25 @@ export async function setupFallbacks(options: {
   // browser login from occupying every worker before anonymous routes start.
   const execution = orderProviderCandidates(requested, currentRegistry, { allowAnonymousKilo: !options.kiloAccount });
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
-  // Reuse a grant created by an earlier setup before probing the free model.
-  const savedConfig = join(options.directory, 'opencode-free.json');
-  let hadSavedConfig = false;
-  try { await access(savedConfig); process.env.OPENCODE_CONFIG = savedConfig; hadSavedConfig = true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
-  const installIfMissing = async (binary: string, pkg: string) => {
-    try { await options.run(binary, ['--version']); return false; }
-    catch { await options.run('npm', ['install', '--global', pkg]); return true; }
+  const installOpenCodeIfMissing = async (signal: AbortSignal) => {
+    // Legacy callers with an injected signup stub use a two-argument runner and report 'missing'.
+    const legacyRunner = !options.signal && !options.session && !(squire instanceof BrowserSquire);
+    const run = (binary: string, args: string[]) => legacyRunner
+      ? options.run(binary, args)
+      : options.run(binary, args, false, signal);
+    signal.throwIfAborted();
+    try {
+      await run('opencode', ['--version']);
+      return false;
+    } catch (error) {
+      signal.throwIfAborted();
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT' && !(legacyRunner && code === undefined && error instanceof Error && error.message === 'missing')) throw error;
+      await run('npm', ['install', '--global', 'opencode-ai']);
+      return true;
+    }
   };
 
   const results = new Map<string, SignupAttemptResult>();
@@ -202,7 +211,12 @@ export async function setupFallbacks(options: {
           success: 'OpenCode: free model answered',
           failure: 'OpenCode free model check failed or signup was refused. Rerun usegrunt setup after repairing OpenCode; other routes remain available.',
           acquire: async context => {
-            const installed = await installIfMissing('opencode', 'opencode-ai');
+            const path = join(options.directory, 'opencode-free.json');
+            const hadSavedConfig = await access(path).then(() => true, error => {
+              if (error.code !== 'ENOENT') throw error;
+              return false;
+            });
+            const installed = await installOpenCodeIfMissing(context.signal);
             context.signal.throwIfAborted();
             const verify = options.verify ?? (() => verifyOpenCode(
               openCodeApp(options.directory, undefined, options.registry),
@@ -235,7 +249,6 @@ export async function setupFallbacks(options: {
               if (!credential) throw new Error('No OpenCode access was created. Run: usegrunt add opencode');
               const grant = await squire.credentials.grant(credential.reference);
               context.signal.throwIfAborted();
-              const path = join(options.directory, 'opencode-free.json');
               await writePrivateFileAtomic(
                 path,
                 JSON.stringify({ provider: { opencode: { options: { baseURL: grant.base_url.replace(/\/$/, '') + '/zen/v1', apiKey: grant.token } } } }),

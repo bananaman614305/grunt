@@ -85,12 +85,15 @@ it.each([
   expect(addGrant).toHaveBeenCalledWith(provider, { base_url: 'https://egress.squire.test/v1', token: 'synthetic-existing' });
 });
 
-it('opens the pinned Groq signup URL on the local native client', async () => {
+it('opens only configured signup URLs on the local native client', async () => {
   const fixture = await signupPlanner();
   try {
-    await fixture.squire.runs.start({ service: 'groq', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    const start = (service: string) => fixture.squire.runs.start({ service, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
+    await expect(start('groq')).resolves.toMatchObject({ decision: 'drop', reason: 'No signup URL configured' });
+    expect(fixture.openSession).not.toHaveBeenCalled();
+    await start('nvidia');
     expect(fixture.openSession).toHaveBeenCalledWith(expect.objectContaining({
-      url: 'https://console.groq.com/keys', captureDestination: expect.objectContaining({ kind: 'caller_sink' }),
+      url: 'https://build.nvidia.com/settings/api-keys', captureDestination: expect.objectContaining({ kind: 'caller_sink' }),
     }));
   } finally { await fixture.close(); }
 });

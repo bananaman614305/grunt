@@ -128,7 +128,7 @@ export async function captureVerificationState(cwd: string, artifactPaths: reado
     let st; try { st = await lstat(join(root, name)); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') { missingArtifacts.push(name); return; } throw e; }
     if (st.isSymbolicLink()) throw new Error('Verification artifacts cannot be symlinks.');
     if (st.isDirectory()) { const children = (await readdir(join(root, name))).sort(); witnesses.push({ name, children }); for (const child of children) await walk(name + '/' + child, depth + 1); }
-    else { const row = await read(name); if (row[1] === 'missing') throw new Error('Artifact disappeared while hashing.'); artifactFiles.push({ path: name, sha256: String(row[1]) }); if (artifactFiles.length > 4096) throw new Error('Verification artifact manifest exceeds4096 files.'); }
+    else { const row = await read(name); if (row[1] === 'missing') throw new Error('Artifact disappeared while hashing.'); artifactFiles.push({ path: name, sha256: String(row[1]) }); if (artifactFiles.length > 4096) throw new Error('Verification artifact manifest exceeds 4096 files.'); }
   };
   for (const path of normalizedArtifacts) { parseVerificationInput({ checkId: 'artifact', mode: 'scoped', artifactPaths: [path] }); await walk(path, 0); }
   for (const witness of witnesses) {
@@ -151,7 +151,7 @@ export function sameVerificationState(a: VerificationState, b: VerificationState
 function signingBody(receipt: VerificationReceipt) { const { signature: _signature, ...body } = receipt; return canonical(body); }
 /** Signing key belongs to a trusted host authority outside worker mounts; never store it with worker receipts. */
 export function signVerificationReceipt(receipt: VerificationReceipt, key: Uint8Array) {
-  if (key.byteLength < 32) throw new Error('Verification authority key needs at least256 bits.');
+  if (key.byteLength < 32) throw new Error('Verification authority key needs at least 256 bits.');
   return { ...receipt, signature: createHmac('sha256', key).update(signingBody(receipt)).digest('hex') };
 }
 export function authenticVerificationReceipt(receipt: VerificationReceipt, key: Uint8Array) {

@@ -170,6 +170,7 @@ const perchFiles = (directory: string) => [join(directory, 'perch', 'free-plan.j
  */
 const BUILT_IN_CREDENTIAL_DESCRIPTORS: Readonly<Record<string, ProviderCredentialDescriptor>> = {
   opencode: {
+    environmentKeys: ['OPENCODE_CONFIG', 'OPENCODE_AUTH_CONTENT'],
     files: directory => [
       join(directory, 'opencode-free.json'),
       opencodeNativeAuthPath(),
@@ -188,6 +189,7 @@ const BUILT_IN_CREDENTIAL_DESCRIPTORS: Readonly<Record<string, ProviderCredentia
   'mistral-vibe': { files: mistralVibeFiles, effectiveVersion: hashFiles(mistralVibeFiles) },
   perch: { files: perchFiles, effectiveVersion: hashFiles(perchFiles) },
   nous: {
+    refreshableFile: nousCredentialPath,
     files: directory => [nousCredentialPath(directory)],
     effectiveVersion: directory => readNousCredentialVersion(directory).catch(() => undefined),
     withLock: (directory, work, options) => withNousAuthStoreLock(directory, work, options)
@@ -614,8 +616,9 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     // the exact on-disk rejection record version it would supersede once admitted.
     const verifiedFingerprint = await installedCredentialFingerprint(id, directory).catch(() => undefined);
     const preVerifyEffectiveVersion = await readEffectiveCredentialVersion(id, directory).catch(() => undefined);
-    const verifiedOpencodeConfig = id === 'opencode' ? process.env.OPENCODE_CONFIG : undefined;
-    const verifiedOpencodeAuthContent = id === 'opencode' ? process.env.OPENCODE_AUTH_CONTENT : undefined;
+    const descriptor = credentialDescriptor(id);
+    const verifiedEnvironment = descriptor?.environmentKeys?.map(key => [key, process.env[key]] as const);
+    const refreshableFile = descriptor?.refreshableFile && resolve(descriptor.refreshableFile(directory));
     const credentialFiles = providerCredentialFiles(id, directory);
     const verifiedFileHashes = new Map<string, string | undefined>();
     for (const filePath of credentialFiles) {
@@ -718,13 +721,12 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         if (!(await tracker.writesStillCurrentUnlocked())) {
           return { ok: false, reason: 'credential changed during verification' };
         }
-        if (id === 'opencode' && (process.env.OPENCODE_CONFIG !== verifiedOpencodeConfig || process.env.OPENCODE_AUTH_CONTENT !== verifiedOpencodeAuthContent)) {
+        if (verifiedEnvironment?.some(([key, value]) => process.env[key] !== value)) {
           return { ok: false, reason: 'credential changed during verification' };
         }
         for (const [filePath, expectedHash] of verifiedFileHashes) {
-          // Nous Hermes may refresh its OAuth token in auth.json during verification;
-          // its exact dispatched version is verified against readEffectiveCredentialVersion below.
-          if (id === 'nous' && options.verify && dispatchVerifiedVersion !== undefined && filePath === resolve(nousCredentialPath(directory))) {
+          // A refreshed credential must still match the dispatched version below.
+          if (options.verify && dispatchVerifiedVersion !== undefined && filePath === refreshableFile) {
             continue;
           }
           const currentHash = hashFileBuffer(await readPrivateFileSnapshotUnlocked(filePath));
