@@ -2,7 +2,7 @@ name: fleet-signals
 on:
   push:
     branches: [main]
-    paths: ["workers/fleet-signals/**", "registry/adapters.json", ".github/workflows/fleet-signals.yml"]
+    paths: ["workers/fleet-signals/**", "registry/adapters.json", "registry/v5-apps.json", ".github/workflows/fleet-signals.yml"]
   workflow_dispatch:
 permissions:
   contents: read

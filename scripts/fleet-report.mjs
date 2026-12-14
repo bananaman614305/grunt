@@ -1,5 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { fleetQueries, normalizeFleet, renderAudit } from '../dist/fleet-report.js';
+import { POSTHOG_QUERY_URL } from './posthog-query.mjs';
 
 const args = process.argv.slice(2);
 const [mode, arg, items, output, local = '-'] = args;
@@ -12,7 +13,7 @@ if (mode === '--queries' && args.length === 2) {
   if (!key) throw new Error('Set POSTHOG_READ_KEY to a project-scoped query:read key');
   const raw = {};
   for (const [name, payload] of Object.entries(queries)) {
-    const response = await fetch('https://us.posthog.com/api/projects/440416/query/', {
+    const response = await fetch(POSTHOG_QUERY_URL, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
       headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)

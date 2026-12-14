@@ -249,3 +249,25 @@ it('retries a failed setup event before a newer one and delivers both', async ()
   await sent.exchange();
   expect(received.map((_, index) => setups(index))).toEqual([[1], [1], [2], []]);
 });
+
+it('drains in-flight install-id writes and aborts pending uploads on close before directory cleanup', async () => {
+  const dir = await directory('');
+  let startedFetch!: () => void;
+  const fetchStarted = new Promise<void>(resolve => { startedFetch = resolve; });
+  const sent = new PostHogTelemetry({
+    directory: dir,
+    env: { GRUNT_POSTHOG_KEY: KEY, GRUNT_POSTHOG_HOST: 'http://127.0.0.1:1' },
+    now: () => now,
+    listed: () => ['kilo'],
+    retired: () => false,
+    fetcher: (_input, init) => new Promise((_resolve, reject) => {
+      startedFetch();
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true });
+    })
+  });
+  void sent.exchange();
+  await fetchStarted;
+  await sent.close();
+  expect(await readFile(join(dir, 'registry-install'), 'utf8')).toMatch(/^[0-9a-f]{32}$/);
+  await rm(dir, { recursive: true });
+});

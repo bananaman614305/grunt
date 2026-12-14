@@ -162,6 +162,7 @@ it('runs the compiled harness in a source-free installed package without Git or 
     }
     // This fixed local runtime makes packaging behavior testable without compiling
     // the whole project or loading any provider modules in a child process.
+    await writeFile(join(root, 'dist/registry.js'), 'export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;');
     await writeFile(join(root, 'dist/local/source.js'), `export class SourceError extends Error { constructor(code, message) { super(message); this.code = code; } }
 export class Sources {
   constructor(sources) { this.sources = sources; }

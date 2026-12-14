@@ -57,8 +57,18 @@ export function filterActiveSavedProviderIds(
   );
 }
 
+export function isHybridAnonymousProvider(id: string): boolean {
+  return id === 'kilo';
+}
+
+export function isPublicContextProvider(id: string, registry: Registry): boolean {
+  if (id === 'freepi') return true;
+  const entry = registry.adapters.find(adapter => adapter.id === id);
+  return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
+}
+
 function isAnonymousAdapter(id: string, adapter: Adapter | undefined, allowAnonymousKilo: boolean): boolean {
-  if (id === 'kilo') return allowAnonymousKilo;
+  if (isHybridAnonymousProvider(id)) return allowAnonymousKilo;
   if (id === 'opencode') return true;
   if (isDeclarativeAdapter(adapter) && adapter.declarative.anonymousGateway !== undefined) return true;
   if (isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.auth.type === 'none') return true;

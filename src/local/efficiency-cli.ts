@@ -33,7 +33,7 @@ export async function efficiencyCommand(args: string[], dependencies: Efficiency
   try {
     report = await fetchBoundedJson(url.href, dependencies.fetcher ?? fetch, 16 * 1024 * 1024, undefined, { timeoutMs: 5000 }) as DiagnosticMetrics;
   } catch (error) {
-    if (error instanceof Error && error.message === 'Response exceeded size bound') {
+    if (error instanceof Error && error.message === 'Response body too large') {
       throw new Error('Efficiency report exceeds the bounded output size');
     }
     if (error instanceof SyntaxError) throw error;

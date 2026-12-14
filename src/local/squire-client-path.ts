@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, 
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -369,11 +369,11 @@ export function sanitizeSquireEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   );
 }
 
-async function assertOwnedPrivateDir(dirPath: string): Promise<void> {
-  const info = await lstat(dirPath);
-  if (!info.isDirectory() || info.isSymbolicLink() || !hasOwnerMode(info, 0o700)) {
-    throw new Error(`Managed Squire runtime directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`);
-  }
+function assertOwnedPrivateDir(dirPath: string, create = false): Promise<void> {
+  return ensurePrivateDirectory(dirPath, {
+    create,
+    message: `Managed Squire runtime directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`
+  });
 }
 
 async function assertOwnedNonWritableDir(dirPath: string): Promise<void> {
@@ -388,15 +388,6 @@ async function assertOwnedNonWritableFile(filePath: string): Promise<void> {
   if (!info.isFile() || info.isSymbolicLink() || !hasOwnerMode(info, 0o000, 0o022)) {
     throw new Error(`Managed Squire package file is unsafe. Run: ${privateFileFixCommand(filePath)}`);
   }
-}
-
-async function ensurePrivateDir(dirPath: string): Promise<void> {
-  try {
-    await mkdir(dirPath, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  await assertOwnedPrivateDir(dirPath);
 }
 
 async function readManifestFromPackageDir(packageDir: string, strictOwned: boolean): Promise<{ name?: unknown; version?: unknown }> {
@@ -414,30 +405,20 @@ async function readManifestFromPackageDir(packageDir: string, strictOwned: boole
 }
 
 async function readManagedNodeAbi(versionDir: string): Promise<SquireNodeAbi | undefined> {
-  const abiPath = join(versionDir, SQUIRE_ABI_FILENAME);
-  let file: Awaited<ReturnType<typeof openPrivateFile>>;
   try {
-    file = await openPrivateFile(abiPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return undefined;
-  }
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > MAX_ABI_BYTES) return undefined;
-    const raw = JSON.parse(await file.readFile('utf8')) as Record<string, unknown>;
+    const raw = await readPrivateJson(join(versionDir, SQUIRE_ABI_FILENAME), { maxBytes: MAX_ABI_BYTES });
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-    if (typeof raw.nodeModulesVersion !== 'string' || !raw.nodeModulesVersion) return undefined;
-    if (typeof raw.platform !== 'string' || !raw.platform) return undefined;
-    if (typeof raw.arch !== 'string' || !raw.arch) return undefined;
+    const record = raw as Record<string, unknown>;
+    if (typeof record.nodeModulesVersion !== 'string' || !record.nodeModulesVersion) return undefined;
+    if (typeof record.platform !== 'string' || !record.platform) return undefined;
+    if (typeof record.arch !== 'string' || !record.arch) return undefined;
     return {
-      nodeModulesVersion: raw.nodeModulesVersion,
-      platform: raw.platform as NodeJS.Platform,
-      arch: raw.arch
+      nodeModulesVersion: record.nodeModulesVersion,
+      platform: record.platform as NodeJS.Platform,
+      arch: record.arch
     };
   } catch {
     return undefined;
-  } finally {
-    await file.close();
   }
 }
 
@@ -659,34 +640,18 @@ async function readUpdateState(directory: string): Promise<SquireUpdateState | u
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
   try {
     await assertOwnedPrivateDir(runtimeRoot);
-  } catch {
-    return undefined;
-  }
-  let file: Awaited<ReturnType<typeof openPrivateFile>>;
-  try {
-    file = await openPrivateFile(
-      join(runtimeRoot, STATE_FILENAME),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-    );
-  } catch {
-    return undefined;
-  }
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > MAX_STATE_BYTES) return undefined;
-    const raw = JSON.parse(await file.readFile('utf8')) as Record<string, unknown>;
+    const raw = await readPrivateJson(join(runtimeRoot, STATE_FILENAME), { maxBytes: MAX_STATE_BYTES });
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const record = raw as Record<string, unknown>;
     const state: SquireUpdateState = {};
-    if (typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt)) state.checkedAt = raw.checkedAt;
-    if (typeof raw.failedAt === 'number' && Number.isFinite(raw.failedAt)) state.failedAt = raw.failedAt;
-    if (typeof raw.latestVersion === 'string') state.latestVersion = raw.latestVersion;
-    if (typeof raw.activeVersion === 'string') state.activeVersion = raw.activeVersion;
-    if (typeof raw.nodeModulesVersion === 'string') state.nodeModulesVersion = raw.nodeModulesVersion;
+    if (typeof record.checkedAt === 'number' && Number.isFinite(record.checkedAt)) state.checkedAt = record.checkedAt;
+    if (typeof record.failedAt === 'number' && Number.isFinite(record.failedAt)) state.failedAt = record.failedAt;
+    if (typeof record.latestVersion === 'string') state.latestVersion = record.latestVersion;
+    if (typeof record.activeVersion === 'string') state.activeVersion = record.activeVersion;
+    if (typeof record.nodeModulesVersion === 'string') state.nodeModulesVersion = record.nodeModulesVersion;
     return state;
   } catch {
     return undefined;
-  } finally {
-    await file.close();
   }
 }
 
@@ -694,7 +659,7 @@ async function writeUpdateState(directory: string, state: SquireUpdateState): Pr
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
-    await ensurePrivateDir(runtimeRoot);
+    await assertOwnedPrivateDir(runtimeRoot, true);
     await writeAtomicPrivateFileUnlocked(join(runtimeRoot, STATE_FILENAME), JSON.stringify(state) + '\n', { createDirectory: false });
   } catch {
     // Cooldown metadata is best-effort; never break embedded signup if writing state fails.
@@ -806,9 +771,9 @@ async function installManagedVersion(
 
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
-  await ensurePrivateDir(runtimeRoot);
+  await assertOwnedPrivateDir(runtimeRoot, true);
   const versionsDir = join(runtimeRoot, VERSIONS_DIR);
-  await ensurePrivateDir(versionsDir);
+  await assertOwnedPrivateDir(versionsDir, true);
 
   const targetDir = join(versionsDir, targetVersion);
   const existing = await verifyManagedVersionDir(targetDir, targetVersion, abi);

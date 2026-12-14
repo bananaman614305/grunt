@@ -1,6 +1,7 @@
-import { DiagnosticInputError } from './diagnostic-types.js';
+import { applyDiagnosticUsage, DiagnosticInputError, emptyDiagnosticUsageCounters, reconcileDiagnosticUsage } from './diagnostic-types.js';
 import type { Client, InValue, Transaction } from '@libsql/client';
-import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary } from './diagnostic-types.js';
+import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, DiagnosticUsageCounters, DiagnosticUsageSnapshot } from './diagnostic-types.js';
+export type { DiagnosticUsageSnapshot } from './diagnostic-types.js';
 
 export const DIAGNOSTIC_METRIC_HOUR_MS = 3600000;
 /** Non-cumulative bucket upper bounds. The last bucket represents > 1 hour. */
@@ -15,11 +16,9 @@ export interface DiagnosticMetricDimensions {
   runtimeVersion?: string; source?: string; outcome?: DiagnosticEvent['outcome']; errorCode?: DiagnosticEvent['errorCode'];
   stage?: DiagnosticEvent['stage']; workDisposition?: DiagnosticEvent['workDisposition']; failureReason?: DiagnosticEvent['failureReason'];
 }
-export interface DiagnosticMetricBucket {
+export interface DiagnosticMetricBucket extends DiagnosticUsageCounters {
   hour: number; dimensions: DiagnosticMetricDimensions; count: number;
   durationCount: number; durationSumMs: number; durationMaxMs: number; durationHistogram: number[];
-  inputTokens: number; cachedInputTokens: number; uncachedInputTokens: number; outputTokens: number; reasoningTokens: number;
-  unknownInput: number; unknownCachedInput: number; unknownOutput: number; unknownReasoning: number;
 }
 export interface DiagnosticMetrics {
   version: 1; streamId: string | null; window: { since: number; until: number; alignedSince: number; alignedUntil: number };
@@ -37,6 +36,32 @@ export const diagnosticMetricSchema = `
 const getMeta = async (db: Pick<Client, 'execute'> | Transaction, key: string) => (await db.execute({ sql: 'SELECT value FROM diagnostic_metric_meta WHERE key=?', args: [key] })).rows[0]?.value;
 const setMeta = (db: Pick<Client, 'execute'> | Transaction, key: string, value: number | string) => db.execute({ sql: 'INSERT INTO diagnostic_metric_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', args: [key, String(value)] });
 
+const dimensionKeys = ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const;
+
+function eventDimensions(event: DiagnosticEvent): DiagnosticMetricDimensions {
+  const dimensions: DiagnosticMetricDimensions = { type: event.type };
+  for (const key of dimensionKeys) {
+    if (event[key] !== undefined) Object.assign(dimensions, { [key]: event[key] });
+  }
+  return dimensions;
+}
+
+function normalizeMetricBucket(parsed: Partial<DiagnosticMetricBucket>): DiagnosticMetricBucket {
+  const legacyUnknownAttempts = parsed.dimensions?.type === 'attempt.finish' && typeof parsed.count === 'number' ? parsed.count : 0;
+  return {
+    ...parsed,
+    inputTokens: typeof parsed.inputTokens === 'number' ? parsed.inputTokens : 0,
+    outputTokens: typeof parsed.outputTokens === 'number' ? parsed.outputTokens : 0,
+    unknownInput: typeof parsed.unknownInput === 'number' ? parsed.unknownInput : 0,
+    unknownOutput: typeof parsed.unknownOutput === 'number' ? parsed.unknownOutput : 0,
+    cachedInputTokens: typeof parsed.cachedInputTokens === 'number' ? parsed.cachedInputTokens : 0,
+    uncachedInputTokens: typeof parsed.uncachedInputTokens === 'number' ? parsed.uncachedInputTokens : 0,
+    unknownCachedInput: typeof parsed.unknownCachedInput === 'number' ? parsed.unknownCachedInput : legacyUnknownAttempts,
+    reasoningTokens: typeof parsed.reasoningTokens === 'number' ? parsed.reasoningTokens : 0,
+    unknownReasoning: typeof parsed.unknownReasoning === 'number' ? parsed.unknownReasoning : legacyUnknownAttempts
+  } as DiagnosticMetricBucket;
+}
+
 /** Raw insertion, ID admission and aggregate upserts share one write transaction. */
 export async function recordDiagnosticMetrics(tx: Transaction, events: DiagnosticEvent[], now: number): Promise<void> {
   const cutoff = Number(await getMeta(tx, 'deduplication_floor') ?? 0);
@@ -50,10 +75,7 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
   let overflowEvents = 0;
   for (const event of eligible) {
     if (!ids.delete(event.id)) continue;
-    let dimensions: DiagnosticMetricDimensions = { type: event.type };
-    for (const key of ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const) {
-      if (event[key] !== undefined) Object.assign(dimensions, { [key]: event[key] });
-    }
+    let dimensions = eventDimensions(event);
     const atHour = hour(event.at);
     let series = JSON.stringify(dimensions), known = seriesByHour.get(atHour);
     if (!known) {
@@ -69,8 +91,7 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
     if (!bucket) {
       bucket = { hour: atHour, dimensions, count: 0, durationCount: 0, durationSumMs: 0, durationMaxMs: 0,
         durationHistogram: Array.from({ length: DIAGNOSTIC_LATENCY_BOUNDS_MS.length + 1 }, () => 0),
-        inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0,
-        unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0 };
+        ...emptyDiagnosticUsageCounters() };
       grouped.set(key, bucket);
     }
     bucket.count++;
@@ -79,23 +100,11 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
       const index = DIAGNOSTIC_LATENCY_BOUNDS_MS.findIndex(bound => event.durationMs! <= bound);
       bucket.durationHistogram[index < 0 ? DIAGNOSTIC_LATENCY_BOUNDS_MS.length : index]!++;
     }
-    if (event.type === 'attempt.finish') {
-      if (event.inputTokens === undefined) bucket.unknownInput++; else bucket.inputTokens += event.inputTokens;
-      if (event.inputTokens !== undefined && event.cachedInputTokens !== undefined && event.cachedInputTokens <= event.inputTokens) {
-        bucket.cachedInputTokens += event.cachedInputTokens;
-        bucket.uncachedInputTokens += event.inputTokens - event.cachedInputTokens;
-      } else {
-        bucket.unknownCachedInput++;
-      }
-      if (event.outputTokens === undefined) bucket.unknownOutput++; else bucket.outputTokens += event.outputTokens;
-      if (event.reasoningTokens === undefined) bucket.unknownReasoning++; else bucket.reasoningTokens += event.reasoningTokens;
-    }
+    if (event.type === 'attempt.finish') applyDiagnosticUsage(bucket, event);
   }
   if (overflowEvents) await setMeta(tx, 'overflow_events', Number(await getMeta(tx, 'overflow_events') ?? 0) + overflowEvents);
   for (const bucket of grouped.values()) await tx.execute({ sql: aggregateUpsert, args: [bucket.hour, JSON.stringify(bucket.dimensions), JSON.stringify(bucket)] });
 }
-
-export type DiagnosticUsageSnapshot = Pick<DiagnosticEvent, 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'reasoningTokens'>;
 
 export async function backfillDiagnosticMetricUsage(
   tx: Transaction,
@@ -104,58 +113,13 @@ export async function backfillDiagnosticMetricUsage(
   after: DiagnosticUsageSnapshot
 ): Promise<void> {
   if (event.type !== 'attempt.finish') return;
-  const dimensions: DiagnosticMetricDimensions = { type: event.type };
-  for (const key of ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const) {
-    if (event[key] !== undefined) Object.assign(dimensions, { [key]: event[key] });
-  }
   const atHour = hour(event.at);
-  const series = JSON.stringify(dimensions);
+  const series = JSON.stringify(eventDimensions(event));
   const existing = (await tx.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour=? AND series=?', args: [atHour, series] })).rows[0]?.data;
   if (existing === undefined || existing === null) return;
   let bucket: DiagnosticMetricBucket;
-  try { bucket = JSON.parse(String(existing)) as DiagnosticMetricBucket; } catch { return; }
-
-  if (before.inputTokens === undefined && after.inputTokens !== undefined) {
-    bucket.inputTokens = (bucket.inputTokens ?? 0) + after.inputTokens;
-    bucket.unknownInput = Math.max(0, (bucket.unknownInput ?? 0) - 1);
-  } else if (before.inputTokens !== undefined && after.inputTokens !== undefined) {
-    bucket.inputTokens = Math.max(0, (bucket.inputTokens ?? 0) + (after.inputTokens - before.inputTokens));
-  }
-
-  if (before.outputTokens === undefined && after.outputTokens !== undefined) {
-    bucket.outputTokens = (bucket.outputTokens ?? 0) + after.outputTokens;
-    bucket.unknownOutput = Math.max(0, (bucket.unknownOutput ?? 0) - 1);
-  } else if (before.outputTokens !== undefined && after.outputTokens !== undefined) {
-    bucket.outputTokens = Math.max(0, (bucket.outputTokens ?? 0) + (after.outputTokens - before.outputTokens));
-  }
-
-  const beforeHasCached = before.inputTokens !== undefined && before.cachedInputTokens !== undefined && before.cachedInputTokens <= before.inputTokens;
-  const afterHasCached = after.inputTokens !== undefined && after.cachedInputTokens !== undefined && after.cachedInputTokens <= after.inputTokens;
-  if (!beforeHasCached && afterHasCached) {
-    bucket.cachedInputTokens = (bucket.cachedInputTokens ?? 0) + after.cachedInputTokens!;
-    bucket.uncachedInputTokens = (bucket.uncachedInputTokens ?? 0) + (after.inputTokens! - after.cachedInputTokens!);
-    bucket.unknownCachedInput = Math.max(0, (bucket.unknownCachedInput ?? 0) - 1);
-  } else if (beforeHasCached && afterHasCached) {
-    bucket.cachedInputTokens = Math.max(0, (bucket.cachedInputTokens ?? 0) + (after.cachedInputTokens! - before.cachedInputTokens!));
-    const beforeUncached = before.inputTokens! - before.cachedInputTokens!;
-    const afterUncached = after.inputTokens! - after.cachedInputTokens!;
-    bucket.uncachedInputTokens = Math.max(0, (bucket.uncachedInputTokens ?? 0) + (afterUncached - beforeUncached));
-  } else if (beforeHasCached && !afterHasCached) {
-    bucket.cachedInputTokens = Math.max(0, (bucket.cachedInputTokens ?? 0) - before.cachedInputTokens!);
-    bucket.uncachedInputTokens = Math.max(0, (bucket.uncachedInputTokens ?? 0) - (before.inputTokens! - before.cachedInputTokens!));
-    bucket.unknownCachedInput = (bucket.unknownCachedInput ?? 0) + 1;
-  }
-
-  if (before.reasoningTokens === undefined && after.reasoningTokens !== undefined) {
-    bucket.reasoningTokens = (bucket.reasoningTokens ?? 0) + after.reasoningTokens;
-    bucket.unknownReasoning = Math.max(0, (bucket.unknownReasoning ?? 0) - 1);
-  } else if (before.reasoningTokens !== undefined && after.reasoningTokens !== undefined) {
-    bucket.reasoningTokens = Math.max(0, (bucket.reasoningTokens ?? 0) + (after.reasoningTokens - before.reasoningTokens));
-  } else if (before.reasoningTokens !== undefined && after.reasoningTokens === undefined) {
-    bucket.reasoningTokens = Math.max(0, (bucket.reasoningTokens ?? 0) - before.reasoningTokens);
-    bucket.unknownReasoning = (bucket.unknownReasoning ?? 0) + 1;
-  }
-
+  try { bucket = normalizeMetricBucket(JSON.parse(String(existing)) as Partial<DiagnosticMetricBucket>); } catch { return; }
+  reconcileDiagnosticUsage(bucket, before, after);
   await tx.execute({ sql: 'UPDATE diagnostic_metric_hours SET data=? WHERE hour=? AND series=?', args: [JSON.stringify(bucket), atHour, series] });
 }
 const sums = ['count', 'durationCount', 'durationSumMs', 'inputTokens', 'cachedInputTokens', 'uncachedInputTokens', 'outputTokens', 'reasoningTokens', 'unknownInput', 'unknownOutput'];
@@ -210,18 +174,9 @@ export async function readDiagnosticMetrics(db: Client | undefined, streamId: st
   const first = (await db.execute('SELECT min(hour) AS hour FROM diagnostic_metric_hours')).rows[0]?.hour;
   result.coverage.retainedFrom = first === null || first === undefined ? null : Number(first);
   const args: InValue[] = [Math.max(alignedSince, hour(now - retentionMs)), until];
-  result.buckets = (await db.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series', args })).rows.map(row => {
-    const parsed = JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>;
-    const legacyUnknownAttempts = parsed.dimensions?.type === 'attempt.finish' && typeof parsed.count === 'number' ? parsed.count : 0;
-    return {
-      ...parsed,
-      cachedInputTokens: typeof parsed.cachedInputTokens === 'number' ? parsed.cachedInputTokens : 0,
-      uncachedInputTokens: typeof parsed.uncachedInputTokens === 'number' ? parsed.uncachedInputTokens : 0,
-      unknownCachedInput: typeof parsed.unknownCachedInput === 'number' ? parsed.unknownCachedInput : legacyUnknownAttempts,
-      reasoningTokens: typeof parsed.reasoningTokens === 'number' ? parsed.reasoningTokens : 0,
-      unknownReasoning: typeof parsed.unknownReasoning === 'number' ? parsed.unknownReasoning : legacyUnknownAttempts
-    } as DiagnosticMetricBucket;
-  });
+  result.buckets = (await db.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series', args })).rows.map(row =>
+    normalizeMetricBucket(JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>)
+  );
   return result;
 }
 

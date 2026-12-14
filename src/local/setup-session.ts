@@ -1,14 +1,13 @@
-import { hasOwnerMode, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { mkdir, lstat, readdir, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { knownAdapters } from '../registry.js';
+import { ID_PATTERN, knownAdapters } from '../registry.js';
 
 const prefix = '.setup-session-';
 const ttl = 90000;
 const heartbeat = 15000;
 const claimName = /^\.setup-session-(\d+)-([a-f0-9-]{36})$/;
-const sourceId = /^[a-z][a-z0-9-]{0,63}$/;
 interface Claim { path: string; id: string; pid: number }
 interface State { version: 1; id: string; pid: number; expires: number; owned: string[]; pending: string[]; verifying: string[]; anonymousKilo?: true; background?: true; kiloAccount?: true }
 export interface SetupSessionState { owned: ReadonlySet<string>; pending: ReadonlySet<string>; verifying: ReadonlySet<string>; anonymousKilo?: true; background?: true; kiloAccount?: true }
@@ -42,21 +41,21 @@ export interface SetupSession {
   useKiloAccount(): Promise<void>;
   close(): Promise<void>;
 }
-const unavailable = () => new Error('Cannot coordinate provider setup safely; finish the existing setup or rerun usegrunt setup');
+const unavailableMessage = 'Cannot coordinate provider setup safely; finish the existing setup or rerun usegrunt setup';
+const unavailable = () => new Error(unavailableMessage);
 function alive(pid: number) { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; } }
-async function privateDirectory(path: string) {
-  const stat = await lstat(path);
-  return stat.isDirectory() && !stat.isSymbolicLink() && hasOwnerMode(stat, 0o700);
+function assertPrivateDirectory(path: string, create = false) {
+  return ensurePrivateDirectory(path, { create, message: unavailableMessage });
 }
 async function claims(directory: string) {
-  if (!await privateDirectory(directory)) throw unavailable();
+  await assertPrivateDirectory(directory);
   const result: Claim[] = [];
   for (const name of await readdir(directory)) {
     const match = claimName.exec(name);
     if (!match) continue;
     const pid = Number(match[1]), path = join(directory, name);
     if (!Number.isSafeInteger(pid) || pid < 1 || !alive(pid)) continue;
-    try { if (await privateDirectory(path)) result.push({ path, id: match[2]!, pid }); }
+    try { await assertPrivateDirectory(path); result.push({ path, id: match[2]!, pid }); }
     catch { /* A completed setup may remove its own directory concurrently. */ }
   }
   return result;
@@ -66,7 +65,7 @@ async function readState(claim: Claim, allowExpired = false): Promise<State | un
     const state = await readPrivateJson(join(claim.path, 'state.json'), { maxBytes: 32768 }) as Partial<State> | undefined;
     if (!state || state.version !== 1 || state.id !== claim.id || state.pid !== claim.pid || typeof state.expires !== 'number'
       || !Number.isFinite(state.expires) || (!allowExpired && state.expires <= Date.now()) || state.expires > Date.now() + ttl + 60000
-      || !Array.isArray(state.owned) || state.owned.length > 100 || state.owned.some(id => typeof id !== 'string' || !sourceId.test(id))
+      || !Array.isArray(state.owned) || state.owned.length > 100 || state.owned.some(id => typeof id !== 'string' || !ID_PATTERN.test(id))
       || new Set(state.owned).size !== state.owned.length || !Array.isArray(state.pending)
       || state.pending.some(id => typeof id !== 'string' || !state.owned!.includes(id)) || new Set(state.pending).size !== state.pending.length
       || !Array.isArray(state.verifying) || state.verifying.some(id => typeof id !== 'string' || !state.pending!.includes(id))
@@ -129,9 +128,8 @@ export async function readSetupSession(directory: string): Promise<SetupSessionS
 
 /** Claim before starting the daemon. Keep this owner alive while later signups run. */
 export async function beginSetupSession(directory: string, ids: readonly string[], options: { anonymousKilo?: boolean; background?: boolean } = {}): Promise<SetupSession> {
-  if (ids.length > 100 || ids.some(id => !sourceId.test(id)) || new Set(ids).size !== ids.length) throw unavailable();
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  if (!await privateDirectory(directory)) throw unavailable();
+  if (ids.length > 100 || ids.some(id => !ID_PATTERN.test(id)) || new Set(ids).size !== ids.length) throw unavailable();
+  await assertPrivateDirectory(directory, true);
   const id = randomUUID(), pid = process.pid, path = join(directory, `${prefix}${pid}-${id}`), claim = { id, pid, path };
   await mkdir(path, { mode: 0o700 });
   // Every contender creates its unique claim before scanning. At most one can
@@ -159,7 +157,8 @@ export async function beginSetupSession(directory: string, ids: readonly string[
   };
   armExpiry();
   const assertOwner = async () => {
-    if (closed || controller.signal.aborted || expires <= Date.now() || !await privateDirectory(path)) throw unavailable();
+    if (closed || controller.signal.aborted || expires <= Date.now()) throw unavailable();
+    await assertPrivateDirectory(path).catch(() => { throw unavailable(); });
     if (initialized) {
       const state = await readState(claim, true);
       if (!state || state.expires !== expires) throw unavailable();
@@ -241,7 +240,7 @@ export async function beginSetupSession(directory: string, ids: readonly string[
   catch (error) { closed = true; fail(); await rm(path, { recursive: true, force: true }); throw error; }
   timer = setInterval(() => { void persist().catch(() => {}); }, heartbeat); timer.unref();
   const claimSource = async (source: string) => {
-    if (closed || controller.signal.aborted || !sourceId.test(source)) throw unavailable();
+    if (closed || controller.signal.aborted || !ID_PATTERN.test(source)) throw unavailable();
     await persist({
       prepare: () => {
         if (!owned.has(source) && owned.size >= 100) throw invalidCall;

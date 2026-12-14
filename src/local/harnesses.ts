@@ -1,14 +1,15 @@
 import { spawn } from 'node:child_process';
 import { randomInt, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
 import { setupFailureReason } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import { defaultHasCommand, missingBinaryMessage } from './dependency-hints.js';
-import { configurePi } from './pi-setup.js';
+import { combine, configurePi, objectOrEmpty, piProfilePath } from './pi-setup.js';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 export { PI_WORKING_CONTEXT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS,
   PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES,
   getPiSessionExtensionSource, configurePi, migrateManagedPiWorkingContext } from './pi-setup.js';
@@ -19,23 +20,15 @@ export async function writeConfig(path: string, text: string, mode = 0o600) {
   try { old = await readFile(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   if (old?.toString('utf8') === text) return { changed: false } as const;
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   let backup: string | undefined;
   if (old !== undefined) {
     backup = `${path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID()}`;
     await writeFile(backup, old, { mode: 0o600, flag: 'wx' });
   }
-  const temporary = `${path}.${process.pid}-${randomUUID()}.tmp`;
-  try { await writeFile(temporary, text, { mode, flag: 'wx' }); await rename(temporary, path); }
-  finally { await rm(temporary, { force: true }); }
+  await writeAtomicPrivateFileUnlocked(path, text, { mode });
   return { changed: true, backup } as const;
 }
 type Change = { changed: boolean; backup?: string | undefined };
-const objectOrEmpty = (value: unknown, what: string) => {
-  if (value === undefined) return {};
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${what}`);
-  return value as Record<string, unknown>;
-};
 async function readJson(path: string, what: string) {
   try { return objectOrEmpty(JSON.parse(await readFile(path, 'utf8')), what); }
   catch (error) {
@@ -101,10 +94,6 @@ const openCodeProvider = (port: number) => ({ name: 'grunt', npm: '@ai-sdk/opena
 export const opencodeConfigDir = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode');
 // Both Claude Code and OpenCode get a Grunt-owned file that opts a session into grunt for
 // the main model and every native subagent. Their own settings files are never edited.
-const combine = (...changes: Change[]): Change => {
-  const written = changes.filter(change => change.changed);
-  return written.length ? { changed: true, backup: written.find(change => change.changed && change.backup)?.backup } : { changed: false };
-};
 const quoted = (path: string) => /^[\w@%+=:,./-]+$/.test(path) ? path : `"${path}"`;
 // OpenCode merges the file named by OPENCODE_CONFIG over its normal configuration, so the
 // provider added below stays an ordinary extra model until a session sets this file.
@@ -159,10 +148,13 @@ export interface Harness {
   check(port: number): { args: string[]; env?: Record<string, string | undefined> };
   // The command that opts one session into grunt, using the real configured paths.
   launch(port: number): string;
-  // Grunt-owned file `configure` writes, when the harness has one; Pi has none.
-  profile?(): string;
+  // Grunt-owned file `configure` writes, when the harness has one.
+  profile?(env?: NodeJS.ProcessEnv): string;
+  watchOutput?(text: string): 'quota' | 'upstream' | undefined;
 }
-const piProfilePath = () => join(process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent'), 'models.json');
+const FREE_LIMIT = /FreeUsageLimitError|Free usage limit reached|free_tier_limit/;
+const STREAM_ERROR = /level=ERROR\b(?![^\n]*\bsmall=true)[^\n]*message="stream error"/;
+const watchOpenCodeOutput: Harness['watchOutput'] = text => FREE_LIMIT.test(text) ? 'quota' : STREAM_ERROR.test(text) ? 'upstream' : undefined;
 export const HARNESSES: Harness[] = [
   { id: 'pi', name: 'Pi', binary: 'pi', configure: configurePi,
     check: () => ({ args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', prompt('Pi')] }),
@@ -173,6 +165,7 @@ export const HARNESSES: Harness[] = [
       '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.env_http_headers={"x-grunt-cwd"="PWD"}', '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
     launch: () => 'usegrunt codex', profile: codexProfilePath, },
   { id: 'opencode', name: 'OpenCode', binary: 'opencode', configure: configureOpenCode,
+    watchOutput: watchOpenCodeOutput,
     // grunt's own OpenCode source sets OPENCODE_CONFIG; check the user's config without it.
     check: () => ({ args: ['run', '--pure', '-m', 'grunt/grunt', prompt('OpenCode')], env: { OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_CONTENT: undefined } }),
     launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath, },
@@ -207,18 +200,14 @@ export async function configuredHarnesses(harnesses = HARNESSES, path?: string) 
   const ready = await Promise.all(harnesses.map(async harness => {
     if (!harness.profile || !await onPath(harness.binary, path)) return false;
     try {
-      await access(harness.profile(), constants.R_OK);
+      await access(harness.profile(process.env), constants.R_OK);
       if (harness.id !== 'pi') return true;
-      const config = JSON.parse(await readFile(harness.profile(), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
+      const config = JSON.parse(await readFile(harness.profile(process.env), 'utf8')) as { providers?: { grunt?: { models?: Array<{ id?: string; name?: string }> } } };
       return config.providers?.grunt?.models?.some(model => model.id === 'grunt' || model.name === 'grunt') ?? false;
     } catch { return false; }
   }));
   return harnesses.filter((_, index) => ready[index]);
 }
-const FREE_LIMIT = /FreeUsageLimitError|Free usage limit reached|free_tier_limit/;
-// OpenCode's --print-logs line for a failed main-model request, which it then
-// retries: the driver has stopped making progress, so hand off now.
-const STREAM_ERROR = /level=ERROR\b(?![^\n]*\bsmall=true)[^\n]*message="stream error"/;
 export async function runHarness(binary: string, args: string[], env: Record<string, string | undefined> = {}, timeoutMs = 240000, options: { cwd?: string; signal?: AbortSignal } = {}) {
   const cwd = options.cwd ?? await mkdtemp(join(tmpdir(), 'grunt-harness-check-'));
   const timeout = AbortSignal.timeout(timeoutMs);
@@ -235,12 +224,13 @@ export async function runHarness(binary: string, args: string[], env: Record<str
       let stdout = '', stderr = '', limited = false;
       // OpenCode retries its free limit until the next UTC day, and other failed
       // model requests with backoff; fail fast instead.
+      const outputWatcher = HARNESSES.find(harness => harness.binary === binary)?.watchOutput;
       const watch = (text: string) => {
-        const quota = binary === 'opencode' && FREE_LIMIT.test(text);
-        if (limited || (!quota && (binary !== 'opencode' || !STREAM_ERROR.test(text)))) return;
+        const issue = outputWatcher?.(text);
+        if (limited || !issue) return;
         limited = true;
         running.kill();
-        reject(quota ? new Error('quota exhausted: free usage limit reached') : new SourceError('upstream', `${binary} model request failed`));
+        reject(issue === 'quota' ? new Error('quota exhausted: free usage limit reached') : new SourceError('upstream', `${binary} model request failed`));
       };
       running.stdout.on('data', (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-65536); watch(stdout); });
       running.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-65536); watch(stderr); });

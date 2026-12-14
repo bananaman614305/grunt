@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { realpath, unlink } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
 import { linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
 import type { ProcessLease } from './lease-lock.js';
+import { ensurePrivateDirectory, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 
 export const isGitSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 export const isUuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
@@ -136,14 +136,10 @@ function snapshot(value: PublicationSnapshot, policy: PublicationPolicy, merged 
 }
 function equal(a: PublicationSnapshot, b: PublicationSnapshot) { return JSON.stringify(a) === JSON.stringify(b); }
 async function privateDirectory(path: string) {
-  await mkdir(path, { mode: 0o700, recursive: true });
-  const st = await lstat(path);
-  if (!st.isDirectory() || st.isSymbolicLink() || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0) throw new Error('Publication state requires a private owned directory.');
+  await ensurePrivateDirectory(path, { create: true, message: 'Publication state requires a private owned directory.' });
 }
 async function read(path: string): Promise<PublicationRecord> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try { const st = await file.stat(); if (!st.isFile() || st.size > 128 * 1024 || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0) throw new Error('Unsafe publication record.'); return JSON.parse(await file.readFile('utf8')) as PublicationRecord; }
-  finally { await file.close(); }
+  return await readPrivateJson(path, { maxBytes: 128 * 1024, mode: 0, mask: 0o077, message: 'Unsafe publication record.', rawOpenErrors: true }) as PublicationRecord;
 }
 const invalidLease = () => new Error('Invalid publication owner lease; inspect it before recovery.');
 const lease = (value: unknown): ProcessLease => parseProcessLease(value, invalidLease);
@@ -188,9 +184,7 @@ export class PublicationQueue {
   private path(value: string) { if (!isUuid(value)) throw new Error('Provide a release UUID.'); return join(this.options.directory, value + '.json'); }
   private async save(value: PublicationRecord) {
     value.updatedAt = (this.options.now ?? Date.now)();
-    const target = this.path(value.id), temp = join(dirname(target), '.release-' + randomUUID());
-    try { await writeFile(temp, JSON.stringify(value) + '\n', { mode: 0o600, flag: 'wx' }); await rename(temp, target); }
-    finally { await unlink(temp).catch(() => {}); }
+    await writeAtomicPrivateFileUnlocked(this.path(value.id), JSON.stringify(value) + '\n', { mode: 0o600 });
   }
   private async locked<T>(action: () => Promise<T>) {
     const path = join(this.options.directory, 'queue.lock'), ticks = await readProcessStartTicks(process.pid), owner: ProcessLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };

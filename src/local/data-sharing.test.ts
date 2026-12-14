@@ -2,8 +2,12 @@ import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+import { bundledRegistry, localOptInAdapters } from '../registry.js';
+import { createLocalApp } from './api.js';
 import { approveDataSharing, DATA_SHARING_POLICIES, NUMES_DEEPSEEK_FLASH_CONSENT, readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
+import { configure } from './main.js';
 
 vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }));
 const originalPolicies = DATA_SHARING_POLICIES.map(policy => ({ ...policy }));
@@ -175,4 +179,26 @@ it('groups both new sharing sources into one approval while reusing the previous
   const previous = sharingIds.filter(id => !['pollinations', 'beatapi'].includes(id));
   await recordDataSharingConsent(path, previous);
   expect(await approveDataSharing({ directory: path, providers: ['zro', 'livekit', ...sharingIds] })).toEqual({ approved: sharingIds, skipped: [] });
+});
+
+it('preserves CrowLLM own opt-out response over HTTP instead of telling the caller to rerun setup', async () => {
+  const path = await directory();
+  await withDataSharingOptOut(async () => {
+    const sources = configure(
+      { GRUNT_CONFIG_DIR: path, GRUNT_SOURCES: 'crowllm' },
+      () => ({ ...bundledRegistry, adapters: [localOptInAdapters.find(entry => entry.id === 'crowllm')!] })
+    );
+    try {
+      const response = await createLocalApp(sources, { cwd: path }).request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'crowllm', cwd: path, stream: false, messages: [{ role: 'user', content: 'Hello' }] })
+      });
+      const body = await response.json() as { error?: { message?: string } };
+      expect(body.error?.message).toContain('CrowLLM could not verify the approved zero-price GLM route');
+      expect(body.error?.message).not.toContain('rerun usegrunt setup');
+    } finally {
+      await sources.close();
+    }
+  });
 });

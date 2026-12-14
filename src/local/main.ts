@@ -3,14 +3,14 @@ import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import { isCatalogBackedAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
-import { isEligibleRegistryProvider } from './provider-selection.js';
+import { isEligibleRegistryProvider, isHybridAnonymousProvider, isPublicContextProvider } from './provider-selection.js';
 import { recommendedAdapters } from './routing.js';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
-import { OBSERVATION_PATH } from './daemon-client.js';
+import { OBSERVATION_PATH, parsePort } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
@@ -37,7 +37,7 @@ export const HOST = '127.0.0.1';
 
 function positive(value: string | undefined, fallback: number): number {
   const number = value === undefined ? fallback : Number(value);
-  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers. Check GRUNT_PORT / GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and concurrency must be positive integers. Check GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
   return number;
 }
 export function start(env = process.env) {
@@ -60,8 +60,14 @@ export function start(env = process.env) {
   });
   let registry: Registry = sync.current;
   let anonymousKilo = false;
+  let activeInstallWrite: Promise<unknown> = Promise.resolve();
+  const trackInstallId = () => {
+    const read = anonymousId(directory);
+    activeInstallWrite = read.catch(() => {});
+    return read;
+  };
   const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
-    postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
+    postHogKey(env) && !env.GRUNT_REGISTRY_URL ? trackInstallId : undefined);
   // A custom registry can define its own route IDs and fleet overlay.
   const refreshSignals = () => env.GRUNT_REGISTRY_URL && !env.GRUNT_SIGNALS_URL ? Promise.resolve() : signals.refresh();
   const sources = configure(env, () => registry, () => anonymousKilo, id => signals.prior(id));
@@ -115,7 +121,7 @@ export function start(env = process.env) {
       for (const id of session?.verifying ?? []) if (sources.pending.has(id)) sources.verifying.add(id);
       if (foregroundSession) {
         for (const id of session!.owned) {
-          if (!session!.pending.has(id) && !(id === 'kilo' && session!.anonymousKilo === true)) {
+          if (!session!.pending.has(id) && !(isHybridAnonymousProvider(id) && session!.anonymousKilo === true)) {
             recovery.clearOwnerAction(id);
           }
         }
@@ -132,8 +138,10 @@ export function start(env = process.env) {
     sessionRead = result.catch(() => {});
     return result;
   };
-  const port = positive(gruntEnv('PORT', env), 8788);
-  if (port > 65535) throw new Error('GRUNT_PORT must be at most 65535. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup');
+  const rawPort = gruntEnv('PORT', env);
+  const port = parsePort(rawPort === undefined ? '8788' : String(Number(rawPort)), {
+    errorMessage: 'Invalid GRUNT_PORT. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup'
+  });
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
   const listedAndSupported = (id: string) => isEligibleRegistryProvider(registry, id) && !sources.retired(id);
   const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);
@@ -188,11 +196,11 @@ export function start(env = process.env) {
           tools: [],
           stream: false,
           maxTokens: 16,
-          ...(id === 'freepi' ? { publicContext: true } : {})
+          ...(isPublicContextProvider(id, registry) ? { publicContext: true } : {})
         }, probeSignal));
-        if (id === 'kilo' && state?.kiloAccount) {
-          const installed = await activeProviderCredential('kilo', directory).catch(() => undefined);
-          if (!installed || await isDeadGrant(directory, 'kilo', installed.grant)) {
+        if (isHybridAnonymousProvider(id) && state?.kiloAccount) {
+          const installed = await activeProviderCredential(id, directory).catch(() => undefined);
+          if (!installed || await isDeadGrant(directory, id, installed.grant)) {
             return { ok: false, reason: 'key test failed' };
           }
         }
@@ -255,18 +263,21 @@ export function start(env = process.env) {
   // pass above provisions accounts, in the background, after each registry sync
   // and when no source can answer. It never hands a browser to a person.
   // Routes decide data sharing from the current policy, so serving never waits on the wizard's receipt.
+  let closing = false;
+  const catalogWarmups: Promise<unknown>[] = [];
   const ready = Promise.all([diagnosticReady, routingHistory.ready]).then(() => refreshSession());
   let readiness: NonNullable<ObservationRuntime['readiness']> = 'starting';
   void ready.then(() => { readiness = 'ready'; }, () => { readiness = 'failed'; });
-  void ready.then(() => sync.start()).catch(() => console.error('Registry sync could not start; using the bundled list'));
+  void ready.then(() => { if (!closing) return sync.start(); }).catch(() => console.error('Registry sync could not start; using the bundled list'));
   void ready.then(() => {
+    if (closing) return;
     for (const source of sources.sources) {
       const adapter = registry.adapters.find(entry => entry.id === source.id);
       const catalog = sources.liveCatalogs.has(source.id) || adapter && ((!adapter.model && !adapter.models) || isCatalogBackedAdapter(adapter, registry));
-      if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
+      if (catalog && routable(source.id)) catalogWarmups.push(sources.available(source).catch(() => {}));
     }
   }).catch(() => {});
-  void ready.then(() => maintenance.start()).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
+  void ready.then(() => { if (!closing) return maintenance.start(); }).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
   const redactedSettings = ['OPENCODE_URL', 'CONFIG_DIR']
     .filter(name => gruntEnv(name, env) !== undefined);
   if (env.GRUNT_REGISTRY_URL) redactedSettings.push('REGISTRY_URL');
@@ -277,6 +288,7 @@ export function start(env = process.env) {
     } }) });
 
   const server = serve({ fetch: async request => {
+    if (closing) return new Response(null, { status: 503, headers: { Connection: 'close' } });
     const path = new URL(request.url).pathname;
     // Observation stays available during startup and stalled session refreshes.
     if (request.method !== 'GET' || path !== OBSERVATION_PATH) {
@@ -291,8 +303,24 @@ export function start(env = process.env) {
     }
     return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
-  let closing = false;
-  const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
+  const close = async () => {
+    if (closing) return;
+    closing = true;
+    clearInterval(fleetTimer);
+    clearInterval(pingTimer);
+    clearInterval(telemetryTimer);
+    server.close();
+    (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+    await ready.catch(() => {});
+    await Promise.all([maintenance.close(), sync.close(), recovery.close()]);
+    await sessionRead;
+    await Promise.all([telemetry.close(), activeInstallWrite]);
+    await sources.close();
+    await Promise.allSettled(catalogWarmups);
+    await routingHistory.close();
+    await diagnosticReady;
+    await diagnostics?.close();
+  };
   process.once('SIGINT', close); process.once('SIGTERM', close);
   return { server, close };
 }

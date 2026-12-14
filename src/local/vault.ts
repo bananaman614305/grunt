@@ -187,17 +187,11 @@ export function validateDirectOrigin(provider: VaultProvider, baseUrl: string): 
  */
 export function validateVerificationOrigin(provider: VaultProvider, baseUrl: string): string {
   const allowed = providerVerificationOrigins(provider);
-  if (typeof baseUrl !== 'string' || /[?#]/.test(baseUrl)) {
+  const origin = directHttpsOrigin(baseUrl);
+  if (!origin || !allowed.includes(origin)) {
     throw new Error(`Untrusted verification HTTPS origin for ${provider}`);
   }
-  let url: URL;
-  try { url = new URL(baseUrl); } catch { throw new Error(`Untrusted verification HTTPS origin for ${provider}`); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
-    || (url.pathname !== '' && url.pathname !== '/')
-    || !allowed.includes(url.origin)) {
-    throw new Error(`Untrusted verification HTTPS origin for ${provider}`);
-  }
-  return url.origin;
+  return origin;
 }
 
 /**
