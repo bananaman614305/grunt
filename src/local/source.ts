@@ -33,6 +33,7 @@ import {
   failureLabel,
   effectiveReasoningEffort,
   isLocalLimitReason,
+  isTimeoutAbortReason,
   localLimitDetail,
   markProviderDeadlineFailure,
   withSkippedRoutes,
@@ -151,7 +152,8 @@ export class Sources {
       return result;
     }
     catch (error) {
-      if (!signal.aborted && error instanceof SourceError && error.code !== 'cancelled') {
+      const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
+      if ((!signal.aborted || classified) && error instanceof SourceError && error.code !== 'cancelled') {
         // The fixed chain below logs its own failures.
         if (this.router && !this.unrouted(source.id)) console.error(`grunt source: ${source.id} failed (${failureLabel(error)}) for model ${this.safeModel(request.model)}`);
         try { source.failed?.(error); } catch { /* Diagnostics must never affect routing. */ }
@@ -184,20 +186,36 @@ export class Sources {
     const hooks = routingAttemptHooks();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
-    let timer: NodeJS.Timeout | undefined, capTimer: NodeJS.Timeout | undefined;
+    let timer: NodeJS.Timeout | undefined, capTimer: NodeJS.Timeout | undefined, graceTimer: NodeJS.Timeout | undefined;
     let finished = false, awaitingAcceptance = false, nativeWork = false;
+    let cutoffFired = false;
+    let cutoffError: unknown;
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
+    const triggerCutoff = (reason: unknown) => {
+      if (!cutoffFired) {
+        cutoffFired = true;
+        cutoffError = reason;
+      }
+      if (!source.classifiesAbortError || !isTimeoutAbortReason(reason)) {
+        rejectCutoff(reason);
+        return;
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => rejectCutoff(reason), 5000);
+        graceTimer.unref();
+      }
+    };
     const timeout = (acceptance: boolean, ms: number) => {
       if (finished && !nativeWork) return;
       finished = true;
-      if (caller.aborted) { rejectCutoff(caller.reason); return; }
+      if (caller.aborted) { triggerCutoff(caller.reason); return; }
       const error = replayTimeout(`${source.id} ${acceptance ? 'did not accept the request' : 'was silent'} for ${ms / 1000} seconds`, !nativeWork);
       markProviderDeadlineFailure(error);
       deadline.abort(error);
-      rejectCutoff(error);
+      triggerCutoff(error);
     };
     const arm = () => {
       clearTimeout(timer);
@@ -209,7 +227,7 @@ export class Sources {
       // Let delegated tools finish their abort cleanup before the caller returns.
       if (nativeWork) return;
       clearTimeout(timer);
-      rejectCutoff(caller.reason);
+      triggerCutoff(caller.reason);
     };
     caller.addEventListener('abort', cancel, { once: true });
     // Buffered transports have no early receipt signal and use the silence window
@@ -243,14 +261,23 @@ export class Sources {
       signal.throwIfAborted();
       hooks?.dispatch?.();
       try {
-        return await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
+        const result = await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
           if (!finished) output?.();
         }, () => {
           signal.throwIfAborted();
           nativeWork = true;
           hooks?.nativeWork?.();
         }));
+        if (cutoffFired) throw cutoffError;
+        return result;
       } catch (error) {
+        if (cutoffFired) {
+          const classified = source.classifiesAbortError
+            && isTimeoutAbortReason(cutoffError)
+            && error instanceof SourceError
+            && ['logged_out', 'quota', 'refused'].includes(error.code);
+          if (!classified) throw cutoffError;
+        }
         if (error instanceof SourceError && error.code === 'timeout' && source.inferenceOnly && error.replay === undefined) error.replay = 'safe';
         throw error;
       }
@@ -264,6 +291,7 @@ export class Sources {
       finished = true;
       clearTimeout(timer);
       clearTimeout(capTimer);
+      clearTimeout(graceTimer);
       caller.removeEventListener('abort', cancel);
     });
   }
@@ -593,7 +621,8 @@ export class Sources {
         caller.throwIfAborted();
         const newer = newerEvidence();
         if (newer) return newer;
-        if (signal.aborted) return { outcome: 'deferred', code: 'cancelled' };
+        const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
+        if (signal.aborted && !classified) return { outcome: 'deferred', code: 'cancelled' };
         const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
         if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
         const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;

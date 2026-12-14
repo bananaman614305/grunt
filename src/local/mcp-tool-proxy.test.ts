@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { McpToolProxy, type McpToolEndpoint } from './mcp-tool-proxy.js';
 import { decode } from './api.js';
 import { encode, events } from './api-codecs.js';
-import type { ModelRequest } from './source-contract.js';
+import { SourceError, type ModelRequest } from './source-contract.js';
 
 const signal = new AbortController().signal;
 const request: ModelRequest = {
@@ -460,5 +460,31 @@ describe('blocking MCP calls', () => {
       return { text: 'done' };
     });
     expect(first).toMatchObject({ finishReason: 'tool_calls', inputTokens: 690, outputTokens: 69 });
+  });
+
+  it('preserves explicit cancellation and non-PTY timeouts without returning late quota errors', async () => {
+    for (const classifyDeadlineAbort of [false, true]) {
+      const cancel = new AbortController();
+      const cancelReason = new Error(`explicit cancel (${String(classifyDeadlineAbort)})`);
+      const pending = proxy.start(request, cancel.signal, 5000, async (_config, lifetime) => {
+        await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
+        await new Promise(resolve => setTimeout(resolve, 25));
+        throw new SourceError('quota', 'late quota error during teardown');
+      }, { classifyDeadlineAbort });
+      setTimeout(() => cancel.abort(cancelReason), 20);
+      await expect(pending).rejects.toBe(cancelReason);
+    }
+
+    // Without classifyDeadlineAbort (non-PTY HTTP MCP), even a timeout abort closes immediately
+    // rather than substituting a late quota error.
+    const timeoutController = new AbortController();
+    const timeoutReason = new SourceError('timeout', 'request deadline');
+    const pendingNonPty = proxy.start(request, timeoutController.signal, 5000, async (_config, lifetime) => {
+      await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
+      await new Promise(resolve => setTimeout(resolve, 25));
+      throw new SourceError('quota', 'late non-pty quota error');
+    });
+    setTimeout(() => timeoutController.abort(timeoutReason), 20);
+    await expect(pendingNonPty).rejects.toBe(timeoutReason);
   });
 });

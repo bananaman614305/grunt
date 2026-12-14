@@ -731,7 +731,8 @@ export class SourceStatus {
       } catch (error) {
         const value = error && typeof error === 'object' ? error as { diagnostics?: object; retryAfter?: unknown } : {};
         const code = failureCode(error);
-        const cancelled = signal.aborted || code === 'cancelled';
+        const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
+        const cancelled = (signal.aborted && !classified) || code === 'cancelled';
         const metadata = cancelled ? {} : isProviderDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
         if (!cancelled && error instanceof SourceError && error.replay !== undefined) {
           recordAttemptFailure(source.id, metadata, error.replay === 'safe');
@@ -804,7 +805,8 @@ export class SourceStatus {
         } catch { /* A failed write leaves the local observation pending. */ }
       }
       const requestScopedFailure = error instanceof SourceError && (localRequestRefusal(error) || outputTruncation(error));
-      if (!signal.aborted && code !== 'cancelled' && !requestScopedFailure && (!guard || entry.revision === guard.revision)) {
+      const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
+      if ((!signal.aborted || classified) && code !== 'cancelled' && !requestScopedFailure && (!guard || entry.revision === guard.revision)) {
         const retry = error && typeof error === 'object' && 'retryAfter' in error ? error.retryAfter : undefined;
         const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
         const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';

@@ -13,7 +13,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { currentDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticSink } from './diagnostic-types.js';
 import { safeRelFilePath } from '../registry.js';
-import { SourceError, addUsageCounts, extractUsageCounts, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
+import { SourceError, addUsageCounts, extractUsageCounts, isTimeoutAbortReason, messageText, requestRefusal, withUsageCounts } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall, UsageCounts } from './source-contract.js';
 import { canonicalJson } from '../model-gate.js';
 import { compileToolSchemas } from './tool-schema.js';
@@ -166,6 +166,8 @@ class Session {
   private readonly terminal = deferred<Completion>();
   private batch: NodeJS.Timeout | undefined;
   private idle?: NodeJS.Timeout;
+  private abortGraceTimer: NodeJS.Timeout | undefined;
+  private abortedWith?: { reason: unknown };
   private listener?: ReturnType<typeof createServer>;
   private readonly validators: ReturnType<typeof compileToolSchemas>;
   private readonly names = new Map<string, string>();
@@ -185,7 +187,10 @@ class Session {
   private priorToolUsageTotal: UsageCounts | undefined;
   private turnAttempts = new Map<number, { requestId: string; attemptId: string; sink: DiagnosticSink }>();
 
-  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
+  private readonly classifyDeadlineAbort: boolean;
+
+  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false, classifyDeadlineAbort = false) {
+    this.classifyDeadlineAbort = classifyDeadlineAbort;
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
     if (request.piSession) this.piToolResults = new Map();
@@ -485,10 +490,48 @@ class Session {
   }
 
   wait(signal: AbortSignal) {
-    const abort = () => this.close(signal.reason);
+    const abort = () => {
+      if (this.classifyDeadlineAbort && isTimeoutAbortReason(signal.reason)) {
+        this.abort(signal.reason);
+        return;
+      }
+      this.close(signal.reason);
+    };
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
+  }
+
+  abortedReason(fallback: unknown): unknown {
+    return this.abortedWith ? this.abortedWith.reason : fallback;
+  }
+
+  allowsClassifiedAbortError(): boolean {
+    return this.classifyDeadlineAbort && this.abortedWith !== undefined && isTimeoutAbortReason(this.abortedWith.reason);
+  }
+
+  private tearDownResources(error: unknown) {
+    this.lifetime.abort(error);
+    clearTimeout(this.batch);
+    clearTimeout(this.idle);
+    this.waitingForUsage = false;
+    this.pendingByTurn.clear();
+    this.usageWaiters.length = 0;
+    this.listener?.close();
+    this.listener?.closeAllConnections();
+    for (const call of this.pending.values()) call.reject(error);
+    this.pending.clear();
+  }
+
+  abort(error: unknown) {
+    this.abortedWith ??= { reason: error };
+    this.tearDownResources(error);
+    // Let the launching transport finish its abort teardown (e.g. PTY screen error
+    // classification) before falling back to the raw abort reason.
+    if (!this.abortGraceTimer) {
+      this.abortGraceTimer = setTimeout(() => this.close(error), 3000);
+      this.abortGraceTimer.unref();
+    }
   }
 
   resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
@@ -534,17 +577,10 @@ class Session {
   }
 
   close(error: unknown) {
+    clearTimeout(this.abortGraceTimer);
+    this.abortGraceTimer = undefined;
     this.terminal.reject(error);
-    this.lifetime.abort(error);
-    clearTimeout(this.batch);
-    clearTimeout(this.idle);
-    this.waitingForUsage = false;
-    this.pendingByTurn.clear();
-    this.usageWaiters.length = 0;
-    this.listener?.close();
-    this.listener?.closeAllConnections();
-    for (const call of this.pending.values()) call.reject(error);
-    this.pending.clear();
+    this.tearDownResources(error);
   }
 }
 
@@ -587,17 +623,22 @@ export class McpToolProxy {
     }
   }
 
-  start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
-    return this.startSession(new Session(request, timeout, this.options), signal, session => session.start(launch));
+  start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch, options?: { classifyDeadlineAbort?: boolean }) {
+    return this.startSession(new Session(request, timeout, this.options, false, options?.classifyDeadlineAbort === true), signal, session => session.start(launch));
   }
 
-  startNative(request: ModelRequest, signal: AbortSignal, timeout: number, launch: NativeLaunch) {
-    return this.startSession(new Session(request, timeout, this.options, true), signal, session => session.startNative(launch));
+  startNative(request: ModelRequest, signal: AbortSignal, timeout: number, launch: NativeLaunch, options?: { classifyDeadlineAbort?: boolean }) {
+    return this.startSession(new Session(request, timeout, this.options, true, options?.classifyDeadlineAbort === true), signal, session => session.startNative(launch));
   }
 
   private startSession(session: Session, signal: AbortSignal, launch: (session: Session) => Promise<void>) {
-    const done = launch(session).catch(error => session.close(error)).finally(() => {
-      session.close(new SourceError('cancelled', 'MCP session ended'));
+    const done = launch(session).catch(error => {
+      const classified = session.allowsClassifiedAbortError()
+        && error instanceof SourceError
+        && ['quota', 'logged_out', 'refused'].includes(error.code);
+      session.close(classified ? error : session.abortedReason(error));
+    }).finally(() => {
+      session.close(session.abortedReason(new SourceError('cancelled', 'MCP session ended')));
       this.sessions.delete(session);
     });
     this.sessions.set(session, done);

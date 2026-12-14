@@ -92,7 +92,8 @@ export class McpSessionManager {
     timeoutMs: number,
     launch: (endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>,
     cleanupOnce: () => Promise<void>,
-    onSessionRegistered?: () => void
+    onSessionRegistered?: () => void,
+    options?: { classifyDeadlineAbort?: boolean }
   ): Promise<Completion>;
   runManagedSession(
     mode: 'native',
@@ -102,7 +103,8 @@ export class McpSessionManager {
     timeoutMs: number,
     launch: (endpoint: NativeToolEndpoint, lifetime: AbortSignal) => Promise<Completion>,
     cleanupOnce: () => Promise<void>,
-    onSessionRegistered?: () => void
+    onSessionRegistered?: () => void,
+    options?: { classifyDeadlineAbort?: boolean }
   ): Promise<Completion>;
   runManagedSession(
     mode: 'http' | 'native',
@@ -113,7 +115,8 @@ export class McpSessionManager {
     launch: ((endpoint: McpToolEndpoint, lifetime: AbortSignal) => Promise<Completion>)
       | ((endpoint: NativeToolEndpoint, lifetime: AbortSignal) => Promise<Completion>),
     cleanupOnce: () => Promise<void>,
-    onSessionRegistered?: () => void
+    onSessionRegistered?: () => void,
+    options?: { classifyDeadlineAbort?: boolean }
   ): Promise<Completion> {
     if (signal.aborted) {
       const reason = signal.reason ?? new SourceError('cancelled', `${this.id} transport cancelled`);
@@ -146,8 +149,8 @@ export class McpSessionManager {
         }
       };
       const waitPromise = mode === 'http'
-        ? this.proxy.start(request, signal, timeoutMs, runLaunch)
-        : this.proxy.startNative(request, signal, timeoutMs, runLaunch);
+        ? this.proxy.start(request, signal, timeoutMs, runLaunch, options)
+        : this.proxy.startNative(request, signal, timeoutMs, runLaunch, options);
       onSessionRegistered?.();
       return waitPromise.catch(async error => {
         if (!launchEntered) await finishCleanup();
