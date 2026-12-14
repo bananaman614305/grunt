@@ -39,7 +39,6 @@ import {
   listVaultEntries,
   providerAllowedRequestOrigins,
   readVaultGrant,
-  redactVaultSecrets,
   validateDirectOrigin,
   withNamedLock,
   writeVaultEntry
@@ -48,13 +47,13 @@ import type { VaultProvider } from './vault.js';
 import { persistCapturedCredential, SIGNUP_CONSENTS, vaultProviderForService } from './signup-mcp.js';
 import type { InMemoryCapturedGrant } from './signup-mcp.js';
 import { driveSignupBrowser, readSignupEmail, signupEmailAddress } from './signup-browser.js';
-import type { OpenSignupBrowser } from './signup-browser.js';
+import type { OpenSignupBrowser, SignupKeyListPage } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
-import { connectSignupBrowser, isSquireUpgradeOrProfileError } from './squire-connect.js';
+import { connectSignupBrowser } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
-import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
+import { SIGNUP_CAPTCHA_REQUIRED, SetupOwnerAction, SetupRefusal, SignupCaptchaRequired, classifyOwnerActionStop, isOwnerActionError, isSquireUpgradeOrProfileError, isTransientProviderFailure, setupFailureReason } from './setup-failure.js';
 import { removePrivateFile } from './private-file.js';
 import { currentAttemptTracker } from './signup-attempt.js';
 import type { SignupAttemptRollbackTracker } from './signup-attempt.js';
@@ -62,10 +61,10 @@ import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
+import { abortable } from './http-transport.js';
 
-import { matchApiKeyCredential, sanitizeSquireReason } from './setup-squire.js';
+import { matchApiKeyCredential, redactUntrustedText, sanitizeSquireReason } from './setup-squire.js';
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSetupClient } from './setup-squire.js';
-export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gtw.ai.id/masuk', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
@@ -75,10 +74,7 @@ function setupReason(...values: unknown[]): string {
     .map(redactedText).filter(Boolean))].join(' ');
 }
 function redactedText(value: string) {
-  return redactVaultSecrets(value.normalize('NFKC')
-    .replace(/\p{Cc}|\p{Cf}/gu, ' ')
-    .replace(/https?:\/\/\S+/gi, '[link omitted]'))
-    .replace(/[A-Za-z0-9_+/=-]{24,}/g, '[redacted]')
+  return redactUntrustedText(value, { link: '[link omitted]', minSecretLength: 24 })
     .split(/(?<=[.!?;])\s+/)
     .filter(sentence => !/\b(?:passwords?|passcodes?|passphrases?|secrets?|credentials?|authorization|cookies?|session[ _-]+tokens?)\b/i.test(sentence))
     .map(sentence => sentence.trim() === 'Choose one current target key, or DONE, BLOCKED, NONE_OF_THESE, or WAIT.' ? sentence
@@ -106,9 +102,6 @@ export class SetupFailure extends SetupRefusal {
 
 // The provider's own HTTP 401 or 403 to a request with the saved key.
 const rejectedStatus = (error: unknown) => error instanceof SourceError && [401, 403].includes(error.diagnostics?.httpStatus ?? 0) ? error.diagnostics!.httpStatus : undefined;
-// A provider fault (HTTP 5xx, network error or timeout) says nothing about the key.
-const transientFailure = (error: unknown) => error instanceof Error && error.name === 'TimeoutError' || error instanceof SourceError && (error.code === 'timeout'
-  || error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
 
 export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; tracker?: SignupAttemptRollbackTracker; skipPreflight?: boolean } ) {
   const dropped: string[] = [];
@@ -235,7 +228,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
         } catch (error) {
           if (materialized && isVaultProvider(provider)
             && !(error instanceof SourceError && error.code === 'quota')
-            && !transientFailure(error)) {
+            && !isTransientProviderFailure(error)) {
             await deleteVaultEntry(provider, directory).catch(() => {});
           }
           if (error instanceof GrantVerificationError) {
@@ -343,7 +336,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     catch (error) {
       signal?.throwIfAborted();
       if (isQuota(error)) limited = true;
-      if (limited || transientFailure(error)) throw error;
+      if (limited || isTransientProviderFailure(error)) throw error;
       stale = installed && fingerprint(installed);
       return false;
     }
@@ -356,7 +349,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
       try { await probe(candidate, 60000); }
       catch (error) {
         signal?.throwIfAborted();
-        if (transientFailure(error) && !context?.staged) transientError = error;
+        if (isTransientProviderFailure(error) && !context?.staged) transientError = error;
         else if (!isQuota(error)) throw error;
       } finally { await candidate.close(); }
       if (context?.staged) {
@@ -465,6 +458,12 @@ const SIGNUP_AUTH_ORIGINS: Record<string, readonly string[]> = {
   zro: ['https://accounts.zro.moonmath.ai'],
 };
 
+// Token Harbor's AX view omits the empty key list and the key dialog.
+export const SIGNUP_KEY_LIST_PAGES: Readonly<Record<string, SignupKeyListPage>> = {
+  tokenharbor: { origin: 'https://tokenharbor.ai', path: '/dashboard/api-keys', emptyText: /^no keys yet\b/i,
+    openButton: /^\W*new key\W*$/i, submitButton: /^\W*create key\W*$/i },
+};
+
 export const FREE_PLAN_ONLY = 'Only free access is wanted. Never start a purchase, upgrade or paid trial.';
 export const PROVIDER_HINTS = 'Provider hints for a new signup. Skip steps already completed for an existing account. ';
 
@@ -501,12 +500,12 @@ export class BrowserSquire implements SetupSquire {
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
   private stagedProviders = new Map<string, number>();
   stagedGrant(provider: string) {
-    const normalized = vaultProviderForService(provider) ?? provider;
+    const normalized = vaultProviderForService(provider, this.options.registry?.()) ?? provider;
     const entry = this.capturedInMemory.get(normalized) ?? this.capturedInMemory.get(provider);
     return entry ? { base_url: entry.base_url, token: entry.token } : undefined;
   }
   async withStagedCapture<T>(provider: string, work: () => Promise<T>): Promise<T> {
-    const normalized = vaultProviderForService(provider) ?? provider;
+    const normalized = vaultProviderForService(provider, this.options.registry?.()) ?? provider;
     const keys = [...new Set([provider, normalized])];
     for (const key of keys) this.stagedProviders.set(key, (this.stagedProviders.get(key) ?? 0) + 1);
     try { return await work(); }
@@ -517,6 +516,8 @@ export class BrowserSquire implements SetupSquire {
         else {
           this.stagedProviders.delete(key);
           this.capturedInMemory.delete(key);
+          // A cached grant for a discarded capture must not outlive it.
+          this.grants.delete(localVaultReference(key));
         }
       }
       this.metadata = undefined;
@@ -672,17 +673,6 @@ export class BrowserSquire implements SetupSquire {
     if (controller) controller.abort(new Error('Provider signup cancelled'));
     await this.pending.get(provider)?.catch(() => {});
   }
-  private raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-    if (signal.aborted) return Promise.reject(signal.reason ?? new Error('Provider signup cancelled'));
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = () => { reject(signal.reason ?? new Error('Provider signup cancelled')); };
-      signal.addEventListener('abort', onAbort, { once: true });
-      work.then(
-        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
-        error => { signal.removeEventListener('abort', onAbort); reject(error); }
-      );
-    });
-  }
   private async resolveSignupEmail(signal: AbortSignal): Promise<string | undefined> {
     signal.throwIfAborted();
     if (this.signupEmailResolved) return this.signupEmailResolved.value;
@@ -715,7 +705,7 @@ export class BrowserSquire implements SetupSquire {
     };
     signal.addEventListener('abort', onAbort, { once: true });
     try {
-      return await this.raceAbort(lookup.promise, signal);
+      return await abortable(lookup.promise, signal);
     } finally {
       signal.removeEventListener('abort', onAbort);
       lookup.waiters.delete(signal);
@@ -778,10 +768,13 @@ export class BrowserSquire implements SetupSquire {
   };
   private async grant(reference: string) {
     const result = await this.call('grant_app_access', { reference });
-    if (typeof result.base_url !== 'string' || typeof result.token !== 'string' || !result.token) throw new Error('Squire returned no app grant');
-    const url = new URL(result.base_url);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('Squire returned an invalid grant endpoint');
-    return { base_url: result.base_url, token: result.token };
+    let grant;
+    try {
+      grant = validateProviderGrant(result);
+    } catch (error) {
+      throw new Error(error instanceof Error && /endpoint/.test(error.message) ? 'Squire returned an invalid grant endpoint' : 'Squire returned no app grant');
+    }
+    return { base_url: result.base_url as string, token: grant.token };
   }
   private parseExportResult(result: ObjectValue): SquireCredentialExportResult {
     if (result.status === 'credential_fetched' && result.fields && typeof result.fields === 'object' && !Array.isArray(result.fields)) {
@@ -931,7 +924,7 @@ export class BrowserSquire implements SetupSquire {
     const compatible = isDeclarativeAdapter(entry) ? entry.declarative.compatibleApi : undefined;
     const expectsKey = (!goal || /\b(?:capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
       && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
-    const normalized = vaultProviderForService(provider) ?? provider;
+    const normalized = vaultProviderForService(provider, registry) ?? provider;
     const replacingKey = expectsKey && (await hasDeadKey(this.directory, provider)
       || (normalized !== provider && await hasDeadKey(this.directory, normalized)));
     const replacementKeyNames: string[] = [];
@@ -967,7 +960,7 @@ export class BrowserSquire implements SetupSquire {
     const release = await this.browserSlot(service, provider);
     const signal = AbortSignal.any([service, AbortSignal.timeout(goal ? 600000 : 120000)]);
     try {
-      await this.raceAbort(this.connect(), signal);
+      await abortable(this.connect(), signal);
       signal.throwIfAborted();
       const signupFacts = this.signupFacts.get(provider);
       const requestedEmail = signupFacts?.account_email ?? gruntEnv('SIGNUP_EMAIL');
@@ -1020,6 +1013,7 @@ export class BrowserSquire implements SetupSquire {
           browser, provider, directory: this.directory, signal, expectsKey, providerOrigins: origins, goal: instruction,
           signinOrigins: new Set(SIGNUP_AUTH_ORIGINS[provider] ?? []),
           ...(compatible?.setup?.oauth ? { oauth: compatible.setup.oauth } : {}),
+          ...(SIGNUP_KEY_LIST_PAGES[provider] ? { keyListPage: SIGNUP_KEY_LIST_PAGES[provider] } : {}),
           replacementKeyNames,
           ...(email ? { signupEmail: email } : {}),
           facts: { key_name: 'grunt', ...signupFacts, ...(email ? { account_email: email } : {}), plan: 'free',
@@ -1152,7 +1146,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
   if (options.squire instanceof BrowserSquire && options.registry) options.squire.useRegistry(options.registry);
   const squire = options.squire ?? owned!;
-  const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
+  const ensureConnected = async () => { if (options.connect) await options.connect(); else if (squire instanceof BrowserSquire) await squire.connect(); };
   const signalOpt = options.signal ? { signal: options.signal } : {};
   const reusedIds = new Set<string>();
   const emitReused = (id: string) => {
@@ -1241,7 +1235,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       ['nous', () => setupNous({
         directory: location, notify, background: options.background ?? false,
         squire: squire as SetupSquire & Pick<BrowserSquire, 'signup'>,
-        connect: async () => { if (options.connect) await options.connect(); else if (owned) await owned.connect(); else if (squire instanceof BrowserSquire) await squire.connect(); },
+        connect: ensureConnected,
         ...signalOpt
       })],
       ['numes', () => setupNumes({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })],

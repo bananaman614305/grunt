@@ -1,9 +1,7 @@
 import type { UiSnapshot } from './ui-data.js';
 import { UI_WINDOWS } from './ui-data.js';
-import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, formatLatency, poolCardSub, poolMeta, routeMeta } from './ui-format.js';
-import type { UiCacheStats, UiTextPart } from './ui-format.js';
-
-export { CACHE_LOW_SAMPLE_TOKENS } from './ui-format.js';
+import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cacheCardView, cacheRouteView, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, formatLatency, poolCardSub, poolMeta, routeMeta } from './ui-format.js';
+import type { UiCacheStats, UiCacheView, UiTextPart } from './ui-format.js';
 
 export const GRUNT_LOGO_SVG = `<svg class="brand-svg" viewBox="0 0 30 8" shape-rendering="crispEdges" aria-label="grunt"><g fill="#7a4f06"><rect x="2" y="1" width="4" height="1"/><rect x="1" y="2" width="1" height="5"/><rect x="4" y="4" width="2" height="1"/><rect x="5" y="5" width="1" height="2"/><rect x="2" y="7" width="3" height="1"/><rect x="7" y="1" width="4" height="1"/><rect x="7" y="2" width="1" height="6"/><rect x="11" y="2" width="1" height="2"/><rect x="8" y="4" width="3" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="6"/><rect x="17" y="1" width="1" height="6"/><rect x="14" y="7" width="3" height="1"/><rect x="19" y="1" width="1" height="7"/><rect x="23" y="1" width="1" height="7"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="25" y="1" width="5" height="1"/><rect x="27" y="2" width="1" height="6"/></g><g fill="#f2b531"><rect x="1" y="0" width="4" height="1"/><rect x="0" y="1" width="1" height="5"/><rect x="3" y="3" width="2" height="1"/><rect x="4" y="4" width="1" height="2"/><rect x="1" y="6" width="3" height="1"/><rect x="6" y="0" width="4" height="1"/><rect x="6" y="1" width="1" height="6"/><rect x="10" y="1" width="1" height="2"/><rect x="7" y="3" width="3" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="6"/><rect x="16" y="0" width="1" height="6"/><rect x="13" y="6" width="3" height="1"/><rect x="18" y="0" width="1" height="7"/><rect x="22" y="0" width="1" height="7"/><rect x="19" y="1" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="24" y="0" width="5" height="1"/><rect x="26" y="1" width="1" height="6"/></g></svg>`;
 
@@ -325,7 +323,6 @@ a.ctrl-btn { text-decoration: none; }
 .bar-btn.selected { background: var(--raised); box-shadow: inset 0 0 0 1px rgba(242, 181, 49, 0.55); }
 .bar-btn.partial { border: 1px dashed rgba(138, 201, 232, 0.45); }
 .bar-btn.partial .bar-svg { opacity: 0.6; }
-.bar-col-stack { width: 100%; display: flex; flex-direction: column-reverse; border-radius: 2px 2px 0 0; overflow: hidden; }
 .chart-step { display: none; justify-content: space-between; gap: 8px; margin-top: 10px; }
 .chart-step .ctrl-btn { min-width: 120px; justify-content: center; }
 .chart-step .ctrl-btn:disabled { opacity: 0.4; cursor: default; }
@@ -812,6 +809,8 @@ export const UI_CLIENT_JS = `(function () {
   const analyzeCacheStatsWith = ${analyzeCacheStats.toString()};
   const poolCardSubWith = ${poolCardSub.toString()};
   const cooldownCardWith = ${cooldownCard.toString()};
+  const cacheCardView = ${cacheCardView.toString()};
+  const cacheRouteView = ${cacheRouteView.toString()};
 
   function analyzeCacheStats(t) {
     return analyzeCacheStatsWith(t, CACHE_LOW_SAMPLE_TOKENS);
@@ -1080,28 +1079,14 @@ export const UI_CLIENT_JS = `(function () {
       cacheBox.className = 'cache-line hidden';
       cacheMeta.className = 'summary-sub muted mono hidden';
     } else {
-      const cs = snap.cacheSummary;
-      if (cs.kind === 'none') {
-        cacheBox.className = 'cache-line hidden';
-        cacheMeta.className = 'summary-sub muted mono';
-        cacheMeta.textContent = 'No attempts in window';
-      } else if (cs.kind === 'unreported') {
-        cacheBox.className = 'cache-line hidden';
-        cacheMeta.className = 'summary-sub muted mono';
-        cacheMeta.textContent = 'Cache split unreported (0/' + fmtNum(cs.attempts) + ' attempts)';
-      } else if (cs.kind === 'low_sample') {
-        cacheBox.className = 'cache-line';
-        cacheBox.appendChild(el('span', { class: 'hit-pill low mono' }, 'Low sample'));
-        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' tok measured'));
-        cacheMeta.className = 'summary-sub muted mono';
-        cacheMeta.textContent = fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts reported cache' + (cs.unmeasuredInput > 0 ? ' · ' + fmtNum(cs.unmeasuredInput) + ' older/unreported' : '');
-      } else {
-        cacheBox.className = 'cache-line';
-        cacheBox.appendChild(el('span', { class: 'hit-pill mono' }, cs.pctExact + '% cache hit'));
-        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' measured'));
-        cacheMeta.className = 'summary-sub muted mono';
-        cacheMeta.textContent = fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts reported cache' + (cs.unmeasuredInput > 0 ? ' · ' + fmtNum(cs.unmeasuredInput) + ' older/unreported' : '');
+      const view = cacheCardView(snap.cacheSummary, fmtNum, fmtExactInt);
+      cacheBox.className = view.pill ? 'cache-line' : 'cache-line hidden';
+      if (view.pill) {
+        cacheBox.appendChild(el('span', { class: view.pill.low ? 'hit-pill low mono' : 'hit-pill mono' }, view.pill.text));
+        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, view.value));
       }
+      cacheMeta.className = 'summary-sub muted mono';
+      cacheMeta.textContent = view.meta;
     }
 
     const card = cooldownCardWith(snap, cc, Date.now(), fmtCountdown, fmtUtc);
@@ -1350,19 +1335,14 @@ export const UI_CLIENT_JS = `(function () {
       const tot = r.tokens.input + r.tokens.output;
       td4.appendChild(el('div', null, fmtNum(tot)));
       td4.appendChild(el('div', { class: 'sub-line mono' }, tot > 0 ? fmtNum(r.tokens.input) + 'i · ' + fmtNum(r.tokens.output) + 'o' + (r.tokens.reasoning ? ' (' + fmtNum(r.tokens.reasoning) + 'r)' : '') : 'No spend in window'));
-      const rCs = r.cacheSummary;
-      if (rCs.kind === 'measured') {
+      const rView = cacheRouteView(r.cacheSummary, fmtNum, fmtExactInt);
+      if (rView.pill) {
         const line = el('div', { class: 'sub-line mono cache-inline' });
-        line.appendChild(el('span', { class: 'hit-pill' }, rCs.pctRounded + '% hit'));
-        line.appendChild(el('span', null, fmtExactInt(rCs.cached) + ' / ' + fmtExactInt(rCs.paired) + ' measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
+        line.appendChild(el('span', { class: rView.pill.low ? 'hit-pill low' : 'hit-pill' }, rView.pill.text));
+        line.appendChild(el('span', null, rView.value));
         td4.appendChild(line);
-      } else if (rCs.kind === 'low_sample') {
-        const line = el('div', { class: 'sub-line mono cache-inline' });
-        line.appendChild(el('span', { class: 'hit-pill low' }, 'Low sample'));
-        line.appendChild(el('span', null, fmtExactInt(rCs.cached) + ' / ' + fmtExactInt(rCs.paired) + ' tok measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
-        td4.appendChild(line);
-      } else if (rCs.kind === 'unreported') {
-        td4.appendChild(el('div', { class: 'sub-line mono' }, 'Cache unreported (0/' + rCs.attempts + ' att)'));
+      } else if (rView.meta) {
+        td4.appendChild(el('div', { class: 'sub-line mono' }, rView.meta));
       }
       tr.appendChild(td4);
 
@@ -1551,7 +1531,8 @@ export const UI_CLIENT_JS = `(function () {
 
     if (state.selection.kind === 'request') {
       const req = [...snap.inFlight, ...snap.completed].find(x => x.id === state.selection.id);
-      if (!req) { state.panelOpen = false; panel.classList.add('hidden'); return; }
+      // The inspected item left the snapshot: close the panel and the mobile sheet.
+      if (!req) { state.panelOpen = false; state.mobileDialogOpen = false; renderDetail(snap); return; }
       const head = el('div', { class: 'detail-head' });
       const left = el('div');
       left.appendChild(el('div', { class: 'detail-title mono' }, req.id.slice(0, 16)));
@@ -1586,7 +1567,8 @@ export const UI_CLIENT_JS = `(function () {
     }
 
     const r = snap.routes.find(x => x.id === state.selection.id);
-    if (!r) { state.panelOpen = false; panel.classList.add('hidden'); return; }
+    // The inspected item left the snapshot: close the panel and the mobile sheet.
+    if (!r) { state.panelOpen = false; state.mobileDialogOpen = false; renderDetail(snap); return; }
     const rm = routeMeta(r);
     const head = el('div', { class: 'detail-head' });
     const left = el('div');
@@ -1766,26 +1748,19 @@ export const UI_CLIENT_JS = `(function () {
 `;
 
 function renderStaticCardCacheHtml(cs: UiCacheStats): string {
-  if (cs.kind === 'none') return '';
-  if (cs.kind === 'unreported') {
-    return `<div class="summary-sub muted mono">${escapeHtml(`Cache split unreported (0/${fmtNum(cs.attempts)} attempts)`)}</div>`;
-  }
-  const meta = `${fmtNum(cs.measured)}/${fmtNum(cs.attempts)} attempts reported cache${cs.unmeasuredInput > 0 ? ` · ${fmtNum(cs.unmeasuredInput)} older/unreported` : ''}`;
-  if (cs.kind === 'low_sample') {
-    return `<div class="cache-line"><span class="hit-pill low mono">Low sample</span><span class="mono text-fg">${escapeHtml(`${fmtExactInt(cs.cached)} / ${fmtExactInt(cs.paired)} tok measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
-  }
-  return `<div class="cache-line"><span class="hit-pill mono">${escapeHtml(`${cs.pctExact}% cache hit`)}</span><span class="mono text-fg">${escapeHtml(`${fmtExactInt(cs.cached)} / ${fmtExactInt(cs.paired)} measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
+  const view: UiCacheView = cacheCardView(cs, fmtNum, fmtExactInt);
+  const line = view.pill
+    ? `<div class="cache-line"><span class="hit-pill${view.pill.low ? ' low' : ''} mono">${escapeHtml(view.pill.text)}</span><span class="mono text-fg">${escapeHtml(view.value ?? '')}</span></div>`
+    : '';
+  return `${line}<div class="summary-sub muted mono">${escapeHtml(view.meta ?? '')}</div>`;
 }
 
 function renderStaticRouteCacheHtml(cs: UiCacheStats): string {
-  if (cs.kind === 'none') return '';
-  if (cs.kind === 'unreported') {
-    return `<div class="sub-line mono">${escapeHtml(`Cache unreported (0/${cs.attempts} att)`)}</div>`;
+  const view: UiCacheView = cacheRouteView(cs, fmtNum, fmtExactInt);
+  if (view.pill) {
+    return `<div class="sub-line mono cache-inline"><span class="hit-pill${view.pill.low ? ' low' : ''}">${escapeHtml(view.pill.text)}</span><span>${escapeHtml(view.value ?? '')}</span></div>`;
   }
-  if (cs.kind === 'low_sample') {
-    return `<div class="sub-line mono cache-inline"><span class="hit-pill low">Low sample</span><span>${escapeHtml(`${fmtExactInt(cs.cached)} / ${fmtExactInt(cs.paired)} tok measured (${fmtNum(cs.measured)}/${fmtNum(cs.attempts)} att)`)}</span></div>`;
-  }
-  return `<div class="sub-line mono cache-inline"><span class="hit-pill">${escapeHtml(`${cs.pctRounded}% hit`)}</span><span>${escapeHtml(`${fmtExactInt(cs.cached)} / ${fmtExactInt(cs.paired)} measured (${fmtNum(cs.measured)}/${fmtNum(cs.attempts)} att)`)}</span></div>`;
+  return view.meta ? `<div class="sub-line mono">${escapeHtml(view.meta)}</div>` : '';
 }
 
 function staticPartsHtml(parts: readonly UiTextPart[]): string {

@@ -6,11 +6,14 @@ import type { DiagnosticTimeBucket as UiTimeBucket, DiagnosticTokenCounts as UiT
 import { providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
-import { fetchBoundedJson, isStatusRouteRoutable, OBSERVATION_PATH, parseStatus, providerDisplayName, resolvePoolState } from './daemon-client.js';
+import { fetchBoundedJson, fetchObservation, isStatusRouteRoutable, parseStatus, providerDisplayName, resolvePoolState } from './daemon-client.js';
 import type { PoolSnapshot, PoolState, SourceSnapshot, SourceState } from './source-status.js';
 
 export type UiWindow = '1h' | '24h' | '7d' | '30d';
 export type UiPoolState = PoolState;
+
+// A daemon observation is untrusted wire data: treat a missing or malformed list as empty.
+const listOf = <T>(value: T[] | undefined): T[] => Array.isArray(value) ? value : [];
 
 export const UI_WINDOWS: Record<UiWindow, number> = {
   '1h': 3600000,
@@ -256,14 +259,15 @@ export async function collectUiSnapshot(options: {
   const needSeparateQuotaMetrics = earliestPolicySince !== null && earliestPolicySince < since;
 
   const [observeRes, metricsRes, quotaMetricsRes] = await Promise.allSettled([
-    fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=25`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<Observation>,
+    fetchObservation({ port: options.daemonPort, limit: 25, fetcher, signal: options.signal, maxBytes: 2 * 1024 * 1024 }) as Promise<Partial<Observation>>,
     fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal),
     needSeparateQuotaMetrics
       ? fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${earliestPolicySince}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal)
       : Promise.resolve(null)
   ]);
 
-  const observation = observeRes.status === 'fulfilled' ? observeRes.value : null;
+  const observed = observeRes.status === 'fulfilled' ? observeRes.value : null;
+  const observation = observed && { ...observed, routes: listOf(observed.routes), inFlight: listOf(observed.inFlight), completed: listOf(observed.completed) };
   const metrics = parseDiagnosticMetrics(metricsRes.status === 'fulfilled' ? metricsRes.value : null, now);
   const summary = diagnosticMetricsNeedSummary(metrics)
     ? await fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal).catch(() => null)
@@ -342,7 +346,7 @@ export async function collectUiSnapshot(options: {
 
   const inFlight = (observation?.inFlight ?? []).map(req => mapObservedRequest(req, true));
   const completed = (observation?.completed ?? []).map(req => mapObservedRequest(req, false));
-  const pool = resolvePoolState(parsedStatus, observation);
+  const pool = resolvePoolState(parsedStatus, observation as Observation | null);
 
   const waiting = routes
     .filter(r => r.retryAt !== null && r.retryAt > now)
@@ -359,9 +363,9 @@ export async function collectUiSnapshot(options: {
     daemonPort: options.daemonPort,
     daemonReachable: true,
     daemonError: null,
-    daemonVersion: observation?.daemon.version ?? null,
-    daemonUptimeMs: observation?.daemon.uptimeMs ?? null,
-    daemonReadiness: observation?.daemon.readiness ?? null,
+    daemonVersion: observation?.daemon?.version ?? null,
+    daemonUptimeMs: observation?.daemon?.uptimeMs ?? null,
+    daemonReadiness: observation?.daemon?.readiness ?? null,
     poolState: pool.state,
     poolReason: pool.detail.trim() || pool.state.replaceAll('_', ' '),
     activeRequests: parsedStatus.activeRequests,

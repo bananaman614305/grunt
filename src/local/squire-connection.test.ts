@@ -353,6 +353,14 @@ it('reaps a native connect process that ignores cancellation', async () => {
   expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
 });
 
+it('refuses a native connect report larger than its output limit instead of reading a truncated report', async () => {
+  await writeFile(join(packageDir, 'dist', 'bin.js'), `
+    process.stdout.write(JSON.stringify({ state: 'busy', terminal: false, pad: 'x'.repeat(70000) }) + '\\n');
+    console.log(JSON.stringify({ state: 'connected', terminal: true, account: { providers: ['google'] } }));
+  `);
+  await expect(connectSignupBrowser({ ...options(), noHuman: true })).rejects.toThrow('Squire connect printed more than 64 KiB');
+});
+
 it('honors resolved profile across sequential and concurrent calls, rejects conflicting account pins, and preserves legacy and profile-pinned OpenCode configs byte-for-byte', async () => {
   const realSquireDir = fileURLToPath(new URL('../../node_modules/@trusty-squire/mcp', import.meta.url));
   const homeDir = join(directory, 'home');

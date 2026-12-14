@@ -28,7 +28,7 @@ import { AUTOMATIC_POOL_FILE, automaticPoolSelection, writeAutomaticPool } from 
 import { DailyMaintenance } from './maintenance.js';
 import { AntseedVikey } from './antseed-vikey.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { installedPort } from './dashboard.js';
+import { installedPort } from './daemon-client.js';
 import { start } from './main.js';
 import { readKiloRoute } from './setup-session.js';
 import { serviceEnvironment } from './service-helpers.js';

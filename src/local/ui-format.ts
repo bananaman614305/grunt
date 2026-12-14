@@ -121,6 +121,35 @@ export function analyzeCacheStats(t: CacheTokens, lowSampleTokens: number): UiCa
   return { kind: 'measured', attempts, cached, uncached, paired, measured, unknown, unmeasuredInput, pctExact: ratio.toFixed(1), pctRounded: String(Math.round(ratio)) };
 }
 
+/** Display text for a cache summary, shared by the live client and the static snapshot. */
+export interface UiCacheView {
+  pill?: { text: string; low: boolean };
+  value?: string;
+  meta?: string;
+}
+
+// The live client inlines these with toString(), so they use only their arguments.
+export function cacheCardView(cs: UiCacheStats, num: (n: unknown) => string, exact: (n: unknown) => string): UiCacheView {
+  if (cs.kind === 'none') return { meta: 'No attempts in window' };
+  if (cs.kind === 'unreported') return { meta: 'Cache split unreported (0/' + num(cs.attempts) + ' attempts)' };
+  const meta = num(cs.measured) + '/' + num(cs.attempts) + ' attempts reported cache'
+    + (cs.unmeasuredInput > 0 ? ' · ' + num(cs.unmeasuredInput) + ' older/unreported' : '');
+  if (cs.kind === 'low_sample') {
+    return { pill: { text: 'Low sample', low: true }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' tok measured', meta };
+  }
+  return { pill: { text: cs.pctExact + '% cache hit', low: false }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' measured', meta };
+}
+
+export function cacheRouteView(cs: UiCacheStats, num: (n: unknown) => string, exact: (n: unknown) => string): UiCacheView {
+  if (cs.kind === 'none') return {};
+  if (cs.kind === 'unreported') return { meta: 'Cache unreported (0/' + cs.attempts + ' att)' };
+  const attempts = ' (' + num(cs.measured) + '/' + num(cs.attempts) + ' att)';
+  if (cs.kind === 'low_sample') {
+    return { pill: { text: 'Low sample', low: true }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' tok measured' + attempts };
+  }
+  return { pill: { text: cs.pctRounded + '% hit', low: false }, value: exact(cs.cached) + ' / ' + exact(cs.paired) + ' measured' + attempts };
+}
+
 export interface UiCooldownCounts {
   total: number;
   quotaLimited: number;

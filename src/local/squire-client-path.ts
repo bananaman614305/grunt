@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
-import { constants, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { readBoundedJson } from './http-transport.js';
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, removeGroupWrite, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -80,6 +80,8 @@ export class SquireNativeCrashError extends SetupRefusal {
   readonly signal: string | undefined;
   readonly exitCode: number | undefined;
   readonly abiMismatch: boolean;
+  /** The crash cause and ABI note shown in parentheses, e.g. `SIGSEGV / Node ABI mismatch`. */
+  readonly detail: string;
   constructor(
     signal: string | undefined,
     exitCode: number | undefined,
@@ -101,6 +103,7 @@ export class SquireNativeCrashError extends SetupRefusal {
     this.signal = signal;
     this.exitCode = exitCode;
     this.abiMismatch = abiMismatch;
+    this.detail = detail;
   }
 }
 
@@ -377,11 +380,12 @@ function assertOwnedPrivateDir(dirPath: string, create = false): Promise<void> {
   });
 }
 
-async function assertOwnedNonWritableDir(dirPath: string): Promise<void> {
-  const info = await lstat(dirPath);
-  if (!info.isDirectory() || info.isSymbolicLink() || !hasOwnerMode(info, 0o000, 0o022)) {
-    throw new Error(`Managed Squire package directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`);
-  }
+function assertOwnedNonWritableDir(dirPath: string): Promise<void> {
+  return ensurePrivateDirectory(dirPath, {
+    mode: 0o000,
+    mask: 0o022,
+    message: `Managed Squire package directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`
+  });
 }
 
 async function assertOwnedNonWritableFile(filePath: string): Promise<void> {
@@ -530,24 +534,10 @@ async function readPackagedSquirePackage(options?: SquireResolutionOptions): Pro
 }
 
 async function readHintedSquirePackage(directory: string): Promise<LocalSquireCandidate | undefined> {
-  let file: Awaited<ReturnType<typeof openPrivateFile>>;
-  try {
-    file = await openPrivateFile(
-      join(directory, HINT_FILENAME),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
-    );
-  } catch {
-    return undefined;
-  }
-  let binPath: string;
-  try {
-    const info = await file.stat();
-    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 32768) return undefined;
-    binPath = (await file.readFile('utf8')).trim();
-    if (!isAbsolute(binPath) || binPath.includes('\0')) return undefined;
-  } finally {
-    await file.close();
-  }
+  const hint = await readPrivateFile(join(directory, HINT_FILENAME), { maxBytes: 32768 }).catch(() => undefined);
+  if (!hint) return undefined;
+  const binPath = hint.toString('utf8').trim();
+  if (!isAbsolute(binPath) || binPath.includes('\0')) return undefined;
 
   const distDir = dirname(binPath);
   const clientEntry = join(distDir, 'client.js');

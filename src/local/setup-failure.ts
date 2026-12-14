@@ -11,6 +11,19 @@ export function isSquireUpgradeOrProfileError(error: unknown): boolean {
   return /\b(?:does not support TRUSTY_SQUIRE_PROFILE|did not acknowledge TRUSTY_SQUIRE_PROFILE|does not support named profiles|upgrade and restart the broker|Refusing to fall back to the default|Refusing conflicting account pin|has no connected Trusty Squire account)\b/i.test(message);
 }
 
+/** A provider fault (timeout, network error or HTTP 5xx) that says nothing about the key. */
+export function isTransientProviderFailure(error: unknown): boolean {
+  if (error instanceof SourceError) {
+    return error.code === 'timeout' || (error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
+  }
+  return error instanceof Error && error.name === 'TimeoutError';
+}
+
+/** A failed acquire that keeps the prior credential: a transient provider fault or an exhausted quota. */
+export function isPreservableAcquireFailure(error: unknown): boolean {
+  return isTransientProviderFailure(error) || (error instanceof SourceError && error.code === 'quota');
+}
+
 // Setup can display these fixed messages on screen and in local logs. Upstream
 // error text is only matched in memory and is never copied into either output.
 // A local setup refusal that carries its own fixed reason, so the screen names

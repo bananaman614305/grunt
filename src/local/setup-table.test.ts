@@ -382,3 +382,22 @@ it('ignores keys during the steps before the table appears and restores the term
   table.captureKeys();
   expect(keys.setRawMode).toHaveBeenCalledTimes(2);
 });
+
+it('writes non-live steps to its own output and aligns ANSI and wide row names by printed width', () => {
+  const written: string[] = [];
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const quiet = new SetupTable({ isTTY: false, write: (data: string) => { written.push(data); return true; } }, { live: false });
+  quiet.step('Checking data sharing settings');
+  expect(written).toEqual(['Checking data sharing settings\n']);
+  expect(log).not.toHaveBeenCalled();
+
+  const screen = new Screen(40);
+  const table = new SetupTable(screen);
+  table.set('source', '\x1b[1mkilo\x1b[22m', 'ready');
+  table.set('source', '模型', 'ready');
+  table.set('source', 'pollinations', 'ready');
+  const statusColumns = screen.text().slice(1).map(line => line.indexOf('ready'));
+  expect(statusColumns).toHaveLength(3);
+  // The two-cell glyphs take one string index each, so shift that row back to printed cells.
+  expect(new Set([statusColumns[0], statusColumns[1]! + 2, statusColumns[2]])).toHaveProperty('size', 1);
+});

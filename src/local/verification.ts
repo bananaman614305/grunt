@@ -1,9 +1,10 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { ensurePrivateDirectory, hasOwnerMode, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { runSafeGitSync } from './git.js';
+import { ensurePrivateDirectory, hasOwnerMode, readPrivateFile, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { canonicalJson as canonical } from './tool-schema.js';
 
 export const hashPattern = /^[a-f0-9]{64}$/;
 export const headPattern = /^[a-f0-9]{40}$/;
@@ -15,11 +16,6 @@ export const pathWithin = (root: string, path: string) => {
   return path === root || rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
 };
 const digest = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex');
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  if (value && typeof value === 'object') return '{' + Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, v]) => JSON.stringify(key) + ':' + canonical(v)).join(',') + '}';
-  return JSON.stringify(value);
-}
 export interface VerificationInput { checkId: string; mode: 'scoped' | 'release'; planId?: string; artifactPaths: string[] }
 export interface VerificationCheck { id: string; command: string; timeoutSeconds?: number; artifactPaths?: string[] }
 /** Register release plans from the trusted launch policy, never from a model-supplied success claim. */
@@ -52,13 +48,12 @@ export function verificationPlanDigest(plan: VerificationPlan): string {
 }
 export const verificationCommandDigest = (command: string) => digest(command);
 export function verificationEnvironmentDigest(env: NodeJS.ProcessEnv) { return digest({ env, node: process.version, executable: process.execPath, platform: process.platform, arch: process.arch }); }
-/** Git ignores user and system config, hooks, fsmonitor and replace refs. */
-export const hardenedGitEnv = (): NodeJS.ProcessEnv => ({ PATH: process.env.PATH, HOME: process.env.HOME, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
-export const hardenedGitArgs = (args: readonly string[]) => ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args];
 function git(cwd: string, args: string[]) {
-  const result = spawnSync('git', hardenedGitArgs(args), { cwd, env: hardenedGitEnv(), timeout: 5000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', windowsHide: true });
-  if (result.error || result.status !== 0) throw new Error('Verification needs bounded readable Git metadata.');
-  return result.stdout;
+  try {
+    return runSafeGitSync(args, { cwd, isolatedConfig: true, optionalLocks: false }).stdout;
+  } catch (error) {
+    throw new Error('Verification needs bounded readable Git metadata.', { cause: error });
+  }
 }
 async function assertNoSymlinkedAncestor(root: string, path: string, symlinked: string, escaped: string) {
   let parent = dirname(path);
@@ -167,20 +162,26 @@ export const ownerOnly = (st: Parameters<typeof hasOwnerMode>[0]) => hasOwnerMod
  */
 export async function ensureVerificationDirectory(path: string, errors: { unsafe: () => Error; notCanonical?: () => Error }) {
   if (!isAbsolute(path) || resolve(path) !== path) throw (errors.notCanonical ?? errors.unsafe)();
-  await ensurePrivateDirectory(path, { create: true, mode: 0, mask: 0o077, message: errors.unsafe().message });
-  if (await realpath(path) !== path) throw errors.unsafe();
+  await ensurePrivateDirectory(path, { create: true, canonical: true, mode: 0, mask: 0o077, message: errors.unsafe().message });
 }
 
 /** Reads owner-only JSON within `limit` bytes and fails if it changes while being read. */
 export async function readVerificationJson(path: string, limit: number, errors: { unsafe: () => Error; changed?: () => Error }): Promise<unknown> {
-  const f = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const unsafe = errors.unsafe();
+  let bytes: Buffer | undefined;
   try {
-    const st = await f.stat();
-    if (!st.isFile() || !ownerOnly(st) || st.size > limit) throw errors.unsafe();
-    const bytes = Buffer.alloc(limit + 1); const read = await f.read(bytes, 0, bytes.length, 0); const after = await f.stat();
-    if (read.bytesRead > limit || read.bytesRead !== st.size || after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs) throw (errors.changed ?? errors.unsafe)();
-    return JSON.parse(bytes.subarray(0, read.bytesRead).toString('utf8')) as unknown;
-  } finally { await f.close(); }
+    bytes = await readPrivateFile(path, { mode: 0, mask: 0o077, maxBytes: limit, message: unsafe.message, rawOpenErrors: true, verifyUnchanged: true });
+  } catch (error) {
+    // A file that still looks private after a failed read changed while it was read.
+    if (errors.changed && error instanceof Error && error.message === unsafe.message && await stillPrivate(path, limit)) throw errors.changed();
+    throw error;
+  }
+  if (!bytes) throw unsafe;
+  return JSON.parse(bytes.toString('utf8')) as unknown;
+}
+async function stillPrivate(path: string, limit: number) {
+  const st = await lstat(path).catch(() => undefined);
+  return st !== undefined && st.isFile() && ownerOnly(st) && st.size <= limit;
 }
 
 /** Replaces a JSON message in an existing private directory. */

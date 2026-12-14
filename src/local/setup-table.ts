@@ -2,6 +2,9 @@ import { observeTerminal } from './terminal.js';
 import { createSetupUI, fitAnsi, SPINNER_FRAMES, visibleLength } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
 
+// Pads by printed width, so ANSI colors and wide glyphs keep the status column aligned.
+const padVisible = (text: string, width: number) => text + ' '.repeat(Math.max(0, width - visibleLength(text)));
+
 type Output = Pick<NodeJS.WriteStream, 'write' | 'isTTY'> & { columns?: number; rows?: number };
 type Input = Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'resume' | 'pause' | 'on' | 'off'>;
 type Stream = Pick<NodeJS.WriteStream, 'write'>;
@@ -190,7 +193,7 @@ export class SetupTable {
   // A setup step that happens while the table is live: one status line inside
   // the table region. Before start() it is a plain line.
   step(line: string) {
-    if (!this.live || this.done) { console.log(line); return; }
+    if (!this.live || this.done) { this.write(`${line}\n`); return; }
     if (!this.output.isTTY) { this.write(`${line}\n`); return; }
     this.status = line;
     if (!this.paused) this.draw();
@@ -265,9 +268,9 @@ export class SetupTable {
     if (this.rail) {
       const ui = this.ui();
       const contentWidth = Math.max(1, width - 3);
-      const nameWidth = Math.min(Math.max(4, ...rows.map(row => row.name.length)), Math.max(4, Math.floor(contentWidth / 3)));
+      const nameWidth = Math.min(Math.max(4, ...rows.map(row => visibleLength(row.name))), Math.max(4, Math.floor(contentWidth / 3)));
       return {
-        rows: rows.map(row => ui.line(`${fitAnsi(row.name, nameWidth).padEnd(nameWidth)} ${ui.status(row.status)}`))
+        rows: rows.map(row => ui.line(`${padVisible(fitAnsi(row.name, nameWidth), nameWidth)} ${ui.status(row.status)}`))
       };
     }
     if (columns >= 80) {
@@ -277,10 +280,10 @@ export class SetupTable {
       };
     }
     // Narrow terminals (phones) drop the type column and shorten the name.
-    const nameWidth = Math.min(Math.max(4, ...rows.map(row => row.name.length)), Math.max(4, Math.floor(width / 3)));
+    const nameWidth = Math.min(Math.max(4, ...rows.map(row => visibleLength(row.name))), Math.max(4, Math.floor(width / 3)));
     return {
       header: `${'name'.padEnd(nameWidth)} status`,
-      rows: rows.map(row => `${fitAnsi(row.name, nameWidth).padEnd(nameWidth)} ${row.status}`)
+      rows: rows.map(row => `${padVisible(fitAnsi(row.name, nameWidth), nameWidth)} ${row.status}`)
     };
   }
   private height() {
