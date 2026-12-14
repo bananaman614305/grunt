@@ -462,7 +462,9 @@ export async function readPrivateFileHash(path: string): Promise<string | undefi
 /**
  * Compare-and-swap publish: replaces `path` with `content` only while its
  * current contents still hash to `expectedHash` (undefined means absent).
- * Returns the prior contents when published, or false when the file changed.
+ * The replacement is staged first and the live file is rechecked right before
+ * the rename, under the shared per-file lock. Returns the prior contents when
+ * published, or false when the file changed.
  */
 export async function publishPrivateFileIfCurrent(
   path: string,
@@ -470,25 +472,34 @@ export async function publishPrivateFileIfCurrent(
   content: Buffer
 ): Promise<{ prior: Buffer | undefined } | false> {
   return serializePrivateFile(path, async () => {
-    const prior = await readPrivateFileSnapshotUnlocked(path);
-    if (hashFileBuffer(prior) !== expectedHash) return false;
-    await writeAtomicPrivateFileUnlocked(path, content, { mode: 0o600 });
-    return { prior };
+    let prior: Buffer | undefined;
+    const published = await writeAtomicPrivateFileUnlocked(path, content, {
+      mode: 0o600,
+      beforeRename: async () => {
+        prior = await readPrivateFileSnapshotUnlocked(path);
+        return hashFileBuffer(prior) === expectedHash;
+      }
+    });
+    return published ? { prior } : false;
   }, { createDir: true });
 }
 
+/**
+ * Restores `prior` (or removes the file when it was absent) only while the
+ * current contents still hash to `expectedWrittenHash`. The restored contents
+ * are staged first and the file is rechecked right before the rename.
+ */
 export async function restorePrivateFileIfCurrent(
   path: string,
   expectedWrittenHash: string | undefined,
   prior: Buffer | undefined
 ): Promise<boolean> {
   return serializePrivateFile(path, async () => {
-    const current = await readPrivateFileSnapshotUnlocked(path);
-    if (hashFileBuffer(current) !== expectedWrittenHash) return false;
+    const stillCurrent = async () => hashFileBuffer(await readPrivateFileSnapshotUnlocked(path)) === expectedWrittenHash;
     if (prior !== undefined) {
-      await writeAtomicPrivateFileUnlocked(path, prior, { mode: 0o600 });
-      return true;
+      return writeAtomicPrivateFileUnlocked(path, prior, { mode: 0o600, beforeRename: stillCurrent });
     }
+    if (!await stillCurrent()) return false;
     await rm(path, { force: true });
     return true;
   }, { createDir: prior !== undefined });

@@ -294,6 +294,25 @@ describe('SignupAttempt unified lifecycle owner', () => {
       expect(await readFile(file, 'utf8')).toBe('newer-login');
     });
 
+    it.each(nativeLoginFiles)('rolls a %s login back only to an independent write made between two attempt writes', async (id, parts) => {
+      const dir = await tempDir();
+      await recordDataSharingConsent(dir, [id]);
+      const file = join(dir, ...parts);
+      await writeDirectly(file, 'prior-login');
+      const result = await runSignupAttempt({
+        id,
+        directory: dir,
+        acquire: async ({ tracker }) => {
+          await write(tracker, file, 'attempt-login-1');
+          await writeDirectly(file, 'newer-login');
+          await write(tracker, file, 'attempt-login-2');
+        },
+        verify: async () => ({ ok: false, reason: 'key test failed' })
+      });
+      expect(result.status).toBe('failed');
+      expect(await readFile(file, 'utf8')).toBe('newer-login');
+    });
+
     it('rolls back a top-level non-JSON file declared by a registered provider descriptor', async () => {
       const dir = await tempDir();
       const id = `declared-${writePath}`;
@@ -371,6 +390,30 @@ describe('SignupAttempt unified lifecycle owner', () => {
     await expect(access(dirname(stagingPath))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('refuses to publish a staged path that is a symlink to another file', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['perch']);
+    const file = join(dir, 'perch', 'auth', 'cli-auth-session.json');
+    await writeDirectly(file, 'prior-login');
+    const fixture = join(dir, 'outside-fixture.json');
+    await writeFile(fixture, 'outside-secret', { mode: 0o600 });
+    let publishError: unknown;
+    const result = await runSignupAttempt({
+      id: 'perch',
+      directory: dir,
+      acquire: async ({ tracker }) => {
+        const staged = await tracker.stageCredentialFile(file);
+        await symlink(fixture, staged.path);
+        publishError = await staged.publish().then(() => undefined, error => error as unknown);
+        throw publishError ?? new Error('published through a symlink');
+      },
+      verify: async () => ({ ok: true })
+    });
+    expect(result.status).toBe('failed');
+    expect(String(publishError)).toContain('Unsafe staged credential file');
+    expect(await readFile(file, 'utf8')).toBe('prior-login');
+  });
+
   it('refuses to stage a file the active provider does not declare', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['perch']);
@@ -395,6 +438,29 @@ describe('SignupAttempt unified lifecycle owner', () => {
       }
     });
     expect(result).toMatchObject({ status: 'failed', reason: 'credential changed during verification' });
+  });
+
+  it('rolls a vault entry back only to an independent write made between two attempt writes', async () => {
+    const dir = await tempDir();
+    await recordDataSharingConsent(dir, ['kilo']);
+    await writeVaultEntry('kilo', { api_key: 'prior-kilo-key', origin: 'https://api.kilo.ai', source: 'local' }, dir);
+    // Created outside the attempt's async context, like a concurrent setup.
+    let startIndependent!: () => void;
+    const independent = new Promise<void>(resolve => { startIndependent = resolve; })
+      .then(() => writeVaultEntry('kilo', { api_key: 'newer-kilo-key', origin: 'https://api.kilo.ai', source: 'import' }, dir));
+    const result = await runSignupAttempt({
+      id: 'kilo',
+      directory: dir,
+      acquire: async () => {
+        await writeVaultEntry('kilo', { api_key: 'attempt-kilo-key-1', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
+        startIndependent();
+        await independent;
+        await writeVaultEntry('kilo', { api_key: 'attempt-kilo-key-2', origin: 'https://api.kilo.ai', source: 'squire' }, dir);
+      },
+      verify: async () => ({ ok: false, reason: 'key test failed' })
+    });
+    expect(result.status).toBe('failed');
+    await expect(readVaultGrant('kilo', dir)).resolves.toMatchObject({ token: 'newer-kilo-key', source: 'import' });
   });
 
   it('restores prior vault entry on rollback only while the attempt write is still current', async () => {

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -13,7 +14,7 @@ import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
-import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
+import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, openPrivateFile, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
 import type { ProviderCredentialDescriptor } from './provider-grant.js';
@@ -306,6 +307,9 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
         written: change.written ? { ...change.written } : undefined
       });
     } else {
+      // Someone else changed the entry since this attempt's last write, so
+      // rollback must stop at that newer entry instead of the pre-signup one.
+      if (!sameVaultEntry(change.prior, existing.written)) existing.prior = change.prior ? { ...change.prior } : undefined;
       existing.written = change.written ? { ...change.written } : undefined;
     }
   };
@@ -321,6 +325,9 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
         writtenHash: change.writtenHash
       });
     } else {
+      // Someone else wrote the file since this attempt's last write, so
+      // rollback must stop at that newer content instead of the pre-signup one.
+      if (hashFileBuffer(change.prior) !== existing.writtenHash) existing.prior = change.prior;
       existing.writtenHash = change.writtenHash;
     }
   };
@@ -331,6 +338,24 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
   const observe: SignupAttemptRollbackTracker['observe'] = work => withWriteObservers(work);
 
   const stagingDirectories: string[] = [];
+  // The staged output must be a regular file this user owns, opened without
+  // following symlinks, so publish never copies another file into place.
+  const readStagedCredential = async (stagedPath: string): Promise<Buffer | undefined> => {
+    let file;
+    try {
+      file = await openPrivateFile(stagedPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new Error('Unsafe staged credential file', { cause: error });
+    }
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || !hasOwnerMode(stat, 0, 0)) throw new Error('Unsafe staged credential file');
+      return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  };
   const stageCredentialFile: SignupAttemptRollbackTracker['stageCredentialFile'] = async livePath => {
     const target = resolve(livePath);
     if (!declared.has(target)) throw new Error('Only a provider-declared credential file can be staged');
@@ -343,7 +368,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
     return {
       path: stagedPath,
       publish: async () => {
-        const staged = await readPrivateFileSnapshotUnlocked(stagedPath);
+        const staged = await readStagedCredential(stagedPath);
         if (staged === undefined) return false;
         const published = await publishPrivateFileIfCurrent(target, expectedHash, staged);
         if (!published) return false;
