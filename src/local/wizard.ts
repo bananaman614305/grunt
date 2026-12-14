@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile, mkdtemp, rm, access, lstat, rename } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,9 +13,9 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, ID_PATTERN, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
+import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, isHybridAnonymousProvider, isPublicContextProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
 import { AUTOMATIC_POOL_FILE, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
 import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
@@ -172,11 +172,6 @@ async function enableLinger(signal?: AbortSignal) {
     console.log(ui.indent('Run: loginctl enable-linger'));
   }
 }
-const isPublicContextSource = (source: string, registry: Registry) => {
-  if (source === 'freepi') return true;
-  const entry = registry.adapters.find(adapter => adapter.id === source);
-  return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
-};
 const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
 const supportedSourceId = (id: string, registry: Registry = bundledRuntimeRegistry) => isSupportedRuntimeAdapter(id, registry);
 async function readVerifiedServiceSources(directory: string): Promise<string[] | undefined> {
@@ -486,21 +481,17 @@ export async function installBackgroundService(entry: string, env: Record<string
       await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, anchor, options.selectedSources, options.registry));
     }
   }
-  if (process.platform === 'linux') {
-    const units = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user');
-    await stage(() => mkdir(units, { recursive: true }));
-    await stage(() => writeFile(join(units, `${name}.service`), `[Unit]\nDescription=grunt model service\nAfter=network-online.target\n\n[Service]\nExecStart=${systemdQuote(process.execPath)} ${systemdQuote(entry)}\n${systemdEnvironment(env)}\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 }));
+  await stage(() => mkdir(dirname(file), { recursive: true }));
+  if (linux) {
+    await stage(() => writeFile(file, `[Unit]\nDescription=grunt model service\nAfter=network-online.target\n\n[Service]\nExecStart=${systemdQuote(process.execPath)} ${systemdQuote(entry)}\n${systemdEnvironment(env)}\nRestart=on-failure\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 }));
     await run('systemctl', ['--user', 'daemon-reload']);
     await run('systemctl', ['--user', 'enable', `${name}.service`]);
     await stage(() => enableLinger(options.signal));
     await run('systemctl', ['--user', 'restart', `${name}.service`]);
   } else {
-    const agents = join(homedir(), 'Library', 'LaunchAgents');
-    await stage(() => mkdir(agents, { recursive: true }));
-    const plist = join(agents, `ai.${name}.service.plist`), domain = `gui/${process.getuid!()}`;
-    await stage(() => writeFile(plist, launchAgent(name, process.execPath, entry, env), { mode: 0o600 }));
+    await stage(() => writeFile(file, launchAgent(name, process.execPath, entry, env), { mode: 0o600 }));
     await run('launchctl', ['bootout', `${domain}/ai.${name}.service`]).catch(() => {});
-    await run('launchctl', ['bootstrap', domain, plist]);
+    await run('launchctl', ['bootstrap', domain, file]);
   }
   return env.GRUNT_PORT!;
 }
@@ -575,7 +566,7 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': '1', ...(isPublicContextSource(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': '1', ...(isPublicContextProvider(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
             body: JSON.stringify({ model: source, cwd: directory, messages: [{ role: 'user', content: `Reply only: grunt is ready (${source}). Do not use tools or change files. Check ${attempt}.` }], stream: false, max_tokens: 256 }),
             signal: AbortSignal.any([AbortSignal.timeout(120000), ...(wait.signal ? [wait.signal] : [])])
           });
@@ -659,7 +650,7 @@ export class OperatorProbeFailure extends Error {}
 // with the reason otherwise, so setup can say why a source cannot drive.
 export async function probeSetupOperator(port: number, source: string, signal: AbortSignal, registry = readEffectiveRegistry(configRoot())) {
   const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextProvider(source, registry) ? { 'X-Grunt-Context': 'public' } : {}) },
     signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
     body: JSON.stringify({ model: source, max_tokens: 256, messages: [
       { role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }
@@ -669,9 +660,9 @@ export async function probeSetupOperator(port: number, source: string, signal: A
   if (!response.ok) throw new OperatorProbeFailure(`tool-call probe returned HTTP ${response.status}`);
   const answered = response.headers.get('x-grunt-source');
   if (answered !== source) throw new OperatorProbeFailure(`tool-call probe was answered by ${answered && /^[a-z0-9-]{1,40}$/.test(answered) ? answered : 'another source'}`);
-  const result = await response.json() as { choices?: { message?: { tool_calls?: { function?: { name?: string; arguments?: string } }[] } }[] };
+  const result = await response.json() as { choices?: { message?: { tool_calls?: unknown[] } }[] };
   const calls = result.choices?.[0]?.message?.tool_calls;
-  if (calls?.length === 1 && calls[0]?.function?.name === 'setup_ready' && /^\{\s*\}$/.test(calls[0].function.arguments ?? '')) return true;
+  if (validSetupCall(calls)) return true;
   throw new OperatorProbeFailure(calls?.length ? 'model made the wrong tool call' : 'model answered without a tool call');
 }
 function invalidSetupReply() {
@@ -741,7 +732,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   let loadedRegistry: Registry | undefined;
   const bundledAddIds = supportedAddProviderIds(bundledRuntimeRegistry);
   if (add && !bundledAddIds.includes(add)) {
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
+    if (!ID_PATTERN.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
       ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
       : readEffectiveRegistry(configRoot());
@@ -1083,7 +1074,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         for (const id of remaining) {
           if (smoked) break;
           table.set('source', id, 'connecting');
-          await table.wait(`Signing up ${id}`, () => provision([id], id === 'kilo'), { tty: true, log: false });
+          await table.wait(`Signing up ${id}`, () => provision([id], isHybridAnonymousProvider(id)), { tty: true, log: false });
           if (await smoke()) break;
         }
       }

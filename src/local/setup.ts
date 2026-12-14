@@ -311,8 +311,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     if (squire.withStagedCapture) await squire.withStagedCapture(provider, runProvision);
     else await runProvision();
   }
-  // `pending` stays in the result for callers that read it; nothing is deferred now.
-  return { pending: [] as string[], dropped, reused, ownerActions, dropReasons };
+  return { dropped, reused, ownerActions, dropReasons };
 }
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeAtomicPrivateFileUnlocked } from './private-file.js';
 import type { ErrorCode } from './source-contract.js';
 import { POSTHOG_KEY } from './telemetry-key.js';
 
@@ -44,8 +45,7 @@ export async function anonymousId(directory: string) {
   let install = (await readFile(path, 'utf8').catch(() => '')).trim();
   if (!/^[0-9a-f]{32}$/.test(install)) {
     install = randomBytes(16).toString('hex');
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    await writeFile(path, install, { mode: 0o600 });
+    await writeAtomicPrivateFileUnlocked(path, install);
   }
   return createHash('sha256').update('grunt-posthog-v1:' + install).digest('hex');
 }
@@ -172,10 +172,10 @@ export interface SetupCompletedOptions { directory: string; sourcesConfigured: n
 export async function queueSetupCompleted(options: SetupCompletedOptions) {
   if (!postHogKey(options.env)) return false;
   try {
-    const path = join(options.directory, SETUP_FILE), temporary = `${path}.${randomBytes(8).toString('hex')}`;
-    await mkdir(options.directory, { recursive: true, mode: 0o700 });
-    await writeFile(temporary, JSON.stringify({ day: utcDay((options.now ?? Date.now)()), version: options.version ?? 'unknown', sources_configured: options.sourcesConfigured }), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path).catch(async error => { await rm(temporary, { force: true }); throw error; });
+    await writeAtomicPrivateFileUnlocked(
+      join(options.directory, SETUP_FILE),
+      JSON.stringify({ day: utcDay((options.now ?? Date.now)()), version: options.version ?? 'unknown', sources_configured: options.sourcesConfigured })
+    );
     return true;
   } catch { return false; }
 }

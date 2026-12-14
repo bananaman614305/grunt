@@ -9,6 +9,7 @@ import {
   isRegistryRetired,
   isSupportedAdapter,
   knownAdapters,
+  localOptInAdapterIds,
   localOptInAdapters,
   migratedAdapters,
   removedAdapters
@@ -91,14 +92,18 @@ export function configure(
     return serviceSources ? automaticPoolSelection(directory, serviceSources, curated, managed, current)
       : { sources: curated, automatic: true, explicit: [] };
   };
+  const isAnonymousGateway = (id: string, current: Registry) => {
+    const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
+    return isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway !== undefined;
+  };
   const optedIn = (gruntEnv('OPT_IN_SOURCES', env)?.split(',') ?? []).map(id => id.trim())
-    .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
+    .filter(id => localOptInAdapterIds.has(id) || isAnonymousGateway(id, registry()));
   const selection = select(registry());
   const retiredMigration = (id: string, current: Registry) =>
     Object.hasOwn(bundledRegistry.openAiMigrations ?? {}, id) && isRegistryRetired(current, id);
   const supported = (id: string, current: Registry) => !disabledAdapters.has(id) && !removedAdapters.has(id)
     && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter))
-      || retiredMigration(id, current) || bundledDeclarativeEntry(id)?.declarative.anonymousGateway && !isRegistryRetired(current, id))
+      || retiredMigration(id, current) || isAnonymousGateway(id, current) && !isRegistryRetired(current, id))
     && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
   const ids = [...new Set([...selection.sources, ...optedIn])].filter(id => supported(id, registry()));
   if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
@@ -157,7 +162,7 @@ export function configure(
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory, registry: routingRegistry });
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
     const synced = !knownAdapters.has(id) && (declarative || declarativeApp);
-    const consent = (synced || !declarative && requiresDataSharing(id)) && !['nous', 'crowllm'].includes(id)
+    const consent = synced || !declarative && requiresDataSharing(id)
       ? new ConsentSource(source, registry) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, directory);

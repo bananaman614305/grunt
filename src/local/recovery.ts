@@ -11,6 +11,7 @@ import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
 import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
 import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
+import { isHybridAnonymousProvider } from './provider-selection.js';
 import type { Adapter, Registry } from '../registry.js';
 
 export { LOW_QUOTA_RATIO, isQuotaLow };
@@ -24,10 +25,6 @@ function parsePositiveInt(value: string | undefined): number | undefined {
 }
 // Warm reserve target: healthy, unexhausted coding routes kept open in background.
 export const RESERVE_CODING_ROUTES = 4;
-// Backwards-compatible alias for the default reserve target (GRUNT_MAX_OPEN_ROUTES overrides it).
-export const MAX_OPEN_ROUTES = RESERVE_CODING_ROUTES;
-// Below the reserve target, a route leaving the open set starts a pass at once.
-export const LOW_OPEN_ROUTES = RESERVE_CODING_ROUTES;
 // Cooldown for hot-path demand checks after finding zero eligible non-failed candidates.
 export const DEMAND_EMPTY_DEBOUNCE_MS = 30_000;
 
@@ -77,7 +74,7 @@ export interface RecoveryOptions {
   candidates: () => Promise<readonly string[]>;
   // How many healthy, unexhausted coding routes are open.
   open: () => Promise<number>;
-  // Optional override for RESERVE_CODING_ROUTES / MAX_OPEN_ROUTES.
+  // Optional override for RESERVE_CODING_ROUTES.
   maxOpenRoutes?: number;
   // Maximum concurrent background signups per pass (defaults to BROWSER_CONCURRENCY, capped at SETUP_CONCURRENCY).
   concurrency?: number;
@@ -469,7 +466,7 @@ export class SourceRecovery {
               claimLease: true,
               ...(this.options.verifyAttempt ? { verifyAttempt: this.options.verifyAttempt } : {}),
               ...(squire ? { squire, ...(squire.connect ? { connect: () => connectSquire(squire) } : {}) } : {}),
-              ...(id === 'kilo' && replaceKey ? { kiloAccount: true } : {}),
+              ...(replaceKey && isHybridAnonymousProvider(id) ? { kiloAccount: true } : {}),
               notify, signal,
               onAttemptResult: result => { if (result.id === id) attemptResult = result; },
               onSettled: (_id, available, failure) => { if (!available) legacyReason = failure; },

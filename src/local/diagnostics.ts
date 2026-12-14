@@ -1,31 +1,33 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile } from './private-file.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, realpath } from 'node:fs/promises';
+import { chmod, lstat, realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, InValue, Transaction } from '@libsql/client';
 import { backfillDiagnosticMetricUsage, diagnosticMetricSchema, pruneDiagnosticMetrics, readDiagnosticLosses, readDiagnosticMetrics, recordDiagnosticMetrics } from './diagnostic-metrics.js';
-import type { DiagnosticUsageSnapshot } from './diagnostic-metrics.js';
 export type { DiagnosticMetrics, DiagnosticMetricBucket } from './diagnostic-metrics.js';
 import { addUsageCounts } from './source-contract.js';
 import {
   DiagnosticInputError,
+  applyDiagnosticUsage,
   currentDiagnosticContext,
   detailTypes,
   diagnosticIdentifier,
+  diagnosticOutcomes,
   diagnosticRuntimeVersion,
   diagnosticUuid,
+  emptyDiagnosticUsageCounters,
+  isDiagnosticFinite as finite,
+  isDiagnosticInteger as integer,
+  isDiagnosticMember as member,
   observationTypes,
   sanitizeDiagnosticEvent,
   traceDetailTypes
 } from './diagnostic-types.js';
-import type { AttemptUsageCounts, DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, StoredDiagnosticEvent } from './diagnostic-types.js';
+import type { AttemptUsageCounts, DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, DiagnosticUsageSnapshot, StoredDiagnosticEvent } from './diagnostic-types.js';
 export * from './diagnostic-types.js';
 
-const integer = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
-const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
-const member = <T extends string>(values: readonly T[], n: unknown): n is T => typeof n === 'string' && values.includes(n as T);
 const uuid = diagnosticUuid;
 const identifier = diagnosticIdentifier;
 const runtimeVersion = diagnosticRuntimeVersion;
@@ -42,9 +44,7 @@ function serializeDiagnosticWriter(key: string, write: () => Promise<void>) {
 }
 const attemptSummary = (): DiagnosticAttemptSummary => ({
   total: 0, succeeded: 0, failed: 0, cancelled: 0,
-  inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0,
-  outputTokens: 0, reasoningTokens: 0,
-  unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
+  ...emptyDiagnosticUsageCounters()
 });
 
 const evictionPriority = "CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END";
@@ -148,9 +148,7 @@ export class DiagnosticsStore {
     const limits = { maxEvents: Math.min(100000, Math.max(0, Math.floor(options.maxEvents ?? 50000))), maxAgeMs: Math.min(90 * 86400000, Math.max(60000, options.maxAgeMs ?? 30 * 86400000)), now: options.now ?? Date.now, ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}) };
     let db: Client | undefined;
     try {
-      await mkdir(options.directory, { recursive: true, mode: 0o700 });
-      const dir = await lstat(options.directory);
-      if (!dir.isDirectory() || dir.isSymbolicLink() || !hasOwnerMode(dir, 0o700)) throw new Error('private_storage_required');
+      await ensurePrivateDirectory(options.directory, { create: true, message: 'private_storage_required' });
       const canonical = await realpath(options.directory), configured = resolve(options.directory);
       if (process.platform === 'win32' ? canonical.toLowerCase() !== configured.toLowerCase() : canonical !== configured) throw new Error('private_storage_required');
       const path = join(canonical, 'diagnostics.db');
@@ -544,7 +542,7 @@ export class DiagnosticsStore {
     const after = options.after === undefined ? 0 : /^\d{1,16}$/.test(options.after) ? Number(options.after) : NaN;
     if (!integer(after) || (options.source !== undefined && !identifier.test(options.source)) || (options.requestId !== undefined && !uuid.test(options.requestId))) throw new DiagnosticInputError('Invalid diagnostic filter');
     const limit = options.limit ?? 200;
-    if (!integer(limit) || limit < 1 || limit > 500 || (options.outcome !== undefined && !member(['passed', 'failed', 'cancelled', 'skipped'] as const, options.outcome))) throw new DiagnosticInputError('Invalid diagnostic filter');
+    if (!integer(limit) || limit < 1 || limit > 500 || (options.outcome !== undefined && !member(diagnosticOutcomes, options.outcome))) throw new DiagnosticInputError('Invalid diagnostic filter');
     const where = ['seq>?', 'at>=?'], args: InValue[] = [after, this.options.now() - this.options.maxAgeMs];
     for (const [key, value] of [['source', options.source], ['request_id', options.requestId], ['outcome', options.outcome]] as const) if (value !== undefined) { where.push(key + '=?'); args.push(value); }
     const excluded = options.includeDetails === false ? [...observationTypes, ...detailTypes] : observationTypes;
@@ -582,15 +580,7 @@ export class DiagnosticsStore {
       const source = row.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }
       for (const summary of [result.attempts, provider]) {
         summary.total++; if (row.outcome === 'passed') summary.succeeded++; else if (row.outcome === 'cancelled') summary.cancelled++; else summary.failed++;
-        if (row.inputTokens === undefined) summary.unknownInput++; else summary.inputTokens += row.inputTokens;
-        if (row.inputTokens !== undefined && row.cachedInputTokens !== undefined && row.cachedInputTokens <= row.inputTokens) {
-          summary.cachedInputTokens += row.cachedInputTokens;
-          summary.uncachedInputTokens += row.inputTokens - row.cachedInputTokens;
-        } else {
-          summary.unknownCachedInput++;
-        }
-        if (row.outputTokens === undefined) summary.unknownOutput++; else summary.outputTokens += row.outputTokens;
-        if (row.reasoningTokens === undefined) summary.unknownReasoning++; else summary.reasoningTokens += row.reasoningTokens;
+        applyDiagnosticUsage(summary, row);
       }
     }
     result.providers = [...providers].map(([source, stats]) => ({ source, ...stats }));

@@ -1,13 +1,13 @@
-import { diagnosticRuntimeVersion, diagnosticUuid } from './diagnostic-types.js';
+import { diagnosticOutcomes, diagnosticRuntimeVersion, diagnosticStages, diagnosticUuid, diagnosticWorkDispositions, isDiagnosticMember } from './diagnostic-types.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 
-export const workStages = ['task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'] as const;
+export const workStages = diagnosticStages;
 export type WorkStage = typeof workStages[number];
-export type WorkOutcome = 'passed' | 'failed' | 'cancelled' | 'skipped';
-export type WorkDisposition = 'fresh' | 'reused' | 'deduplicated';
+export type WorkOutcome = typeof diagnosticOutcomes[number];
+export type WorkDisposition = typeof diagnosticWorkDispositions[number];
 export interface WorkTimingSpan {
   readonly id: string;
   finish(outcome: WorkOutcome): void;
@@ -35,12 +35,12 @@ export function createWorkTimingObserver(options: {
       try { started = monotonic(); } catch { /* A clock failure cannot fail work. */ }
       const record = (type: 'work.start' | 'work.finish', outcome?: WorkOutcome) => {
         try {
-          if (!workStages.includes(stage) || outcome !== undefined && !['passed', 'failed', 'cancelled', 'skipped'].includes(outcome)) return;
+          if (!isDiagnosticMember(workStages, stage) || outcome !== undefined && !isDiagnosticMember(diagnosticOutcomes, outcome)) return;
           const at = now(), elapsed = Math.max(0, monotonic() - started);
           if (!Number.isSafeInteger(at) || at < 0 || !Number.isFinite(elapsed)) return;
           options.sink.record({ version: 1, id: randomUUID(), at, requestId: id, type, kind: 'user', actor: 'worker',
             stage, ...(parentId && diagnosticUuid.test(parentId) ? { parentId } : {}),
-            ...(input.workDisposition && ['fresh', 'reused', 'deduplicated'].includes(input.workDisposition) ? { workDisposition: input.workDisposition } : {}),
+            ...(isDiagnosticMember(diagnosticWorkDispositions, input.workDisposition) ? { workDisposition: input.workDisposition } : {}),
             ...(options.runtimeVersion && diagnosticRuntimeVersion.test(options.runtimeVersion) ? { runtimeVersion: options.runtimeVersion } : {}),
             ...(outcome ? { outcome, durationMs: elapsed } : {}) });
         } catch { /* Recording is observation, never execution authority. */ }

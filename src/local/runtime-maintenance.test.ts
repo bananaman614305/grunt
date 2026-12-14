@@ -47,11 +47,18 @@ it('keeps the setup opt-out in shared custom runtime wiring', async () => {
   expect(f.check).toHaveBeenCalledExactlyOnceWith('numes', expect.any(AbortSignal));
 });
 
-it('defers the check when foreground setup acquired the provider during the consent read', async () => {
+it('defers while a setup session is active with a single session read per tick', async () => {
   const refresh = vi.fn<() => Promise<SetupSessionState | undefined>>()
-    .mockResolvedValueOnce(undefined).mockResolvedValue({ owned: new Set(['numes']), pending: new Set(), verifying: new Set() });
+    .mockResolvedValueOnce({ owned: new Set(['numes']), pending: new Set(), verifying: new Set() })
+    .mockResolvedValue(undefined);
   const f = await fixture(['numes'], refresh); await recordDataSharingConsent(f.directory, ['numes']);
   await f.queue.start(); await vi.advanceTimersByTimeAsync(0);
   await settled(() => f.queue.snapshot().numes?.outcome === 'deferred');
-  expect(f.queue.snapshot().numes).toMatchObject({ code: 'foreground' }); expect(f.check).not.toHaveBeenCalled();
+  expect(f.queue.snapshot().numes).toMatchObject({ code: 'foreground' });
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(f.check).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(5 * 60000);
+  await settled(() => f.queue.snapshot().numes?.outcome === 'passed');
+  expect(refresh).toHaveBeenCalledTimes(2);
+  expect(f.check).toHaveBeenCalledExactlyOnceWith('numes', expect.any(AbortSignal));
 });

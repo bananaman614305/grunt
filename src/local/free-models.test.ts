@@ -74,7 +74,7 @@ it.each([
   const squire = fakeSquire(), output: string[] = [], addGrant = vi.fn();
   vi.mocked(squire.runs.start).mockResolvedValue({ decision: 'needs_approval', approval_url: 'https://squire.test/sms', run: { id: 'sms', state: 'awaiting_approval' } });
   if (!initiallyKnown) {
-    expect(await setupProviders(squire, { addGrant }, { providers: [provider], notify: line => output.push(line) })).toMatchObject({ pending: [] });
+    expect(await setupProviders(squire, { addGrant }, { providers: [provider], notify: line => output.push(line) })).toMatchObject({ dropped: [provider], reused: [] });
     expect(output.join('\n')).not.toContain('https://squire.test/sms');
     expect(addGrant).not.toHaveBeenCalled();
   }

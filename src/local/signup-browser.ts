@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ClientRpcReply, OpenClientSessionOptions, PageCapture, SquireClientSession } from '@trusty-squire/mcp/client';
 import { isDiagnosticModel } from './diagnostic-types.js';
-import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
+import { ensurePrivateDirectory, writePrivateFileAtomic } from './private-file.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { SetupRefusal } from './setup-failure.js';
 import { guardedSignupChoice } from './signup-mcp.js';
@@ -155,9 +155,8 @@ function diagnosticAction(action: Action, reply: ClientRpcReply<unknown>, contro
 
 async function writeSignupDiagnostic(directory: string, progress: SignupProgress, detail?: SignupDiagnosticDetail) {
   const folder = resolve(directory, 'diagnostics');
-  await mkdir(folder, { recursive: true, mode: 0o700 });
-  const info = await lstat(folder);
-  if (!info.isDirectory() || !hasOwnerMode(info, 0o700)) return;
+  try { await ensurePrivateDirectory(folder, { create: true }); }
+  catch { return; }
   const canonical = await realpath(folder);
   if (process.platform === 'win32' ? canonical.toLowerCase() !== folder.toLowerCase() : canonical !== folder) return;
   const file = join(canonical, `signup-stall-${randomUUID()}.json`);
