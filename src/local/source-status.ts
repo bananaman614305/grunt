@@ -3,7 +3,7 @@ import { admittedModels, bundledRegistry, selectableModels, type Registry } from
 import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
-import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
+import { acceptRoutingCompletion, routingAttemptHooks, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
@@ -729,6 +729,7 @@ export class SourceStatus {
     const limitModel = this.limitModel(source.id);
     entry.active++;
     const wasOpenBefore = this.routeOpen(source.id);
+    const routingHooks = routingAttemptHooks();
     try {
       const routingProgress = routingOutputProgress();
       let firstOutput: number | undefined;
@@ -769,6 +770,8 @@ export class SourceStatus {
       }
       return result;
     } catch (error) {
+      // A failed or rejected reply ends this attempt's acceptance before the health writes below.
+      routingHooks?.failed?.(error);
       const code = failureCode(error);
       // Only an explicit context or size refusal describes this input, so record it independently of health.
       if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && inputSizeRefusal(error)) {

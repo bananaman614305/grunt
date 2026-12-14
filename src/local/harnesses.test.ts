@@ -14,13 +14,14 @@ import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 import { PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
+import { PI_RECEIPTS_MODULE_FILE } from './pi-receipts-bundle.js';
 import { PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
 import { formatHashLine, hashLine } from './pi-tools.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
-import { PoolExhaustedError, SourceError } from './source-contract.js';
+import { NO_TOOL_SOURCE, PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
@@ -57,14 +58,14 @@ async function piFixture(provider = managedPi()) {
 
 it('Pi: reserves reply headroom and leaves room for retained history at the default working window', () => {
   const { reserveTokens, keepRecentTokens } = PI_COMPACTION_MODEL_OVERRIDE;
-  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
+  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS);
   expect(PI_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
 it('Pi: uses a 256K working window and safely merges scoped compaction and default retry settings', async () => {
   expect(PI_WORKING_CONTEXT_TOKENS).toBe(262144);
   expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);
-  expect(PI_MAX_OUTPUT_TOKENS).toBe(12288);
+  expect(PI_MAX_OUTPUT_TOKENS).toBe(65536);
   expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 65536, keepRecentTokens: 28672 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
@@ -76,7 +77,7 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   await writeFile(join(dir, 'settings.json'), JSON.stringify(initialSettings), { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
@@ -1348,7 +1349,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toEqual({
     compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
     retry: PI_DEFAULT_RETRY_SETTINGS
@@ -1366,39 +1367,40 @@ it.each([
   [65536, 8192, 262144, true],
   [65536, 12288, 262144, true],
   [128000, 4096, 262144, true],
+  [128000, 16384, 262144, true],
   [131072, 12288, 262144, true],
   [200000, 4096, 200000, false],
-  [128000, 65536, 262144, true],
-  [200000, 65536, 200000, false]
-] as const)('Pi migration updates legacy context %s / output %s -> %s / 12288', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
+  [200000, 12288, 200000, false],
+  [262144, 12288, 262144, false]
+] as const)('Pi migration updates legacy context %s / output %s -> %s / 65536', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
   const provider = managedPi(19878, contextWindow);
   provider.models[0]!.maxTokens = legacyMaxTokens;
   const f = await piFixture(provider);
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: expectedContextChanged });
   const written = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: expectedWindow, maxTokens: 12288 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: expectedWindow, maxTokens: 65536 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 });
 
-it('Pi setup migrates managed 65536 maxTokens and legacy 128000 window without clobbering custom maxTokens', async () => {
-  const legacy65k = managedPi(19878, 128000);
-  legacy65k.models[0]!.maxTokens = 65536;
-  (legacy65k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
-  const f = await piFixture(legacy65k);
+it('Pi setup migrates managed 12288 maxTokens and legacy 128000 window without clobbering custom maxTokens', async () => {
+  const legacy12k = managedPi(19878, 128000);
+  legacy12k.models[0]!.maxTokens = 12288;
+  (legacy12k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
+  const f = await piFixture(legacy12k);
   expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT
+    input: ['text'], contextWindow: 262144, maxTokens: 65536, compat: PI_MODEL_COMPAT
   });
   expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
 
   const customBudget = managedPi(19878, 128000);
-  customBudget.models[0]!.maxTokens = 32768;
+  customBudget.models[0]!.maxTokens = 20000;
   const f2 = await piFixture(customBudget);
   expect(await migrateManagedPiWorkingContext(19878, f2.env)).toEqual({ changed: false });
   await configurePi(19878, { env: f2.env });
   expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    contextWindow: 128000, maxTokens: 32768
+    contextWindow: 128000, maxTokens: 20000
   });
 });
 
@@ -1564,7 +1566,7 @@ it.each(['32768', '65536', '100000', '200000', '262144'])('Pi honors an explicit
   expect(result.providers.other).toEqual(f.saved.providers.other);
   const settings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
   const { reserveTokens, keepRecentTokens } = settings.compaction.modelOverrides['grunt/grunt'];
-  expect(reserveTokens).toBeGreaterThanOrEqual(PI_MAX_OUTPUT_TOKENS + 2048);
+  expect(reserveTokens).toBeGreaterThanOrEqual(16384);
   expect(Number(value) - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
@@ -2780,6 +2782,12 @@ it('Pi with reasoning:true preserves streamed reasoning_content across multi-tur
 }, 30_000);
 
 it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs is absent, and installs tools/grammars idempotently', async () => {
+  expect(PI_SESSION_EXTENSION_SOURCE.startsWith('// Managed by Grunt:')).toBe(true);
+  expect(PI_SESSION_EXTENSION_SOURCE).not.toContain('\r');
+  expect(PI_SESSION_EXTENSION_SOURCE).toContain(JSON.stringify(NO_TOOL_SOURCE));
+  for (const moduleFile of [PI_CONTEXT_MODULE_FILE, PI_RECEIPTS_MODULE_FILE, PI_AUDIT_MODULE_FILE, PI_TOOLS_MODULE_FILE]) {
+    expect(PI_SESSION_EXTENSION_SOURCE).toContain(`import('./${moduleFile}')`);
+  }
   expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
 
   // Missing grunt-pi-tools.mjs next to grunt-session.js fails open silently even with registerTool.

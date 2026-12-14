@@ -6,8 +6,12 @@ import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_WIRE_MODEL, POLLINATIONS
 import type { PollinationsGrant } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { createLocalApp } from './api.js';
+import { randomUUID } from 'node:crypto';
 import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 
 const paths: string[] = [], sources: Pollinations[] = [];
 const access = { base_url: `https://trusty-squire-api.fly.dev/v1/egress/g_${'a'.repeat(24)}`, token: 'synthetic-squire-backend-token' };
@@ -297,4 +301,33 @@ it('strips only the leading complete thinking block', () => {
   expect(stripPollinationsThinking(' \n<think>private</think>\n'+'Hello')).toBe('Hello');
   expect(stripPollinationsThinking('prefix <think>private</think>'+'Hello')).toContain('prefix');
   expect(stripPollinationsThinking('<think>incomplete')).toBe('<think>incomplete');
+});
+
+it('clamps outgoing max_tokens and attempt diagnostics when Pollinations catalog lists token limits', async () => {
+  const path = await directory();
+  const cappedFetcher = mock({ catalog: { ...catalog(), context_length: 131072, max_output_tokens: 16384 } });
+  const cappedSource = source({ directory: path, fetcher: cappedFetcher });
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+    cappedSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000)));
+  expect(JSON.parse(String(posts(cappedFetcher)[0]![1]!.body)).max_tokens).toBe(16384);
+  const dispatch = events.find(event => event.type === 'attempt.dispatch');
+  expect(dispatch?.maxOutputTokens).toBe(16384);
+
+  const headroomFetcher = mock({ catalog: { ...catalog(), context_length: 131072 } });
+  const headroomSource = source({ directory: path, fetcher: headroomFetcher });
+  await headroomSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(posts(headroomFetcher)[0]![1]!.body)).max_tokens).toBe(65536);
+
+  const longMessages = [{ role: 'user', content: 'x'.repeat(300_000) }];
+  const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 131072 })!;
+  expect(expectedClamped).toBeLessThan(65536);
+  await headroomSource.complete({ ...request, messages: longMessages, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(posts(headroomFetcher)[1]![1]!.body)).max_tokens).toBe(expectedClamped);
+
+  const plainFetcher = mock();
+  const plainSource = source({ directory: path, fetcher: plainFetcher });
+  await plainSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+  expect(JSON.parse(String(posts(plainFetcher)[0]![1]!.body)).max_tokens).toBe(65536);
 });

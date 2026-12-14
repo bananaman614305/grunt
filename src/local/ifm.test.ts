@@ -6,10 +6,15 @@ import { recordDataSharingConsent, DATA_SHARING_POLICIES } from './data-sharing.
 import { Ifm, ifmDuration, ifmRetryAfter, IFM_MODEL } from './ifm.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { providerQuotaPolicy } from './quota-policy.js';
+import { randomUUID } from 'node:crypto';
 import type { ModelRequest } from './source.js';
-import { endingOf, guardToolCalls } from './source.js';
-import { decode } from './api.js';
-import { localRequestRefusal } from './routing-history.js';
+import { endingOf, guardToolCalls, Sources } from './source.js';
+import { clampMaxTokens } from './source-contract.js';
+import { withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
+import { createLocalApp, decode } from './api.js';
+import { DiagnosticsStore } from './diagnostics.js';
+import { RoutingHistory, generalHold, localRequestRefusal, toolHold } from './routing-history.js';
 import { ifmSchema } from './ifm.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
@@ -462,4 +467,153 @@ it('records a content-free ending, and a tool_calls ending without a call is an 
   const claimed = await source(api(() => Response.json(reply({ content: 'I will call it' }, { choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: 'I will call it' } }] })))).complete(ask(), AbortSignal.timeout(5000));
   expect(endingOf(claimed)).toEqual({ finish: 'tool_calls', providerFinish: 'tool_calls', toolCalls: false });
   expect(() => guardToolCalls(claimed, {})).toThrow(expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } }));
+});
+
+it('clamps outgoing max_tokens against documented context and catalog output cap, and enforces the clamped budget in usage and diagnostics', async () => {
+  await approved();
+  const cappedCatalog = { object: 'list', data: [{ ...catalog.data[0], max_output_tokens: 16384 }] };
+  const cappedFetcher = api(() => Response.json(reply({ content: 'ok' })), cappedCatalog);
+  const cappedClient = source(cappedFetcher);
+  const events: DiagnosticEvent[] = [];
+  const sink: DiagnosticSink = { record: event => events.push(event), setQueuePosition: () => {}, setAttemptProgress: () => {} };
+  try {
+    await withDiagnosticContext({ requestId: randomUUID(), kind: 'user', attemptId: randomUUID(), sink }, () =>
+      cappedClient.complete(ask({ maxTokens: 65536 }), AbortSignal.timeout(5000)));
+    expect(bodyOf(cappedFetcher).max_tokens).toBe(16384);
+    const dispatch = events.find(event => event.type === 'attempt.dispatch');
+    expect(dispatch?.maxOutputTokens).toBe(16384);
+  } finally {
+    await cappedClient.close();
+  }
+
+  const overBudgetFetcher = api(() => Response.json(reply({ content: 'ok' }, { usage: { prompt_tokens: 17, completion_tokens: 20000 } })), cappedCatalog);
+  await expect(source(overBudgetFetcher).complete(ask({ maxTokens: 65536 }), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+
+  const headroomFetcher = api(() => Response.json(reply({ content: 'ok' })));
+  const client = source(headroomFetcher);
+  try {
+    await client.complete(ask({ maxTokens: 65536 }), AbortSignal.timeout(5000));
+    expect(bodyOf(headroomFetcher, 0).max_tokens).toBe(65536);
+
+    const longMessages = [{ role: 'user', content: 'x'.repeat(1_450_000) }];
+    const expectedClamped = clampMaxTokens({ messages: longMessages, tools: [], maxTokens: 65536 }, { contextWindow: 524288 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+    await client.complete(ask({ messages: longMessages, maxTokens: 65536 }), AbortSignal.timeout(5000));
+    expect(bodyOf(headroomFetcher, 1).max_tokens).toBe(expectedClamped);
+  } finally {
+    await client.close();
+  }
+});
+
+it('counts replayed assistant reasoning_content when clamping IFM tool continuations while preserving the wire payload', async () => {
+  await approved();
+  const longReasoning = 'r'.repeat(1_450_000);
+  const calls = [{ id: 'call-1', type: 'function' as const, function: { name: 'scout_probe', arguments: '{"value":7}' } }];
+  const ifmTools = [{ ...tool, function: { ...tool.function, parameters: ifmSchema(tool.function.parameters) } }];
+  let turn = 0;
+  const fetcher = api(() => turn++ === 0
+    ? Response.json(reply({ content: '\n', reasoning: longReasoning, tool_calls: calls }))
+    : Response.json(reply({ content: '\nDone.' })));
+  const client = source(fetcher);
+  try {
+    await client.complete(ask({ tools: [tool], maxTokens: 65536 }), AbortSignal.timeout(5000));
+    const continuation = [
+      { role: 'user', content: 'Synthetic hello.' },
+      { role: 'assistant', content: '', tool_calls: calls },
+      { role: 'tool', content: '{"ok":true}', tool_call_id: 'call-1' }
+    ];
+    const expectedClamped = clampMaxTokens({
+      messages: [
+        continuation[0]!,
+        { role: 'assistant', content: longReasoning, tool_calls: calls },
+        continuation[2]!
+      ],
+      tools: ifmTools,
+      maxTokens: 65536
+    }, { contextWindow: 524288 })!;
+    expect(expectedClamped).toBeLessThan(65536);
+
+    await client.complete(ask({ messages: continuation, tools: [tool], maxTokens: 65536 }), AbortSignal.timeout(5000));
+    const wire = bodyOf(fetcher, 1);
+    expect(wire.max_tokens).toBe(expectedClamped);
+    expect(wire.messages[1]).toMatchObject({ role: 'assistant', content: '', reasoning_content: longReasoning, tool_calls: calls });
+  } finally {
+    await client.close();
+  }
+});
+
+it.each(['sse', 'json'] as const)('classifies empty tool_calls finish through IFM (%s) as response_tools with 30s tool-only bench', async mode => {
+  await approved();
+  const emptySse = [
+    `data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 17, completion_tokens: 2 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const ifmFetcher = api(() => mode === 'sse'
+    ? new Response(emptySse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    : Response.json(reply({ content: null }, { choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null } }] })));
+  const ifm = source(ifmFetcher);
+  const ifmAdapter = { ...localOptInAdapters.find(a => a.id === 'ifm')!, fit: 'possible' as const, weight: 0.5, status: 'working' as const };
+  const journal = await DiagnosticsStore.open({ directory });
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([ifm], { registry: () => ({ ...bundledRegistry, adapters: [ifmAdapter] }), localOptIns: new Set(['ifm']), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ifm', cwd: directory, messages: [{ role: 'user', content: 'run probe' }], tools: [tool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(503);
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'ifm')).toMatchObject({
+      outcome: 'failed', errorCode: 'upstream', failureReason: 'response_tools', httpStatus: 200
+    });
+    const backoff = (await history.snapshot()).backoff.find(b => b.source === 'ifm')?.value;
+    expect(backoff).toBeDefined();
+    expect(generalHold(backoff)).toBeUndefined();
+    const hold = toolHold(backoff);
+    expect(hold).toBeDefined();
+    expect(hold!.until - hold!.at).toBe(30_000);
+  } finally {
+    await pool.close();
+    await history.close();
+    await journal.close();
+  }
+});
+
+it('preserves IFM billing refusal (HTTP 424) when an empty tool_calls SSE reply reports a charge', async () => {
+  await approved();
+  const chargedSse = [
+    `data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 17, completion_tokens: 2, cost: 0.01 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  const ifm = source(api(() => new Response(chargedSse, { status: 200, headers: { 'content-type': 'text/event-stream' } })));
+  const ifmAdapter = { ...localOptInAdapters.find(a => a.id === 'ifm')!, fit: 'possible' as const, weight: 0.5, status: 'working' as const };
+  const journal = await DiagnosticsStore.open({ directory });
+  const history = await RoutingHistory.open(directory);
+  const pool = new Sources([ifm], { registry: () => ({ ...bundledRegistry, adapters: [ifmAdapter] }), localOptIns: new Set(['ifm']), random: () => 0 });
+  pool.setDiagnostics(journal);
+  await pool.setRoutingHistory(history);
+  const app = createLocalApp(pool);
+  try {
+    const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ifm', cwd: directory, messages: [{ role: 'user', content: 'run probe' }], tools: [tool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(424);
+    const body = await res.json() as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('refused');
+    expect(body.error.message).toContain('charge');
+    const trace = await journal.trace(res.headers.get('X-Grunt-Request-Id')!);
+    expect(trace.events.find(e => e.type === 'attempt.finish' && e.source === 'ifm')).toMatchObject({
+      outcome: 'failed', errorCode: 'refused'
+    });
+  } finally {
+    await pool.close();
+    await history.close();
+    await journal.close();
+  }
 });

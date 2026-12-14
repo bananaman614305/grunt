@@ -424,7 +424,7 @@ it('forwards required and named tool_choice upstream on FreeApi and omits it for
   }
 });
 
-it('normalizes stop finish_reason to tool_calls only for constrained preserveFinish tool calls and preserves stop for auto', async () => {
+it('normalizes stop finish_reason to tool_calls whenever preserveFinish returns tool calls across constrained and auto choices', async () => {
   const call = { id: 'call_forced', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
   const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
   const sseBody = [
@@ -436,7 +436,7 @@ it('normalizes stop finish_reason to tool_calls only for constrained preserveFin
     for (const [choice, expectedFinish] of [
       [{ type: 'function', function: { name: 'read_file' } }, 'tool_calls'],
       ['required', 'tool_calls'],
-      ['auto', 'stop']
+      ['auto', 'tool_calls']
     ] as const) {
       const fetcher = vi.fn<typeof fetch>(async () => mode === 'sse'
         ? new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })

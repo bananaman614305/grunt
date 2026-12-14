@@ -51,7 +51,7 @@ import {
   withObservedEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
-import { routingAcceptance, withStreamTextObserver } from './attempt-context.js';
+import { routingAcceptance, routingAttemptHooks, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
@@ -62,7 +62,7 @@ export interface DemandPressureEvent {
   source: Source;
   activeRequests: number;
 }
-// Identifies each distinct client request across primary and hedged provider attempts.
+// Identifies each distinct client request across provider attempts.
 const activeRequestScope = new AsyncLocalStorage<symbol>();
 export class Sources {
   private router: StickyRouter | undefined;
@@ -116,7 +116,9 @@ export class Sources {
   private unrouted(id: string) { return this.routing?.unrouted?.has(id) ?? false; }
   private get registeredRouter() { return this.router ?? this.chainRouter; }
   private createRouter(routing: RoutingOptions) {
-    return new StickyRouter(this.sources, { ...routing, pending: this.pending, disabled: this.disabledModels, observation: this.observation, attempt: this.attempt,
+    const attemptAcceptanceMs = routing.attemptAcceptanceMs ?? this.timing?.acceptanceMs;
+    return new StickyRouter(this.sources, { ...routing, ...(attemptAcceptanceMs === undefined ? {} : { attemptAcceptanceMs }),
+      pending: this.pending, disabled: this.disabledModels, observation: this.observation, attempt: this.attempt,
       scheduleRecovery: (id, at) => this.maintenanceRecovery?.(id, at),
       dropped: id => { if (this.observation.observedAvailable(id) !== false) this.dropped?.(id); },
       observeEligible: (source, at) => {
@@ -184,21 +186,45 @@ export class Sources {
   private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     caller.throwIfAborted();
     const timing = this.timing ?? providerTiming(source.id);
+    const hooks = routingAttemptHooks();
+    const preAcceptanceCapMs = hooks?.preAcceptanceCapMs;
+    if (preAcceptanceCapMs !== undefined) hooks?.claimPreAcceptance?.();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
+    const dispatchedAt = Date.now();
+    const preAcceptanceDeadline = preAcceptanceCapMs !== undefined ? dispatchedAt + preAcceptanceCapMs : Infinity;
     let timer: NodeJS.Timeout | undefined;
-    let finished = false, awaitingAcceptance = false, nativeWork = false;
+    let finished = false, awaitingAcceptance = false, hasAccepted = false, capSkipped = false, nativeWork = false;
+    let windowStartedAt = dispatchedAt;
+    let activeLimitCapped = false;
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
-    const arm = () => {
+    const arm = (overrideMs?: number) => {
       clearTimeout(timer);
-      const limit = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
+      const now = Date.now();
+      if (overrideMs === undefined) windowStartedAt = now;
+      const base = overrideMs ?? (awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs);
+      const remainingCap = !hasAccepted && !capSkipped && Number.isFinite(preAcceptanceDeadline)
+        ? Math.max(0, preAcceptanceDeadline - now)
+        : Infinity;
+      const capped = !hasAccepted && !capSkipped && remainingCap < base;
+      const limit = capped ? remainingCap : base;
+      const reportedMs = capped ? preAcceptanceCapMs! : (awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs);
+      const acceptanceTimeout = awaitingAcceptance || capped;
+      activeLimitCapped = capped;
       timer = setTimeout(() => {
+        if (caller.aborted) { finished = true; rejectCutoff(caller.reason); return; }
+        if (capped && hooks?.shouldPreAcceptanceTimeout && !hooks.shouldPreAcceptanceTimeout()) {
+          capSkipped = true;
+          activeLimitCapped = false;
+          const fallbackBase = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
+          const remaining = Math.max(0, fallbackBase - Math.max(0, Date.now() - windowStartedAt));
+          if (remaining > 0) { arm(remaining); return; }
+        }
         finished = true;
-        if (caller.aborted) { rejectCutoff(caller.reason); return; }
-        const error = replayTimeout(`${source.id} ${awaitingAcceptance ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
+        const error = replayTimeout(`${source.id} ${acceptanceTimeout ? 'did not accept the request' : 'was silent'} for ${reportedMs / 1000} seconds`, !nativeWork);
         markProviderDeadlineFailure(error);
         deadline.abort(error);
         rejectCutoff(error);
@@ -213,7 +239,8 @@ export class Sources {
     };
     caller.addEventListener('abort', cancel, { once: true });
     // Buffered transports have no early receipt signal and use the silence window
-    // from dispatch. Streaming transports start the receipt window at the wire.
+    // from dispatch unless bounded by the router's pre-acceptance cap when backups exist.
+    // Streaming transports start the receipt window at the wire.
     arm();
     const accepted = routingAcceptance();
     const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
@@ -227,22 +254,29 @@ export class Sources {
       accept: () => {
         if (finished) return;
         awaitingAcceptance = false;
+        hasAccepted = true;
+        activeLimitCapped = false;
         accepted?.();
         diagnosticAcceptance?.();
         arm();
       },
       activity: () => {
-        if (!finished && !awaitingAcceptance) arm();
+        if (finished || awaitingAcceptance) return;
+        windowStartedAt = Date.now();
+        // Keep the fixed pre-acceptance deadline from dispatch; slide only after acceptance or when uncapped.
+        if (!activeLimitCapped) arm();
       }
     };
     const work = (async () => {
       signal.throwIfAborted();
+      hooks?.dispatch?.();
       try {
         return await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
           if (!finished) output?.();
         }, () => {
           signal.throwIfAborted();
           nativeWork = true;
+          hooks?.nativeWork?.();
         }));
       } catch (error) {
         if (error instanceof SourceError && error.code === 'timeout' && source.inferenceOnly && error.replay === undefined) error.replay = 'safe';
@@ -251,7 +285,10 @@ export class Sources {
     })();
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
-    return Promise.race([work, cutoff]).finally(() => {
+    return Promise.race([work, cutoff]).then(undefined, error => {
+      hooks?.failed?.(error);
+      throw error;
+    }).finally(() => {
       finished = true;
       clearTimeout(timer);
       caller.removeEventListener('abort', cancel);
@@ -693,6 +730,9 @@ export class Sources {
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal.throwIfAborted();
+    if (request.messages.some(message => message.tool_calls !== undefined && !Array.isArray(message.tool_calls))) {
+      throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
+    }
     const namedSource = this.sources.find(source => source.id === request.model);
     // Automatic selection translates function tools only. Naming a source keeps
     // that source's own behavior (OpenCode and Codex run their own tools).

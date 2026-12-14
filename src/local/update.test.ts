@@ -176,7 +176,7 @@ it.each([true, false])('migrates the matching managed Pi window only after a suc
   const result = await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   expect(result.active).toBe(active);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 262144, maxTokens: 12288 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 262144, maxTokens: 65536 });
   expect(written.providers.grunt.baseUrl).toBe('http://127.0.0.1:18792/v1');
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);
@@ -208,6 +208,7 @@ it('does not rewrite another Pi endpoint', async () => {
 it.each([
   [200000, 4096],
   [150000, 8192],
+  [262144, 12288],
   [262144, 16384]
 ])('updates managed Pi budgets while preserving a %s-token working context (previous output=%s)', async (contextWindow, maxTokens) => {
   const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, contextWindow), lines: string[] = [];
@@ -227,7 +228,7 @@ it.each([
   await writeFile(settingsPath, JSON.stringify(previousSettings), { mode: 0o600 });
   await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 12288 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 65536 });
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);
   expect(JSON.parse(await readFile(settingsPath, 'utf8'))).toEqual({
@@ -248,11 +249,11 @@ it('migrates a managed Pi profile with legacy 128K window and text+image input t
   const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 131072);
   const current = JSON.parse(await readFile(pi.path, 'utf8'));
   current.providers.grunt.models[0].input = ['text', 'image'];
-  current.providers.grunt.models[0].maxTokens = 65536;
+  current.providers.grunt.models[0].maxTokens = 12288;
   await writeFile(pi.path, JSON.stringify(current), { mode: 0o600 });
   await updateRuntime(f.options);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144, maxTokens: 12288 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144, maxTokens: 65536 });
   await f.preserved();
 });
 

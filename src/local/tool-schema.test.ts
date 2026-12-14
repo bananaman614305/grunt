@@ -110,6 +110,15 @@ describe('ToolSchemaCompiler', () => {
     const compiler = new ToolSchemaCompiler(), schema = { $id: 'https://tools.example/one', type: 'object' };
     expect(() => { compiler.compile({ ...schema }); compiler.compile({ ...schema }); }).not.toThrow();
   });
+  it('supports boolean JSON Schemas (true and false)', () => {
+    const compiler = new ToolSchemaCompiler();
+    const allowAll = compiler.compile(true);
+    const rejectAll = compiler.compile(false);
+    expect(allowAll({})).toBe(true);
+    expect(allowAll({ a: 1 })).toBe(true);
+    expect(rejectAll({})).toBe(false);
+    expect(rejectAll({ a: 1 })).toBe(false);
+  });
   it.each([
     ['an unsupported draft', { $schema: 'http://json-schema.org/draft-04/schema#', type: 'object' }], ['a non-string $schema', { $schema: 4, type: 'object' }],
     ['an unknown type', { type: 'imaginary' }], ['a remote $ref', { $ref: 'https://untrusted.example/schema' }], ['a non-object schema', 'object']

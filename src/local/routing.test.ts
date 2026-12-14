@@ -1,6 +1,6 @@
 import { catalogModelOrder } from './model-catalog.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { historicalAdapter } from './fixtures/declarative-transport.js';
+import { historicalAdapter, migratedAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
 import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { providerLiveness } from './provider-liveness.js';
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
@@ -655,80 +656,44 @@ it.each([false, true])('rejects an unsupported tool type with 400 and records no
   expect(a.complete).toHaveBeenCalledOnce();
 });
 
-it.each(['backup wins', 'primary fails', 'primary wins', 'backup fails'] as const)('settles one pre-output hedge when %s', async ending => {
+it('times out a silent primary sequentially, records failure, and falls back to a ready backup without parallel hedging', async () => {
   const primary = source('runcrate'), backup = source('zro');
-  let failPrimary!: (error: SourceError) => void, finishPrimary!: () => void, finishBackup!: () => void;
-  let primarySignal!: AbortSignal, backupSignal!: AbortSignal, failBackup!: (error: SourceError) => void;
+  let primarySignal!: AbortSignal;
   vi.mocked(primary.complete).mockImplementationOnce((_request, signal) => {
     primarySignal = signal;
-    return new Promise((resolve, reject) => { failPrimary = reject; finishPrimary = () => resolve({ text: 'primary' }); });
-  });
-  vi.mocked(backup.complete).mockImplementationOnce((_request, signal) => {
-    backupSignal = signal;
-    return new Promise((resolve, reject) => { failBackup = reject; finishBackup = () => resolve({ text: 'backup' }); });
-  });
-  const pool = new Sources([primary, backup], { registry: () => legacyKiloRegistry, random: () => 0, hedgeAfterMs: 10 });
-  try {
-    const reply = pool.complete(request, AbortSignal.timeout(2000));
-    await vi.waitFor(() => expect(backup.complete).toHaveBeenCalledOnce());
-    if (ending === 'primary wins' || ending === 'backup fails') {
-      if (ending === 'backup fails') {
-        failBackup(replayTimeout('no output', false));
-        await vi.waitFor(() => expect(pool.status().sources.find(s => s.id === backup.id)?.retryAt).toBeDefined());
-      }
-      expect(primarySignal.aborted).toBe(false);
-      finishPrimary();
-      expect(await reply).toEqual({ text: 'primary' });
-      if (ending === 'primary wins') expect(backupSignal.aborted).toBe(true);
-      finishBackup();
-    } else {
-      if (ending === 'primary fails') {
-        failPrimary(replayTimeout('no output', false));
-        await vi.waitFor(() => expect(pool.status().sources.find(s => s.id === primary.id)?.retryAt).toBeDefined());
-      }
-      finishBackup();
-      expect(await reply).toEqual({ text: 'backup' });
-      if (ending === 'backup wins') {
-        expect(primarySignal.aborted).toBe(true);
-        finishPrimary();
-        expect(pool.status().sources.find(s => s.id === primary.id)?.retryAt).toBeUndefined();
-      }
-    }
-    expect(backup.complete).toHaveBeenCalledOnce();
-  } finally { finishPrimary?.(); finishBackup?.(); await pool.close(); }
-});
-
-it.each(['primary', 'backup'])('binds first stream text from the %s and mutes late loser chunks', async winner => {
-  const a = source('runcrate'), b = source('zro');
-  const emitters = new Map<string, (text: string) => void>();
-  const finish = new Map<string, () => void>();
-  const signals = new Map<string, AbortSignal>();
-  for (const provider of [a, b]) vi.mocked(provider.complete).mockImplementation((_request, signal) => {
-    signals.set(provider.id, signal);
-    return new Promise(resolve => {
-      // Drive each callback through a promise reaction created inside the adapter's stream context.
-      let send!: (text: string) => void;
-      const chunk = new Promise<string>(resolve => { send = resolve; });
-      emitters.set(provider.id, send);
-      void chunk.then(text => emitStreamText(text));
-      finish.set(provider.id, () => resolve({ text: provider.id }));
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     });
   });
-  const pool = new Sources([a, b], { registry: () => legacyKiloRegistry, random: () => 0, hedgeAfterMs: 10 });
+  vi.mocked(backup.complete).mockImplementationOnce(async () => {
+    // Sequential fallback only starts after primary was aborted.
+    expect(primarySignal.aborted).toBe(true);
+    return { text: 'backup' };
+  });
+  const pool = new Sources([primary, backup], { registry: () => legacyKiloRegistry, random: () => 0, attemptAcceptanceMs: 15 });
+  try {
+    expect(await pool.complete(request, AbortSignal.timeout(2000))).toEqual({ text: 'backup' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(backup.complete).toHaveBeenCalledOnce();
+    expect(pool.status().sources.find(s => s.id === primary.id)?.retryAt).toBeDefined();
+  } finally { await pool.close(); }
+});
+
+it('commits visible stream text and disarms the pre-acceptance cap so slow streams finish without switching', async () => {
+  const a = source('runcrate'), b = source('zro');
+  vi.mocked(a.complete).mockImplementationOnce(async () => {
+    emitStreamText('winner');
+    await delay(50);
+    return { text: 'winner' };
+  });
+  const pool = new Sources([a, b], { registry: () => legacyKiloRegistry, random: () => 0, attemptAcceptanceMs: 15 });
   const seen: string[] = [];
   try {
-    const reply = pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (id, text) => { seen.push(id + '/' + text); });
-    await vi.waitFor(() => expect(emitters.size).toBe(2));
-    const first = winner === 'primary' ? a.id : b.id, other = winner === 'primary' ? b.id : a.id;
-    emitters.get(first)!('winner');
-    await Promise.resolve();
-    expect(signals.get(other)?.aborted).toBe(true);
-    emitters.get(other)!('late');
-    finish.get(other)!(); finish.get(first)!();
-    expect(await reply).toEqual({ text: first });
-    expect(seen).toEqual([first + '/winner']);
-    expect(pool.status().sources.find(row => row.id === other)?.errorCode).toBeUndefined();
-  } finally { for (const end of finish.values()) end(); await pool.close(); }
+    const reply = await pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (id, text) => { seen.push(id + '/' + text); });
+    expect(reply).toEqual({ text: 'winner' });
+    expect(seen).toEqual(['runcrate/winner']);
+    expect(b.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
 });
 
 it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
@@ -887,6 +852,393 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   } finally {
     await router.close();
   }
+});
+
+// Reproduction recovery-deadline-1: checking_routes waits after a failed attempt spend the same recovery deadline.
+const recoveryRegistry = (ids: string[]) => admitListed({
+  ...legacyKiloRegistry,
+  adapters: ids.map(id => ({ ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)! }))
+});
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const failing = (id: string, probeMs: number, attempt: (signal: AbortSignal) => Promise<never>): Source => ({
+  id,
+  available: vi.fn(async () => { await delay(probeMs); return true; }),
+  complete: vi.fn((_input, signal) => attempt(signal))
+});
+const failAfter = (ms: number) => async () => { await delay(ms); throw new SourceError('upstream', 'route failed'); };
+const hang = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+
+it.each([
+  // Fast failures between slow probes: the probe waits count toward the 1s deadline.
+  { name: 'fast failures with slow probes', firstMs: 100, probeMs: 900, backup: failAfter(100) },
+  // A 700ms first failure leaves 300ms, so a probe wait that ends at 1.3s cannot grant the backup a fresh window.
+  { name: 'first-attempt time kept', firstMs: 700, probeMs: 1300, backup: hang }
+])('ends recovery at one wall-clock deadline across attempts and probe waits ($name)', async ({ firstMs, probeMs, backup }) => {
+  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'livekit'];
+  const sources = [
+    failing(ids[0]!, 0, failAfter(firstMs)),
+    ...ids.slice(1).map(id => failing(id, probeMs, backup))
+  ];
+  const router = new StickyRouter(sources, {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    failedAttemptBudgetMs: 1000,
+    coldProbeBudgetMs: 6000
+  });
+  try {
+    let failedAt = 0;
+    vi.mocked(sources[0]!.complete).mockImplementationOnce(async () => {
+      await delay(firstMs);
+      failedAt = Date.now();
+      throw new SourceError('upstream', 'route failed');
+    });
+    const error = await router.complete(request, AbortSignal.timeout(5000)).catch(e => e);
+    const recovery = Date.now() - failedAt + firstMs;
+    expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+    expect(error.message).toContain('Failed-attempt recovery budget (1s) exhausted');
+    expect(recovery).toBeLessThan(1200);
+  } finally {
+    await router.close();
+  }
+});
+
+it('caps the busy-pool idle wait at the recovery deadline instead of waiting forever', async () => {
+  const ids = ['kilo', 'zro', 'tokenharbor'];
+  const first = failing('kilo', 0, failAfter(100));
+  const busy = { ...source('zro'), available: vi.fn(async () => true) };
+  const stalled: Source = { ...source('tokenharbor'), available: vi.fn((signal?: AbortSignal) => hang(signal ?? new AbortController().signal)) };
+  const router = new StickyRouter([first, busy, stalled], {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    failedAttemptBudgetMs: 1000
+  });
+  let releaseBusy = () => {};
+  vi.mocked(busy.complete).mockImplementationOnce(() => new Promise(resolve => { releaseBusy = () => resolve({ text: 'other task done' }); }));
+  try {
+    // Another task holds zro busy through an explicit request.
+    const other = router.complete({ ...request, model: 'zro', messages: [{ role: 'user', content: 'Other task' }] }, AbortSignal.timeout(5000));
+    await delay(10);
+    const started = Date.now();
+    const error = await router.complete(request, AbortSignal.timeout(4000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(first.complete).toHaveBeenCalledOnce();
+    releaseBusy();
+    await expect(other).resolves.toEqual({ text: 'other task done' });
+  } finally {
+    releaseBusy();
+    await router.close();
+  }
+});
+
+const expectDeadline = (error: unknown) => expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+
+it('does not dispatch a backup when route selection used up the recovery deadline', async () => {
+  const ids = ['kilo', 'zro'];
+  let clock = Date.now(), failed = false, advanced = false;
+  const first = failing('kilo', 0, async () => { failed = true; throw new SourceError('upstream', 'route failed'); });
+  // Selecting the backup after the failure takes past the 250ms deadline.
+  const backup: Source = { ...source('zro'), acceptsRequest: () => {
+    if (!failed) return false;
+    if (!advanced) { advanced = true; clock += 1000; }
+    return true;
+  } };
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(ids),
+    now: () => clock,
+    random: () => 0,
+    failedAttemptBudgetMs: 250
+  });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally { await router.close(); }
+});
+
+it('rejects a reply that finishes after the recovery deadline when the timer runs late', async () => {
+  const ids = ['kilo', 'zro'];
+  const first = failing('kilo', 0, failAfter(0)), backup = source('zro');
+  vi.mocked(backup.complete).mockImplementation(async () => {
+    await delay(20);
+    // Block the event loop past the deadline so the budget timer cannot run first.
+    const until = Date.now() + 400;
+    while (Date.now() < until) { /* busy */ }
+    return { text: 'late' };
+  });
+  const router = new StickyRouter([first, backup], { registry: () => recoveryRegistry(ids), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+  } finally { await router.close(); }
+});
+
+it('returns at the recovery deadline while a failed retry is still being recorded', async () => {
+  const ids = ['kilo', 'zro'];
+  const first = failing('kilo', 0, failAfter(0)), backup = failing('zro', 0, failAfter(20));
+  const router = new StickyRouter([first, backup], { registry: () => recoveryRegistry(ids), random: () => 0, failedAttemptBudgetMs: 250 });
+  const record = router.recordFailure.bind(router);
+  let written = false;
+  vi.spyOn(router, 'recordFailure').mockImplementation(async (id, ...rest) => {
+    // A slow routing-history write (another process holds the lock).
+    if (id === 'zro') { await delay(800); written = true; }
+    return record(id, ...rest);
+  });
+  try {
+    const started = Date.now();
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(written).toBe(false);
+    await vi.waitFor(() => expect(written).toBe(true), { timeout: 2000 });
+  } finally { await router.close(); }
+});
+
+it('applies the remaining recovery deadline to the automatic unrouted fallback', async () => {
+  const registry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const routed = failing('zro', 0, failAfter(0));
+  const unrouted = { ...source('codex'), complete: vi.fn(async (_input: ModelRequest, signal: AbortSignal) => {
+    await Promise.race([delay(750), hang(signal)]);
+    return { text: 'codex late' };
+  }) };
+  const pool = new Sources([routed, unrouted], { registry: () => registry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(600);
+    expect(unrouted.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); }
+});
+
+const busyWait = (ms: number) => { const until = Date.now() + ms; while (Date.now() < until) { /* block the event loop */ } };
+const unroutedRegistry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+
+it('applies the deadline again when the route that accepted fails, without waiting for its failure write', async () => {
+  let written = false;
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    await delay(100);
+    providerLiveness()?.accept();
+    await delay(300);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  const backup: Source = source('zro');
+  const record = StickyRouter.prototype.recordFailure;
+  const spy = vi.spyOn(StickyRouter.prototype, 'recordFailure').mockImplementation(async function (this: StickyRouter, id, ...rest) {
+    if (id === 'kilo') { await delay(800); written = true; }
+    return record.call(this, id, ...rest);
+  });
+  const pool = new Sources([primary, backup], { registry: () => recoveryRegistry(['kilo', 'zro']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    await pool.available(backup);
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(700);
+    expect(backup.complete).not.toHaveBeenCalled();
+    expect(written).toBe(false);
+  } finally { await pool.close(); spy.mockRestore(); }
+});
+
+it('applies the deadline to the next unrouted provider after an accepted one fails', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  const accepting = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(350);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  const next = source('codex-next');
+  const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(next.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('never forwards unrouted stream text that arrives after the recovery deadline', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  const late = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(20);
+    busyWait(400);
+    emitStreamText('late chunk');
+    return { text: 'late chunk' };
+  }) };
+  const pool = new Sources([routed, late], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  const emitted: string[] = [];
+  try {
+    expectDeadline(await pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_source, text) => { emitted.push(text); return true; }).catch(e => e));
+    expect(emitted).toEqual([]);
+  } finally { await pool.close(); }
+});
+
+it('returns at the recovery deadline while unrouted native work cleans up, without allowing replay', async () => {
+  const routed = failing('zro', 0, failAfter(0));
+  let cleaned = false;
+  const native = { ...source('codex'), complete: vi.fn((_input: ModelRequest, signal: AbortSignal, _output?: () => void, beforeNativeWork?: () => void) => {
+    beforeNativeWork?.();
+    return new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => {
+      // Native cleanup takes longer than the remaining budget.
+      setTimeout(() => { cleaned = true; reject(signal.reason); }, 500);
+    }, { once: true }));
+  }) };
+  const pool = new Sources([routed, native], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    const error = await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'timeout', replay: 'unsafe', diagnostics: { failureReason: 'deadline' } });
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(cleaned).toBe(false);
+    // The task stays reserved while the earlier native work cleans up.
+    await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toThrow('A request for this task is already running');
+    expect(native.complete).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(cleaned).toBe(true), { timeout: 2000 });
+  } finally { await pool.close(); }
+});
+
+it('does not invoke a backup when a selection diagnostic used up the recovery deadline', async () => {
+  let failed = false;
+  const first = failing('kilo', 0, async () => { failed = true; throw new SourceError('upstream', 'route failed'); });
+  const backup: Source = { ...source('zro'), acceptsRequest: () => failed };
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(['kilo', 'zro']),
+    random: () => 0,
+    failedAttemptBudgetMs: 250,
+    // Recording the backup's selection takes past the deadline.
+    observe: (id, reason) => { if (id === 'zro' && reason === 'fallback') busyWait(300); }
+  });
+  try {
+    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally { await router.close(); }
+});
+
+it('ends acceptance before the health write when an accepted route fails after the deadline', async () => {
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(300);
+    throw new SourceError('upstream', 'accepted route failed');
+  }) };
+  const performance = (SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }).performance;
+  let written = false;
+  const spy = vi.spyOn(SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // A slow routing-history write for the failed attempt.
+      if (args[0] === 'kilo' && args[1] === false) { await delay(800); written = true; }
+      return performance.apply(this, args);
+    });
+  const pool = new Sources([primary], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const started = Date.now();
+    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expect(Date.now() - started).toBeLessThan(700);
+    expect(written).toBe(false);
+  } finally { await pool.close(); spy.mockRestore(); }
+});
+
+it.each([
+  { name: 'an empty reply', end: async (): Promise<{ text: string }> => ({ text: '' }), expected: { code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } } },
+  { name: 'an unsafe-replay error', end: async (): Promise<{ text: string }> => {
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    throw failure;
+  }, expected: { code: 'upstream', replay: 'unsafe', message: 'side effects started' } }
+])('ends unrouted acceptance after the deadline on $name and gives no later provider a turn', async ({ end, expected }) => {
+  const routed = failing('zro', 0, failAfter(0));
+  const accepting = { ...source('codex'), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(350);
+    return end();
+  }) };
+  const next = source('codex-next');
+  const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    expect(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e)).toMatchObject(expected);
+    expect(next.complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it.each(['routed', 'unrouted'] as const)('keeps a %s provider\'s unsafe failure known before the deadline while its health write runs past it', async mode => {
+  const unsafeFailure = () => {
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    return failure;
+  };
+  const id = mode === 'routed' ? 'kilo' : 'codex';
+  const accepting: Source = { ...source(id), complete: vi.fn(async () => {
+    await delay(50);
+    providerLiveness()?.accept();
+    await delay(100);
+    throw unsafeFailure();
+  }) };
+  const next = source('codex-next');
+  type Performance = { performance: (...args: unknown[]) => Promise<void> };
+  const performance = (SourceStatus.prototype as unknown as Performance).performance;
+  let written = false;
+  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // The failure's health write is held past the 250ms deadline.
+      if (args[0] === id && args[1] === false) { await delay(400); written = true; }
+      return performance.apply(this, args);
+    });
+  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const pool = mode === 'routed'
+    ? new Sources([accepting], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 })
+    : new Sources([failing('zro', 0, failAfter(0)), accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    const error = await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
+    expect(error).toMatchObject({ code: 'upstream', replay: 'unsafe', message: 'side effects started' });
+    expect(next.complete).not.toHaveBeenCalled();
+    // The known failure is still recorded once its write finishes.
+    await vi.waitFor(() => {
+      expect(written).toBe(true);
+      // Only routed providers keep cooldowns in the router.
+      if (mode === 'routed') expect(recorded.mock.calls.some(([source]) => source === id)).toBe(true);
+    }, { timeout: 2000 });
+  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+});
+
+it('records a known failure once when its health write crosses the recovery deadline', async () => {
+  const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
+    await delay(150);
+    const failure = new SourceError('upstream', 'side effects started');
+    failure.replay = 'unsafe';
+    throw failure;
+  }) };
+  type Performance = { performance: (...args: unknown[]) => Promise<void> };
+  const performance = (SourceStatus.prototype as unknown as Performance).performance;
+  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
+    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
+      // The primary's failure write is held across the 250ms deadline.
+      if (args[0] === 'kilo' && args[1] === false) await delay(400);
+      return performance.apply(this, args);
+    });
+  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const pool = new Sources([primary], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 });
+  try {
+    await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
+    const kiloRecords = () => recorded.mock.calls.filter(([id]) => id === 'kilo').length;
+    await vi.waitFor(() => expect(kiloRecords()).toBe(1), { timeout: 2000 });
+    await delay(100);
+    expect(kiloRecords()).toBe(1);
+  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+});
+
+it('tries a pending backup when the original cold-probe window ends, not a fresh window per retry', async () => {
+  const ids = ['kilo', 'zro', 'tokenharbor'];
+  const sources = [failing('kilo', 0, failAfter(200)), failing('zro', 0, failAfter(200))];
+  const pending: Source = { ...source('tokenharbor'), available: vi.fn((signal?: AbortSignal) => hang(signal ?? new AbortController().signal)) };
+  const router = new StickyRouter([...sources, pending], {
+    registry: () => recoveryRegistry(ids),
+    random: () => 0,
+    failedAttemptBudgetMs: 5000,
+    coldProbeBudgetMs: 400
+  });
+  try {
+    const started = Date.now();
+    let triedAt = 0;
+    vi.mocked(pending.complete).mockImplementation(async () => { triedAt = Date.now(); return { text: 'backup done' }; });
+    await expect(router.complete(request, AbortSignal.timeout(4000))).resolves.toEqual({ text: 'backup done' });
+    // The window opened at the first draw ends near 400ms; a per-retry reset would wait until about 800ms.
+    expect(triedAt - started).toBeLessThan(650);
+  } finally { await router.close(); }
 });
 
 it('keeps a route whose admission check stalls eligible once the probe budget ends', async () => {
@@ -1493,7 +1845,7 @@ it('clears a bad-tool-reply hold over HTTP once a newer text request succeeds on
   } finally { await pool.close(); }
 });
 
-it('selects among eligible idle hedge backups with Thompson posterior rather than source order', async () => {
+it('selects among eligible idle fallback backups with Thompson posterior rather than source order after a pre-acceptance timeout', async () => {
   const clock = 100_000;
   let releasePrimary!: () => void;
   const primaryStalled = new Promise<void>(resolve => { releasePrimary = resolve; });
@@ -1502,7 +1854,10 @@ it('selects among eligible idle hedge backups with Thompson posterior rather tha
     inferenceOnly: true,
     available: async () => true,
     complete: vi.fn(async (_req, signal) => {
-      await primaryStalled;
+      await new Promise<void>(resolve => {
+        signal.addEventListener('abort', () => resolve(), { once: true });
+        void primaryStalled.then(resolve);
+      });
       signal.throwIfAborted();
       return { text: 'zro' };
     })
@@ -1527,7 +1882,7 @@ it('selects among eligible idle hedge backups with Thompson posterior rather tha
   const pool = new Sources([primary, weakFirst, strongSecond], {
     registry: () => registry,
     now: () => clock,
-    hedgeAfterMs: 15,
+    attemptAcceptanceMs: 15,
     random: () => 0.5,
     fleetPrior: id => id === 'zro'
       ? { alpha: 50, beta: 1, toolAlpha: 50, toolBeta: 1, distinctInstalls: 10, ttftP50Ms: 100, tpsP50: 100 }
@@ -1538,7 +1893,7 @@ it('selects among eligible idle hedge backups with Thompson posterior rather tha
   try {
     // Prime availability cache for all three routes so backups are eligible idle candidates.
     await Promise.all([pool.available(primary), pool.available(weakFirst), pool.available(strongSecond)]);
-    const reply = await pool.complete({ ...request, sessionId: 'hedge-thompson' }, AbortSignal.timeout(5000));
+    const reply = await pool.complete({ ...request, sessionId: 'fallback-thompson' }, AbortSignal.timeout(5000));
     expect(reply.text).toBe('livekit');
     expect(primary.complete).toHaveBeenCalledOnce();
     expect(strongSecond.complete).toHaveBeenCalledOnce();
@@ -1636,4 +1991,381 @@ it('does not promote a trial-gated route out of its refusal hold on a length-tru
     expect(succeededSpy).toHaveBeenCalledExactlyOnceWith(trialRoute.id);
     expect(observation.routingBackoff(trialRoute.id)).toBeUndefined();
   } finally { await router.close(); }
+});
+
+// Reproduction sticky-single-route-504-1: a silent sticky buffered route (stream: false, e.g. darus)
+// must time out before exhausting the 45s recovery budget when eligible backups exist, record failure,
+// unpin the sticky route, and fall back via Thompson sampling to a score > 0 backup.
+it('times out a silent sticky buffered route, unpins it, and falls back to a score > 0 backup within 45s (sticky-single-route-504-1)', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  const darusStarted = Promise.withResolvers<void>();
+  let darusTurn = 0;
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      darusStarted.resolve();
+      // Buffered stream:false stall: never calls awaitAcceptance() or accept().
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'zro fallback' }))
+  };
+  const pool = new Sources([darus, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  const post = (content: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'darus-sticky-504' },
+    body: JSON.stringify({ model: 'grunt', stream: false, messages: [{ role: 'user', content }] })
+  });
+  try {
+    // Turn 1 binds the session stickily to darus.
+    const turn1 = await post('turn 1');
+    expect(turn1.status).toBe(200);
+    expect(turn1.headers.get('x-grunt-source')).toBe('darus');
+
+    // Turn 2 stalls silently on sticky buffered darus; must time out before 45s, record failure, unpin, and succeed on zro.
+    const turn2Promise = post('turn 2');
+    await darusStarted.promise;
+    await vi.advanceTimersByTimeAsync(45_000);
+    const turn2 = await turn2Promise;
+    expect(turn2.status).toBe(200);
+    expect(turn2.headers.get('x-grunt-source')).toBe('zro');
+    await expect(turn2.json()).resolves.toMatchObject({ choices: [{ message: { content: 'zro fallback' } }] });
+    expect(zro.complete).toHaveBeenCalledOnce();
+    expect(pool.observationRoutes().find(route => route.id === 'darus')?.cooldown).toMatchObject({ reason: 'timeout' });
+
+    // Turn 3 stays on zro and does not route back to stalled darus.
+    const turn3 = await post('turn 3');
+    expect(turn3.status).toBe(200);
+    expect(turn3.headers.get('x-grunt-source')).toBe('zro');
+    expect(darus.complete).toHaveBeenCalledTimes(2);
+    expect(zro.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('skips the shorter per-attempt cap when no backup exists and unpins the sticky route if the recovery deadline expires', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  let activeAdapters = [darusAdapter];
+  const registry = () => admitListed({ ...legacyKiloRegistry, retired: [], adapters: activeAdapters });
+  let turn = 0;
+  const turn2Started = Promise.withResolvers<void>();
+  const turn3Started = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      turn++;
+      if (turn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      if (turn === 2) {
+        turn2Started.resolve();
+        // Takes 38s (> 30s per-attempt cap, < 45s recovery deadline); must finish because no backup exists.
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve({ text: 'darus slow valid' }), 38_000);
+          signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+        });
+      }
+      turn3Started.resolve();
+      // Hangs past 45s recovery deadline.
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'zro fresh draw' }))
+  };
+  const pool = new Sources([darus, zro], {
+    registry,
+    random: () => 0.99,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    // Turn 1 pins darus.
+    expect(await pool.complete({ ...request, sessionId: 'sole-sticky' }, new AbortController().signal))
+      .toEqual({ text: 'darus turn 1' });
+
+    // Turn 2 has no eligible backup: slow 38s reply succeeds without premature 30s cutoff.
+    const turn2 = pool.complete({ ...request, sessionId: 'sole-sticky' }, new AbortController().signal);
+    await turn2Started.promise;
+    await vi.advanceTimersByTimeAsync(38_000);
+    expect(await turn2).toEqual({ text: 'darus slow valid' });
+
+    // Turn 3 stalls past the 45s recovery deadline -> 504 timeout and unpins darus.
+    const turn3 = pool.complete({ ...request, sessionId: 'sole-sticky' }, new AbortController().signal).catch(error => error);
+    await turn3Started.promise;
+    await vi.advanceTimersByTimeAsync(45_000);
+    expectDeadline(await turn3);
+
+    // Turn 4: zro becomes eligible; because darus was unpinned on deadline expiry, random()=0.99 picks zro rather than staying stuck on darus.
+    activeAdapters = [darusAdapter, zroAdapter];
+    await pool.available(zro);
+    expect(await pool.complete({ ...request, sessionId: 'sole-sticky' }, new AbortController().signal))
+      .toEqual({ text: 'zro fresh draw' });
+    expect(zro.complete).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+    vi.useRealTimers();
+  }
+});
+
+it('enforces the per-attempt pre-acceptance cap directly in StickyRouter, records cooldown, unpins, and Thompson-samples a score > 0 backup', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  let turn = 0;
+  const stalled = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(() => {
+      turn++;
+      if (turn === 1) return Promise.resolve({ text: 'darus ok' });
+      stalled.resolve();
+      // Ignores AbortSignal and hangs forever.
+      return new Promise(() => {});
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'zro backup' }))
+  };
+  const router = new StickyRouter([darus, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    expect(await router.complete({ ...request, sessionId: 'direct-sticky' }, new AbortController().signal))
+      .toEqual({ text: 'darus ok' });
+    const turn2 = router.complete({ ...request, sessionId: 'direct-sticky' }, new AbortController().signal);
+    await stalled.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await turn2).toEqual({ text: 'zro backup' });
+    expect(router.cooldown('darus')?.code).toBe('timeout');
+    expect(zro.complete).toHaveBeenCalledOnce();
+
+    // Next turn routes straight to zro.
+    expect(await router.complete({ ...request, sessionId: 'direct-sticky' }, new AbortController().signal))
+      .toEqual({ text: 'zro backup' });
+    expect(darus.complete).toHaveBeenCalledTimes(2);
+    expect(zro.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await router.close();
+    vi.useRealTimers();
+  }
+});
+
+it('settles immediately and releases session busy state when cancelled while recording a route failure', async () => {
+  const first: Source = { ...source('kilo'), complete: vi.fn(failAfter(10)) };
+  const backup = source('zro');
+  const router = new StickyRouter([first, backup], {
+    registry: () => recoveryRegistry(['kilo', 'zro']),
+    random: () => 0,
+    failedAttemptBudgetMs: 1000
+  });
+  const record = router.recordFailure.bind(router);
+  const recordingStarted = Promise.withResolvers<void>();
+  let releaseWrite!: () => void;
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+  vi.spyOn(router, 'recordFailure').mockImplementation(async (id, ...rest) => {
+    if (id === 'kilo') {
+      recordingStarted.resolve();
+      await writeGate;
+    }
+    return record(id, ...rest);
+  });
+  const caller = new AbortController();
+  try {
+    const turn1 = router.complete({ ...request, sessionId: 'cancel-during-record' }, caller.signal);
+    await recordingStarted.promise;
+    const cancelReason = new Error('client cancelled during failure write');
+    caller.abort(cancelReason);
+    await expect(Promise.race([
+      turn1,
+      delay(250).then(() => 'still-pending')
+    ])).rejects.toBe(cancelReason);
+    releaseWrite();
+    await delay(10);
+    // Next turn in the same session must succeed rather than failing with "A request for this task is already running".
+    expect(await router.complete({ ...request, sessionId: 'cancel-during-record' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'zro done' });
+  } finally {
+    releaseWrite?.();
+    await router.close();
+  }
+});
+
+it('keeps a fixed pre-acceptance deadline from dispatch despite periodic activity before acceptance, while sliding silence after acceptance', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  let darusTurn = 0;
+  let activityTick: ReturnType<typeof setInterval> | undefined;
+  const turn2Started = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      const liveness = providerLiveness();
+      turn2Started.resolve();
+      // Periodic activity every 5s WITHOUT calling accept(): must not extend the fixed 30s pre-acceptance cap.
+      activityTick = setInterval(() => liveness?.activity(), 5_000);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          clearInterval(activityTick);
+          reject(signal.reason);
+        }, { once: true });
+      });
+    })
+  };
+  let zroActivityTick: ReturnType<typeof setInterval> | undefined;
+  const zroAcceptedStarted = Promise.withResolvers<void>();
+  let zroTurn = 0;
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      zroTurn++;
+      if (zroTurn === 1) return Promise.resolve({ text: 'zro fallback' });
+      const liveness = providerLiveness();
+      liveness?.accept();
+      zroAcceptedStarted.resolve();
+      // Once accepted, periodic activity slides the 90s silence watchdog so a 130s reply still succeeds.
+      zroActivityTick = setInterval(() => liveness?.activity(), 40_000);
+      return new Promise((resolve, reject) => {
+        const done = setTimeout(() => { clearInterval(zroActivityTick); resolve({ text: 'zro long accepted' }); }, 130_000);
+        signal.addEventListener('abort', () => { clearTimeout(done); clearInterval(zroActivityTick); reject(signal.reason); }, { once: true });
+      });
+    })
+  };
+  const pool = new Sources([darus, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    expect(await pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal))
+      .toEqual({ text: 'darus turn 1' });
+
+    const turn2 = pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal);
+    await turn2Started.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await turn2).toEqual({ text: 'zro fallback' });
+    expect(zro.complete).toHaveBeenCalledOnce();
+    expect(pool.observationRoutes().find(route => route.id === 'darus')?.cooldown).toMatchObject({ reason: 'timeout' });
+
+    // Turn 3 on accepted zro: sliding silence timer stays alive past 90s via periodic activity.
+    const turn3 = pool.complete({ ...request, sessionId: 'activity-pre-accept' }, new AbortController().signal);
+    await zroAcceptedStarted.promise;
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(await turn3).toEqual({ text: 'zro long accepted' });
+  } finally {
+    clearInterval(activityTick);
+    clearInterval(zroActivityTick);
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(['approval', 'size', 'gate'] as const)('skips the shorter pre-acceptance cutoff when the sole backup loses %s eligibility mid-attempt', async reason => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  let zroAdmitted = true;
+  let zroApproved = true;
+  const registry = () => {
+    const base = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+    if (zroAdmitted) return base;
+    return {
+      ...base,
+      modelScores: (base.modelScores ?? []).map(record => ({ ...record, routeScores: { ...record.routeScores, zro: 0 } }))
+    };
+  };
+  let darusTurn = 0;
+  const turn2Started = Promise.withResolvers<void>();
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      turn2Started.resolve();
+      // Valid reply arrives at 38s (> 30s pre-acceptance cap, < 45s recovery deadline).
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve({ text: 'darus valid slow reply' }), 38_000);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    acceptsRequest: () => zroApproved,
+    complete: vi.fn(async () => ({ text: 'zro backup' }))
+  };
+  const pool = new Sources([darus, zro], {
+    registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    await pool.available(zro);
+    expect(await pool.complete({ ...request, sessionId: `ineligible-mid-attempt-${reason}` }, new AbortController().signal))
+      .toEqual({ text: 'darus turn 1' });
+
+    const turn2 = pool.complete({ ...request, sessionId: `ineligible-mid-attempt-${reason}` }, new AbortController().signal);
+    await turn2Started.promise;
+    // Withdraw the sole backup's eligibility mid-attempt before the 30s cutoff fires.
+    if (reason === 'approval') zroApproved = false;
+    else if (reason === 'size') zro.maxRequestBytes = 1;
+    else zroAdmitted = false;
+
+    await vi.advanceTimersByTimeAsync(38_000);
+    expect(await turn2).toEqual({ text: 'darus valid slow reply' });
+    expect(zro.complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+    vi.useRealTimers();
+  }
 });

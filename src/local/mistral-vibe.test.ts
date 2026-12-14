@@ -99,11 +99,11 @@ it('accepts a finished native answer after a second assistant entry with native 
   } finally { await f.source.close(); }
 });
 
-it('stages the request directory and project rules while sending the latest user text verbatim', async () => {
+it('stages the request directory and project rules while sending a single-turn user prompt verbatim', async () => {
   const f = await fixture();
   try {
     const rules = '  Preserve the project rules.  \n';
-    const messages = [{ role: 'system', content: `Answer concisely\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/project/AGENTS.md">\n${rules}\n</project_instructions>\n</project_context>` }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
+    const messages = [{ role: 'system', content: `Answer concisely\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/project/AGENTS.md">\n${rules}\n</project_instructions>\n</project_context>` }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
     const cwd = join(f.directory, 'client repository');
     await mkdir(cwd);
     await f.source.complete({ ...request(), cwd, messages }, AbortSignal.timeout(5000));
@@ -990,5 +990,93 @@ const rpc = (method, params) => new Promise((resolve, reject) => {
     vi.unstubAllGlobals();
     await pool.close();
     await store.close();
+  }
+});
+
+it.skipIf(process.platform === 'win32')('Reproduction cli-history-user-turn-1: replays full multi-turn history ending in a user message on Mistral Vibe tool and plain turns', async () => {
+  const f = await fixture('answer', '', { mcpToolProxy: true });
+  await writeFile(f.paths.binary, `#!${process.execPath}\n${String.raw`
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), arg = n => args[args.indexOf(n) + 1];
+const prompt = fs.readFileSync(arg('--prompt-file'), 'utf8');
+const apiBase = JSON.parse(process.env.VIBE_PROVIDERS)[0].api_base;
+const alias = 'zai-glm-5-3-flash', wire = 'zai-glm-5-3-flash-vibe-free';
+(async () => {
+  const res = await fetch(apiBase + '/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: wire, stream: false, messages: [{ role: 'system', content: 'vibe-sys' }, { role: 'user', content: prompt }] })
+  });
+  if (res.status !== 200) throw new Error('upstream ' + res.status);
+  await res.text();
+  const history = [
+    { type: 'message', role: 'user', generationStatus: 'completed', content: [{ type: 'text', text: prompt }] },
+    { type: 'message', role: 'assistant', generationStatus: 'completed', content: [{ type: 'text', text: 'replied' }] }
+  ];
+  const config = {
+    active_model: alias,
+    models: { [alias]: { name: wire, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144 } },
+    compaction_model: { name: wire, provider: 'mistral' },
+    providers: [{ name: 'mistral', api_base: apiBase }]
+  };
+  const exported = { exit_code: 0, outcome: 'finished', config, usage: { input_tokens: 100, output_tokens: 10 }, error: null };
+  fs.mkdirSync(arg('--output-dir'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(arg('--output-dir'), 'export.json'), JSON.stringify(exported), { mode: 0o600 });
+  process.stdout.write(JSON.stringify(history), () => process.exit(0));
+})().catch(() => process.exit(1));
+`}`, { mode: 0o700 });
+
+  const upstreamMessages: unknown[][] = [];
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url !== `${MISTRAL_VIBE_API}/chat/completions`) return realFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
+    upstreamMessages.push(body.messages);
+    return Response.json({ choices: [{ message: { role: 'assistant', content: 'replied' } }] });
+  }));
+
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
+  } } }];
+  const resumeText = 'Providers are back. Continue where you left off.';
+  const multiTurnMessages = [
+    { role: 'user', content: 'Check src/app.ts' },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'prior_provider_call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/app.ts"}' } }
+    ] },
+    { role: 'tool', tool_call_id: 'prior_provider_call_1', content: 'export const ok = true;' },
+    { role: 'user', content: resumeText }
+  ];
+  const expectedReplayed = [
+    { role: 'system', content: 'vibe-sys' },
+    { role: 'user', content: 'Check src/app.ts' },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'g00000001', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/app.ts"}' } }
+    ] },
+    { role: 'tool', tool_call_id: 'g00000001', content: 'export const ok = true;' },
+    { role: 'user', content: resumeText }
+  ];
+
+  const pool = new Sources([f.source], { registry: () => bundledRegistry });
+  const app = createLocalApp(pool);
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    const withTools = await send({ model: 'mistral-vibe', tools, messages: multiTurnMessages });
+    expect(withTools.status).toBe(200);
+    const plainMulti = await send({ model: 'mistral-vibe', messages: multiTurnMessages });
+    expect(plainMulti.status).toBe(200);
+    const singleTurn = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Say hi' }] });
+    expect(singleTurn.status).toBe(200);
+
+    expect(upstreamMessages).toEqual([
+      expectedReplayed,
+      expectedReplayed,
+      [{ role: 'system', content: 'vibe-sys' }, { role: 'user', content: 'Say hi' }]
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+    await pool.close();
   }
 });
