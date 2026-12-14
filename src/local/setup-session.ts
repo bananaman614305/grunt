@@ -212,13 +212,20 @@ export async function beginSetupSession(directory: string, ids: readonly string[
         ...(background && targetKiloRouteExplicit && !targetAnonymousKilo ? { kiloAccount: true } : {}) };
       const publish = async (): Promise<boolean> => {
         if (options?.signal?.aborted) return false;
-        // Slow IO must not resurrect a lease after its TTL or watchdog abort.
-        await assertOwner();
-        if (options?.signal?.aborted) return false;
-        await writeAtomicPrivateFileUnlocked(join(path, 'state.json'), JSON.stringify(state), { createDirectory: false });
-        // Publication occurred at the atomic write. Notify the caller immediately so a
-        // concurrent session.close() or abort cannot roll back a committed release.
-        options?.onPublished?.();
+        const published = await writeAtomicPrivateFileUnlocked(join(path, 'state.json'), JSON.stringify(state), {
+          createDirectory: false,
+          // Stage first, then recheck right before rename: slow IO must not
+          // resurrect a lease after its TTL, watchdog abort, or caller cancel.
+          beforeRename: async () => {
+            if (options?.signal?.aborted) return false;
+            await assertOwner();
+            return !options?.signal?.aborted;
+          },
+          // Publication occurs at rename. Notify the caller immediately so a
+          // concurrent session.close() or abort cannot roll back a committed release.
+          onRenamed: options?.onPublished
+        });
+        if (!published) return false;
         expires = nextExpiry; initialized = true;
         transition?.apply();
         if (!closed && !controller.signal.aborted) armExpiry();

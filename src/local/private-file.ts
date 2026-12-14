@@ -353,14 +353,25 @@ export async function readPrivateJson(
 export async function writeAtomicPrivateFileUnlocked(
   path: string,
   content: string | Uint8Array,
-  options: { mode?: number | undefined; signal?: AbortSignal | undefined; createDirectory?: boolean | undefined } = {}
-): Promise<void> {
+  options: {
+    mode?: number | undefined;
+    signal?: AbortSignal | undefined;
+    createDirectory?: boolean | undefined;
+    /** Runs after the temporary file is staged; returning false discards it without renaming. */
+    beforeRename?: (() => Promise<boolean> | boolean) | undefined;
+    /** Runs synchronously right after the rename publishes the file. */
+    onRenamed?: (() => void) | undefined;
+  } = {}
+): Promise<boolean> {
   if (options.createDirectory !== false) await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx' });
     options.signal?.throwIfAborted();
+    if (options.beforeRename && !await options.beforeRename()) return false;
     await rename(temporary, path);
+    options.onRenamed?.();
+    return true;
   } finally {
     await rm(temporary, { force: true });
   }
