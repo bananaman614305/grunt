@@ -330,6 +330,7 @@ describe('dependency-hints', () => {
       expect(SQUIRE_UPDATE_COMMAND).toContain('versionFromBrokerEntry');
       expect(SQUIRE_UPDATE_COMMAND).toContain('processBirthIdentityState');
       expect(SQUIRE_UPDATE_COMMAND).toContain('lsof is unavailable');
+      expect(SQUIRE_UPDATE_COMMAND).toContain('/proc/net/unix');
       expect(SQUIRE_UPDATE_COMMAND).toContain('launchctl');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('if (process.platform !== "linux") return true;');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('b.version === null');

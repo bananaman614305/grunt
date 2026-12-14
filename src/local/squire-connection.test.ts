@@ -1283,7 +1283,68 @@ it('surfaces a broker upgrade error before reporting connected when the running 
         const noLsofStderr = String(noLsofErr?.stderr ?? '');
         expect(noLsofStderr).toContain('lsof is unavailable');
         expect(noLsofStderr).toContain('lsof');
+        expect(noLsofStderr).not.toContain('kill -TERM');
         expect(noLsofStderr).not.toContain('inspect service drop-ins or manager logs');
+
+        // Two legacy 1.4.0 brokers running with `lsof` unavailable:
+        // Broker 1 serves maintHome on its default sockets, while Broker 2 owns the configured sockets.
+        // Missing-lsof fallback must NEVER print `kill -TERM <Broker1.pid>`, and must only print a PID-specific
+        // `kill -TERM` when that PID owns both the target profile and the configured sockets.
+        const twoBrokerPkg = join(directory, 'two-broker-pkg', 'node_modules', '@trusty-squire', 'mcp');
+        const b1Wire = join(directory, 'b1-wire.sock');
+        const b1Mcp = join(directory, 'b1-mcp.sock');
+        const b2Wire = join(directory, 'b2-wire.sock');
+        const b2Mcp = join(directory, 'b2-mcp.sock');
+        await mkdir(join(twoBrokerPkg, 'dist'), { recursive: true });
+        await writeFile(join(twoBrokerPkg, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.4.0', type: 'module' }));
+        await writeFile(join(twoBrokerPkg, 'dist', 'bin.js'), [
+          'import { createServer } from "node:net";',
+          'const ws = process.env.TEST_WIRE_SOCK;',
+          'const ms = process.env.TEST_MCP_SOCK;',
+          'const s1 = createServer(s => { s.on("error", () => {}); });',
+          'const s2 = createServer(s => { s.on("error", () => {}); s.setEncoding("utf8"); let b = ""; s.on("data", c => { b += c; let i; while ((i = b.indexOf("\\n")) >= 0) { const ln = b.slice(0, i); b = b.slice(i + 1); try { const m = JSON.parse(ln); if (m.method === "initialize") s.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "trusty-squire", version: "1.4.0" } } }) + "\\n"); } catch {} } }); });',
+          'await new Promise(r => s1.listen(ws, r));',
+          'await new Promise(r => s2.listen(ms, r));',
+          'setInterval(() => {}, 60000);',
+        ].join('\n'));
+        const broker1 = spawn(process.execPath, [join(twoBrokerPkg, 'dist', 'bin.js'), 'broker'], {
+          stdio: 'ignore',
+          env: { ...process.env, HOME: maintHome, TEST_WIRE_SOCK: b1Wire, TEST_MCP_SOCK: b1Mcp },
+        });
+        const broker2SameHome = spawn(process.execPath, [join(twoBrokerPkg, 'dist', 'bin.js'), 'broker'], {
+          stdio: 'ignore',
+          env: { ...process.env, HOME: maintHome, TEST_WIRE_SOCK: b2Wire, TEST_MCP_SOCK: b2Mcp },
+        });
+        try {
+          for (let i = 0; i < 50; i++) {
+            if ((await discoveryMod.liveUnixSocket(b1Wire)) && (await discoveryMod.liveUnixSocket(b1Mcp)) && (await discoveryMod.liveUnixSocket(b2Wire)) && (await discoveryMod.liveUnixSocket(b2Mcp))) break;
+            await new Promise(r => setTimeout(r, 50));
+          }
+          const twoSameErr = await execFileAsync(process.execPath, ['--input-type=module', '-e', inlineBody], {
+            cwd: directory,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              PATH: `${stubBin}:${noLsofBin}:${stagedBin}`,
+              HOME: maintHome,
+              TRUSTY_SQUIRE_BROKER_SOCKET: b2Wire,
+              TRUSTY_SQUIRE_MCP_SOCKET: b2Mcp,
+            },
+          }).then(() => undefined, (caught: unknown) => caught as { stderr?: string });
+          const twoSameStderr = String(twoSameErr?.stderr ?? '');
+          expect(broker1.exitCode).toBeNull();
+          expect(broker2SameHome.exitCode).toBeNull();
+          expect(twoSameStderr).toContain('lsof is unavailable');
+          expect(twoSameStderr).not.toContain(`kill -TERM ${broker1.pid}`);
+          expect(twoSameStderr).toContain(`kill -TERM ${broker2SameHome.pid}`);
+        } finally {
+          broker1.kill('SIGKILL');
+          broker2SameHome.kill('SIGKILL');
+          await unlink(b1Wire).catch(() => {});
+          await unlink(b1Mcp).catch(() => {});
+          await unlink(b2Wire).catch(() => {});
+          await unlink(b2Mcp).catch(() => {});
+        }
 
         // Simulated macOS (`process.platform === "darwin"`) must never signal a 1.4.0 broker serving another profile through configured sockets.
         const foreignHome = join(directory, 'mac-foreign-home');
