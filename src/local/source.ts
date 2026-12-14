@@ -36,7 +36,6 @@ import {
   estimatedRequestBytes,
   extractCachedInputTokens,
   extractReasoningText,
-  guardToolCalls,
   lengthLimited,
   localLimitDetail,
   markProviderDeadlineFailure,
@@ -50,12 +49,14 @@ import {
   unsupportedToolTypes,
   withObservedEnding
 } from './source-contract.js';
+import { guardToolCalls } from './tool-validation.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
 import { routingAcceptance, routingAttemptHooks, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
 export * from './source-contract.js';
+export { guardToolCalls };
 export * from './attempt-context.js';
 export interface DemandPressureEvent {
   reason: 'dispatch' | 'low_quota';
