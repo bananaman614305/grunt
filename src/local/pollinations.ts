@@ -1,3 +1,4 @@
+import { readQuotaError } from './quota-timing.js';
 import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -197,14 +198,16 @@ export class Pollinations implements Source {
       const limits = await this.verifyAccess(grant, signal);
       const messages = stripReasoningHistory(request.messages);
       const maxTokens = clampMaxTokens({ messages, tools: [], maxTokens: request.maxTokens }, limits);
-      return await executeOpenAiHttpCompletion({
+      const reply = await executeOpenAiHttpCompletion({
         source: this.id, grant, fetcher: this.options.fetcher ?? fetch,
         url: grant.base_url + '/v1/chat/completions',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + grant.token },
         body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages, tools: [], stream: false, max_tokens: maxTokens }),
         dispatch: { model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: maxTokens },
         stream: false, readsStream: () => false, errors: 'route', closedMessage: 'Pollinations request cancelled during shutdown',
-        failure: response => openAiHttpFailure(response, 'Pollinations', { grant }),
+        failure: async response => openAiHttpFailure(response, 'Pollinations', {
+          grant, body: response.status === 403 ? await readQuotaError(response, 16 * 1024) : undefined
+        }),
         acceptResponse(response) {
           if (Number(response.headers.get('content-length')) > 2 * 1024 * 1024 || !response.body) {
             void response.body?.cancel().catch(() => {});
@@ -218,10 +221,12 @@ export class Pollinations implements Source {
         decode: {
           expectedModel: POLLINATIONS_RETURNED_MODEL, jsonLimit: 2 * 1024 * 1024,
           modelMismatch: () => invalidCompletion('Pollinations returned an unverified model identity', 'completion_model'),
-          body: verifyReply, singleChoice: true,
-          finish: reply => ({ ...reply, text: stripPollinationsThinking(reply.text) })
+          body: verifyReply, singleChoice: true
         }
       }, signal, this.shutdown.signal);
+      delete reply.reasoning;
+      reply.text = reply.finishReason === 'length' ? '' : stripPollinationsThinking(reply.text);
+      return reply;
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Pollinations request cancelled during shutdown');

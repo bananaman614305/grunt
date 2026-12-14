@@ -246,3 +246,12 @@ it('caches the minted 10-minute JWT for ~8 minutes and invalidates on expiry, 40
   expect(await mintCount()).toBe(3);
   expect(fetcher).toHaveBeenCalledTimes(5);
 });
+
+it('keeps the token minting deadline through the LiveKit reply', async () => {
+  const options = await fixture();
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  const fetcher = vi.fn<typeof fetch>(async () => { deadline.abort(); return reply(); });
+  await expect(source({ ...options, fetcher }).complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  expect(fetcher).toHaveBeenCalledOnce();
+});

@@ -114,7 +114,7 @@ export class ResponseTooLarge extends Error {}
 export async function readBoundedBytes(response: Response, signal: AbortSignal, maxBytes: number, mode: 'full' | 'prefix' = 'full'): Promise<Buffer> {
   const contentLength = Number(response.headers.get('content-length'));
   if (mode === 'full' && Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {});
     throw new ResponseTooLarge('Response body too large');
   }
   const reader = response.body?.getReader();
@@ -143,12 +143,13 @@ export async function readBoundedBytes(response: Response, signal: AbortSignal, 
     return Buffer.concat(chunks);
   } finally {
     signal.removeEventListener('abort', onAbort);
-    await cancelReader();
+    void cancelReader();
     try { reader.releaseLock(); } catch { /* Reader already released. */ }
   }
 }
 
-export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<Record<string, unknown>> {
+export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number, empty: 'object' | 'reject' = 'object'): Promise<Record<string, unknown>> {
   const text = await readBoundedText(response, signal, maxBytes);
-  return text.trim() ? asRecord(JSON.parse(text.replace(/^\uFEFF/u, ''))) : {};
+  if (empty === 'object' && !text.trim()) return {};
+  return asRecord(JSON.parse(text.replace(/^\uFEFF/u, '')));
 }

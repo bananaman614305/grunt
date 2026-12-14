@@ -40,8 +40,7 @@ function responseFailure(response: Response, endpointLabel: 'models' | 'chat.com
 }
 async function json(response: Response, signal: AbortSignal, limit: number, endpointLabel: 'models' | 'chat.completions') {
   const oversized = () => responseFailure(response, endpointLabel, 'upstream', 'Kilo response exceeded the supported size', 'response_body');
-  if (!response.body) throw oversized();
-  try { return await readBoundedJson(response, signal, limit); }
+  try { return await readBoundedJson(response, signal, limit, 'reject'); }
   catch (error) {
     signal.throwIfAborted();
     if (error instanceof ResponseTooLarge) throw oversized();

@@ -53,10 +53,9 @@ export function quotaObject(value: unknown): Record<string, unknown> {
 
 // Only documented quota fields may inform timing. Do not trust error prose or
 // retain the provider response. Large error pages must not delay failover.
-export async function readQuotaError(response: Response) {
+export async function readQuotaError(response: Response, maxBytes = 8192) {
   const body = response.body;
   if (!body) return {};
-  const maxBytes = 8192;
   const reader = body.getReader(), chunks: Uint8Array[] = [];
   let size = 0;
   let timer: NodeJS.Timeout | undefined;

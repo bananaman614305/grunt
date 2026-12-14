@@ -1,3 +1,4 @@
+import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -333,4 +334,24 @@ it('clamps outgoing max_tokens and attempt diagnostics when Pollinations catalog
   const plainSource = source({ directory: path, fetcher: plainFetcher });
   await plainSource.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
   expect(JSON.parse(String(posts(plainFetcher)[0]![1]!.body)).max_tokens).toBe(65536);
+});
+
+it('keeps a large prompt policy refusal out of account tracking', async () => {
+  const path = await directory();
+  const fetcher = mock({ infer: () => Response.json({
+    padding: 'x'.repeat(10 * 1024), error: { code: 'content_policy' }
+  }, { status: 403 }) });
+  const item = new RefusalSource(source({ directory: path, fetcher }), path);
+  await expect(item.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  expect(await readProviderRefusal(path, 'pollinations')).toBeUndefined();
+});
+
+it.each(['stop', 'length'])('keeps Pollinations text-only on %s', async finish => {
+  const path = await directory();
+  const fetcher = mock({ infer: () => completion('', {
+    choices: [{ message: { content: 'answer', reasoning_content: 'private reasoning' }, finish_reason: finish }]
+  }) });
+  const reply = await source({ directory: path, fetcher }).complete(request, AbortSignal.timeout(1000));
+  expect(reply).toEqual({ inputTokens: 23, outputTokens: 5,
+    ...(finish === 'length' ? { text: '', finishReason: 'length' } : { text: 'answer' }) });
 });

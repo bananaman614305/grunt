@@ -253,9 +253,8 @@ export class LiveKit implements Source {
       }
       signal.throwIfAborted();
       recordVerifiedCredential(this.id, dispatchedCredentialVersion);
-      deadline.clear();
       return await this.source.completeWithGrant({ ...request, model: this.id }, caller, { base_url: LIVEKIT_GATEWAY, token }, output,
-        undefined, undefined, { modelMismatch: () => new SourceError('upstream', 'LiveKit returned an unverified model') });
+        undefined, undefined, { deadline, modelMismatch: () => new SourceError('upstream', 'LiveKit returned an unverified model') });
     } catch (error) {
       if (error instanceof SourceError && (error.code === 'logged_out' || error.diagnostics?.httpStatus === 401)) {
         this.cachedToken = undefined;

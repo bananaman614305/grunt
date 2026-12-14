@@ -147,3 +147,17 @@ it('clamps outgoing max_tokens and attempt diagnostics when NVIDIA catalog lists
     await source.close();
   }
 });
+
+it('keeps the catalog deadline through the NVIDIA reply', async () => {
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  const fetcher = vi.fn<typeof fetch>(async url => {
+    if (String(url).endsWith('/models')) return Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] });
+    deadline.abort();
+    return Response.json({ choices: [{ message: { content: 'late' } }] });
+  });
+  const item = new Nvidia({ loadGrant: async () => grant, fetcher });
+  try { await expect(item.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' }); }
+  finally { await item.close(); }
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});

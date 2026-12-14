@@ -8,7 +8,7 @@ import { attachCredentialFingerprint } from './dead-key.js';
 import { credentialFingerprint } from './vault.js';
 import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { createActivityTimeout, readBoundedJson } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson, type ActivityTimeout } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
 import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
@@ -271,7 +271,7 @@ export function dispatchOpenAiCompletion(spec: Pick<OpenAiHttpCompletion,
   });
 }
 
-export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void): Promise<Completion> {
+export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, caller: AbortSignal, shutdown: AbortSignal, progress?: () => void, preflightDeadline?: ActivityTimeout): Promise<Completion> {
   const { source, decode, retire } = spec;
   const probe = spec.errors === 'probe';
   const closed = () => new SourceError('cancelled', spec.closedMessage);
@@ -281,7 +281,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
     if (shutdown.aborted) throw closed();
   };
   stopped();
-  const deadline = createActivityTimeout(caller, retire ? AbortSignal.any([shutdown, retire]) : shutdown, spec.timeoutMs);
+  const deadline = preflightDeadline ?? createActivityTimeout(caller, retire ? AbortSignal.any([shutdown, retire]) : shutdown, spec.timeoutMs);
   const signal = deadline.signal;
   let streamingResponse = false;
   // Cancellation and timeout outrank whatever error the aborted work raised.
@@ -373,7 +373,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
       throw failure;
     }
   } finally {
-    deadline.clear();
+    if (!preflightDeadline) deadline.clear();
   }
 }
 

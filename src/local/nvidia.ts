@@ -3,7 +3,7 @@ import { diagnosticFetch } from './diagnostic-types.js';
 import { vaultThenFile, writePrivateProviderGrant, validateProviderGrant as validateGrant, type ProviderGrant } from './provider-grant.js';
 import { compatibleHttpCompletion, executeOpenAiHttpCompletion, openAiHttpFailure, COMPLETION_MAX_BYTES } from './http-completion.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { readBoundedJson } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import { extractCatalogTokenLimits, SourceError } from './source-contract.js';
 import type { ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 import { credentialFingerprint } from './vault.js';
@@ -59,29 +59,33 @@ export class Nvidia implements Source {
     try { grant = await this.grant(); }
     catch { throw new SourceError('logged_out', 'NVIDIA access is unavailable; rerun usegrunt setup'); }
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'NVIDIA Chat Completions requires function tools');
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 120000)]);
-    let limits: ModelTokenLimits | undefined;
+    const timeoutMs = this.options.timeout ?? 120000;
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, timeoutMs);
+    const { signal } = deadline;
     try {
-      const catalog = await this.catalogEntry(grant, signal);
-      if (!catalog.listed) throw new SourceError('refused', 'NVIDIA no longer lists the vetted free model');
-      limits = catalog.limits;
-    } catch (error) {
-      if (error instanceof SourceError && error.code === 'refused') throw error;
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'NVIDIA request cancelled during shutdown');
-      throw new SourceError(signal.aborted ? 'timeout' : 'upstream', 'NVIDIA endpoint is unavailable');
-    }
-    // This grant is bound to integrate.api.nvidia.com. There is no local
-    // aggregator or secondary provider that could answer or spend paid quota.
-    const spec = compatibleHttpCompletion({
-      source: this.id, grant, path: '/v1/chat/completions', model: NVIDIA_DEEPSEEK, request, limits,
-      allowStream: false, fetcher: this.fetcher, timeoutMs: this.options.timeout ?? 120000,
-      closedMessage: 'NVIDIA request cancelled during shutdown', errors: 'route', jsonLimit: COMPLETION_MAX_BYTES,
-      onHttpFailure: status => { if (status === 404) this.catalog = undefined; }
-    });
-    spec.failure = response => openAiHttpFailure(response, 'NVIDIA', { grant });
-    if (spec.dispatch) spec.dispatch.account = 'vaulted';
-    return executeOpenAiHttpCompletion(spec, caller, this.shutdown.signal);
+      let limits: ModelTokenLimits | undefined;
+      try {
+        const catalog = await this.catalogEntry(grant, signal);
+        if (!catalog.listed) throw new SourceError('refused', 'NVIDIA no longer lists the vetted free model');
+        limits = catalog.limits;
+      } catch (error) {
+        if (error instanceof SourceError && error.code === 'refused') throw error;
+        caller.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'NVIDIA request cancelled during shutdown');
+        throw new SourceError(signal.aborted ? 'timeout' : 'upstream', 'NVIDIA endpoint is unavailable');
+      }
+      // This grant is bound to integrate.api.nvidia.com. There is no local
+      // aggregator or secondary provider that could answer or spend paid quota.
+      const spec = compatibleHttpCompletion({
+        source: this.id, grant, path: '/v1/chat/completions', model: NVIDIA_DEEPSEEK, request, limits,
+        allowStream: false, fetcher: this.fetcher, timeoutMs,
+        closedMessage: 'NVIDIA request cancelled during shutdown', errors: 'route', jsonLimit: COMPLETION_MAX_BYTES,
+        onHttpFailure: status => { if (status === 404) this.catalog = undefined; }
+      });
+      spec.failure = response => openAiHttpFailure(response, 'NVIDIA', { grant });
+      if (spec.dispatch) spec.dispatch.account = 'vaulted';
+      return await executeOpenAiHttpCompletion(spec, caller, this.shutdown.signal, undefined, deadline);
+    } finally { deadline.clear(); }
   }
   async close() { this.shutdown.abort(); this.metadata.close(); }
 }

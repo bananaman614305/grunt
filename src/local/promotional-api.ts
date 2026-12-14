@@ -221,14 +221,13 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       throw invalid('stream_format', 'Stream failed', 'error_event');
     }
+    // A charge must stop model rotation even when the same frame names a different model.
+    observe?.event?.(chunk);
     if (chunk.model !== undefined) {
       if (checkModel && !checkModel(chunk.model)) throw invalid('completion_model', 'Unexpected model');
       seenModel = true;
       observeServedModel(chunk.model);
     }
-    // Allow callers to inspect every parsed stream event (for example, to reject
-    // nonzero monetary fields even if a later chunk overwrites usage).
-    observe?.event?.(chunk);
     if (done) {
       if (Array.isArray(chunk.choices)) {
         for (const value of chunk.choices) {

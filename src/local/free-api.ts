@@ -1,3 +1,4 @@
+import type { ActivityTimeout } from './http-transport.js';
 import { validateProviderGrant as validateGrant, vaultThenFile } from './provider-grant.js';
 import type { ProviderGrant as FreeApiGrant } from './provider-grant.js';
 export type { FreeApiGrant };
@@ -90,6 +91,7 @@ export class FreeApi implements Source {
       modelMismatch?: () => Error;
       credentialVersion?: string | false;
       onHttpFailure?: (status: number) => void;
+      deadline?: ActivityTimeout;
     } = {}) {
     caller.throwIfAborted();
     if (![this.id, 'grunt'].includes(request.model)) throw new SourceError('upstream', 'Free API probe requires an explicit provider');
@@ -136,7 +138,7 @@ export class FreeApi implements Source {
       emitClientStream: this.options.emitClientStream,
       extraBody: { ...this.options.extraBody, ...call.extraBody },
       credentialVersion: call.credentialVersion ?? this.options.credentialVersion
-    }), caller, this.shutdown.signal, output);
+    }), caller, this.shutdown.signal, output, call.deadline);
   }
   async close() { this.shutdown.abort(); }
 }

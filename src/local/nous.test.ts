@@ -34,7 +34,7 @@ function fixture(catalog: unknown = [free]) {
   return { source, fetcher, loadGrant };
 }
 
-async function hermesFixture(mode: 'sse' | 'stall' | 'json' | 'quota') {
+async function hermesFixture(mode: 'sse' | 'stall' | 'json' | 'quota' | 'oversized') {
   const env = { GRUNT_HERMES_ROOT: join(directory, 'hermes') };
   const paths = nousHermesPaths(directory, env);
   const proxy = join(paths.root, 'hermes_cli', 'proxy');
@@ -71,9 +71,14 @@ class Response:
 
     async def __aenter__(self): return self
     async def __aexit__(self, *_): pass
-    async def json(self): return self.payload
 
-    async def iter_chunked(self, _):
+    async def json(self): return self.payload
+    async def iter_chunked(self, size):
+        if self.payload is not None:
+            data = json.dumps(self.payload).encode()
+            for start in range(0, len(data), size):
+                yield data[start:start + size]
+            return
         for chunk in self.chunks:
             yield chunk
         if mode == 'stall':
@@ -87,7 +92,10 @@ class ClientSession:
     def get(self, *_args, **_kwargs):
         access = dict.fromkeys(['allowed', 'paid_access', 'active_subscription_is_paid', 'has_active_subscription'], False)
         access.update(dict.fromkeys(['subscription_credits_remaining', 'purchased_credits_remaining', 'total_usable_credits'], 0))
-        return Response(payload={'paid_service_access': access, 'purchased_credits_remaining': 0})
+        payload = {'paid_service_access': access, 'purchased_credits_remaining': 0}
+        if mode == 'oversized':
+            payload['padding'] = 'x' * (11 * 1024 * 1024)
+        return Response(payload=payload)
 
     def post(self, _url, data, **_):
         payload = json.loads(data)
@@ -125,6 +133,12 @@ ClientTimeout = UnixConnector = SimpleNamespace
   await recordDataSharingConsent(directory, ['nous']);
   return { source: new Nous({ directory, env }), processInfo: join(paths.root, 'process.json') };
 }
+
+it('rejects oversized account JSON through the Hermes bridge', async () => {
+  const { source } = await hermesFixture('oversized');
+  try { expect(await source.healthCheck(AbortSignal.timeout(4000))).toBe(false); }
+  finally { await source.close(); }
+});
 
 it.each([false, true])('stops a stalled Hermes SSE child after its first delta (client stream: %s)', async stream => {
   const { source, processInfo } = await hermesFixture('stall');

@@ -241,6 +241,14 @@ def install_upstream_bearer_hook(session_cls, on_ok):
             return cm
         setattr(session_cls, name, _tracked_cm)
 
+async def read_json(response):
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(65536):
+        if len(body) + len(chunk) > body_limit:
+            raise ValueError("Oversized JSON body")
+        body.extend(chunk)
+    return json.loads(body)
+
 async def verify_account():
     if not has_expected_portal():
         return False
@@ -251,7 +259,9 @@ async def verify_account():
         async with client.get(portal + "/api/oauth/account",
                               headers={"Authorization": "Bearer " + bearer, "Accept": "application/json"},
                               allow_redirects=False) as response:
-            return response.status == 200 and free_account(await response.json())
+            if response.status != 200 or not (response.content_type == "application/json" or response.content_type.endswith("+json")):
+                return False
+            return free_account(await read_json(response))
 
 def write_result(result):
     print(json.dumps(result), file=real_stdout, flush=True)
@@ -312,12 +322,7 @@ async def request():
                     await write_stream(response, result)
                     return
                 if response.ok:
-                    body = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        body.extend(chunk)
-                        if len(body) > body_limit:
-                            return {"status": 502}
-                    result["body"] = json.loads(body)
+                    result["body"] = await read_json(response)
                 return result
     finally:
         await runner.cleanup()
