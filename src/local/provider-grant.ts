@@ -449,6 +449,7 @@ function compatibleConfig(id: string) {
 
 // Adapters with their own verification receipt format register their reader
 // here when their module loads, which happens before their source can run.
+// These adapters use a vault or env key over a saved egress grant.
 // Returns where the key came from as observed by the reader's own vault lookup.
 type AdapterGrantReader = (location: string, env: NodeJS.ProcessEnv) => Promise<{ grant: FreeApiGrant; source: ResolvedProviderCredential['source'] }>;
 const adapterGrantReaders = new Map<string, AdapterGrantReader>();
@@ -497,6 +498,14 @@ export async function activeProviderCredential(
  * rejections compare against this so a replacement key keeps the old one from
  * being treated as current.
  */
+// Whether a vault or env key takes precedence over a saved grant file for this
+// provider. Receipt and account grants keep an inline file token first.
+function vaultOverridesFile(id: string): boolean {
+  if (adapterGrantReaders.has(id)) return true;
+  const config = compatibleConfig(id);
+  return !config?.receipt && !config?.accountPath;
+}
+
 export async function installedCredentialFingerprint(
   id: string,
   location: string,
@@ -509,7 +518,7 @@ export async function installedCredentialFingerprint(
     // Read after the active credential so a replacement written in between wins.
     const vaulted = isVaultProvider(id) ? await readVaultGrant(id, location, env).catch(() => undefined) : undefined;
     if (active) {
-      if (active.source === 'file' || !vaulted) return active.fingerprint;
+      if (!vaulted || active.source === 'file' && !vaultOverridesFile(id)) return active.fingerprint;
       const grant = validateProviderGrant(vaulted);
       return credentialFingerprint(path && active.account ? accountScopedGrant(grant, active.account, path) : grant);
     }

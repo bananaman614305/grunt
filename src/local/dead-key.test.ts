@@ -2,13 +2,13 @@ import { chmod, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, resolveBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
+import { BEATAPI_MODEL, BEATAPI_ORIGIN, BeatAPI, resolveBeatAPIGrant, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { isStaleAuthRejection, readDeadKeys, recordCurrentKeyDead } from './dead-key.js';
 import { DeclarativeApi, bundledDeclarativeEntry } from './declarative-api.js';
 import { writeCloudflareGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
-import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, writePollinationsVaultReceipt } from './pollinations.js';
+import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, Pollinations, resolvePollinationsGrant, writePollinationsGrant, writePollinationsVaultReceipt } from './pollinations.js';
 import { accountScopedGrant, activeProviderCredential, installedCredentialFingerprint, registerAdapterGrantReader } from './provider-grant.js';
 import { RefusalSource } from './provider-refusal.js';
 import { SourceError } from './source-contract.js';
@@ -109,14 +109,25 @@ const receiptAdapters = {
     writeReceipt: (token: string, path: string) => writeBeatAPIVaultReceipt({
       version: 1, base_url: BEATAPI_ORIGIN, token, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL, verified_at: new Date().toISOString(),
       free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false, credit_provenance: 'signup', baseline_balance: 2
-    }, path)
+    }, path),
+    resolve: resolveBeatAPIGrant,
+    writeEgress: (token: string, path: string) => writeBeatAPIGrant({
+      version: 1, base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token, upstream_origin: BEATAPI_ORIGIN, model: BEATAPI_MODEL,
+      verified_at: new Date().toISOString(), free_account_verified: true, lifetime_paid: 0, payment_method_present: false, auto_recharge: false,
+      credit_provenance: 'signup', baseline_balance: 2
+    }, path, {})
   },
   pollinations: {
     adapter: (path: string) => new Pollinations({ directory: path }),
     writeReceipt: (token: string, path: string) => writePollinationsVaultReceipt({
       base_url: POLLINATIONS_ORIGIN, token, version: 1, upstream_origin: POLLINATIONS_ORIGIN, model: POLLINATIONS_MODEL,
       verified_at: new Date().toISOString(), free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true
-    }, path)
+    }, path),
+    resolve: resolvePollinationsGrant,
+    writeEgress: (token: string, path: string) => writePollinationsGrant({
+      base_url: `https://trusty-squire-api.fly.dev/v1/egress/g_${'a'.repeat(24)}`, token, version: 1, upstream_origin: POLLINATIONS_ORIGIN,
+      model: POLLINATIONS_MODEL, verified_at: new Date().toISOString(), free_account_verified: true, key_zero_budget_verified: true, quest_pollen_only: true
+    }, path, {})
   }
 } as const;
 
@@ -153,5 +164,30 @@ it('treats a BeatAPI rejection as stale when the vault key is replaced right aft
     expect(await readDeadKeys(path, 'beatapi')).toBeUndefined();
   } finally {
     registerAdapterGrantReader('beatapi', resolveBeatAPIGrant);
+  }
+});
+
+it.each(['beatapi', 'pollinations'] as const)('treats a %s rejection as stale when a verified vault key replaces the in-flight egress grant', async id => {
+  const path = await directory();
+  const { resolve, writeEgress, writeReceipt } = receiptAdapters[id];
+  await writeEgress(`${id}-egress-grant`, path);
+  let reads = 0;
+  // The second read is refusal tracking's installed-key check after the rejection.
+  registerAdapterGrantReader(id, async (location, env) => {
+    const resolved = await resolve(location, env);
+    if (++reads === 2) {
+      await writeVaultEntry(id, { api_key: `${id}-vault-key`, source: 'local' }, path);
+      await writeReceipt(`${id}-vault-key`, path);
+    }
+    return resolved;
+  });
+  try {
+    const source = new RefusalSource({ id, available: async () => true, complete: async () => { throw rejection(); } }, path);
+    const error = await source.complete(request(path), AbortSignal.timeout(5000)).then(() => undefined, (failure: unknown) => failure);
+    expect(reads).toBe(2);
+    expect(isStaleAuthRejection(error)).toBe(true);
+    expect(await readDeadKeys(path, id)).toBeUndefined();
+  } finally {
+    registerAdapterGrantReader(id, resolve);
   }
 });
