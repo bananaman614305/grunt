@@ -1,3 +1,4 @@
+import { resolveRegistryMigrations } from '../registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -261,7 +262,7 @@ it('times out an accepted stream that sends heartbeats and a role-only event', a
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
   } finally { clearInterval(heartbeat); vi.useRealTimers(); await sources.close(); }
 });
-const preExpiryBase = withLegacyAdapters(['fikra']);
+const preExpiryBase = resolveRegistryMigrations(withLegacyAdapters(['fikra']));
 const preExpiryRegistry = {
   ...preExpiryBase,
   adapters: preExpiryBase.adapters.map(adapter => adapter.id === 'fikra' ? { ...adapter, status: 'active' as const } : adapter)

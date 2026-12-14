@@ -1,4 +1,4 @@
-import { bundledRegistry, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { DailyMaintenance } from './maintenance.js';
@@ -20,7 +20,7 @@ export function createSourceMaintenance(sources: Sources, options: RuntimeMainte
   const extraPolicies = () => options.registry ? registryDataSharingPolicies(options.registry()) : [];
   const maintenance = new DailyMaintenance({ directory: options.directory,
     providers: options.providers ?? (() => {
-      const registry = options.registry?.() ?? bundledRegistry;
+      const registry = options.registry?.() ?? bundledRuntimeRegistry;
       return sources.sources.filter(source => isSupportedRuntimeAdapter(source.id, registry)).map(source => source.id);
     }),
     check: async (id, signal) => {

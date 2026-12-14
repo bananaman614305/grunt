@@ -1,3 +1,4 @@
+import { resolveRegistryMigrations } from '../registry.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
@@ -179,7 +180,7 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
     directory: dir,
     fetcher: async () => new Response('banned', { status: 403 })
   });
-  const expiredRegistry = withLegacyAdapters(['fikra']);
+  const expiredRegistry = resolveRegistryMigrations(withLegacyAdapters(['fikra']));
   const expired = new DeclarativeApi('fikra', { directory: dir, registry: () => expiredRegistry, now: () => Date.parse('2026-12-01T00:00:00Z') });
   const sources = new Sources([beatapi, expired], { registry: () => expiredRegistry });
   pools.push(sources);

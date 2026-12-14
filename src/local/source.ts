@@ -1,4 +1,4 @@
-import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations, selectableModels } from '../registry.js';
+import { qualificationFingerprint, removedAdapters, selectableModels } from '../registry.js';
 import { dispatchGate, liveOfferIds, servedContext } from '../model-gate.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -299,7 +299,7 @@ export class Sources {
   healthy(id: string) { this.registeredRouter?.healthy(id); this.observation.healthy(id); }
   qualificationConfig(id: string): string | undefined {
     const registry = this.routing?.registry();
-    const adapter = registry && resolveRegistryMigrations(registry).adapters.find(entry => entry.id === id);
+    const adapter = registry && registry.adapters.find(entry => entry.id === id);
     return adapter && qualificationFingerprint(adapter);
   }
   available(source: Source, signal?: AbortSignal) {

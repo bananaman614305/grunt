@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { bundledRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
@@ -129,7 +129,7 @@ export function declarativeAppDataSharingPolicy(adapter: DeclarativeAppAdapter):
 }
 
 export function registryDataSharingPolicies(registry: Registry): DataSharingPolicy[] {
-  const { adapters } = resolveRegistryMigrations(registry);
+  const { adapters } = registry;
   return [
     ...adapters.filter(isDeclarativeAdapter).filter(adapter => !adapter.declarative.compatibleApi?.noConsent).map(declarativeDataSharingPolicy),
     ...adapters.filter(isDeclarativeAppAdapter).map(declarativeAppDataSharingPolicy)

@@ -3,7 +3,7 @@ import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
-import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, resolveRegistryMigrations, safePublicHttpsOrigin } from '../registry.js';
+import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeAccountPath, DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
 import type { SquireGrantSource } from './setup-squire.js';
@@ -441,7 +441,7 @@ export function accountScopedGrant(grant: FreeApiGrant, account: string, path: P
 
 let compatibleConfigs: Map<string, { receipt?: DeclarativeGrantReceipt; accountPath?: DeclarativeAccountPath }> | undefined;
 function compatibleConfig(id: string) {
-  compatibleConfigs ??= new Map(resolveRegistryMigrations(bundledRegistry).adapters
+  compatibleConfigs ??= new Map(bundledRuntimeRegistry.adapters
     .filter(isDeclarativeAdapter)
     .map(adapter => [adapter.id, adapter.declarative.compatibleApi ?? {}]));
   return compatibleConfigs.get(id);

@@ -3,7 +3,7 @@ import { access, lstat, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
-import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { bundledRuntimeRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -56,15 +56,14 @@ async function openCodeLogin(directory: string) {
   return login?.type === 'api' && typeof login.key === 'string' ? { opencode: { type: 'api', key: login.key } } : {};
 }
 
-export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRegistry, signupModel?: string) {
-  const resolvedRegistry = () => resolveRegistryMigrations(registry());
+export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRuntimeRegistry, signupModel?: string) {
   const catalogReads = new MetadataFlights(15000);
   return new DeclarativeApp('opencode', {
     directory,
-    registry: resolvedRegistry,
+    registry,
     installOnDemand: async () => Boolean(await executable('opencode').catch(() => undefined)),
     adapter: () => {
-      const entry = resolvedRegistry().adapters.find(adapter => adapter.id === 'opencode');
+      const entry = registry().adapters.find(adapter => adapter.id === 'opencode');
       return isDeclarativeAppAdapter(entry) ? entry : undefined;
     },
     allowAcpToolUpdates: true,
@@ -96,7 +95,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     prepare: async (adapter, signal) => {
       const catalog = await catalogReads.run('models', shared => readOpenCodeCatalog(shared, fetch, signupModel === undefined ? 'coding' : 'signup'), signal);
       const model = signupModel === undefined
-        ? preferredLiveModel(adapter, models?.(), Object.keys(catalog.models), resolvedRegistry())
+        ? preferredLiveModel(adapter, models?.(), Object.keys(catalog.models), registry())
         : Object.hasOwn(catalog.models, signupModel) ? signupModel : undefined;
       if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       const selected = `opencode/${model}`;

@@ -1,6 +1,6 @@
 import { recordVerifiedCredential } from './attempt-context.js';
 import { providerLiveness } from './provider-liveness.js';
-import { bundledRegistry, type Registry } from '../registry.js';
+import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -262,7 +262,7 @@ export async function verifyBeatAPIModelAccess(
     throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
   }
   const dispatchable = rows.filter(row => servesEnoughContext(row, 'beatapi')).map(row => String(row.id));
-  const registry = options.registry ?? bundledRegistry;
+  const registry = options.registry ?? bundledRuntimeRegistry;
   const eligible = catalogModelOrder('beatapi', dispatchable, registry);
   if (!eligible.length) {
     throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
@@ -321,7 +321,7 @@ export class BeatAPI implements Source {
       const grant = await this.grant(), usage = await this.preflightUsage(grant, signal);
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
-      const registry = this.options.registry?.() ?? bundledRegistry;
+      const registry = this.options.registry?.() ?? bundledRuntimeRegistry;
       const live = catalogModelOrder(this.id, (await this.liveCatalog(grant, signal)).models, registry);
       const adapter = registry.adapters.find(entry => entry.id === this.id);
       if (!adapter?.model && !adapter?.models) {
@@ -372,7 +372,7 @@ export class BeatAPI implements Source {
         if (after.credit_balance !== before.credit_balance) throw new SourceError('refused', 'BeatAPI free request changed the account balance; routing stopped');
       };
       const resolveModel = async (rejected?: string) => {
-        const registry = this.options.registry?.() ?? bundledRegistry;
+        const registry = this.options.registry?.() ?? bundledRuntimeRegistry;
         const catalog = await this.liveCatalog(grant, signal);
         const live = catalog.models.filter(id => id !== rejected);
         const eligible = catalogModelOrder(this.id, live, registry);

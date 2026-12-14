@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { isEligibleRegistryProvider } from './provider-selection.js';
 import { recommendedAdapters } from './routing.js';
@@ -75,7 +75,7 @@ function positive(value: string | undefined, fallback: number): number {
 export function start(env = process.env) {
   const startedAt = Date.now();
   const directory = configDir(env);
-  let registry = structuredClone(readEffectiveRegistry(directory));
+  let registry = readEffectiveRegistry(directory);
   let anonymousKilo = false;
   const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
     postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
@@ -263,12 +263,12 @@ export function start(env = process.env) {
   const sync = new RegistrySync({ directory, ...(env.GRUNT_REGISTRY_URL ? { url: env.GRUNT_REGISTRY_URL } : {}),
     changed: current => {
       // A newer publication that changes a retired route's entry gives it a fresh try.
-      const previousAdapters = resolveRegistryMigrations(registry).adapters;
+      const previousAdapters = registry.adapters;
       const same = (adapter: Adapter) => {
         const previous = previousAdapters.find(item => item.id === adapter.id);
         return !!previous && isDeepStrictEqual(previous, adapter);
       };
-      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(resolveRegistryMigrations(current).adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
+      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(current.adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
       published = current.published;
       registry = current;
       sources.adopt(current);

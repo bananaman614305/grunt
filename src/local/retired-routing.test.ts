@@ -5,7 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { RegistrySync } from './registry.js';
-import { bundledRegistry, disabledAdapters, isSupportedAdapter, knownAdapters, localOptInAdapters, publishedV5Registry, validateRegistry } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, disabledAdapters, isSupportedAdapter, knownAdapters, localOptInAdapters, validateRegistry } from '../registry.js';
+import { publishedV5Registry } from '../registry-publish.js';
 import type { Adapter, Registry } from '../registry.js';
 
 const directories: string[] = [];
@@ -30,7 +31,7 @@ function legacyRegistry(offset: number): Registry {
 
 it.each([-1000, 1000])('never re-enables retired routes from stale or freshly republished legacy caches (offset %s)', async offset => {
   const path = await directory(), registry = legacyRegistry(offset);
-  const expected = bundledRegistry;
+  const expected = bundledRuntimeRegistry;
   const expectedIds = expected.adapters.filter(adapter => !retired.includes(adapter.id)).map(adapter => adapter.id);
   const saved = JSON.stringify({ registry, etag: '"old-release"' });
   await writeFile(join(path, 'registry.json'), saved, { mode: 0o600 });

@@ -13,7 +13,7 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter, resolveRegistryMigrations } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, isDeclarativeAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { eligibleProviderIds, filterActiveSavedProviderIds, isAnonymousProvider, orderProviderCandidates, supportedAddProviderIds } from './provider-selection.js';
 import { AUTOMATIC_POOL_FILE, readAutomaticPoolSources, writeAutomaticPool } from './automatic-pool.js';
@@ -174,11 +174,11 @@ async function enableLinger(signal?: AbortSignal) {
 }
 const isPublicContextSource = (source: string) => {
   if (source === 'freepi') return true;
-  const entry = resolveRegistryMigrations(readEffectiveRegistry(configRoot())).adapters.find(adapter => adapter.id === source);
+  const entry = readEffectiveRegistry(configRoot()).adapters.find(adapter => adapter.id === source);
   return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
 };
 const FOREGROUND_FALLBACK_ORDER = ['kilo', 'pollinations', 'beatapi', 'zro', 'tokenharbor', 'runcrate'] as const;
-const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
+const supportedSourceId = (id: string, registry: Registry = bundledRuntimeRegistry) => isSupportedRuntimeAdapter(id, registry);
 async function readVerifiedServiceSources(directory: string): Promise<string[] | undefined> {
   const normalizedDir = resolve(directory);
   const run = async (binary: string, args: string[]) =>
@@ -642,7 +642,7 @@ export async function loadRegistry(options: { url?: string; fetcher?: typeof fet
   const registry = new RegistrySync({ directory: configRoot(), ...options, notify: () => { offline = true; } });
   try {
     await registry.load();
-    cached = registry.current.published !== bundledRegistry.published || JSON.stringify(registry.current) !== JSON.stringify(bundledRegistry);
+    cached = registry.current.published !== bundledRuntimeRegistry.published || JSON.stringify(registry.current) !== JSON.stringify(bundledRuntimeRegistry);
     await registry.sync();
     return { registry: registry.current, origin: (offline ? cached ? 'cache' : 'bundled' : 'remote') as RegistryOrigin };
   } finally { await registry.close(); }
@@ -755,7 +755,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   // The table appears once, when multiple providers run, and stays in place until setup ends.
   const table = new SetupTable(process.stdout, { live: false, rail: true });
   let loadedRegistry: Registry | undefined;
-  const bundledAddIds = supportedAddProviderIds(bundledRegistry);
+  const bundledAddIds = supportedAddProviderIds(bundledRuntimeRegistry);
   if (add && !bundledAddIds.includes(add)) {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
@@ -879,7 +879,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }, { tty: true, log: true });
         const nextSources = sources.filter(id => !skipped.has(id));
         const port = await table.wait('Updating local service', async () => {
-          if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
+          if (nextSources.some(id => !supportedSourceId(id, bundledRuntimeRegistry))) await actions.installService(nextSources, { registry });
           else await actions.installService(nextSources);
           const port = await setupPort();
           await actions.resumeBackground?.(port);

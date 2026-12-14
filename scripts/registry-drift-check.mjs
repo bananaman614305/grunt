@@ -7,7 +7,8 @@ import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
 import { dispatchGate, effectiveModelScore } from '../src/model-gate.ts';
 import { catalogModelOrder } from '../src/local/model-catalog.ts';
-import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
+import { bundledModels, candidateErrors, validateRegistry } from '../src/registry.ts';
+import { publishedV5Registry } from '../src/registry-publish.ts';
 
 const publicModels = {
   opencode: 'https://opencode.ai/zen/v1/models', kilo: 'https://ai-gateway.kilo.ai/api/v1/models',

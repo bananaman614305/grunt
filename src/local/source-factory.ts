@@ -2,6 +2,7 @@ import type { Prior } from './bandit.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import {
   bundledRegistry,
+  bundledRuntimeRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
   isDeclarativeAppAdapter,
@@ -10,8 +11,7 @@ import {
   knownAdapters,
   localOptInAdapters,
   migratedAdapters,
-  removedAdapters,
-  resolveRegistryMigrations
+  removedAdapters
 } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { AntseedVikey } from './antseed-vikey.js';
@@ -42,11 +42,10 @@ import type { Source } from './source-contract.js';
 
 export function configure(
   env = process.env,
-  registryFeed: () => Registry = () => bundledRegistry,
+  registry: () => Registry = () => bundledRuntimeRegistry,
   anonymousKilo = () => false,
   fleetPrior?: (id: string) => Prior | undefined
 ) {
-  const registry = () => resolveRegistryMigrations(registryFeed());
   const opencodeModel = () => gruntEnv('OPENCODE_MODEL', env);
   const opencodeModels = () => {
     const override = opencodeModel();
@@ -71,7 +70,7 @@ export function configure(
     new Ifm({ directory }),
     new GeminiApi(directory),
     new FreePi({ directory, registry }),
-    openCodeApp(directory, opencodeModels, registryFeed)
+    openCodeApp(directory, opencodeModels, registry)
   ];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
@@ -164,8 +163,7 @@ export function configure(
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters, undefined, modelOverride);
   sources.setChainRegistry(routingRegistry, localOptIns);
   // The managed pool can enroll sources through its setup receipt or a registry publication.
-  const adopt = (incoming: Registry) => {
-    const current = resolveRegistryMigrations(incoming);
+  const adopt = (current: Registry) => {
     const selected = select(current);
     updateOptIns(selected);
     if (!selected.automatic) return;

@@ -177,11 +177,11 @@ it('requires exact-credential billing verification for both direct vault keys an
   });
   expect(verifiedUnscored).toMatchObject({ free_account_verified: true, key_topups_disabled: true });
 
-  const { bundledRegistry } = await import('../registry.js');
+  const { bundledRuntimeRegistry } = await import('../registry.js');
   const overriddenRegistry = {
-    ...bundledRegistry,
+    ...bundledRuntimeRegistry,
     modelScores: [
-      ...bundledRegistry.modelScores!,
+      ...bundledRuntimeRegistry.modelScores!,
       { family: 'Other Model', score: 90, routeScores: { runcrate: -1 } }
     ]
   };
@@ -322,7 +322,7 @@ it('distinguishes account-covered list-priced DeepSeek from paid-only models in 
 });
 
 it('passes the active registry through Runcrate setup billing verification and probe without dispatching rejected overrides', async () => {
-  const { bundledRegistry } = await import('../registry.js');
+  const { bundledRuntimeRegistry } = await import('../registry.js');
   const { setup } = await import('./setup.js');
   const path = await directory();
   const inferencePosts: string[] = [];
@@ -356,9 +356,9 @@ it('passes the active registry through Runcrate setup billing verification and p
     })
   };
   const overriddenRegistry = {
-    ...bundledRegistry,
+    ...bundledRuntimeRegistry,
     modelScores: [
-      ...bundledRegistry.modelScores!,
+      ...bundledRuntimeRegistry.modelScores!,
       { family: 'Override Free', score: 90, routeScores: { runcrate: -1 } }
     ]
   };

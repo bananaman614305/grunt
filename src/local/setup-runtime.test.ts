@@ -22,11 +22,11 @@ vi.mock('./maintenance.js', async importOriginal => ({ ...await importOriginal<t
 } }));
 vi.mock('./registry.js', async importOriginal => {
   const actual = await importOriginal<typeof RegistryModule>();
-  const { bundledRegistry } = await import('../registry.js');
+  const { bundledRuntimeRegistry } = await import('../registry.js');
   const { legacyKiloRegistry } = await import('./fixtures/kilo-registry.js');
   return { ...actual, readEffectiveRegistry: (directory: string) => {
     const cached = actual.readEffectiveRegistry(directory);
-    return cached === bundledRegistry ? legacyKiloRegistry : cached;
+    return cached === bundledRuntimeRegistry ? legacyKiloRegistry : cached;
   }, RegistrySync: class {
     enabled = legacyKiloRegistry.adapters.filter(adapter => ['kilo', 'perch'].includes(adapter.id));
     constructor(options: { ensure?: unknown; afterEnsure?: unknown; changed?: (registry: Registry) => void }) {
@@ -268,8 +268,8 @@ it('maintains curated sources with their terms accepted by default using exact r
     expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).toHaveBeenCalledOnce();
     expect(connect).not.toHaveBeenCalled(); expect(signup).not.toHaveBeenCalled();
     // Startup and a registry update leave the wizard's consent receipt alone.
-    const { bundledRegistry } = await import('../registry.js');
-    daemon.changed?.({ ...bundledRegistry, published: new Date(Date.now() + 60000).toISOString() });
+    const { bundledRuntimeRegistry } = await import('../registry.js');
+    daemon.changed?.({ ...bundledRuntimeRegistry, published: new Date(Date.now() + 60000).toISOString() });
     await new Promise(resolve => setTimeout(resolve, 50));
     expect(await readFile(join(path, 'data-sharing-consent.json'), 'utf8')).toBe(receipt);
   } finally {

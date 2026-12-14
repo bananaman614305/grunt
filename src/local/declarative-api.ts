@@ -12,14 +12,13 @@ import {
   SQUIRE_EGRESS_HOST,
   admittedModels,
   bundledModels,
-  bundledRegistry,
+  bundledRuntimeRegistry,
   disabledAdapters,
   hasStaleContextRecheck,
   isDeclarativeAdapter,
   isPublicDnsHostname,
   knownAdapters,
   migratedAdapters,
-  resolveRegistryMigrations,
   safeApiPath,
   safePublicHttpsOrigin
 } from '../registry.js';
@@ -503,7 +502,7 @@ function accountAllowance(config: DeclarativeAllowanceWindow, value: Record<stri
 }
 
 export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefined {
-  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  const adapter = bundledRuntimeRegistry.adapters.find(entry => entry.id === id);
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
@@ -607,7 +606,7 @@ export class DeclarativeApi implements Source {
 
   private entry(): DeclarativeAdapter | undefined {
     const { adapter, registry } = this.options;
-    const candidate = adapter ? adapter() : registry ? resolveRegistryMigrations(registry()).adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
+    const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     const scores = registry?.().modelScores ?? bundledModels;
     // Context is checked against the provider's own catalog when a model is selected.

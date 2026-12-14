@@ -1,4 +1,4 @@
-import { bundledRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck, type Registry } from '../registry.js';
+import { bundledRuntimeRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck, type Registry } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { isCompatibleCatalogOffer } from './declarative-api.js';
@@ -121,7 +121,7 @@ export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: Fre
       const tokens = extractCatalogTokenLimits(row)?.contextWindow;
       return tokens === undefined ? [] : [[String(row.id), tokens]];
     }));
-    const activeRegistry = options.registry ?? bundledRegistry;
+    const activeRegistry = options.registry ?? bundledRuntimeRegistry;
     if (!preferredLiveModel(adapter, undefined, offered, activeRegistry, contexts)) {
       throw new GrantVerificationError(`${id} key does not have access to ${adapter.model ?? 'an eligible catalog model'}`);
     }

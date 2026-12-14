@@ -3,7 +3,7 @@ import { constants, lstatSync, openSync, closeSync, fstatSync, readFileSync } fr
 import type { Stats } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bundledRegistry, disabledAdapters, isSupportedRuntimeAdapter } from '../registry.js';
+import { bundledRuntimeRegistry, disabledAdapters, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { readEffectiveRegistry } from './registry.js';
 
@@ -16,7 +16,7 @@ const ids = (value: unknown): value is string[] => idList(value) && value.length
 const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
 const supported = isSupportedRuntimeAdapter;
 const owned = (stat: Stats, mode: number) => !stat.isSymbolicLink() && hasOwnerMode(stat, mode);
-const serialized = (serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry: Registry = bundledRegistry) => {
+const serialized = (serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry: Registry = bundledRuntimeRegistry) => {
   if (!idList(serviceSources) || !idList(selectedSources) || selectedSources.some(id => !supported(id, registry))) throw new Error('Invalid managed Grunt source selection');
   return JSON.stringify({ version: 1, mode: 'automatic', serviceSources, selectedSources: [...selectedSources] } satisfies AutomaticPool);
 };

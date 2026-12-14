@@ -61,12 +61,13 @@ describe("grunt.run landing page", () => {
     expect(siteWorkflow).toContain('"registry/adapters.json"');
     expect(siteWorkflow).toContain('"registry/mcp-tool-proxies.json"');
     expect(siteWorkflow).toContain('"registry/v5-apps.json"');
+    expect(siteWorkflow).toContain('"src/registry-publish.ts"');
     expect(siteWorkflow).toContain('".github/workflows/site.yml"');
     expect(siteWorkflow).toContain("contents: read");
     expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json");
     expect(siteWorkflow).toContain("node scripts/registry-pages.mjs freeze dist/site");
     expect(siteWorkflow).toContain("cp dist/site/registry.json dist/site/v1/registry");
-    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json");
+    expect(siteWorkflow).toContain("src/registry-publish.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json");
     expect(siteWorkflow).toContain("src/registry.ts dist/site/v10/registry.json");
     expect(siteWorkflow).toContain("dist/site/.nojekyll");
     expect(siteWorkflow).toContain("site/CNAME");

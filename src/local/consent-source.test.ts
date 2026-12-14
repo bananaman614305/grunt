@@ -45,8 +45,8 @@ it('guards explicit vetted adapters while preserving a Codex source', async () =
 });
 
 it('enforces registry revocation with Codex in the same list', async () => {
-  const { bundledRegistry } = await import('../registry.js');
-  const registry = structuredClone(bundledRegistry);
+  const { bundledRuntimeRegistry } = await import('../registry.js');
+  const registry = structuredClone(bundledRuntimeRegistry);
   const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'codex,zro' }, () => registry);
   const zro = sources.sources.find(source => source.id === 'zro')!;
   const legacy = sources.sources.find(source => source.id === 'codex')!;

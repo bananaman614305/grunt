@@ -4,13 +4,14 @@ import { readFileSync } from 'node:fs';
 import { freezePages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, projectV10Compat, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, bundledRuntimeRegistry, candidateErrors, catalogPolicyErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, publishedRegistry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { previousCanonicalRegistry, projectV10Compat, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedCatalogRegistry, requiresV8App } from './registry-publish.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { catalogModelOrder } from './local/model-catalog.js';
 import { dispatchGate, effectiveModelScore } from './model-gate.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
-import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
+import { rawKiloRegistry } from './local/fixtures/kilo-registry.js';
 import { validateRegistry as validate097Registry } from './local/fixtures/registry-0.9.7.mjs';
 
 const legacyPublication = JSON.parse(readFileSync(new URL('../site/v4/registry.json', import.meta.url), 'utf8')) as Registry;
@@ -58,7 +59,7 @@ it.each([
 ])('rejects invalid registries: %j', invalid => { expect(() => validateRegistry({ ...bundledRegistry, ...invalid })).toThrow(); });
 
 it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar settings', id => {
-  const registry = structuredClone(id === 'kilo' ? legacyKiloRegistry : bundledRegistry);
+  const registry = structuredClone(id === 'kilo' ? rawKiloRegistry : bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
   adapter.models = id === 'kilo' ? ['kilo-mock:free'] : ['deepseek-v4.1-flash-free'];
@@ -74,12 +75,12 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
 });
 
 it('keeps Kilo model pools out of older cache projections', () => {
-  const registry = structuredClone(legacyKiloRegistry);
+  const registry = structuredClone(rawKiloRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = ['kilo-mock:free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
-  const v5 = publishedV5Registry(legacyKiloRegistry, { adapters: [] });
+  const v5 = publishedV5Registry(rawKiloRegistry, { adapters: [] });
   expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
   for (const publish of [previousCanonicalRegistry, publishedV4Registry, publishedV3Registry, publishedV2Registry, publishedV1Registry]) {
     const legacy = publish(registry);
@@ -99,11 +100,11 @@ it('gateway down keeps cached list and persists private cache', async () => {
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(updated, { headers: { ETag: '"published"' } })).mockRejectedValue(new Error('offline'));
   const sync = new RegistrySync({ directory: path, fetcher });
   await sync.load(); await sync.sync();
-  expect(sync.current).toEqual(updated);
+  expect(sync.current).toEqual(resolveRegistryMigrations(updated));
   expect((await stat(join(path, 'registry.json'))).mode & 0o777).toBe(0o600);
-  await sync.sync(); expect(sync.current).toEqual(updated);
+  await sync.sync(); expect(sync.current).toEqual(resolveRegistryMigrations(updated));
   const restarted = new RegistrySync({ directory: path, fetcher });
-  await restarted.load(); await restarted.sync(); expect(restarted.current).toEqual(updated);
+  await restarted.load(); await restarted.sync(); expect(restarted.current).toEqual(resolveRegistryMigrations(updated));
   expect(fetcher.mock.calls[1]![1]?.headers).toMatchObject({ 'If-None-Match': '"published"' });
 });
 it('syncs at startup and every six hours from UTC midnight, and stops syncing on close', async () => {
@@ -133,7 +134,7 @@ it('keeps the route loop scheduled when a route pass fails to start', async () =
 
 it.each([new Response('bad json'), Response.json({ version: 9 }), new Response(null, { status: 503 }), new Response(null, { status: 304 })])('retains the bundled list on invalid or unavailable responses', async response => {
   const sync = new RegistrySync({ directory: await directory(), fetcher: async () => response });
-  await sync.load(); await sync.sync(); expect(sync.current).toEqual(bundledRegistry);
+  await sync.load(); await sync.sync(); expect(sync.current).toEqual(bundledRuntimeRegistry);
 });
 it('ignores unknown adapter code and starts a route pass after every sync, changed or not', async () => {
   const synced = vi.fn();
@@ -329,7 +330,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   await sync.load();
   expect(sync.current.published).toBe(bundledRegistry.published);
   await sync.sync();
-  expect(sync.current).toEqual(publishedRegistry(bundledRegistry));
+  expect(sync.current).toEqual(publishedRegistry(bundledRuntimeRegistry));
 });
 it('preserves signup hints for a candidate awaiting promotion', () => {
   const axforge = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'axforge');
@@ -825,7 +826,7 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
           : adapter)
   }));
   const { execFileSync } = await import('node:child_process');
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')]);
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
   const writtenIds = written.adapters.map(adapter => adapter.id);
   expect(writtenIds).not.toContain('zro');
@@ -854,7 +855,7 @@ it('publishes the versioned feed after Copilot is explicitly retired', async () 
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify(retired));
   const { execFileSync } = await import('node:child_process');
-  const publish = () => execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')], { stdio: 'pipe' });
+  const publish = () => execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', join(path, 'in.json'), '--publish-v10', join(path, 'out.json')], { stdio: 'pipe' });
   publish();
   const written = validateRegistry(JSON.parse(await readFile(join(path, 'out.json'), 'utf8')));
   expect(written.retired).toContain('copilot');
@@ -951,7 +952,7 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const outPath = join(path, 'v10.json');
   const priorTime = '2099-01-01T00:00:00.000Z';
   await writeFile(outPath, JSON.stringify({ ...registry, published: priorTime }));
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, '--publish-v10', outPath], { stdio: 'pipe' });
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', inputPath, '--publish-v10', outPath], { stdio: 'pipe' });
   const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
   expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
   expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
@@ -1103,7 +1104,7 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   const outPath = join(path, 'v10.json');
   await writeFile(inPath, JSON.stringify(bundledRegistry));
   const { execFileSync } = await import('node:child_process');
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inPath, '--publish-v10', outPath], { stdio: 'pipe' });
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', inPath, '--publish-v10', outPath], { stdio: 'pipe' });
   const raw = JSON.parse(await readFile(outPath, 'utf8'));
   expect(raw.modelFamilies.every((row: Record<string, unknown>) => !Object.hasOwn(row, 'score') && !Object.hasOwn(row, 'routeScores'))).toBe(true);
   expect(raw.modelScores.some((row: Record<string, unknown>) => row.family === 'DeepSeek V4.1 Flash' && row.score === 100)).toBe(true);

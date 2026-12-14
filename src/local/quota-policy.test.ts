@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
-import { bundledRegistry, localOptInAdapterIds, publishedV5Registry } from '../registry.js';
+import { bundledRegistry, localOptInAdapterIds } from '../registry.js';
+import { publishedV5Registry } from '../registry-publish.js';
 import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor } from './quota-policy.js';
 import { parseStatus } from './daemon-client.js';
 import { httpRetryDelay, nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';

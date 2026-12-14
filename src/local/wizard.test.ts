@@ -18,7 +18,7 @@ import type { AddressInfo } from 'node:net';
 import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, smokeTest, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
-import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -432,7 +432,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
   try {
     const first = stubActions([], { approveDataSharing });
     await wizard(undefined, first);
-    const extraPolicies = registryDataSharingPolicies(bundledRegistry);
+    const extraPolicies = registryDataSharingPolicies(bundledRuntimeRegistry);
     const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
     expect(first.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: others }));
@@ -569,13 +569,13 @@ it('pulls the registry from the RegistrySync URL and silently falls back to the 
   vi.stubEnv('GRUNT_CONFIG_DIR', dir);
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry({ ...bundledRuntimeRegistry, published: fresh.published }), origin: 'remote' });
   expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v10/registry.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
-  expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
+  expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRuntimeRegistry, origin: 'bundled' });
   const { log } = await import('@clack/prompts');
-  await wizard(undefined, stubActions([], { loadRegistry: async () => ({ registry: bundledRegistry, origin: 'bundled' }) }));
+  await wizard(undefined, stubActions([], { loadRegistry: async () => ({ registry: bundledRuntimeRegistry, origin: 'bundled' }) }));
   expect(log.warn).not.toHaveBeenCalled();
 });
 
@@ -585,7 +585,7 @@ it('keeps newly bundled onboarding sources when both cached and remote registrie
   const stale = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) - 1000).toISOString(), adapters: [bundledRegistry.adapters[1]] };
   await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: stale, etag: '"old-onboarding"' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(stale));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRuntimeRegistry, origin: 'bundled' });
   expect(fetcher).toHaveBeenCalledOnce();
   expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
 });

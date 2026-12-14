@@ -1,4 +1,4 @@
-import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { rawKiloRegistry } from './fixtures/kilo-registry.js';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 function baseRegistry(): Registry {
-  return structuredClone(publishedRegistry(legacyKiloRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
+  return structuredClone(publishedRegistry(rawKiloRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
 }
 
 function healthyAdapterCatalog(target: { id?: string; install?: string; model?: string; models?: string[] }, registry?: Registry) {
@@ -56,7 +56,7 @@ it('publishes listed adapters without scout receipts', async () => {
   const dir = await makeTempDir();
   const input = join(dir, 'registry.json'), output = join(dir, 'published.json');
   await writeFile(input, JSON.stringify(baseRegistry()));
-  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', input, '--publish-v10', output]);
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry-publish.ts', input, '--publish-v10', output]);
   const published = validateRegistry(JSON.parse(await readFile(output, 'utf8')));
   expect(published.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['opencode', 'perch', 'mistral-vibe']));
   expect(published.retired).not.toContain('opencode');
