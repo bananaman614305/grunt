@@ -1473,8 +1473,9 @@ export const UI_CLIENT_JS = `(function () {
     autoTb.textContent = '';
     manTb.textContent = '';
 
-    // When a reset passes, rows whose content is unchanged are reused as-is.
-    const autoRows = new Map();
+    // The order key does not depend on the clock and passing time only removes
+    // entries, so when a reset passes, rows are removed or swapped in place and
+    // every other row stays attached (keeping keyboard focus).
     const autoRow = (r, cooling) => {
       const tr = el('tr');
       bindRowActivation(tr, () => { state.selection = { kind: 'route', id: r.id }; state.panelOpen = true; state.mobileDialogOpen = true; render(); });
@@ -1491,23 +1492,31 @@ export const UI_CLIENT_JS = `(function () {
       tr.appendChild(el('td', { class: 'mono' }, fmtUtc(target)));
       return tr;
     };
+    let shown = [];
     liveSection(snap.routes.flatMap(r => [r.retryAt, r.comesBackAt]), now => {
-      autoTb.textContent = '';
-      const autoItems = snap.routes
+      const next = snap.routes
         .filter(r => (r.retryAt && r.retryAt > now) || (r.comesBackAt && r.comesBackAt > now && r.state !== 'disabled' && !r.actionCommand))
-        .sort((a, b) => (a.retryAt || a.comesBackAt) - (b.retryAt || b.comesBackAt));
-      if (!autoItems.length) {
-        const tr = el('tr');
-        tr.appendChild(el('td', { colspan: '5', class: 'empty-cell' }, 'No upcoming automatic quota resets known.'));
-        autoTb.appendChild(tr);
+        .sort((a, b) => (a.retryAt || a.comesBackAt) - (b.retryAt || b.comesBackAt))
+        .map(r => ({ r, cooling: Boolean(r.retryAt && r.retryAt > now), tr: null }));
+      if (!next.length || !shown.length) {
+        autoTb.textContent = '';
+        if (!next.length) {
+          const tr = el('tr');
+          tr.appendChild(el('td', { colspan: '5', class: 'empty-cell' }, 'No upcoming automatic quota resets known.'));
+          autoTb.appendChild(tr);
+        }
+        for (const item of next) autoTb.appendChild(item.tr = autoRow(item.r, item.cooling));
+        shown = next;
         return;
       }
-      for (const r of autoItems) {
-        const cooling = Boolean(r.retryAt && r.retryAt > now);
-        const key = r.id + (cooling ? ' cooling' : ' refill');
-        if (!autoRows.has(key)) autoRows.set(key, autoRow(r, cooling));
-        autoTb.appendChild(autoRows.get(key));
+      const byId = new Map(next.map(item => [item.r.id, item]));
+      for (const row of shown) {
+        const item = byId.get(row.r.id);
+        if (!item) row.tr.remove();
+        else if (item.cooling === row.cooling) item.tr = row.tr;
+        else row.tr.replaceWith(item.tr = autoRow(item.r, item.cooling));
       }
+      shown = next;
     });
 
     const manItems = snap.routes.filter(r => r.actionCommand || r.state === 'disabled' || r.retired);

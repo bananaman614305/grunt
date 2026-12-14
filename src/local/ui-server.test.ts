@@ -811,6 +811,20 @@ interface FakeNode {
   appendChild: (child: FakeNode) => FakeNode;
   addEventListener: (type: string, fn: (ev: unknown) => void) => void;
   click: () => void;
+  parent?: FakeNode | undefined;
+  remove: () => void;
+  replaceWith: (other: FakeNode) => void;
+  focus: () => void;
+}
+
+// Like a browser, detaching the focused element (or an ancestor) moves focus to the body.
+const fakeFocus: { active: FakeNode | null; body: FakeNode | null } = { active: null, body: null };
+function detachFakeNode(node: FakeNode) {
+  for (let n: FakeNode | undefined = fakeFocus.active ?? undefined; n; n = n.parent) {
+    if (n === node) { fakeFocus.active = fakeFocus.body; break; }
+  }
+  if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
+  node.parent = undefined;
 }
 
 function makeFakeNode(tag: string, initialText = ''): FakeNode {
@@ -854,6 +868,7 @@ function makeFakeNode(tag: string, initialText = ''): FakeNode {
       return this.children.map(c => c.textContent).join('');
     },
     set textContent(v: string) {
+      for (const child of [...this.children]) detachFakeNode(child);
       this.children = [];
       this._text = String(v ?? '');
     },
@@ -867,8 +882,25 @@ function makeFakeNode(tag: string, initialText = ''): FakeNode {
       return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k]! : null;
     },
     appendChild(child: FakeNode) {
+      if (child.parent) detachFakeNode(child);
       this.children.push(child);
+      child.parent = node;
       return child;
+    },
+    remove() {
+      if (node.parent) detachFakeNode(node);
+    },
+    replaceWith(other: FakeNode) {
+      const parent = node.parent;
+      if (!parent) return;
+      if (other.parent) detachFakeNode(other);
+      const index = parent.children.indexOf(node);
+      detachFakeNode(node);
+      parent.children.splice(index, 0, other);
+      other.parent = parent;
+    },
+    focus() {
+      fakeFocus.active = node;
     },
     addEventListener(type: string, fn: (ev: unknown) => void) {
       (this.listeners[type] ??= []).push(fn);
@@ -886,7 +918,10 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
   for (const match of html.matchAll(/<([a-z0-9-]+)[^>]*\bid="([^"]+)"/gi)) {
     byId.set(match[2]!, makeFakeNode(match[1]!.toLowerCase()));
   }
+  fakeFocus.body = makeFakeNode('body');
+  fakeFocus.active = fakeFocus.body;
   const doc = {
+    get activeElement() { return fakeFocus.active; },
     getElementById: (id: string) => byId.get(id) ?? null,
     createElement: (tag: string) => makeFakeNode(tag.toLowerCase()),
     createElementNS: (_ns: string, tag: string) => makeFakeNode(tag.toLowerCase()),
@@ -914,6 +949,7 @@ async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt
   // Flush the initial fetchOnce() microtask chain.
   await new Promise(resolve => setTimeout(resolve, 0));
   return {
+    activeElement: () => fakeFocus.active,
     el: (id: string) => {
       const node = byId.get(id);
       if (!node) throw new Error(`Missing element #${id}`);
@@ -1015,7 +1051,9 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(scheduleBefore.some(row => row.textContent.includes('LiveKit'))).toBe(true);
     const otherSchedule = scheduleBefore.filter(row => !row.textContent.includes('LiveKit'));
     expect(otherSchedule.length).toBeGreaterThan(0);
+    otherSchedule[0]!.focus();
     dom.tick(resetAt - now + 1000);
+    expect(dom.activeElement()).toBe(otherSchedule[0]);
     dom.el('routesTbody').children.forEach((row, i) => expect(row).toBe(rowsBefore[i]));
     expect(livekitRow.children).toContain(resetCell);
     expect(resetCell.textContent).not.toMatch(/\d+m \d+s/);
