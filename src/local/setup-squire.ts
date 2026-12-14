@@ -1,5 +1,6 @@
-import type { VaultProvider } from './vault.js';
 import { isDeadReference } from './dead-key.js';
+import { isApiKeyFieldName, redactVaultSecrets } from './vault.js';
+import type { VaultProvider } from './vault.js';
 
 export interface SquireGrantSource {
   credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
@@ -71,8 +72,6 @@ export type SquireCredentialExportResult =
   | { status: 'approval_pending'; approval_id: string; approval_url: string; expires_at?: string }
   | { status: 'refused'; reason: string };
 
-// The setup contract the browser adapter implements. Grunt drives its own
-// browser session.
 export interface SetupSquire extends SquireGrantSource {
   credentials: {
     list(): Promise<SquireCredential[]>;
@@ -96,6 +95,24 @@ export type SquireSetupClient = SetupSquire & {
   signup?: SquireBrowserCapabilities['signup'];
   cancelSignup?(provider: string): Promise<void>;
 };
+
+/** The API key field of a saved Squire credential for `service`, if it holds one. */
+export function matchApiKeyCredential(
+  credential: { service?: string | null | undefined; auth_strategy?: string | null | undefined; field_names?: readonly unknown[] | undefined },
+  service: string
+): string | undefined {
+  if (credential.service?.trim().toLowerCase() !== service.trim().toLowerCase()) return undefined;
+  if (credential.auth_strategy != null && credential.auth_strategy !== 'api_key') return undefined;
+  return credential.field_names?.find((field): field is string => typeof field === 'string' && isApiKeyFieldName(field, service));
+}
+
+export function sanitizeSquireReason(value: string): string {
+  return redactVaultSecrets(value)
+    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
+    .replace(/\p{Cc}|\p{Cf}/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export interface SquireApiKeyLookup {
   service: string;

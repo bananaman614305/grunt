@@ -144,14 +144,14 @@ it.each([
     Object.defineProperty(error, 'name', { get: () => { throw new Error('synthetic-runner-secret-getter'); } });
     return error;
   }, printed: 'Error' }
-])('keeps a synthetic secret in the runner error $label out of setup debug output', async ({ error, printed }) => {
+])('keeps a synthetic secret in the runner error $label out of verification debug output', async ({ error, printed }) => {
   vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
   const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     const f = await fixture(async () => { throw error(); });
     expect((await f.broker.run(f.request)).state).toBe('failed');
     const output = stderr.mock.calls.map(call => call.join(' ')).join('\n');
-    expect(output).toContain(`verification ${f.request.id}`);
+    expect(output).toContain(`grunt verification: ${f.request.id}`);
     expect(output).toContain(`: ${printed}`);
     expect(output.toLowerCase()).not.toContain('synthetic');
     expect(output).not.toContain('runner failed');

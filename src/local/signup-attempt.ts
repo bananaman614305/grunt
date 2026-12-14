@@ -1,19 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, rm, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { parse as parseJsonc } from 'jsonc-parser';
+import { gruntEnv } from '../brand.js';
 import { disabledAdapters, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { openCodeApiKeyVersion } from './app-sandbox.js';
 import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import type { DataSharingPolicy } from './data-sharing.js';
 import { deadKeyMarkerPath, parseDeadKeyBuffer, withDeferredDeadKeyClear } from './dead-key.js';
 import { freePiCredentialVersion, readFreePiToken } from './freepi.js';
 import { nousCredentialPath, readNousCredentialVersion, withNousAuthStoreLock } from './nous.js';
+import { opencodeNativeAuthPath, readOpenCodeEffectiveVersion } from './opencode-app.js';
 import { ensurePrivateDirectory, hashFileBuffer, hashPrivateFiles, hasOwnerMode, openPrivateFile, publishPrivateFileIfCurrent, readPrivateFileSnapshotUnlocked, restorePrivateFileIfCurrent, withLockedPrivateFiles, withPrivateFileObserver } from './private-file.js';
 import type { PrivateFileMutation } from './private-file.js';
 import { installedCredentialFingerprint, registeredProviderCredentialDescriptors } from './provider-grant.js';
@@ -21,9 +21,10 @@ import type { ProviderCredentialDescriptor } from './provider-grant.js';
 import { assertProviderNotRefused } from './provider-refusal.js';
 import { classifyOwnerActionStop, isOwnerActionError, setupFailureReason } from './setup-failure.js';
 import type { SetupSession } from './setup-session.js';
+import { sanitizeSquireReason } from './setup-squire.js';
 import { logSetupDebug } from './setup-debug.js';
 import { SourceError } from './source-contract.js';
-import { isVaultProvider, readVaultEntry, redactVaultSecrets, restoreVaultEntryIfCurrent, withVaultLock, withVaultMutationObserver } from './vault.js';
+import { isVaultProvider, readVaultEntry, restoreVaultEntryIfCurrent, sameVaultEntryValue, withVaultLock, withVaultMutationObserver } from './vault.js';
 import type { VaultEntry, VaultMutation, VaultProvider } from './vault.js';
 
 export type SignupAttemptStatus = 'reused' | 'opened' | 'owner_action' | 'failed' | 'cancelled';
@@ -70,11 +71,8 @@ export interface SignupAttemptRollbackTracker {
    * updates the file in place keeps its other settings.
    */
   stageCredentialFile(livePath: string, options?: { seed?: boolean }): Promise<StagedCredentialFile>;
-  /** Snapshot and track a process environment variable update performed by this attempt. */
   trackEnv(key: string, value: string): void;
-  /** Register an additional idempotent cleanup step (executed in LIFO order on rollback). */
   registerRollback(fn: () => Promise<void> | void): void;
-  /** Register a hook that runs only when this attempt passes verification and commits. */
   onCommit(fn: () => Promise<void> | void): void;
 }
 
@@ -121,20 +119,8 @@ export interface SignupAttemptOptions {
 
 const attemptTrackerStorage = new AsyncLocalStorage<SignupAttemptRollbackTracker>();
 
-/**
- * Returns the active attempt's private rollback tracker inside the current async
- * execution context, if one is running.
- */
 export function currentAttemptTracker(): SignupAttemptRollbackTracker | undefined {
   return attemptTrackerStorage.getStore();
-}
-
-export function sanitizeAttemptReason(value: string): string {
-  return redactVaultSecrets(value)
-    .replace(/\b[A-Za-z0-9_+-]{32,}={0,2}\b/g, '[redacted]')
-    .replace(/\p{Cc}|\p{Cf}/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 function isCancelledError(error: unknown): boolean {
@@ -152,12 +138,6 @@ function isPreservableAcquireFailure(error: unknown): boolean {
     if (error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500)) return true;
   }
   return error instanceof Error && error.name === 'TimeoutError';
-}
-
-function sameVaultEntry(a: VaultEntry | undefined, b: VaultEntry | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.api_key === b.api_key && a.origin === b.origin && a.source === b.source && a.updated_at === b.updated_at;
 }
 
 const EXCLUDED_STATE_FILES = new Set([
@@ -182,11 +162,6 @@ const TRACKED_NESTED_FILES = new Set([
   'free-plan.json',
   'free-build.json'
 ]);
-
-function opencodeNativeAuthPath(): string {
-  const data = process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
-  return join(data, 'opencode', 'auth.json');
-}
 
 const hashFiles = (files: (directory: string) => readonly string[]) =>
   (directory: string) => hashPrivateFiles(files(directory));
@@ -311,7 +286,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
     } else {
       // Someone else changed the entry since this attempt's last write, so
       // rollback must stop at that newer entry instead of the pre-signup one.
-      if (!sameVaultEntry(change.prior, existing.written)) existing.prior = change.prior ? { ...change.prior } : undefined;
+      if (!sameVaultEntryValue(change.prior, existing.written)) existing.prior = change.prior ? { ...change.prior } : undefined;
       existing.written = change.written ? { ...change.written } : undefined;
     }
   };
@@ -403,7 +378,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
     }
     for (const entry of vaultRecords.values()) {
       const current = await readVaultEntry(entry.provider, entry.directory).catch(() => undefined);
-      if (!sameVaultEntry(current, entry.written)) return false;
+      if (!sameVaultEntryValue(current, entry.written)) return false;
     }
     return true;
   };
@@ -453,7 +428,7 @@ function createAttemptRollbackTracker(attemptDirectory: string, declared: Readon
       await restorePrivateFileIfCurrent(entry.filePath, entry.writtenHash, entry.prior).catch(() => {});
     }
     for (const entry of vaultRecords.values()) {
-      if (sameVaultEntry(entry.prior, entry.written)) continue;
+      if (sameVaultEntryValue(entry.prior, entry.written)) continue;
       try {
         // Compare and restore atomically under the vault's own write lock.
         await restoreVaultEntryIfCurrent(entry.provider, entry.written, entry.prior, entry.directory);
@@ -469,22 +444,6 @@ function providerCredentialFiles(id: string, directory: string): string[] {
   if (/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) files.push(join(directory, `${id}.json`));
   files.push(...credentialDescriptor(id)?.files?.(directory) ?? []);
   return [...new Set(files.map(filePath => resolve(filePath)))];
-}
-
-async function readOpenCodeEffectiveVersion(directory: string): Promise<string | undefined> {
-  const grantPath = join(directory, 'opencode-free.json');
-  const metadata = await lstat(grantPath).catch(() => undefined);
-  if (metadata?.isFile() && hasOwnerMode(metadata, 0o600)) {
-    const raw = (await readPrivateFileSnapshotUnlocked(grantPath))?.toString('utf8');
-    const key = raw ? (parseJsonc(raw) as { provider?: { opencode?: { options?: { apiKey?: unknown } } } } | undefined)?.provider?.opencode?.options?.apiKey : undefined;
-    if (typeof key === 'string' && key) return openCodeApiKeyVersion(key);
-  }
-  const authText = process.env.OPENCODE_AUTH_CONTENT || (await readPrivateFileSnapshotUnlocked(opencodeNativeAuthPath()))?.toString('utf8');
-  const login = authText ? (parseJsonc(authText) as { opencode?: { type?: unknown; key?: unknown } } | undefined)?.opencode : undefined;
-  if (login?.type === 'api' && typeof login.key === 'string') {
-    return openCodeApiKeyVersion(login.key);
-  }
-  return undefined;
 }
 
 /**
@@ -524,10 +483,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
 
   const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
   for (const parent of parentSignals) {
-    const handler = () => {
-      // Promptly cancel active browser work as soon as the signal fires.
-      void cancelBrowserOnce();
-    };
+    const handler = () => { void cancelBrowserOnce(); };
     if (!parent.aborted) {
       parent.addEventListener('abort', handler, { once: true });
       listeners.push({ signal: parent, handler });
@@ -547,21 +503,21 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
   const resolveFailureReason = (error: unknown, explicitReason?: string): string => {
     if (explicitReason) {
       const ownerReason = classifyOwnerActionStop(explicitReason);
-      return ownerReason ?? (sanitizeAttemptReason(explicitReason) || 'setup failed');
+      return ownerReason ?? (sanitizeSquireReason(explicitReason) || 'setup failed');
     }
     const squireReason = options.preferDirectFailureReason ? undefined : squire?.signupFailure?.(id);
     if (squireReason) {
       const ownerReason = classifyOwnerActionStop(squireReason);
-      return ownerReason ?? (sanitizeAttemptReason(squireReason) || 'setup failed');
+      return ownerReason ?? (sanitizeSquireReason(squireReason) || 'setup failed');
     }
     const base = setupFailureReason(error);
-    return sanitizeAttemptReason(base) || 'setup failed';
+    return sanitizeSquireReason(base) || 'setup failed';
   };
 
   const logDebugFailure = (reason: string) => {
-    if (process.env.GRUNT_SETUP_DEBUG === '1') {
+    if (gruntEnv('SETUP_DEBUG') === '1') {
       const detail = squire?.signupFailureDetail?.(id);
-      const safeDetail = detail ? sanitizeAttemptReason(detail) : undefined;
+      const safeDetail = detail ? sanitizeSquireReason(detail) : undefined;
       console.error(`grunt setup: ${id}: ${reason}${safeDetail ? ` (squire ${safeDetail})` : ''}`);
     }
   };
@@ -575,7 +531,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     if (opts.cancelBrowser) await cancelBrowserOnce();
     if (!opts.preserveCredential || status === 'cancelled') await tracker.rollback();
     await holdLease();
-    const safeReason = reason ? (sanitizeAttemptReason(reason) || (status === 'cancelled' ? 'cancelled' : 'setup failed')) : undefined;
+    const safeReason = reason ? (sanitizeSquireReason(reason) || (status === 'cancelled' ? 'cancelled' : 'setup failed')) : undefined;
     if (status !== 'cancelled' && safeReason) logDebugFailure(safeReason);
     return { id, status, reused: false, ...(safeReason ? { reason: safeReason } : {}), stage };
   };

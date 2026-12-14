@@ -759,6 +759,7 @@ describe('UI server security boundaries, DESIGN.md assets, and headless modes', 
     const html = await readFile(outPath, 'utf8');
     expect(html).not.toContain('<script>');
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).toContain('<span class="state-pill failure">Error</span>');
     expect(lines[0]).toContain('Wrote static Grunt status snapshot');
 
     // Headless uiCommand prints SSH port-forward instruction and never calls open().

@@ -4,6 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, 
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { readBoundedJson } from './http-transport.js';
 import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, removeGroupWrite, readPrivateJson, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import {
@@ -505,19 +506,13 @@ async function findPackagedSquireDir(): Promise<string | undefined> {
     try {
       const distDir = dirname(fileURLToPath(import.meta.resolve(SQUIRE_PACKAGE_NAME)));
       return dirname(distDir);
-    } catch {
-      // Fall through to ancestor node_modules lookup.
-    }
+    } catch { /* not resolvable from here */ }
   }
   let current = dirname(fileURLToPath(import.meta.url));
   for (;;) {
     const candidate = join(current, 'node_modules', '@trusty-squire', 'mcp');
-    try {
-      const info = await stat(join(candidate, 'package.json'));
-      if (info.isFile()) return candidate;
-    } catch {
-      // Continue walking up ancestor directories.
-    }
+    const info = await stat(join(candidate, 'package.json')).catch(() => undefined);
+    if (info?.isFile()) return candidate;
     const parent = dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -666,34 +661,6 @@ async function writeUpdateState(directory: string, state: SquireUpdateState): Pr
   }
 }
 
-async function readBoundedBytes(response: Response, limit: number, signal: AbortSignal): Promise<Buffer> {
-  if (!response.ok || !response.body || Number(response.headers.get('content-length')) > limit) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error('Registry response unavailable or too large');
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const part = await reader.read();
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > limit) throw new Error('Registry response too large');
-      chunks.push(part.value);
-    }
-    return Buffer.concat(chunks);
-  } finally {
-    await reader.cancel().catch(() => {});
-    try {
-      reader.releaseLock();
-    } catch {
-      // Reader lock may already be released on cancellation.
-    }
-  }
-}
-
 async function fetchLatestCompatibleVersion(
   fetcher: typeof fetch,
   timeoutMs: number,
@@ -707,13 +674,11 @@ async function fetchLatestCompatibleVersion(
     redirect: 'error',
     headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' }
   });
-  const payload = JSON.parse((await readBoundedBytes(response, MAX_METADATA_BYTES, signal)).toString('utf8')) as {
-    name?: unknown;
-    version?: unknown;
-  } | null;
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { status: 'incompatible' };
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Registry response unavailable');
   }
+  const payload = await readBoundedJson(response, signal, MAX_METADATA_BYTES, 'reject');
   if (payload.name !== SQUIRE_PACKAGE_NAME || typeof payload.version !== 'string') {
     return { status: 'incompatible' };
   }
@@ -747,9 +712,7 @@ async function pruneOldManagedVersions(versionsDir: string, keepVersion: string)
         await rm(join(versionsDir, item.name), { recursive: true, force: true }).catch(() => {});
       }
     }
-  } catch {
-    // Pruning older runtime copies is best-effort.
-  }
+  } catch { /* best-effort */ }
 }
 
 export function squireBrokerRuntimeMarker(directory: string, candidate: ResolvedSquirePackage): string | undefined {

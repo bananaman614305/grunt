@@ -1103,8 +1103,7 @@ In the ready-first flow, providers join the installed runtime as their checks
 finish. Setup preserves other Pi providers. `PI_CODING_AGENT_DIR` selects a
 nondefault Pi agent directory.
 
-`GRUNT_SQUIRE_HOME` and `GRUNT_SQUIRE_XDG_CONFIG_HOME` select an existing Squire
-home without relocating grunt state. `GRUNT_SETUP_NO_HUMAN=1` stops before Squire
+`GRUNT_SETUP_NO_HUMAN=1` stops before Squire
 onboarding if its own sign-in would need the person.
 
 The installed command is `usegrunt`. In 0.6.6, production adapters passed real

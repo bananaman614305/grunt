@@ -13,7 +13,7 @@ import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { Registry } from '../registry.js';
 
-const pollinations: SignupOffer = { endpoint: 'https://text.pollinations.ai/openai', model: 'openai-fast', headers: {} };
+const pollinations: SignupOffer = { endpoint: 'https://text.pollinations.ai/openai', model: 'openai-fast', headers: {}, minIntervalMs: 45000 };
 const horde: SignupOffer = { endpoint: 'https://oai.aihorde.net/v1/chat/completions', model: 'koboldcpp/Qwen4-35B-A3B', headers: { authorization: 'Bearer 0000000000' } };
 const ollama: SignupOffer = { endpoint: 'http://127.0.0.1:11434/v1/chat/completions', model: 'gemma4:e4b', headers: {} };
 
@@ -23,7 +23,6 @@ export type SignupModelChoice = { call: ToolCall; source: string; model: string 
 // catalog and dispatch never enter the coding router or its admission state.
 export class SignupModels {
   private readonly buyer: SignupAntseed;
-  private pollinationsNext = 0;
   private readonly cooldowns = new Map<string, number>();
 
   constructor(private readonly directory: string, private readonly registry: () => Registry) {
@@ -51,8 +50,8 @@ export class SignupModels {
   private async send(source: string, offer: SignupOffer, request: ModelRequest, signal: AbortSignal, timeout: number): Promise<SignupModelChoice | undefined> {
     const now = Date.now();
     const bucket = offer.headers['x-antseed-pin-peer'] ?? offer.endpoint;
-    if ((this.cooldowns.get(bucket) ?? 0) > now || (offer === pollinations && now < this.pollinationsNext)) return;
-    if (offer === pollinations) this.pollinationsNext = now + 45000;
+    if ((this.cooldowns.get(bucket) ?? 0) > now) return;
+    if (offer.minIntervalMs) this.cooldowns.set(bucket, now + offer.minIntervalMs);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
     try {
       const response = await fetch(offer.endpoint, {
@@ -62,15 +61,11 @@ export class SignupModels {
       });
       if (!response.ok) {
         const retry = quotaRetryAfter(response.headers.get('retry-after'));
-        if (retry !== undefined) {
-          const next = Date.now() + retry * 1000;
-          if (offer === pollinations) this.pollinationsNext = next;
-          else this.cooldowns.set(bucket, next);
-        }
+        if (retry !== undefined) this.cooldowns.set(bucket, Date.now() + retry * 1000);
         await response.body?.cancel();
         return;
       }
-      if (offer === pollinations) this.pollinationsNext = Date.now() + 45000;
+      if (offer.minIntervalMs) this.cooldowns.set(bucket, Date.now() + offer.minIntervalMs);
       const content = await readBoundedJson(response, deadline, 128 * 1024);
       const model = object(content).model;
       if (typeof model !== 'string' || !model) return;

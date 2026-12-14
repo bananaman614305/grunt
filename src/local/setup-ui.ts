@@ -16,8 +16,14 @@ export function supportsColor(output: StyleOutput = process.stdout, env: NodeJS.
   return env.TERM !== 'dumb';
 }
 
+export function cellWidth(c: string): number {
+  const cp = c.codePointAt(0)!;
+  if (/\p{Mark}/u.test(c) || cp === 0x200d || cp === 0xfe0f) return 0;
+  return cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) || cp >= 0x20000) ? 2 : 1;
+}
+
 export function visibleLength(text: string): number {
-  return [...stripVTControlCharacters(text)].length;
+  return [...stripVTControlCharacters(text)].reduce((sum, c) => sum + cellWidth(c), 0);
 }
 
 export function fitAnsi(text: string, width: number): string {
@@ -32,9 +38,10 @@ export function fitAnsi(text: string, width: number): string {
       out += token;
       hasAnsi = true;
     } else {
-      if (visible >= limit) break;
+      const size = cellWidth(token);
+      if (visible + size > limit) break;
       out += token;
-      visible++;
+      visible += size;
     }
   }
   return `${out}…${hasAnsi ? '\x1b[0m' : ''}`;

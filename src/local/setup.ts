@@ -35,7 +35,6 @@ import {
   defaultProviderOrigin,
   deleteVaultEntry,
   extractCredentialSecret,
-  isApiKeyFieldName,
   isVaultProvider,
   listVaultEntries,
   providerAllowedRequestOrigins,
@@ -51,7 +50,7 @@ import type { InMemoryCapturedGrant } from './signup-mcp.js';
 import { driveSignupBrowser, readSignupEmail, signupEmailAddress } from './signup-browser.js';
 import type { OpenSignupBrowser } from './signup-browser.js';
 import { SignupModels } from './signup-models.js';
-import { buildGruntSquireEnv, connectSignupBrowser, isSquireUpgradeOrProfileError } from './squire-connect.js';
+import { connectSignupBrowser, isSquireUpgradeOrProfileError } from './squire-connect.js';
 import type { SignupRuntime, SignupCeremonyOpenInfo } from './squire-connect.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SquireNativeCrashError } from './squire-client-path.js';
@@ -64,14 +63,12 @@ import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
+import { matchApiKeyCredential, sanitizeSquireReason } from './setup-squire.js';
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run, SquireSetupClient } from './setup-squire.js';
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gtw.ai.id/masuk', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
-function apiKeyField(credential: Credential, provider: Provider): string | undefined {
-  return credential.field_names.find(field => isApiKeyFieldName(field, provider));
-}
 // Select only diagnostic text, never serialize the browser result or vault data.
 function setupReason(...values: unknown[]): string {
   return [...new Set(values.filter((value): value is string => typeof value === 'string')
@@ -98,13 +95,6 @@ function squireWords(result: ObjectValue) {
   const confidence = typeof result.confidence === 'number' && Number.isFinite(result.confidence) ? result.confidence.toFixed(2) : '';
   const reason = setupReason(result.reason);
   return [question && `Squire asked: ${question}`, confidence && `confidence ${confidence}`, reason && `Squire's reason: ${reason}`].filter(Boolean).join('; ');
-}
-// A stopped page with no controls shows only the provider's own message, such
-// as a network block. Its words, redacted like other reasons, explain the stop.
-function connectionReason(value: string): string {
-  return redactVaultSecrets(value)
-    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
-    .replace(/\p{Cc}|\p{Cf}/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 function setupStopped(message: string, ...values: unknown[]): Error {
   const reason = setupReason(...values);
@@ -196,7 +186,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     }
     const matching = async (includeDeadReferences = false) => {
       const all = await squire.credentials.list();
-      const list = all.filter(c => sameService(c, provider) && c.auth_strategy !== 'username_password' && apiKeyField(c, provider));
+      const list = all.filter(c => matchApiKeyCredential(c, provider));
       if (includeDeadReferences) return list;
       const staged = squire.stagedGrant?.(provider);
       const alive: Credential[] = [];
@@ -229,7 +219,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           materialized = (newlyCaptured || !isLocalVaultReference(credential.reference)) && resolved.storedInVault;
           const stagedGrant = squire.stagedGrant?.(provider);
           const stagedCapture = stagedGrant !== undefined && credentialFingerprint(stagedGrant) === credentialFingerprint(resolved);
-          const keyField = apiKeyField(credential, provider);
+          const keyField = matchApiKeyCredential(credential, provider);
           const secretPlaceholder = credential.field_names.length > 1 && keyField ? `\${SECRET.${keyField}}` : '${SECRET}';
           const context: GrantContext = { reference: credential.reference, secretPlaceholder };
           if (router.addVerifiedGrant) await router.addVerifiedGrant(provider, { base_url: resolved.base_url, token: resolved.token }, context);
@@ -478,15 +468,6 @@ const SIGNUP_AUTH_ORIGINS: Record<string, readonly string[]> = {
 export const FREE_PLAN_ONLY = 'Only free access is wanted. Never start a purchase, upgrade or paid trial.';
 export const PROVIDER_HINTS = 'Provider hints for a new signup. Skip steps already completed for an existing account. ';
 
-export function squireEnvironment() {
-  const home = gruntEnv('SQUIRE_HOME'), xdg = gruntEnv('SQUIRE_XDG_CONFIG_HOME');
-  return {
-      ...buildGruntSquireEnv(process.env),
-      ...(home ? { HOME: home, XDG_CONFIG_HOME: join(home, '.config') } : {}),
-      ...(xdg ? { XDG_CONFIG_HOME: xdg } : {}),
-      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt setup',
-  };
-}
 export class BrowserSquire implements SetupSquire {
   constructor(private options: {
     directory?: string;
@@ -578,7 +559,7 @@ export class BrowserSquire implements SetupSquire {
   }
   async call(name: string, args: ObjectValue): Promise<ObjectValue> {
     if (name === 'list_credentials') {
-      const entries = await listVaultEntries(this.directory).catch(() => []);
+      const entries = await listVaultEntries(this.directory);
       const byReference = new Map(entries.map(entry => {
         const summary = this.localVaultSummary(entry.provider, entry.origin);
         return [summary.reference, summary] as const;
@@ -763,7 +744,7 @@ export class BrowserSquire implements SetupSquire {
       const raw = error instanceof Error ? error.message : String(error);
       const ownerReason = classifyOwnerActionStop(raw);
       if (ownerReason) throw new SetupOwnerAction(ownerReason, raw);
-      const reason = connectionReason(redactVaultSecrets(raw));
+      const reason = sanitizeSquireReason(raw);
       const wrapped = new Error(`Could not connect Grunt to Trusty Squire${reason ? `: ${reason}` : ''}`);
       if (error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
         (wrapped as Error & { code?: string }).code = (error as { code: string }).code;

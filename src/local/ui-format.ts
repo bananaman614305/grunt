@@ -1,6 +1,5 @@
 import type { DiagnosticTokenCounts } from './diagnostic-metrics.js';
 
-/** The snapshot fields these helpers read; UiSnapshot satisfies it. */
 interface UiSnapshotFields {
   poolState: string;
   poolReason: string;
@@ -50,7 +49,6 @@ export function fmtUtc(epochMs: number | null | undefined): string {
   return new Date(epochMs).toISOString().slice(11, 16) + ' UTC';
 }
 
-/** Below this many measured input tokens a cache hit rate is shown as a low sample. */
 export const CACHE_LOW_SAMPLE_TOKENS = 1000;
 
 export interface UiTone { tone: string; label: string }
@@ -65,6 +63,27 @@ export function poolMeta(poolState: string | null | undefined): UiTone {
     case 'globally_exhausted': return { tone: 'failure', label: 'Globally exhausted' };
     default: return { tone: 'neutral', label: String(poolState || 'Unknown') };
   }
+}
+
+export function routeMeta(route: { state: string; errorCode?: string | null | undefined }): UiTone {
+  switch (route.state) {
+    case 'answering': return { tone: 'activity', label: 'Answering' };
+    case 'ready': return { tone: 'success', label: 'Ready' };
+    case 'available': return { tone: 'success', label: 'Available' };
+    case 'connecting': return { tone: 'activity', label: 'Connecting' };
+    case 'verifying': return { tone: 'activity', label: 'Verifying' };
+    case 'limited': return { tone: 'warning', label: 'Limited' };
+    case 'approval': return { tone: 'warning', label: 'Approval needed' };
+    case 'error': return { tone: 'failure', label: route.errorCode === 'logged_out' ? 'Auth expired' : 'Error' };
+    case 'unavailable': return { tone: 'neutral', label: route.errorCode === 'logged_out' ? 'Auth expired' : 'Unavailable' };
+    case 'disabled': return { tone: 'neutral', label: 'Disabled' };
+    default: return { tone: 'neutral', label: 'Unknown' };
+  }
+}
+
+export function formatLatency(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+  return ms < 1000 ? Math.round(ms) + 'ms' : (ms / 1000).toFixed(2) + 's';
 }
 
 export interface UiCacheStats {
@@ -110,7 +129,6 @@ export interface UiCooldownCounts {
   breakdown: string;
 }
 
-/** Reads the cooldown counts collectUiSnapshot computed at observation time. */
 export function cooldownCounts(snap: Pick<UiSnapshotFields, 'coolingDownCount' | 'quotaLimitedCount' | 'erroredCooldownCount'>): UiCooldownCounts {
   const quotaLimited = snap.quotaLimitedCount || 0;
   const errored = snap.erroredCooldownCount || 0;
@@ -124,13 +142,11 @@ export function cooldownCounts(snap: Pick<UiSnapshotFields, 'coolingDownCount' |
 
 type PoolCardSnapshot = Pick<UiSnapshotFields, 'poolState' | 'poolReason' | 'routableCount' | 'activeRequests' | 'earliestResetAt'>;
 
-/** The pool card's ready state, before any stale-snapshot override. */
 export function poolCardMeta(snap: Pick<UiSnapshotFields, 'poolState' | 'routableCount'>, poolMetaFor: (state: string) => UiTone): UiTone {
   if (snap.poolState === 'idle' && snap.routableCount > 0) return { tone: 'success', label: 'Ready' };
   return poolMetaFor(snap.poolState);
 }
 
-/** The pool card's summary line for a current snapshot. */
 export function poolCardSub(
   snap: PoolCardSnapshot,
   cc: UiCooldownCounts,
@@ -177,7 +193,6 @@ export interface UiCooldownCard {
   meta: string;
 }
 
-/** The cooldown summary card's content, shared by the live page and the static snapshot. */
 export function cooldownCard(
   snap: Pick<UiSnapshotFields, 'routableCount' | 'earliestResetAt' | 'earliestResetRoute'>,
   cc: UiCooldownCounts,

@@ -14,7 +14,6 @@ const KNOWN_CODES = new Set([
   'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'
 ]);
 
-// Reads a property once; a throwing getter reads as undefined.
 function readOnce(error: Error, key: 'name' | 'code'): unknown {
   try { return (error as unknown as Record<string, unknown>)[key]; } catch { return undefined; }
 }
@@ -28,11 +27,11 @@ function describe(error: unknown): string {
   return `${name} code=${typeof code === 'string' && KNOWN_CODES.has(code) ? code : 'other'}`;
 }
 
-/**
- * Notes an error that setup deliberately recovers from when GRUNT_SETUP_DEBUG=1.
- * Prints the stage plus a known error name and code, never the error's own text.
- */
-export function logSetupDebug(stage: string, error: unknown): void {
+export function logRecoveredError(scope: string, stage: string, error: unknown): void {
   if (gruntEnv('SETUP_DEBUG') !== '1') return;
-  console.error(`grunt setup: ${stage}: ${describe(error)}`);
+  console.error(`grunt ${scope}: ${stage}: ${describe(error)}`);
+}
+
+export function logSetupDebug(stage: string, error: unknown): void {
+  logRecoveredError('setup', stage, error);
 }

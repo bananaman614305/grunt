@@ -220,7 +220,6 @@ export function createUiApp(options: UiAppOptions) {
       return c.json({ error: 'Forbidden cross-origin request' }, 403);
     }
 
-    // Remote non-loopback binds require the per-session token (exchanged into HttpOnly cookie on /).
     if (!isLoopback && options.sessionToken) {
       if (c.req.path === '/app.css') {
         await next();

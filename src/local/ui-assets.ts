@@ -1,5 +1,6 @@
 import type { UiSnapshot } from './ui-data.js';
-import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, poolCardSub, poolMeta } from './ui-format.js';
+import { UI_WINDOWS } from './ui-data.js';
+import { CACHE_LOW_SAMPLE_TOKENS, analyzeCacheStats, cooldownCard, fmtCountdown, fmtExactInt, fmtNum, fmtUtc, formatLatency, poolCardSub, poolMeta, routeMeta } from './ui-format.js';
 import type { UiCacheStats, UiTextPart } from './ui-format.js';
 
 export { CACHE_LOW_SAMPLE_TOKENS } from './ui-format.js';
@@ -708,7 +709,7 @@ export function renderUnauthorizedHtml(bindHost: string, uiPort: number): string
 export const UI_CLIENT_JS = `(function () {
   'use strict';
 
-  const WINDOWS = ['1h', '24h', '7d', '30d'];
+  const WINDOWS = ${JSON.stringify(Object.keys(UI_WINDOWS))};
   const CACHE_LOW_SAMPLE_TOKENS = ${CACHE_LOW_SAMPLE_TOKENS};
   const state = {
     nav: 'overview',
@@ -806,6 +807,8 @@ export const UI_CLIENT_JS = `(function () {
   const fmtCountdown = ${fmtCountdown.toString()};
   const fmtUtc = ${fmtUtc.toString()};
   const poolMeta = ${poolMeta.toString()};
+  const routeMeta = ${routeMeta.toString()};
+  const formatLatency = ${formatLatency.toString()};
   const analyzeCacheStatsWith = ${analyzeCacheStats.toString()};
   const poolCardSubWith = ${poolCardSub.toString()};
   const cooldownCardWith = ${cooldownCard.toString()};
@@ -850,22 +853,6 @@ export const UI_CLIENT_JS = `(function () {
     if (m < 60) return m + 'm ' + String(s).padStart(2, '0') + 's';
     const h = Math.floor(m / 60), rm = m % 60;
     return h + 'h ' + String(rm).padStart(2, '0') + 'm';
-  }
-
-  function routeMeta(route) {
-    switch (route.state) {
-      case 'answering': return { tone: 'activity', label: 'Answering' };
-      case 'ready': return { tone: 'success', label: 'Ready' };
-      case 'available': return { tone: 'success', label: 'Available' };
-      case 'connecting': return { tone: 'activity', label: 'Connecting' };
-      case 'verifying': return { tone: 'activity', label: 'Verifying' };
-      case 'limited': return { tone: 'warning', label: 'Limited' };
-      case 'approval': return { tone: 'warning', label: 'Approval needed' };
-      case 'error': return { tone: 'failure', label: route.errorCode === 'logged_out' ? 'Auth expired' : 'Error' };
-      case 'unavailable': return { tone: 'neutral', label: route.errorCode === 'logged_out' ? 'Auth expired' : 'Unavailable' };
-      case 'disabled': return { tone: 'neutral', label: 'Disabled' };
-      default: return { tone: 'neutral', label: 'Unknown' };
-    }
   }
 
   function bindRowActivation(tr, fn) {
@@ -1140,7 +1127,7 @@ export const UI_CLIENT_JS = `(function () {
     document.getElementById('sumReq').textContent = snap.metricsAvailable ? fmtNum(t.requests) + ' req' : '—';
     document.getElementById('sumFailover').textContent = snap.metricsAvailable ? fmtNum(t.failovers) + ' failovers' : '';
     const passPct = t.requests > 0 ? ((t.requestsPassed / t.requests) * 100).toFixed(1) + '% passed' : 'No requests in window';
-    const med = t.medianLatencyMs !== null ? ' · p50 ' + (t.medianLatencyMs < 1000 ? Math.round(t.medianLatencyMs) + 'ms' : (t.medianLatencyMs / 1000).toFixed(2) + 's') : '';
+    const med = t.medianLatencyMs !== null ? ' · p50 ' + formatLatency(t.medianLatencyMs) : '';
     document.getElementById('sumReqSub').textContent = snap.metricsAvailable ? passPct + med : 'Diagnostics unavailable';
 
     const unk = Math.max(t.unknownInput, t.unknownOutput);
@@ -1398,7 +1385,7 @@ export const UI_CLIENT_JS = `(function () {
       tr.appendChild(td5);
 
       const td6 = el('td', { class: 'mono' });
-      td6.appendChild(el('div', null, r.lastReplyMs !== null ? (r.lastReplyMs < 1000 ? Math.round(r.lastReplyMs) + 'ms' : (r.lastReplyMs / 1000).toFixed(2) + 's') : '—'));
+      td6.appendChild(el('div', null, formatLatency(r.lastReplyMs)));
       td6.appendChild(el('div', { class: 'sub-line' }, r.checkedAgoSeconds !== null ? (r.probeFresh ? 'Fresh ' : 'Idle ') + r.checkedAgoSeconds + 's' : 'Unprobed'));
       tr.appendChild(td6);
 
@@ -1458,7 +1445,7 @@ export const UI_CLIENT_JS = `(function () {
       tr.appendChild(td4);
 
       const td5 = el('td', { class: 'mono' });
-      const dur = req.durationMs !== null ? (req.durationMs < 1000 ? Math.round(req.durationMs) + 'ms' : (req.durationMs / 1000).toFixed(2) + 's') : '—';
+      const dur = formatLatency(req.durationMs);
       td5.appendChild(el('div', null, dur));
       if (req.startedAt) td5.appendChild(live(el('div', { class: 'sub-line' }), at => fmtAgeSec(at - req.startedAt) + ' ago'));
       tr.appendChild(td5);
@@ -1578,7 +1565,7 @@ export const UI_CLIENT_JS = `(function () {
       s1.appendChild(kvRow('State', req.live ? (req.state || 'active') : (req.outcome || 'completed'), false));
       if (req.promptBytes !== null) s1.appendChild(kvRow('Prompt size', Math.round(req.promptBytes / 1024) + ' KB', true));
       if (req.responseBytes !== null) s1.appendChild(kvRow('Response size', (req.responseBytes / 1024).toFixed(1) + ' KB', true));
-      if (req.durationMs !== null) s1.appendChild(kvRow('Duration', (req.durationMs / 1000).toFixed(2) + 's', true));
+      if (req.durationMs !== null) s1.appendChild(kvRow('Duration', formatLatency(req.durationMs), true));
       panel.appendChild(s1);
 
       const s2 = el('div', { class: 'detail-sec' });
@@ -1824,9 +1811,10 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
         : 'Not reported';
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
     const routeCacheHtml = renderStaticRouteCacheHtml(r.cacheSummary);
+    const meta = routeMeta(r);
     return `<tr>
       <td data-label="Route"><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
-      <td data-label="State &amp; cause"><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
+      <td data-label="State &amp; cause"><span class="state-pill ${meta.tone}">${escapeHtml(meta.label)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
       <td data-label="Remaining usage" class="mono">${escapeHtml(rem)}</td>
       <td data-label="Tokens spent" class="mono">${escapeHtml(fmtNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtNum(r.tokens.input)}i · ${fmtNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
       <td data-label="Comes back" class="mono">${escapeHtml(reset)}</td>

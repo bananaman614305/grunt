@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type * as ClientSdk from '@trusty-squire/mcp/client';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
+import { ensurePrivateDirectory, readPrivateJson } from './private-file.js';
 import { isSquireUpgradeOrProfileError } from './setup-failure.js';
 import { classifyNativeCrashExit, isNodeAbiMismatchText, probeSquireClientEntry, resolveSquireCandidates, sanitizeSquireEnv, SquireNativeCrashError } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
@@ -627,25 +628,22 @@ function isolatedBrokerSocketPath(
   return isolatedFallbackBrokerSocket(profileDir, discoveryMod, rawEnv);
 }
 
-function isolatedResolveBrokerSocket(
+async function isolatedResolveBrokerSocket(
   profileDir: string,
   explicitEnvSocket: string | undefined,
   discoveryMod: SquireDiscoveryModule,
   markerMod: SquireManagedMarkerModule,
   rawEnv: NodeJS.ProcessEnv
-): string {
+): Promise<string> {
   const path = isolatedBrokerSocketPath(profileDir, explicitEnvSocket, discoveryMod, markerMod, rawEnv);
   const defaultSock = discoveryMod.defaultBrokerSocket(profileDir);
   if (path !== defaultSock) return path;
-  const parent = dirname(path);
-  mkdirSync(parent, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
-    const st = lstatSync(parent);
-    const uid = process.getuid?.();
-    if (!st.isDirectory() || (st.mode & 0o077) !== 0 || (uid !== undefined && st.uid !== uid)) {
-      throw new Error('Broker socket directory must be owned by this user with mode 0700');
-    }
-  }
+  await ensurePrivateDirectory(dirname(path), {
+    create: true,
+    mode: 0,
+    mask: 0o077,
+    message: 'Broker socket directory must be owned by this user with mode 0700',
+  });
   return path;
 }
 
@@ -893,10 +891,10 @@ function createAccountFallbackGuard(account: ClientSdk.OpenClientSessionOptions[
 
 async function readNamedProfileBoundAccount(profilesRootDir: string, slug: string): Promise<string | undefined> {
   try {
-    const raw = JSON.parse(await readFile(join(profilesRootDir, slug, 'trusty-squire-broker-account.json'), 'utf8')) as {
+    const raw = await readPrivateJson(join(profilesRootDir, slug, 'trusty-squire-broker-account.json'), { mode: 0, mask: 0o077 }) as {
       version?: unknown;
       accountId?: unknown;
-    };
+    } | undefined;
     if (raw && typeof raw === 'object' && raw.version === 1 && typeof raw.accountId === 'string' && raw.accountId.length > 0) {
       return raw.accountId;
     }
@@ -1085,7 +1083,7 @@ function createProfileAwareOpenSession(
     let effectiveTransport = session.transport;
     if (effectiveTransport === undefined) {
       const initialSocket = session.socketPath
-        ?? isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
+        ?? await isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
       class IsolatedOperatorForwarder extends forwarderMod.OperatorForwarder {
         override connect(wireProfile?: string) {
           if (this.connection === undefined) {
@@ -1097,7 +1095,7 @@ function createProfileAwareOpenSession(
                 : undefined;
               profileMod.ensureProfileDeviceAnchor(rootChromeProfileDir);
               const candidateSocket = session.socketPath
-                ?? isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
+                ?? await isolatedResolveBrokerSocket(rootChromeProfileDir, configuredSocket, discoveryMod, markerMod, rawEnv);
               const { socket } = await resolveValidatedBrokerTarget(
                 rootChromeProfileDir,
                 candidateSocket,

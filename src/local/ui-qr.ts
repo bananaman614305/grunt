@@ -231,7 +231,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
   return modules;
 }
 
-/** Render a compact scannable QR code for terminal output using Unicode half-blocks. */
 export function renderTerminalQr(text: string): string {
   const matrix = encodeQrMatrix(text);
   const quiet = 2;

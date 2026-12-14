@@ -135,10 +135,6 @@ export function isCredentialFingerprint(value: unknown): value is string {
   return typeof value === 'string' && SHA256_HEX.test(value);
 }
 
-/**
- * Cryptographic fingerprint binding a verification receipt to the exact
- * normalized origin and credential secret without storing the secret itself.
- */
 export function credentialFingerprint(grant: { base_url: string; token: string }): string {
   return createHash('sha256')
     .update(`${grant.base_url.replace(/\/$/, '')}\0${grant.token}`)
@@ -167,10 +163,6 @@ function directHttpsOrigin(baseUrl: string): string | undefined {
   return url.origin;
 }
 
-/**
- * Validates that a direct base URL is HTTPS, carries no userinfo/query/fragment
- * or injected path, and exactly matches one of the provider's pinned origins.
- */
 export function validateDirectOrigin(provider: VaultProvider, baseUrl: string): string {
   const allowed = providerDirectOrigins(provider);
   const origin = directHttpsOrigin(baseUrl);
@@ -180,11 +172,6 @@ export function validateDirectOrigin(provider: VaultProvider, baseUrl: string): 
   return origin;
 }
 
-/**
- * Validates that a read-only billing/account verification origin is HTTPS,
- * carries no userinfo/query/fragment or injected path, and exactly matches one
- * of the provider's vault-pinned verification origins.
- */
 export function validateVerificationOrigin(provider: VaultProvider, baseUrl: string): string {
   const allowed = providerVerificationOrigins(provider);
   const origin = directHttpsOrigin(baseUrl);
@@ -194,10 +181,6 @@ export function validateVerificationOrigin(provider: VaultProvider, baseUrl: str
   return origin;
 }
 
-/**
- * Validates an outbound direct or billing-verification request URL against the
- * provider's strict vault origin allowlist before attaching a bearer token.
- */
 export function validateProviderRequestUrl(
   provider: VaultProvider,
   rawUrl: string,
@@ -216,11 +199,6 @@ export function validateProviderRequestUrl(
   return url.href;
 }
 
-/**
- * Validates either a pinned direct HTTPS provider origin or a backwards-compatible
- * Trusty Squire egress grant URL. Rejects all other origins, schemes, paths, or
- * credential-bearing URLs.
- */
 export function validateProviderEndpoint(
   provider: VaultProvider,
   baseUrl: string,
@@ -375,11 +353,6 @@ export async function readTerminalVaultKey(
   return (await readVaultEntry(assertVaultProvider(id), directory))?.api_key;
 }
 
-/**
- * Resolves a direct HTTPS grant for a provider from environment overrides first,
- * then the local mode-0600 Grunt vault file. Returns undefined when neither is
- * configured; throws on unsafe permissions or untrusted origins.
- */
 export async function readVaultGrant(
   provider: VaultProvider,
   directory = configRoot(),
@@ -410,7 +383,7 @@ export function withVaultMutationObserver<T>(
   return vaultMutationStorage.run(observer, work);
 }
 
-function sameVaultEntryValue(a: VaultEntry | undefined, b: VaultEntry | undefined): boolean {
+export function sameVaultEntryValue(a: VaultEntry | undefined, b: VaultEntry | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return a.api_key === b.api_key && a.origin === b.origin && a.source === b.source && a.updated_at === b.updated_at;
@@ -454,10 +427,6 @@ export async function deleteVaultEntry(
   });
 }
 
-/**
- * Checks under the vault's cross-process write lock whether the provider's
- * current vault entry still matches `expectedWritten`.
- */
 export async function isVaultEntryCurrent(
   provider: VaultProvider,
   expectedWritten: VaultEntry | undefined,
@@ -470,11 +439,6 @@ export async function isVaultEntryCurrent(
   });
 }
 
-/**
- * Atomically compares the current vault entry against `expectedWritten` under
- * the vault's write lock and restores `prior` (or deletes the entry when absent)
- * only if the expected write is still current.
- */
 export async function restoreVaultEntryIfCurrent(
   provider: VaultProvider,
   expectedWritten: VaultEntry | undefined,
@@ -500,10 +464,6 @@ export async function restoreVaultEntryIfCurrent(
   });
 }
 
-/**
- * Lists metadata only for local vault entries and active vault env overrides.
- * Never returns API keys or tokens.
- */
 export async function listVaultEntries(
   directory = configRoot(),
   env: NodeJS.ProcessEnv = process.env
@@ -542,10 +502,6 @@ export function isApiKeyFieldName(field: string, provider: string): boolean {
   return API_KEY_FIELD_NAMES.has(stripped);
 }
 
-/**
- * Extracts a single API key field from a Squire credential payload without
- * logging or echoing the secret.
- */
 export function extractCredentialSecret(
   fields: Record<string, unknown>,
   provider: string
@@ -558,10 +514,6 @@ export function extractCredentialSecret(
   return entries.length === 1 ? entries[0]![1] : undefined;
 }
 
-/**
- * Redacts explicit secret values and common bearer/key patterns from text
- * before writing diagnostics or terminal output.
- */
 export function redactVaultSecrets(text: string, secrets: readonly string[] = []): string {
   let sanitized = text;
   const literal = [...new Set(secrets.filter(value => typeof value === 'string' && value.length >= 4))]
