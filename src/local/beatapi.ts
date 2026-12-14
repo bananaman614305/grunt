@@ -12,7 +12,7 @@ import { modelKey, noteLiveOffers } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { clampMaxTokens, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal } from './source-contract.js';
-import { servesEnoughContext } from './declarative-api.js';
+import { servesEnoughContext } from './model-catalog.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 

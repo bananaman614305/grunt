@@ -1,11 +1,10 @@
 import { readBoundedJson } from './http-transport.js';
 import { bundledRuntimeRegistry, type DeclarativeAdapter, type DeclarativeBillingCheck, type Registry } from '../registry.js';
 import { diagnosticFetch } from './diagnostic-types.js';
-import type { FreeApiGrant } from './free-api.js';
-import { isCompatibleCatalogOffer } from './declarative-api.js';
-import { preferredLiveModel } from './model-catalog.js';
+import { isCompatibleCatalogOffer, preferredLiveModel } from './model-catalog.js';
 import { extractCatalogTokenLimits, SourceError } from './source-contract.js';
 import { validateGrantReceipt, validateProviderGrant } from './provider-grant.js';
+import type { ProviderGrant } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, providerVerificationOrigins, validateDirectOrigin, validateProviderRequestUrl } from './vault.js';
 
 export interface GrantContext {
@@ -31,7 +30,7 @@ function passesBillingCheck(raw: unknown, check: DeclarativeBillingCheck) {
   return entries?.length === 0;
 }
 
-export function newGrantProof(adapter: DeclarativeAdapter, grant: FreeApiGrant) {
+export function newGrantProof(adapter: DeclarativeAdapter, grant: ProviderGrant) {
   const config = adapter.declarative.compatibleApi?.receipt;
   if (!config) throw new Error(`${adapter.id} does not use a verification receipt`);
   return {
@@ -41,7 +40,7 @@ export function newGrantProof(adapter: DeclarativeAdapter, grant: FreeApiGrant) 
   };
 }
 
-export function checkGrantProof(adapter: DeclarativeAdapter, grant: FreeApiGrant, proof: unknown) {
+export function checkGrantProof(adapter: DeclarativeAdapter, grant: ProviderGrant, proof: unknown) {
   const config = adapter.declarative.compatibleApi?.receipt;
   if (!config) throw new Error(`${adapter.id} does not use a verification receipt`);
   try { return validateGrantReceipt(adapter.id, config, { ...object(proof), ...grant }, true); }
@@ -50,7 +49,7 @@ export function checkGrantProof(adapter: DeclarativeAdapter, grant: FreeApiGrant
 
 // Billing hosts are pinned independently of the inference grant. For Squire
 // egress, the browser vault credential stays inside use_credential.
-export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: FreeApiGrant, options: GrantContext & {
+export async function verifyBillingGrant(adapter: DeclarativeAdapter, input: ProviderGrant, options: GrantContext & {
   transport: 'direct' | 'egress';
   squire?: SquireCaller;
   fetcher?: typeof fetch;
