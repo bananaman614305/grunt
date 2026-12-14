@@ -135,9 +135,11 @@ export async function setupFallbacks(options: {
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
   const installOpenCodeIfMissing = async (signal: AbortSignal) => {
-    // Legacy callers with an injected signup stub use a two-argument runner and report 'missing'.
-    const legacyRunner = !options.signal && !options.session && !(squire instanceof BrowserSquire);
-    const run = (binary: string, args: string[]) => legacyRunner
+    // Only the legacy wizard fixture supplies both retired login hooks.
+    const legacyWizard = !options.signal && !options.session && !(squire instanceof BrowserSquire)
+      && 'signedIn' in options && typeof options.signedIn === 'function'
+      && 'login' in options && typeof options.login === 'function';
+    const run = (binary: string, args: string[]) => legacyWizard
       ? options.run(binary, args)
       : options.run(binary, args, false, signal);
     signal.throwIfAborted();
@@ -146,8 +148,10 @@ export async function setupFallbacks(options: {
       return false;
     } catch (error) {
       signal.throwIfAborted();
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code !== 'ENOENT' && !(legacyRunner && code === undefined && error instanceof Error && error.message === 'missing')) throw error;
+      const failure = error as NodeJS.ErrnoException | null;
+      if (failure?.name === 'AbortError') throw error;
+      const missing = legacyWizard && failure instanceof Error && failure.code === undefined && failure.message === 'missing';
+      if (failure?.code !== 'ENOENT' && !missing) throw error;
       await run('npm', ['install', '--global', 'opencode-ai']);
       return true;
     }

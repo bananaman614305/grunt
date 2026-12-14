@@ -1259,12 +1259,18 @@ it('exports the remote key over an existing local entry in the selected config d
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
   await writeVaultEntry('groq', { api_key: 'sk-existing', origin: 'https://api.groq.com', source: 'squire' }, selected);
   const call = vi.fn(async (name: string) => name === 'list_credentials'
-    ? { credentials: [{ service: 'groq', reference: 'vault://groq', field_names: ['api_key'] }] }
+    ? { credentials: [
+      { service: 'other' },
+      { service: 'groq', reference: 42, field_names: ['api_key'] },
+      { service: 'groq', reference: '  ', field_names: ['api_key'] },
+      { service: 'groq', reference: 'vault://groq', field_names: ['api_key'] }
+    ] }
     : { status: 'credential_fetched', fields: { api_key: 'sk-replacement' } });
   const connect = vi.spyOn(squireConnect, 'connectSignupBrowser').mockResolvedValue({
     state: 'existing', openSession: vi.fn(), openVault: async () => ({ call, close: vi.fn() })
   });
   await vaultCommand(['export', 'groq'], { env: { GRUNT_CONFIG_DIR: selected }, log: vi.fn() });
   expect(connect).toHaveBeenCalledWith(expect.objectContaining({ directory: selected }));
+  expect(call).toHaveBeenCalledWith('fetch_credential', expect.objectContaining({ reference: 'vault://groq' }));
   expect(await readVaultEntry('groq', selected)).toMatchObject({ api_key: 'sk-replacement' });
 });

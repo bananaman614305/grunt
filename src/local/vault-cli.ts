@@ -136,7 +136,8 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
     try {
       await owned?.connect();
       const credentials = await squire.credentials.list();
-      const match = credentials.find(item => !isLocalVaultReference(item.reference) && matchApiKeyCredential(item, provider));
+      const match = credentials.find(item => typeof item?.reference === 'string' && item.reference.trim() !== ''
+        && !isLocalVaultReference(item.reference) && matchApiKeyCredential(item, provider));
       if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}. Run: usegrunt add ${provider} or usegrunt vault set ${provider}`);
       const exported = await squire.materializeDirectVaultGrant(provider, match.reference, {
         directory,

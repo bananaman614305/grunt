@@ -75,8 +75,15 @@ it('leaves OpenCode configuration alone when setting up other adapters', async (
   expect(process.env.OPENCODE_CONFIG).toBe('original');
 });
 
-it('forwards cancellation and does not install over a failing OpenCode executable', async () => {
-  const run = vi.fn().mockRejectedValue(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
-  await setupFallbacks({ directory: await privateDirectory(), run, notify: vi.fn(), signal: new AbortController().signal });
+it.each([
+  Object.assign(new Error('permission denied'), { code: 'EACCES' }),
+  new Error('missing'),
+  Object.assign(new Error('missing'), { name: 'AbortError' }),
+  Object.assign(new Error('missing'), { name: 'AbortError', code: 'ENOENT' })
+])('forwards the attempt signal and skips installation after an OpenCode probe fails with %s', async error => {
+  const run = vi.fn().mockRejectedValueOnce(error);
+  const result = await setupFallbacks({ directory: await privateDirectory(), run, notify: vi.fn(), verify: vi.fn(),
+    squire: { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() } } });
   expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version'], false, expect.any(AbortSignal));
+  expect(result.unavailable).toEqual(['opencode']);
 });

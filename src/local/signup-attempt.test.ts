@@ -1224,8 +1224,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
   it('marks an existing OpenCode Squire grant as reused even when setup installs the opencode CLI', async () => {
     const dir = await tempDir();
     await recordDataSharingConsent(dir, ['opencode']);
-    const run = vi.fn(async (_binary: string, args: string[]) => {
-      if (args[0] === '--version') throw new Error('missing');
+    const run = vi.fn(async (_binary: string, args: string[], _interactive?: boolean, _signal?: AbortSignal) => {
+      if (args[0] === '--version') throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     });
     const entry = { service: 'opencode', reference: 'vault://existing-oc', field_names: ['api_key'] };
     const squire = {
@@ -1249,6 +1249,8 @@ describe('SignupAttempt unified lifecycle owner', () => {
       verify,
       onAttemptResult: r => { results.push(r); }
     });
+    expect(run).toHaveBeenCalledWith('opencode', ['--version'], false, expect.any(AbortSignal));
+    expect(run).toHaveBeenCalledWith('npm', ['install', '--global', 'opencode-ai'], false, run.mock.calls[0]![3]);
     expect(outcome).toEqual({ unavailable: [] });
     expect(squire.signup).not.toHaveBeenCalled();
     expect(results).toEqual([{
