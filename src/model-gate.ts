@@ -1,3 +1,5 @@
+import { DAY_PATTERN, ID_PATTERN } from './validation-constants.js';
+import { asRecord } from './local/plain-object.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Model admission by unified numeric score (docs/router.md, "Model gate").
@@ -17,8 +19,6 @@ export const LEGACY_BENCHMARK_BOARDS = ['terminal-bench', 'swe-bench-verified'] 
 export const BENCHMARK_BOARDS = [...LEGACY_BENCHMARK_BOARDS, 'terminal-bench-2.1', 'terminal-bench-4.0'] as const;
 export const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
-const DAY = /^\d{4}-\d\d-\d\d$/;
-export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 const BOARD_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 // JSON object key order is insignificant in tool arguments, schema definitions, and adapter fingerprints.
@@ -61,7 +61,7 @@ export const httpsUrl = (value: unknown) => {
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
 };
 export function exactDayValid(value: unknown): boolean {
-  if (typeof value !== 'string' || !DAY.test(value)) return false;
+  if (typeof value !== 'string' || !DAY_PATTERN.test(value)) return false;
   const parsed = Date.parse(`${value}T00:00:00.000Z`);
   return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
 }
@@ -84,15 +84,14 @@ export function modelRecordErrors(value: unknown): string[] {
   const families = new Set<string>();
   const references = new Map<string, number>();
   value.forEach((row: unknown, index) => {
-    const r = row && typeof row === 'object' && !Array.isArray(row) ? row as Record<string, unknown> : undefined;
+    const r = asRecord(row);
     if (!r) { errors.push(`${index}: must be an object`); return; }
     const key = typeof r.family === 'string' && r.family.length <= ALIAS_MAX ? modelKey(r.family) : '';
     if (!key || families.has(key)) errors.push(`${index}.family: must be a unique non-empty family`);
     else families.add(key);
     if (!finiteNumber(r.score)) errors.push(`${index}.score: must be a finite number`);
     if (r.routeScores !== undefined) {
-      const routes = r.routeScores && typeof r.routeScores === 'object' && !Array.isArray(r.routeScores)
-        ? r.routeScores as Record<string, unknown> : undefined;
+      const routes = asRecord(r.routeScores);
       if (!routes || !Object.keys(routes).length) {
         errors.push(`${index}.routeScores: must be a non-empty map of adapter IDs to numbers`);
       } else {
@@ -108,8 +107,7 @@ export function modelRecordErrors(value: unknown): string[] {
       else seen.add(alias);
     }
     if (r.source !== undefined) {
-      const s = r.source && typeof r.source === 'object' && !Array.isArray(r.source)
-        ? r.source as Record<string, unknown> : undefined;
+      const s = asRecord(r.source);
       if (!s) {
         errors.push(`${index}.source: must be an object`);
       } else {

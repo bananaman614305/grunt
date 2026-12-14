@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { asRecord } from './plain-object.js';
 
 export const PROVIDER_TIMING = { acceptanceMs: 30_000, silenceMs: 90_000 };
 
@@ -16,10 +17,6 @@ export interface ProviderLiveness {
 const liveness = new AsyncLocalStorage<ProviderLiveness>();
 export const withProviderLiveness = <T>(hooks: ProviderLiveness, work: () => T) => liveness.run(hooks, work);
 export const providerLiveness = () => liveness.getStore();
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
 
 export function abortable<T>(operation: Promise<T> | (() => Promise<T>), signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -83,5 +80,5 @@ export async function readBoundedText(response: Response, signal: AbortSignal, m
 export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number, empty: 'object' | 'reject' = 'object'): Promise<Record<string, unknown>> {
   const text = await readBoundedText(response, signal, maxBytes);
   if (empty === 'object' && !text.trim()) return {};
-  return asRecord(JSON.parse(text.replace(/^\uFEFF/u, '')));
+  return asRecord(JSON.parse(text.replace(/^\uFEFF/u, ''))) ?? {};
 }

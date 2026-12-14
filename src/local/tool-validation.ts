@@ -1,27 +1,15 @@
 import type { ValidateFunction } from 'ajv';
 import { RequestError, SourceError, claimsToolCallFinish, endingOf, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
-import { ToolSchemaCompiler } from './tool-schema.js';
-
-// Arguments of a call the client will execute must be one JSON object. Blank arguments are the
-// conventional empty call and become "{}", as the Messages encoding has always done.
-function parseUsableArguments(value: unknown): { text: string; parsed: Record<string, unknown> } | undefined {
-  if (typeof value !== 'string') return undefined;
-  const text = value.trim() === '' ? '{}' : value;
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? { text, parsed: parsed as Record<string, unknown> }
-      : undefined;
-  } catch { return undefined; }
-}
+import { ToolSchemaCompiler, toolArgumentsMatch } from './tool-schema.js';
+import { claimToolCallId, historicalToolCallIds, isFunctionToolCall, parseToolArguments } from './tool-calls.js';
 
 export function validSetupCall(calls: unknown): boolean {
   const call = Array.isArray(calls) && calls.length === 1 ? calls[0] : undefined;
   if (call?.type !== 'function' || call.function?.name !== 'setup_ready' || typeof call.function.arguments !== 'string') return false;
   try {
-    const args: unknown = JSON.parse(call.function.arguments);
-    return args !== null && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).length === 0;
+    const args = parseToolArguments(call.function.arguments);
+    return args !== undefined && Object.keys(args.parsed).length === 0;
   } catch { return false; }
 }
 
@@ -57,27 +45,18 @@ export function guardToolCalls(
     throw new SourceError('upstream', 'Source ended in a tool call but returned none', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
   }
   const parsedCalls = result.calls.map(call => {
-    if (!call || typeof call.id !== 'string' || !call.id.trim() || call.type !== 'function'
-      || typeof call.function?.name !== 'string' || !call.function.name.trim()) return undefined;
-    return parseUsableArguments(call.function.arguments);
+    if (!isFunctionToolCall(call) || !call.id.trim() || !call.function.name.trim()) return undefined;
+    // Messages treats blank arguments as an empty object.
+    try { return parseToolArguments(call.function.arguments, true); } catch { return undefined; }
   });
   if (parsedCalls.every(entry => entry !== undefined)) {
-    const seenIds = new Set<string>();
-    const historicalIds = new Set<string>();
-    for (const message of request.messages ?? []) {
-      if (typeof message?.tool_call_id === 'string' && message.tool_call_id) historicalIds.add(message.tool_call_id);
-      if (message?.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
-        throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
-      }
-      for (const old of message?.tool_calls ?? []) {
-        if (typeof old?.id === 'string' && old.id) historicalIds.add(old.id);
-      }
-    }
+    const ids = historicalToolCallIds([request.messages ?? []], () => {
+      throw new RequestError('Message tool_calls must be an array', { failureReason: 'request_tools' });
+    });
     for (const call of result.calls) {
-      if (seenIds.has(call.id) || historicalIds.has(call.id)) {
+      if (!claimToolCallId(ids, call.id)) {
         throw new SourceError('upstream', 'Source returned a duplicate or reused tool call id', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
       }
-      seenIds.add(call.id);
     }
     if (enforceExpected && expected?.name && !result.calls.some(call => call.function.name === expected.name)) {
       throw new SourceError('upstream', `Source ignored required tool choice "${expected.name}"`, undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
@@ -113,7 +92,7 @@ export function guardToolCalls(
           }
           validators.set(call.function.name, validate);
         }
-        if (validate && !validate(parsedCalls[index]!.parsed)) {
+        if (!toolArgumentsMatch(validate, parsedCalls[index]!.parsed, true)) {
           throw new SourceError('upstream', 'Source returned tool call arguments violating the tool schema', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
         }
       }

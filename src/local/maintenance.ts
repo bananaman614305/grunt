@@ -1,7 +1,7 @@
+import { ID_PATTERN, MAX_DATE_MS } from '../validation-constants.js';
 import { diagnosticErrors } from './diagnostic-types.js';
 import { ensurePrivateDirectory, isSqliteBusy, readPrivateJson, withSqliteLockFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { join } from 'node:path';
-import { ID_PATTERN } from '../registry.js';
 
 export const MAINTENANCE_INTERVAL = 24 * 60 * 60 * 1000;
 export const MAINTENANCE_GAP = 60000;
@@ -38,7 +38,7 @@ interface MaintenanceOptions {
   random?: () => number;
   notify?: (message: string) => void;
 }
-const time = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8640000000000000;
+const time = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_DATE_MS;
 const unsafeStateMessage = 'Provider maintenance requires private local state';
 const unsafeState = () => new Error(unsafeStateMessage);
 

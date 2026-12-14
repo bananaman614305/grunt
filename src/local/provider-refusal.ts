@@ -8,7 +8,8 @@ import { modifyPrivateFileAtomic, readPrivateJson, readPrivateJsonSync, removePr
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { AccountParkingReason, ModelRequest, Source } from './source-contract.js';
-import { AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, NO_CREDIT_REASON, observeAvailabilityFailure, parkedAccountError, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
+import { AccountParkingError, hasAccountBanSignal, hasAccountNoCreditSignal, NO_CREDIT_REASON, observeAvailabilityFailure, parkedAccountError, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
+import { hasPromptPolicySignal } from './wire-inspection.js';
 import { currentDiagnosticContext } from './diagnostic-types.js';
 
 // Confirmed account bans and billing gates block routing until the user re-adds the provider.

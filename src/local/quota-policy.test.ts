@@ -96,3 +96,12 @@ it('abandons a stalled quota response body so it cannot hold up failover', async
     expect(cancel).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); }
 });
+
+it.each([
+  [402, '<html>Your account has no available credit balance', '</html>'],
+  [429, '{"retry_after":120}', '']
+] as const)('reads the bounded prefix of a large HTTP %s error body', async (status, prefix, suffix) => {
+  const page = prefix + ' '.repeat(8192) + suffix;
+  const response = new Response(page, { status, headers: { 'content-length': String(page.length) } });
+  await expect(readQuotaError(response)).resolves.toEqual(status === 402 ? { message: page.slice(0, 8192) } : { retry_after: 120 });
+});

@@ -1,3 +1,4 @@
+import { ID_PATTERN } from '../validation-constants.js';
 import { diagnosticErrors } from './diagnostic-types.js';
 import { providerLiveness } from './provider-liveness.js';
 import { performance } from 'node:perf_hooks';
@@ -43,7 +44,7 @@ const codes: readonly ErrorCode[] = diagnosticErrors;
 const bounded = (value: number, max: number) => Number.isFinite(value) && value >= 0 && value <= max;
 
 export function createReplaySource(id: string, attempts: readonly ReplayAttempt[], options: { reportsProgress?: boolean; SourceError?: ReplayError } = {}) {
-  if (!/^[a-z][a-z0-9-]{0,63}$/.test(id) || !attempts.length || attempts.length > 100) throw new Error('Invalid replay source or attempt count.');
+  if (!ID_PATTERN.test(id) || !attempts.length || attempts.length > 100) throw new Error('Invalid replay source or attempt count.');
   for (const attempt of attempts) {
     if (!bounded(attempt.durationMs, 300000) || !['passed', 'failed'].includes(attempt.outcome)
       || attempt.errorCode !== undefined && !codes.includes(attempt.errorCode)
@@ -148,7 +149,7 @@ export interface FallbackReplayTask {
 
 /** Failures and timeouts stay in the denominator; no success-only speed score. */
 export async function runFallbackReplay(runtime: ReplayRuntime, scenarios: readonly FallbackReplayScenario[]) {
-  if (!scenarios.length || scenarios.length > 100 || scenarios.some(scenario => !/^[a-z][a-z0-9-]{0,63}$/.test(scenario.id)
+  if (!scenarios.length || scenarios.length > 100 || scenarios.some(scenario => !ID_PATTERN.test(scenario.id)
     || !scenario.sources.length || scenario.sources.length > 16 || typeof scenario.expectedText !== 'string'
     || !bounded(scenario.deadlineMs, 10000) || scenario.deadlineMs < 1 || !bounded(scenario.firstOutputMs, 10000) || scenario.firstOutputMs < 1)) throw new Error('Invalid replay scenario.');
   const tasks: FallbackReplayTask[] = [], batchStarted = performance.now();

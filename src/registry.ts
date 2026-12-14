@@ -1,10 +1,12 @@
+import { CONTROL_CHARS, ID_PATTERN } from './validation-constants.js';
+import { asRecord } from './local/plain-object.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { canonicalJson, dispatchGate, effectiveModelScore, evaluateModel, exactDayValid, httpsUrl, ID_PATTERN, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
+import { canonicalJson, dispatchGate, effectiveModelScore, evaluateModel, exactDayValid, httpsUrl, liveOfferIds, MIN_SERVED_CONTEXT, modelRecordWarnings, normalizeBenchmarkScore, readModelRecords, servedContextReading, servedModelIds, type ModelEvaluation, type ModelRecord } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -332,7 +334,6 @@ export interface Adapter {
   hints?: string;
   // Validated configuration for declarative:openai entries. Never carries code or commands.
   declarative?: DeclarativeOpenAiConfig;
-  // Validated configuration for sandboxed declarative:app CLI entries.
   declarativeApp?: DeclarativeAppConfig;
 }
 export type DeclarativeAdapter = Adapter & {
@@ -370,10 +371,9 @@ export interface Registry {
 }
 export interface RegistryError { field: string; rule: string }
 // The schema constants below are shared by the validator and the published agent instructions.
-export { ID_PATTERN };
+export { DAY_PATTERN, ID_PATTERN } from './validation-constants.js';
 export const NPM_INSTALL = /^npm:[a-z0-9@/._-]+$/;
 export const PUBLISHED_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
-export const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
 export const POLICY_VERSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 export const HINTS_MAX = 2000;
 export const NOTES_MAX = 500;
@@ -387,8 +387,6 @@ export const ADAPTERS_MAX = 100;
 export const CANDIDATES_MAX = 100;
 export const KINDS = ['agent', 'model'] as const;
 export const MODALITIES = ['text', 'image'] as const;
-// Each row of registry/models.json is a model score record (src/model-gate.ts).
-export type ModelFamily = ModelRecord;
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelRecords(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
@@ -399,8 +397,6 @@ export function adapterModels(adapter: Adapter | undefined): string[] {
   if (isDeclarativeAppAdapter(adapter) && adapter.model) return [adapter.model];
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
-// Configured fixed models for no-catalog routes; catalog-backed routes return [].
-export const selectableModels = adapterModels;
 // Every model the adapter can dispatch, evaluated with the context its provider
 // serves when that is known, else the registry's value.
 // Catalog-backed routes evaluate only their verified live offers so status never
@@ -412,7 +408,7 @@ export function modelEvaluations(source: string | Adapter, registry: Registry = 
   const records = registry.modelScores ?? bundledModels;
   const models = !adapter.model && !adapter.models
     ? liveOfferIds(adapter.id)
-    : selectableModels(adapter);
+    : adapterModels(adapter);
   return models
     .map(model => {
       const reading = servedContextReading(adapter.id, model);
@@ -427,7 +423,7 @@ export function hasStaleContextRecheck(source: string | Adapter, registry: Regis
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   if (!adapter) return false;
   const records = registry.modelScores ?? bundledModels;
-  const models = !adapter.model && !adapter.models ? servedModelIds(adapter.id) : selectableModels(adapter);
+  const models = !adapter.model && !adapter.models ? servedModelIds(adapter.id) : adapterModels(adapter);
   return models.some(model => {
     const reading = servedContextReading(adapter.id, model);
     return reading?.stale === true && effectiveModelScore(adapter.id, model, records, MIN_SERVED_CONTEXT) > 0;
@@ -566,9 +562,7 @@ export const builtinDisplayNames: Readonly<Record<string, string>> = {
 // Removed adapter IDs stay out of knownAdapters, disabledAdapters, and /v1/status,
 // while remaining filtered from saved GRUNT_SOURCES lists and rejected if named as a model.
 export const removedAdapters = new Set(['freebuff']);
-export const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const nonBlank = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const RESERVED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.localdomain', '.lan', '.arpa'];
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -765,10 +759,10 @@ const boundedInteger = (value: unknown, min: number, max: number) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 
 function metadataCheckValid(value: unknown, account = false): boolean {
-  const check = record(value);
+  const check = asRecord(value);
   if (!check) return false;
   const map = (input: unknown, key: RegExp, valueValid: (value: unknown) => boolean) => {
-    const entries = record(input);
+    const entries = asRecord(input);
     return !!entries && Object.keys(entries).length <= 16
       && Object.entries(entries).every(([field, fieldValue]) => key.test(field) && valueValid(fieldValue));
   };
@@ -778,7 +772,7 @@ function metadataCheckValid(value: unknown, account = false): boolean {
   const paths = (input: unknown) => Array.isArray(input) && input.length <= 16
     && input.every(path => typeof path === 'string' && SAFE_DOT_PATH_PATTERN.test(path));
   const text = (value: unknown) => typeof value === 'string' && scalar(value);
-  const freshness = record(check.freshness);
+  const freshness = asRecord(check.freshness);
   return Object.keys(check).every(key => ['equals', 'equalsIfPresent', 'includes', 'includesIfPresent', 'zero', 'headers', 'minInteger', 'freshness'].includes(key)
     || account && ['path', 'availabilityOnly', 'maxBytes'].includes(key))
     && (!account || safeApiPath(check.path) && (check.availabilityOnly === undefined || typeof check.availabilityOnly === 'boolean')
@@ -795,7 +789,7 @@ function metadataCheckValid(value: unknown, account = false): boolean {
 }
 
 function dailyQuotaValid(value: unknown): boolean {
-  const quota = record(value);
+  const quota = asRecord(value);
   if (!quota || !['account', 'modelsHeaders'].includes(String(quota.from))) return false;
   const fields = ['limit', 'used', 'remaining', 'reset'];
   const pattern = quota.from === 'account' ? SAFE_DOT_PATH_PATTERN : HEADER_PATTERN;
@@ -806,19 +800,19 @@ function dailyQuotaValid(value: unknown): boolean {
 }
 
 function streamTimingValid(value: unknown): boolean {
-  const timing = record(value), slow = record(timing?.slowUpstream);
+  const timing = asRecord(value), slow = asRecord(timing?.slowUpstream);
   return !!timing && !!slow && Object.keys(timing).length === 3 && Object.keys(slow).length === 2
     && boundedInteger(timing.firstOutputMs, 1000, 180000) && boundedInteger(timing.idleMs, 1000, 180000)
     && boundedInteger(slow.baseSeconds, 1, 7200) && boundedInteger(slow.maxSeconds, Number(slow.baseSeconds), 86400);
 }
 
 function freeOfferGateValid(value: unknown): boolean {
-  const gate = record(value);
+  const gate = asRecord(value);
   const path = (value: unknown) => typeof value === 'string' && SAFE_DOT_PATH_PATTERN.test(value);
   return !!gate && Object.keys(gate).length === 7 && safePublicHttpsUrl(gate.url)
     && [gate.active, gate.model, gate.checkedAt, gate.expiresAt].every(path) && boundedInteger(gate.maxAgeMs, 1, 60000)
     && Array.isArray(gate.budgets) && gate.budgets.length > 0 && gate.budgets.length <= 4 && gate.budgets.every(value => {
-      const budget = record(value);
+      const budget = asRecord(value);
       return !!budget && Object.keys(budget).every(key => ['used', 'cap', 'integer'].includes(key))
         && path(budget.used) && path(budget.cap) && (budget.integer === undefined || typeof budget.integer === 'boolean');
     });
@@ -831,17 +825,17 @@ function servedModelAliasesValid(value: unknown): value is string[] {
 }
 
 function compatibleApiValid(value: unknown): boolean {
-  const config = record(value);
+  const config = asRecord(value);
   if (!config) return false;
   const fields = ['preserveFinish', 'reportStream', 'liveHealthProbe', 'noConsent'];
   const keys = [...fields, 'modelAttestation', 'servedModelAliases', 'catalogAvailabilityPath', 'receipt', 'billingChecks', 'allowance', 'accountPath', 'dailyAllocationError', 'setup'];
   const name = (value: unknown) => typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(value);
   const names = (value: unknown, max: number) => Array.isArray(value) && value.length > 0
     && value.length <= max && value.every(name) && new Set(value).size === value.length;
-  const receipt = record(config.receipt);
-  const allowance = record(config.allowance);
-  const account = record(config.accountPath);
-  const setup = record(config.setup);
+  const receipt = asRecord(config.receipt);
+  const allowance = asRecord(config.allowance);
+  const account = asRecord(config.accountPath);
+  const setup = asRecord(config.setup);
   return Object.keys(config).every(key => keys.includes(key))
     && fields.every(key => config[key] === undefined || typeof config[key] === 'boolean')
     && (config.modelAttestation === undefined || config.modelAttestation === 'deepseek-v4.1')
@@ -852,7 +846,7 @@ function compatibleApiValid(value: unknown): boolean {
     && (config.billingChecks === undefined || !!receipt && safeApiPath(config.catalogAvailabilityPath)
       && Array.isArray(config.billingChecks) && config.billingChecks.length > 0 && config.billingChecks.length <= 8
       && config.billingChecks.every(value => {
-        const check = record(value);
+        const check = asRecord(value);
         return check && Object.keys(check).every(key => ['path', 'unwrapData', 'equals', 'zeroIfPresent', 'requireOne', 'emptyArrayAt'].includes(key))
           && safeApiPath(check.path) && (check.unwrapData === undefined || typeof check.unwrapData === 'boolean')
           && (check.equals === undefined || metadataCheckValid({ equals: check.equals }))
@@ -878,7 +872,7 @@ function compatibleApiValid(value: unknown): boolean {
 }
 
 export function declarativeErrors(value: unknown): RegistryError[] {
-  const d = record(value);
+  const d = asRecord(value);
   if (!d) return [{ field: 'declarative', rule: ADAPTER_RULES.declarative }];
   const errors: RegistryError[] = [];
   const check = (ok: unknown, field: keyof typeof DECLARATIVE_RULES) => {
@@ -894,7 +888,7 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(d.zeroPriceCheck === 'models_catalog' ? safeApiPath(d.modelsEndpoint) : d.modelsEndpoint === undefined || safeApiPath(d.modelsEndpoint), 'modelsEndpoint');
   check(d.catalogModel === undefined || d.zeroPriceCheck === 'models_catalog'
     && nonBlank(d.catalogModel) && d.catalogModel.length <= MODEL_MAX && !CONTROL_CHARS.test(d.catalogModel), 'catalogModel');
-  const requestHeaders = record(d.requestHeaders);
+  const requestHeaders = asRecord(d.requestHeaders);
   check(d.requestHeaders === undefined || requestHeaders && Object.keys(requestHeaders).length <= 16
     && Object.entries(requestHeaders).every(([name, value]) => /^x-[a-z0-9-]+$/.test(name)
       && typeof value === 'string' && value.length <= 512 && !CONTROL_CHARS.test(value)), 'requestHeaders');
@@ -916,12 +910,12 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(d.setupKeyName === undefined || nonBlank(d.setupKeyName) && d.setupKeyName.length <= NAME_MAX && !CONTROL_CHARS.test(d.setupKeyName), 'setupKeyName');
   check(d.vaultHosts === undefined || Array.isArray(d.vaultHosts) && d.vaultHosts.length <= 16
     && d.vaultHosts.every(host => typeof host === 'string' && isPublicDnsHostname(host.replace(/^\*\./, ''))), 'vaultHosts');
-  const legacy = record(d.legacyCredential);
+  const legacy = asRecord(d.legacyCredential);
   check(d.legacyCredential === undefined || legacy && Object.keys(legacy).length === 2
     && typeof legacy.service === 'string' && VAULT_SERVICE_PATTERN.test(legacy.service)
     && nonBlank(legacy.label) && legacy.label.length <= NAME_MAX && !CONTROL_CHARS.test(legacy.label), 'legacyCredential');
   check(d.timeoutMs === undefined || boundedInteger(d.timeoutMs, 1000, 300000), 'timeoutMs');
-  check(d.dailyQuota === undefined || d.account !== undefined && record(d.account)?.availabilityOnly !== true
+  check(d.dailyQuota === undefined || d.account !== undefined && asRecord(d.account)?.availabilityOnly !== true
     && d.catalog !== undefined && dailyQuotaValid(d.dailyQuota), 'dailyQuota');
   check(d.preflightCacheMs === undefined || d.dailyQuota !== undefined && boundedInteger(d.preflightCacheMs, 1, 60000), 'preflightCacheMs');
   check(d.streamTiming === undefined || d.stream === true && streamTimingValid(d.streamTiming), 'streamTiming');
@@ -932,11 +926,11 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(d.compatibleApi === undefined || d.zeroPriceCheck === 'none' && compatibleApiValid(d.compatibleApi), 'compatibleApi');
   check(d.quotaPolicy === undefined || isQuotaPolicy(d.quotaPolicy) && safePublicHttpsUrl(d.quotaPolicy.documentation), 'quotaPolicy');
   check(d.freeOfferGate === undefined || d.zeroPriceCheck === 'models_catalog' && freeOfferGateValid(d.freeOfferGate), 'freeOfferGate');
-  check(d.freeOfferGate !== undefined || record(d.catalog)?.equalsIfPresent === undefined, 'catalog');
-  check(record(d.account)?.equalsIfPresent === undefined, 'account');
+  check(d.freeOfferGate !== undefined || asRecord(d.catalog)?.equalsIfPresent === undefined, 'catalog');
+  check(asRecord(d.account)?.equalsIfPresent === undefined, 'account');
   check(d.anonymousGateway === undefined || d.anonymousGateway === 'kilo' && d.zeroPriceCheck === 'models_catalog'
     && d.compatibleApi === undefined && d.freeOfferGate === undefined, 'anonymousGateway');
-  const reasoning = record(d.reasoning);
+  const reasoning = asRecord(d.reasoning);
   check(d.reasoning === undefined || !!reasoning
     && Object.keys(reasoning).every(key => key === 'history' || key === 'param')
     && (reasoning.history === undefined || typeof reasoning.history === 'boolean')
@@ -944,7 +938,7 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   return errors;
 }
 export function declarativeAppErrors(value: unknown, id?: string): RegistryError[] {
-  const d = record(value);
+  const d = asRecord(value);
   if (!d) return [{ field: 'declarativeApp', rule: ADAPTER_RULES.declarativeApp }];
   const errors: RegistryError[] = [];
   const push = (field: string, rule: string) => errors.push({ field: `declarativeApp.${field}`, rule });
@@ -954,17 +948,17 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   if (!DECLARATIVE_APP_EXECUTIONS.includes(d.execution as never)) {
     push('execution', `must be one of ${DECLARATIVE_APP_EXECUTIONS.join(', ')}`);
   }
-  const transportType = record(d.transport)?.type;
+  const transportType = asRecord(d.transport)?.type;
   if (d.mcpToolProxy !== undefined) {
-    const proxy = record(d.mcpToolProxy);
+    const proxy = asRecord(d.mcpToolProxy);
     if (d.execution !== 'inference') push('mcpToolProxy', 'requires an inference adapter');
     else if (d.mcpToolProxy === 'copilot-http') {
       if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
     } else if (d.mcpToolProxy === 'acp-http') {
       if (transportType !== 'acp') push('mcpToolProxy', 'requires an inference ACP adapter');
     } else if (proxy?.type === 'hermes-profile') {
-      const transport = record(d.transport);
-      const installer = record(d.installer);
+      const transport = asRecord(d.transport);
+      const installer = asRecord(d.installer);
       if (Object.keys(proxy).length !== 1 || transportType !== 'pty-tui' || installer?.type !== 'uv'
         || installer.package !== 'hermes-agent'
         || !Array.isArray(transport?.args) || transport.args.at(-2) !== '--toolsets' || transport.args.at(-1) !== 'none') {
@@ -976,7 +970,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       push('mcpToolProxy', `must be copilot-http or a config-file with a safe work-directory path outside ${DECLARATIVE_APP_PROMPT_FILE} on a oneshot-exec or pty-tui adapter`);
     }
   }
-  const inst = record(d.installer);
+  const inst = asRecord(d.installer);
   if (!inst) {
     push('installer', 'must be a JSON object');
   } else if (inst.type === 'npm') {
@@ -992,7 +986,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     if (inst.version !== undefined && (typeof inst.version !== 'string' || !SAFE_VERSION_PATTERN.test(inst.version))) push('installer.version', 'must be a valid package version');
   } else if (inst.type === 'archive') {
     for (const key of Object.keys(inst)) if (!['type', 'urls', 'bin', 'format'].includes(key)) push(`installer.${key}`, 'unknown installer field');
-    const urls = record(inst.urls);
+    const urls = asRecord(inst.urls);
     if (!urls || !Object.keys(urls).length) {
       push('installer.urls', 'must map at least one platform to a public https URL');
     } else {
@@ -1006,7 +1000,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   } else {
     push('installer.type', 'must be npm, uv, or archive');
   }
-  const auth = record(d.auth);
+  const auth = asRecord(d.auth);
   if (!auth) {
     push('auth', 'must be a JSON object');
   } else {
@@ -1019,7 +1013,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     } else if (auth.type === 'terminal') {
       const allowed = [...commonAuth, 'command', 'steps', 'errorPattern', 'stepTimeoutMs', 'browser', 'logoutArgs'];
       for (const key of Object.keys(auth)) if (!allowed.includes(key)) push(`auth.${key}`, 'unknown auth field');
-      if (record(d.transport)?.type !== 'pty-tui') push('auth.type', 'terminal sign-in requires a pty-tui transport');
+      if (asRecord(d.transport)?.type !== 'pty-tui') push('auth.type', 'terminal sign-in requires a pty-tui transport');
       if (!safeAppTransportArgs(auth.command)) push('auth.command', 'must be a list of safe CLI arguments');
       if (!auth.statusArgs && !auth.authFile) push('auth', 'terminal sign-in requires an auth file or status command');
       if (auth.logoutArgs !== undefined && (!safeAppTransportArgs(auth.logoutArgs) || !auth.logoutArgs.length)) {
@@ -1030,7 +1024,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
         || auth.stepTimeoutMs < 100 || auth.stepTimeoutMs > 600000)) {
         push('auth.stepTimeoutMs', 'must be an integer between 100 and 600000');
       }
-      const browser = record(auth.browser);
+      const browser = asRecord(auth.browser);
       if (auth.browser !== undefined && (!browser || Object.keys(browser).some(key => !['allowedOrigins', 'urlPattern'].includes(key))
         || !Array.isArray(browser.allowedOrigins) || !browser.allowedOrigins.length || browser.allowedOrigins.length > 8
         || !browser.allowedOrigins.every(origin => safePublicHttpsOrigin(origin) !== undefined)
@@ -1044,7 +1038,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
         let typedKey = false;
         for (const [index, value] of auth.steps.entries()) {
           const field = `auth.steps[${index}]`;
-          const step = record(value);
+          const step = asRecord(value);
           if (!step || Object.keys(step).some(key => !['waitFor', 'type', 'submit', 'openBrowser'].includes(key))
             || !safeRegexPattern(step.waitFor) || step.submit !== undefined && typeof step.submit !== 'boolean'
             || step.openBrowser !== undefined && step.openBrowser !== true) {
@@ -1052,7 +1046,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
             continue;
           }
           if (step.type !== undefined) {
-            const input = record(step.type);
+            const input = asRecord(step.type);
             if (!input || Object.keys(input).length !== 1 || !(typeof input.text === 'string' && input.text.length <= 256 && !CONTROL_CHARS.test(input.text)
               || typeof input.vault === 'string' && ID_PATTERN.test(input.vault) && (id === undefined || input.vault === id))) {
               push(`${field}.type`, 'must be short literal text or the app’s own vault key');
@@ -1064,7 +1058,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
             }
             browserStep = true;
           }
-          typedKey ||= record(step.type)?.vault !== undefined;
+          typedKey ||= asRecord(step.type)?.vault !== undefined;
           if (index === auth.steps.length - 1 && (step.type !== undefined || step.submit !== undefined || step.openBrowser)) {
             push(field, 'the last step must wait for terminal sign-in confirmation');
           }
@@ -1096,7 +1090,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
           push('auth.expect', 'must be at most 8 expect steps');
         } else {
           for (let i = 0; i < auth.expect.length; i++) {
-            const step = record(auth.expect[i]);
+            const step = asRecord(auth.expect[i]);
             if (!step || !safeRegexPattern(step.match) || typeof step.send !== 'string' || step.send.length > 64) {
               push(`auth.expect[${i}]`, 'must have safe regex match and short send string');
             }
@@ -1107,7 +1101,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       push('auth.type', 'must be none, terminal, browser-url, or device-code');
     }
   }
-  const transport = record(d.transport);
+  const transport = asRecord(d.transport);
   if (!transport) {
     push('transport', 'must be a JSON object');
   } else if (transport.type === 'oneshot-exec') {
@@ -1115,7 +1109,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     if (!safeArgList(transport.args, 32)) push('transport.args', 'must be a list of safe CLI arguments');
     if (!['arg', 'stdin', 'file'].includes(String(transport.promptInput))) push('transport.promptInput', 'must be arg, stdin, or file');
     if (transport.resumeArgs !== undefined && !safeArgList(transport.resumeArgs, 16)) push('transport.resumeArgs', 'must be a list of safe CLI arguments');
-    const out = record(transport.output);
+    const out = asRecord(transport.output);
     if (!out || !['plain', 'json', 'jsonl'].includes(String(out.format))) {
       push('transport.output', 'must specify format plain, json, or jsonl');
     } else {
@@ -1161,7 +1155,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
         push('transport.answers', 'must be at most 8 answer steps');
       } else {
         transport.answers.forEach((value, i) => {
-          const step = record(value);
+          const step = asRecord(value);
           if (!step || Object.keys(step).some(key => key !== 'match' && key !== 'send') || !safeRegexPattern(step.match)
             || typeof step.send !== 'string' || step.send.length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(step.send)) {
             push(`transport.answers[${i}]`, 'must have a safe regex match and a short printable send string');
@@ -1172,7 +1166,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     if (transport.settleMs !== undefined && (typeof transport.settleMs !== 'number' || !Number.isSafeInteger(transport.settleMs) || transport.settleMs < 50 || transport.settleMs > 30000)) {
       push('transport.settleMs', 'must be an integer between 50 and 30000');
     }
-    const out = record(transport.output);
+    const out = asRecord(transport.output);
     if (out?.type === 'persisted-json') {
       if (!safePersistedOutputPath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
       if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
@@ -1198,7 +1192,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     push('transport.type', 'unknown declarative app transport');
   }
   if (transport?.errors !== undefined) {
-    const errs = record(transport.errors);
+    const errs = asRecord(transport.errors);
     if (!errs) push('transport.errors', 'must be an object');
     else for (const [key, pattern] of Object.entries(errs)) {
       if (!['quota', 'loggedOut', 'refused'].includes(key)) push(`transport.errors.${key}`, 'unknown error class');
@@ -1207,7 +1201,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   }
   // Non-secret initial config files written into sandbox home when absent.
   if (d.seedFiles !== undefined) {
-    const seedFiles = record(d.seedFiles);
+    const seedFiles = asRecord(d.seedFiles);
     if (!seedFiles || Object.keys(seedFiles).length > 16) {
       push('seedFiles', 'must be a JSON object with at most 16 entries');
     } else {
@@ -1221,7 +1215,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     }
   }
   if (d.env !== undefined) {
-    const env = record(d.env);
+    const env = asRecord(d.env);
     if (!env || Object.keys(env).length > 32) {
       push('env', 'must be a JSON object with at most 32 entries');
     } else {
@@ -1242,7 +1236,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
 }
 // One adapter entry's schema violations, with fixed rule text. Empty means valid.
 export function adapterErrors(value: unknown, families = bundledModels): RegistryError[] {
-  const a = record(value);
+  const a = asRecord(value);
   if (!a) return [{ field: 'entry', rule: 'must be a JSON object' }];
   const errors: RegistryError[] = [];
   const check = (ok: unknown, field: keyof typeof ADAPTER_RULES) => { if (!ok && !errors.some(error => error.field === field)) errors.push({ field, rule: ADAPTER_RULES[field] }); };
@@ -1279,7 +1273,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
       || primary === undefined && (CATALOG_BACKED_BUILTINS.has(id as string) || originalMigrations.has(id as string)), 'model');
     check(!FIXED_MODEL_BUILTINS.has(id as string) || primary !== undefined, 'model');
     if (promoted) {
-      const config = record(a.declarative);
+      const config = asRecord(a.declarative);
       const trusted = promotedOpenAiConfig(id!);
       const shipped = rawRegistry.adapters.find(adapter => adapter.id === id);
       check(shipped && primary === shipped.model
@@ -1292,13 +1286,13 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   } else if (declarativeInstall && !disabled) {
     check(a.kind === 'model', 'kind');
     check(!modalities || modalities.every(m => m === 'text'), 'modalities');
-    check(primary !== undefined || safeApiPath(record(a.declarative)?.modelsEndpoint), 'model');
+    check(primary !== undefined || safeApiPath(asRecord(a.declarative)?.modelsEndpoint), 'model');
     check(safePublicHttpsUrl(a.signup), 'signup');
     check(hintsValid(a.hints), 'hints');
     check(exactDayValid(a.expires), 'expires');
     check(a.declarativeApp === undefined, 'declarativeApp');
     errors.push(...declarativeErrors(a.declarative));
-    const api = record(a.declarative);
+    const api = asRecord(a.declarative);
     if (api?.catalogModel !== undefined && (primary === undefined || a.models !== undefined)) {
       errors.push({ field: 'declarative.catalogModel', rule: DECLARATIVE_RULES.catalogModel });
     }
@@ -1306,7 +1300,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
       if (api?.[field] !== undefined) errors.push({ field: `declarative.${field}`, rule: 'reserved for migrated receipts' });
     }
   } else if (declarativeAppInstall && !disabled) {
-    const appCfg = record(a.declarativeApp);
+    const appCfg = asRecord(a.declarativeApp);
     const expectedKind = appCfg?.execution === 'delegated' ? 'agent' : 'model';
     check(a.kind === expectedKind, 'kind');
     check(!modalities || modalities.every(m => m === 'text'), 'modalities');
@@ -1321,7 +1315,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
 }
 // One candidate entry's schema violations, with fixed rule text. Empty means valid.
 export function candidateErrors(value: unknown): RegistryError[] {
-  const c = record(value);
+  const c = asRecord(value);
   if (!c) return [{ field: 'entry', rule: 'must be a JSON object' }];
   const errors: RegistryError[] = [];
   const check = (ok: unknown, field: keyof typeof CANDIDATE_RULES) => { if (!ok) errors.push({ field, rule: CANDIDATE_RULES[field] }); };
@@ -1334,7 +1328,7 @@ export function candidateErrors(value: unknown): RegistryError[] {
   check(c.docs === undefined || httpsUrl(c.docs), 'docs');
   check(c.notes === undefined || typeof c.notes === 'string' && c.notes.length <= NOTES_MAX, 'notes');
   if (c.blockedGate !== undefined) {
-    const gate = record(c.blockedGate);
+    const gate = asRecord(c.blockedGate);
     if (!gate) {
       check(false, 'blockedGate');
     } else {
@@ -1365,11 +1359,11 @@ export function candidateErrors(value: unknown): RegistryError[] {
 function decodeLegacyModelRecords(value: unknown): ModelRecord[] {
   if (!Array.isArray(value)) throw new Error('Invalid model records: records must be an array');
   const converted = value.map(row => {
-    const r = record(row);
+    const r = asRecord(row);
     if (!r) return row;
     if (typeof r.score === 'number') return row;
-    const bench = record(r.benchmark);
-    const comp = record(r.competency);
+    const bench = asRecord(r.benchmark);
+    const comp = asRecord(r.competency);
     let score = 0;
     let source: ModelRecord['source'] | undefined;
     if (bench && typeof bench.score === 'number' && typeof bench.reference === 'number') {
@@ -1409,7 +1403,7 @@ function decodeLegacyModelRecords(value: unknown): ModelRecord[] {
 
 export function validateRegistry(value: unknown): Registry {
   const fail = () => { throw new Error('Invalid adapter registry'); };
-  const registry = record(value);
+  const registry = asRecord(value);
   if (!registry || registry.version !== 1 || typeof registry.published !== 'string' || !PUBLISHED_PATTERN.test(registry.published) || !Number.isFinite(Date.parse(registry.published))
     || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
     || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
@@ -1429,9 +1423,9 @@ export function validateRegistry(value: unknown): Registry {
           : bundledModels;
   const skipped = new Set<string>();
   for (const item of registry.adapters as unknown[]) {
-    const entry = record(item);
-    const config = record(entry?.declarativeApp);
-    const transport = record(config?.transport);
+    const entry = asRecord(item);
+    const config = asRecord(entry?.declarativeApp);
+    const transport = asRecord(config?.transport);
     const future = entry?.install === DECLARATIVE_APP_INSTALL && typeof transport?.type === 'string'
       && ID_PATTERN.test(transport.type) && !declarativeAppTransportTypes.has(transport.type);
     // Check the rest of the entry with an inert known transport. Unknown entries
@@ -1445,21 +1439,21 @@ export function validateRegistry(value: unknown): Registry {
   }
   for (const [field, allowed] of [['declarativeMigrations', originalMigrations], ['openAiMigrations', currentMigrations]] as const) {
     if (!(field in registry)) continue;
-    const migrations = record(registry[field]);
+    const migrations = asRecord(registry[field]);
     if (!migrations) return fail();
     for (const [id, config] of Object.entries(migrations)) {
       const adapter = (registry.adapters as Adapter[]).find(entry => entry.id === id);
       if (!allowed.has(id) || declarativeErrors(config).length
-        || (field === 'openAiMigrations') !== Boolean(record(config)?.compatibleApi || record(config)?.freeOfferGate || record(config)?.anonymousGateway)
-        || adapter && (adapter.kind !== 'model' || !safePublicHttpsUrl(adapter.signup ?? (record(config)?.anonymousGateway ? record(config)?.policyUrl : undefined))
+        || (field === 'openAiMigrations') !== Boolean(asRecord(config)?.compatibleApi || asRecord(config)?.freeOfferGate || asRecord(config)?.anonymousGateway)
+        || adapter && (adapter.kind !== 'model' || !safePublicHttpsUrl(adapter.signup ?? (asRecord(config)?.anonymousGateway ? asRecord(config)?.policyUrl : undefined))
           || adapter.model === undefined && !isCatalogBackedAdapter(adapter, registry as unknown as Pick<Registry, 'declarativeMigrations' | 'openAiMigrations'>))) return fail();
     }
   }
   if ('nativeBrowserAuth' in registry) {
-    const entries = record(registry.nativeBrowserAuth);
+    const entries = asRecord(registry.nativeBrowserAuth);
     if (!entries || Object.keys(entries).length > ADAPTERS_MAX) return fail();
     for (const [id, value] of Object.entries(entries)) {
-      const auth = record(value), query = record(auth?.query);
+      const auth = asRecord(value), query = asRecord(auth?.query);
       if (!knownAdapters.has(id) || !auth || Object.keys(auth).some(key => !['url', 'query', 'goal'].includes(key))
         || !safePublicHttpsUrl(auth.url) || new URL(auth.url as string).search || new URL(auth.url as string).hash
         || !hintsValid(auth.goal) || auth.query !== undefined && (!query || Object.keys(query).some(key => !['field', 'pattern', 'only'].includes(key))
@@ -1573,13 +1567,13 @@ export function catalogPolicyErrors(registry: Registry): (RegistryError & { adap
 
 // Local HTTP and terminal UI apps live in the app registry overlay.
 export function validateLegacyRegistry(value: unknown): Registry {
-  const raw = record(value);
+  const raw = asRecord(value);
   if (raw && Object.hasOwn(raw, 'adapterWeights')) {
     throw new Error('Canonical registry must not declare legacy adapterWeights');
   }
   if (raw && Array.isArray(raw.adapters)) {
     for (const item of raw.adapters) {
-      const entry = record(item);
+      const entry = asRecord(item);
       if (entry && (Object.hasOwn(entry, 'tier') || Object.hasOwn(entry, 'weight') || Object.hasOwn(entry, 'modelFamilies'))) {
         throw new Error(`Canonical adapter ${String(entry.id ?? '')} must not declare legacy tier, weight, or modelFamilies fields`);
       }
@@ -1633,14 +1627,14 @@ interface BundledOpenAiRoute {
 
 const routeFile = new URL(packageRegistry ? './registry/openai-routes.json' : '../registry/openai-routes.json', import.meta.url);
 declare const GRUNT_OPENAI_ROUTES: unknown;
-const rawOpenAiRoutes = record(typeof GRUNT_OPENAI_ROUTES !== 'undefined' ? GRUNT_OPENAI_ROUTES : JSON.parse(readFileSync(routeFile, 'utf8')));
+const rawOpenAiRoutes = asRecord(typeof GRUNT_OPENAI_ROUTES !== 'undefined' ? GRUNT_OPENAI_ROUTES : JSON.parse(readFileSync(routeFile, 'utf8')));
 if (!rawOpenAiRoutes) throw new Error('Invalid bundled OpenAI routes');
 const bundledOpenAiRoutes = rawOpenAiRoutes as Record<string, BundledOpenAiRoute>;
 for (const [id, route] of Object.entries(bundledOpenAiRoutes)) {
-  if (!Object.hasOwn(rawRegistry.openAiMigrations ?? {}, id) || !record(route)
+  if (!Object.hasOwn(rawRegistry.openAiMigrations ?? {}, id) || !asRecord(route)
     || Object.keys(route).some(key => !['servedModelAliases', 'quotaPolicy', 'setupNotice'].includes(key))
     || !servedModelAliasesValid(route.servedModelAliases) || !isQuotaPolicy(route.quotaPolicy)
-    || !safePublicHttpsUrl(route.quotaPolicy.documentation) || !record(route.setupNotice)
+    || !safePublicHttpsUrl(route.quotaPolicy.documentation) || !asRecord(route.setupNotice)
     || Object.keys(route.setupNotice).length !== 2 || !hintsValid(route.setupNotice.success) || !hintsValid(route.setupNotice.failure)) {
     throw new Error(`Invalid bundled OpenAI route ${id}`);
   }
