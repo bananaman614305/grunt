@@ -196,7 +196,8 @@ export function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform):
   return Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1];
 }
 
-function defaultHasCommand(binary: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
+/** True when `binary` resolves on PATH (or, for `nvm`, through NVM_DIR) for the given environment and platform. */
+export function defaultHasCommand(binary: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
   if (platform !== 'win32' && binary === 'nvm') {
     const nvmDir = env.NVM_DIR || join(homedir(), '.nvm');
     if (existsSync(join(nvmDir, 'nvm.sh'))) return true;
