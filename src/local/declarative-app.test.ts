@@ -2145,3 +2145,131 @@ process.stdin.on('data', part => {
     await store.close();
   }
 }, 25000);
+
+it.skipIf(!realBwrap || !hasTmux)('Reproduction cli-history-user-turn-1: replays full multi-turn history ending in a user message on Hermes tool and plain turns', async () => {
+  const directory = await makeTemp('grunt-hermes-history-');
+  const installer = { type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' } as const;
+  const adapter: DeclarativeAppAdapter = {
+    id: 'hermes',
+    kind: 'model',
+    tier: 'experimental',
+    weight: 0.01,
+    modalities: ['text'],
+    model: 'upstage/solar-mini-4-5:free',
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer,
+      auth: { type: 'none' },
+      transport: {
+        type: 'pty-tui',
+        args: ['chat', '--cli', '--ignore-rules', '--provider', 'nous', '-m', 'upstage/solar-mini-4-5:free', '--toolsets', 'none'],
+        readyPattern: 'Hermes Agent',
+        promptPattern: '^❯\\s*$',
+        settleMs: 150,
+        submit: 'bracketed-paste',
+        output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+      },
+      seedFiles: { '.hermes/config.yaml': 'model:\n  provider: nous\n' },
+      disclosure: 'Offline Hermes history fixture.',
+      policyUrl: 'https://portal.nousresearch.com/privacy',
+      policyVersion: '2026-12-03',
+      name: 'Hermes Agent CLI',
+      timeoutMs: 15000
+    }
+  };
+  await recordDataSharingConsent(directory, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  const paths = await prepareAppDirectories(adapter.id, directory);
+  await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+  await writeFile(join(paths.pkg, 'hermes'), `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+const apiBase = process.env.NOUS_INFERENCE_BASE_URL;
+process.stdout.write('\\x1b[?2004hHermes Agent\\n❯ ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  const text = match[1].trim();
+  (async () => {
+    if (!apiBase) throw new Error('missing NOUS_INFERENCE_BASE_URL');
+    const res = await fetch(apiBase + '/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'upstage/solar-mini-4-5:free',
+        stream: false,
+        messages: [{ role: 'system', content: 'hermes-sys' }, { role: 'user', content: text }]
+      })
+    });
+    if (res.status !== 200) throw new Error('nous ' + res.status);
+    await res.text();
+    process.stdout.write('\\nANSWER: ok\\n❯ ');
+  })().catch(err => {
+    process.stdout.write('\\nERROR: ' + err.message + '\\n');
+    process.exit(1);
+  });
+});
+`, { mode: 0o755 });
+  await writeAppState(adapter.id, {
+    version: 1,
+    installedAt: new Date().toISOString(),
+    binaryRelPath: 'hermes',
+    installerFingerprint: installerFingerprint(installer)
+  }, directory);
+
+  const upstreamMessages: unknown[][] = [];
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url !== 'https://inference-api.nousresearch.com/v1/chat/completions') return realFetch(input, init);
+    const body = JSON.parse(String(init?.body)) as { messages: unknown[] };
+    upstreamMessages.push(body.messages);
+    return Response.json({ choices: [{ message: { role: 'assistant', content: 'ok' } }] });
+  }));
+
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+  const resumeText = 'Providers are back. Continue where you left off.';
+  const multiTurnMessages = [
+    { role: 'user', content: 'Check x.ts' },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'prior_provider_call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"x.ts"}' } }
+    ] },
+    { role: 'tool', tool_call_id: 'prior_provider_call_1', content: 'ok-data' },
+    { role: 'user', content: resumeText }
+  ];
+  const expectedReplayed = [
+    { role: 'system', content: 'hermes-sys' },
+    { role: 'user', content: 'Check x.ts' },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'g00000001', type: 'function', function: { name: 'read_file', arguments: '{"path":"x.ts"}' } }
+    ] },
+    { role: 'tool', tool_call_id: 'g00000001', content: 'ok-data' },
+    { role: 'user', content: resumeText }
+  ];
+
+  const source = new DeclarativeApp(adapter.id, { directory, adapter: () => adapter, backend: realBwrap! });
+  const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }) });
+  const app = createLocalApp(pool, { cwd: directory });
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    const withTools = await send({ model: 'hermes', tools, messages: multiTurnMessages });
+    expect(withTools.status).toBe(200);
+    const plainMulti = await send({ model: 'hermes', messages: multiTurnMessages });
+    expect(plainMulti.status).toBe(200);
+    const singleTurn = await send({ model: 'hermes', messages: [{ role: 'user', content: 'Say hi' }] });
+    expect(singleTurn.status).toBe(200);
+
+    expect(upstreamMessages).toEqual([
+      expectedReplayed,
+      expectedReplayed,
+      [{ role: 'system', content: 'hermes-sys' }, { role: 'user', content: 'Say hi' }]
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+    await pool.close();
+  }
+}, 25000);

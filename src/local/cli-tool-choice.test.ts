@@ -57,6 +57,91 @@ it.each([false, true])('restores verbatim user text and any prior tool results b
   ]);
 });
 
+it('Reproduction cli-history-user-turn-1: replays multi-turn history ending in a user message while keeping single-turn fast path', async () => {
+  const resumeText = 'Providers are back. Continue where you left off.';
+  const multiTurn: ModelRequest = {
+    ...request,
+    messages: [
+      { role: 'system', content: 'Client system text is handled separately.' },
+      { role: 'user', content: '# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>\nKeep edits minimal.\n</INSTRUCTIONS>' },
+      { role: 'user', content: 'Inspect test.txt and notes.txt' },
+      { role: 'assistant', content: '', tool_calls: [
+        { id: 'call_alpha_long_id', type: 'function', function: { name: 'read_file', arguments: '{"path":"test.txt"}' } }
+      ] },
+      { role: 'assistant', content: '', tool_calls: [
+        { id: 'call_beta_long_id', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } }
+      ] },
+      { role: 'tool', content: 'alpha body', tool_call_id: 'call_alpha_long_id' },
+      { role: 'tool', content: 'beta body', tool_call_id: 'call_beta_long_id' },
+      { role: 'user', content: `<environment_context>\ncwd: /tmp\n</environment_context>\n${resumeText}` }
+    ]
+  };
+
+  const conversation = cliConversation(multiTurn, resumeText);
+  expect(conversation).toBeDefined();
+
+  const system = { role: 'system', content: 'Native CLI system prompt' };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ choices: [] }));
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    conversation
+  }, AbortSignal.timeout(5000), async base => {
+    const response = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ model: request.model, messages: [system, { role: 'user', content: conversation!.marker }] })
+    });
+    expect(response.status).toBe(200);
+  }, fetcher);
+
+  const body = JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body));
+  expect(body.messages).toEqual([
+    system,
+    { role: 'user', content: 'Inspect test.txt and notes.txt' },
+    { role: 'assistant', content: '', tool_calls: [
+      { id: 'g00000001', type: 'function', function: { name: 'read_file', arguments: '{"path":"test.txt"}' } },
+      { id: 'g00000002', type: 'function', function: { name: 'read_file', arguments: '{"path":"notes.txt"}' } }
+    ] },
+    { role: 'tool', content: 'alpha body', tool_call_id: 'g00000001' },
+    { role: 'tool', content: 'beta body', tool_call_id: 'g00000002' },
+    { role: 'user', content: resumeText }
+  ]);
+
+  // Single-turn requests (even with system or stripped harness envelopes) keep the direct fast path.
+  const singleTurn: ModelRequest = {
+    ...request,
+    messages: [
+      { role: 'system', content: 'System prompt' },
+      { role: 'user', content: '# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>\nRules.\n</INSTRUCTIONS>' },
+      { role: 'user', content: '<environment_context>\ncwd: /tmp\n</environment_context>' },
+      { role: 'user', content: 'Plain single-turn question' }
+    ]
+  };
+  expect(cliConversation(singleTurn, 'Plain single-turn question')).toBeUndefined();
+  expect(cliConversation(singleTurn, 'Plain single-turn question', true)).toEqual({
+    marker: expect.any(String),
+    messages: [{ role: 'user', content: 'Plain single-turn question' }]
+  });
+
+  // Envelope-only history falls back safely instead of producing an empty message list.
+  const envelopeOnly: ModelRequest = {
+    ...request,
+    messages: [
+      { role: 'user', content: '# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>\nRules.\n</INSTRUCTIONS>' },
+      { role: 'user', content: '<environment_context>\ncwd: /tmp\n</environment_context>' }
+    ]
+  };
+  expect(cliConversation(envelopeOnly, 'fallback prompt')).toBeUndefined();
+  expect(cliConversation(envelopeOnly, 'fallback prompt', true)).toEqual({
+    marker: expect.any(String),
+    messages: [{ role: 'user', content: 'fallback prompt' }]
+  });
+});
+
 it('captures split-chunk SSE usage, injects stream_options.include_usage, and ignores malformed SSE chunks', async () => {
   const seenUsage: unknown[] = [];
   const sseBody = [
