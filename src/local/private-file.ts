@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } fr
 import { chmod, link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -371,38 +371,54 @@ export async function ensurePrivateDirectory(
   } = {}
 ): Promise<void> {
   const message = options.message ?? 'Unsafe private directory';
-  if (options.canonical && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(directory)) {
-    throw new Error(message);
-  }
   const configured = resolve(directory);
-  if (options.create && options.canonical) {
+  if (options.canonical) {
+    const parsedRoot = isAbsolute(directory) ? parse(directory).root : undefined;
+    let cursor = parsedRoot ?? process.cwd();
+    const cursorHeadStat = await lstat(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!cursorHeadStat.isDirectory() || cursorHeadStat.isSymbolicLink()) {
+      throw new Error(message);
+    }
+    const actualStart = await realpath(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actualStart, cursor)) {
+      throw new Error(message);
+    }
+    const remainder = parsedRoot !== undefined ? directory.slice(parsedRoot.length) : directory;
+    const segments = remainder.split(/[\\/]+/).filter(part => part.length > 0 && part !== '.');
     const missing: string[] = [];
-    let probe = configured;
-    let ancestorStat: Stats;
-    for (;;) {
+    for (const part of segments) {
+      if (part === '..') {
+        if (missing.length > 0) throw new Error(message);
+        cursor = dirname(cursor);
+        continue;
+      }
+      if (missing.length > 0) {
+        missing.push(part);
+        continue;
+      }
+      const next = join(cursor, part);
+      let nextStat: Stats;
       try {
-        ancestorStat = await lstat(probe);
-        break;
+        nextStat = await lstat(next);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          const parent = dirname(probe);
-          if (parent === probe) throw new Error(message, { cause: error });
-          missing.push(basename(probe));
-          probe = parent;
+          if (!options.create) throw error;
+          missing.push(part);
           continue;
         }
         throw new Error(message, { cause: error });
       }
+      if (!nextStat.isDirectory() || nextStat.isSymbolicLink()) {
+        throw new Error(message);
+      }
+      cursor = next;
     }
-    if (!ancestorStat.isDirectory() || ancestorStat.isSymbolicLink()) {
+    const actualAncestor = await realpath(cursor).catch(error => { throw new Error(message, { cause: error }); });
+    if (!sameCanonicalPath(actualAncestor, cursor)) {
       throw new Error(message);
     }
-    const actualAncestor = await realpath(probe).catch(error => { throw new Error(message, { cause: error }); });
-    if (!sameCanonicalPath(actualAncestor, probe)) {
-      throw new Error(message);
-    }
-    let step = probe;
-    for (const segment of missing.reverse()) {
+    let step = cursor;
+    for (const segment of missing) {
       step = join(step, segment);
       try {
         await mkdir(step, { mode: 0o700 });

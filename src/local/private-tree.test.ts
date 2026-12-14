@@ -1,6 +1,6 @@
 import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import {
   ensurePrivateDirectory,
@@ -35,6 +35,7 @@ it('enforces canonical private directories, private SQLite sidecars, single-link
   root = await mkdtemp(join(tmpdir(), 'private-primitives-'));
   const realDir = join(root, 'real');
   await ensurePrivateDirectory(realDir, { create: true });
+  await ensurePrivateDirectory(relative(process.cwd(), realDir), { create: true, canonical: true });
   await syncDirectory(realDir);
 
   const aliasParent = join(root, 'alias');
@@ -42,6 +43,8 @@ it('enforces canonical private directories, private SQLite sidecars, single-link
   await expect(ensurePrivateDirectory(join(aliasParent, 'child'), { create: true, canonical: true, message: 'non-canonical' }))
     .rejects.toThrow('non-canonical');
   await expect(ensurePrivateDirectory(`${aliasParent}/../escaped`, { create: true, canonical: true, message: 'non-canonical' }))
+    .rejects.toThrow('non-canonical');
+  await expect(ensurePrivateDirectory(`${aliasParent}/../real`, { canonical: true, message: 'non-canonical' }))
     .rejects.toThrow('non-canonical');
   expect(await readdir(realDir)).toEqual([]);
   await expect(stat(join(root, 'escaped'))).rejects.toMatchObject({ code: 'ENOENT' });
