@@ -1,3 +1,4 @@
+import { localLimitDetail } from './source-contract.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { Sources } from './source.js';
 
@@ -36,16 +37,11 @@ const errorDescriptions: Record<NonNullable<DiagnosticEvent['errorCode']>, strin
   cancelled: 'Request was cancelled'
 };
 
-const localLimitDescriptions = {
-  local_pacing: 'Grunt paced this route locally; not provider quota',
-  local_busy: 'Route was busy with another Grunt request; not provider quota'
-} as const;
-
 function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
   const { errorCode, failureReason, streamCause, httpStatus, networkCode, errorName, exitCode } = event;
   const description = failureReason === 'deadline' && errorCode === 'timeout'
     ? firstTokenAt == null ? 'First-output deadline elapsed' : 'Output idle deadline elapsed'
-    : failureReason === 'local_pacing' || failureReason === 'local_busy' ? localLimitDescriptions[failureReason]
+    : failureReason === 'local_pacing' || failureReason === 'local_busy' ? localLimitDetail(failureReason)
     : errorCode ? errorDescriptions[errorCode] : event.outcome === 'failed' ? 'Request failed' : null;
   if (description === null) return null;
   const detail = [failureReason, streamCause, httpStatus === undefined ? undefined : `HTTP ${httpStatus}`,
@@ -198,7 +194,7 @@ export async function observeDaemon(sources: Sources, limit: number, runtime: Ob
   const completed = [...finishes.values()].reverse().sort((a, b) => b.at - a.at)
     .filter(event => !activeIds.has(event.requestId)).slice(0, limit)
     .map(event => observeRequest(recent.get(event.requestId)!, at));
-  const status = sources.status(false);
+  const status = sources.status();
   return {
     version: 1, observedAt: at,
     poolState: status.poolState ?? 'idle',

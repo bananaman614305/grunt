@@ -467,6 +467,8 @@ it.each([false, true])('returns HTTP 429 with earliest retry when all candidates
 it('substitutes fresh user images on text-only routes while keeping pixels for vision routes and requiring vision for system images', async () => {
   const { a, b, sources } = routed();
   const app = createLocalApp(sources);
+  expect(sources.dispatchEligible(a.id, { ...request, requireImage: true })).toBe(false);
+  expect(sources.dispatchEligible(b.id, { ...request, requireImage: true })).toBe(true);
   const imagePayload = { ...request, messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }] };
   const systemImagePayload = { ...request, messages: [{ role: 'system', content: [{ type: 'text', text: 'ref' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }, { role: 'user', content: 'describe' }] };
   // First turn binds the task to text-only opencode (a).

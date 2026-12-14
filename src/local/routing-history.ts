@@ -176,8 +176,6 @@ export function generalHold(value?: RoutingBackoff): RoutingBackoff | undefined 
   const { tool: _tool, ...general } = value;
   return general;
 }
-// A tool-only row keeps the original top-level shape for older readers. In a
-// mixed row the top-level fields always describe the general hold.
 function combineHolds(general: RoutingBackoff | undefined, tool: Hold): RoutingBackoff;
 function combineHolds(general: RoutingBackoff, tool?: Hold): RoutingBackoff;
 function combineHolds(general?: RoutingBackoff, tool?: Hold): RoutingBackoff | undefined;
@@ -223,7 +221,7 @@ export function afterRoutingSuccess(value: RoutingBackoff, generalAt: number, to
   if (general && (verified ? generalAt >= general.at : generalAt > general.at)) general = undefined;
   return combineHolds(general, tool && (verified ? toolsAt < tool.at : toolsAt <= tool.at) ? tool : undefined);
 }
-export function nextRoutingBackoff(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number, _toolProbe = false, admittedAt = at): RoutingBackoff {
+export function nextRoutingBackoff(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number, admittedAt = at): RoutingBackoff {
   const general = generalHold(previous);
   const tool = toolHold(previous);
   if (toolFailureSignature(routingFailureSignature(error))) {
@@ -271,7 +269,6 @@ function performanceValue(raw: unknown): RoutingPerformance | undefined {
     bandit = value.bandit;
   } else if (Number.isSafeInteger(value.samples) && Number(value.samples) >= 1 && Number(value.samples) <= 1000
     && typeof value.reliability === 'number' && Number.isFinite(value.reliability) && value.reliability >= 0 && value.reliability <= 1) {
-    // Legacy rows written before Thompson bandit fields existed hydrate wins/losses without inventing speed.
     const n = Math.min(3, Number(value.samples));
     bandit = { wins: n * value.reliability, losses: n * (1 - value.reliability), speedCount: 0, logTtft: 0, logTps: 0 };
   }
@@ -294,7 +291,6 @@ function backoffValue(raw: unknown): RoutingBackoff | undefined {
     && (nested.trials === undefined || Number.isSafeInteger(nested.trials) && Number(nested.trials) > 0 && Number(nested.trials) <= 1000)
     ? { at: nested.at, until: nested.until, streak: Number(nested.streak), ...(nested.trials === undefined ? {} : { trials: Number(nested.trials) }) } : undefined;
   const parsed: RoutingBackoff = { ...(tool ? { tool } : {}), code: value.code as ErrorCode, signature: value.signature as string, streak: Number(value.streak), at: value.at as number, until: value.until as number, ...(value.quotaUntil !== undefined ? { quotaUntil: value.quotaUntil as number } : {}), ...(Number.isSafeInteger(value.trials) && Number(value.trials) > 0 && Number(value.trials) <= 1000 ? { trials: Number(value.trials) } : {}) };
-  // Earlier rows did not distinguish a provider reset from a locally invented quota delay.
   if (value.v !== BACKOFF_VERSION && parsed.code === 'quota') {
     // The merged deadline is a maximum. Only a deadline beyond the quota component
     // proves a separate general hold. A nested tool hold has its own deadline.
@@ -304,15 +300,11 @@ function backoffValue(raw: unknown): RoutingBackoff | undefined {
     const independent: RoutingBackoff = { ...rest, code: kind === 'timeout' || kind === 'refused' ? kind : 'upstream' };
     return value.v === 2 ? independent : normalizedBackoff(independent);
   }
-  // Rows from before short benches carry no version and are normalized on every read.
   return value.v === 2 || value.v === BACKOFF_VERSION ? parsed : normalizedBackoff(parsed);
 }
 
 const BACKOFF_VERSION = 3;
 const backoffRow = (value: RoutingBackoff) => JSON.stringify({ ...value, v: BACKOFF_VERSION });
-// Rows written by older versions can hold a retirement or a bench of hours or days (for example a
-// quota hold that ran to an account allowance reset). Read them as one short bench from when they
-// were recorded, with no retirement trials.
 export function normalizedBackoff(value: RoutingBackoff): RoutingBackoff {
   const cap = (hold: Hold): Hold => holdFields({ at: hold.at, streak: hold.streak, until: Math.min(hold.until, hold.at + MAX_BENCH_SECONDS * 1000) });
   const { trials: _trials, tool, quotaUntil, ...rest } = value;
@@ -490,7 +482,7 @@ export class RoutingHistory {
       return result;
     }));
   }
-  failure(source: string, error: SourceError, seconds: number, adaptive: boolean, now: number, toolProbe = false, admittedAt = now): Promise<RoutingBackoff> {
+  failure(source: string, error: SourceError, seconds: number, adaptive: boolean, now: number, admittedAt = now): Promise<RoutingBackoff> {
     if (!identifier.test(source) || !backoffCodes.has(error.code) || !validTime(now) || !validTime(admittedAt) || !Number.isFinite(seconds) || seconds < 0 || seconds > 32 * 86400) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const row = (await tx.execute({ sql: 'SELECT value FROM routing_backoff WHERE source=?', args: [source] })).rows[0];
@@ -509,7 +501,7 @@ export class RoutingHistory {
           return { code: error.code, signature: routingFailureSignature(error), streak: 1, at: now, until: now };
         }
       }
-      const value = nextRoutingBackoff(old, error, seconds, adaptive, now, toolProbe, admittedAt);
+      const value = nextRoutingBackoff(old, error, seconds, adaptive, now, admittedAt);
       await tx.execute({ sql: 'INSERT INTO routing_backoff(source,value,at) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, backoffRow(value), Math.max(value.at, value.tool?.at ?? 0)] });
       await tx.execute('DELETE FROM routing_backoff WHERE rowid NOT IN (SELECT rowid FROM routing_backoff ORDER BY at DESC LIMIT 100)');
       return value;

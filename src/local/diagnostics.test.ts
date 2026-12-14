@@ -453,6 +453,8 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   }
   expect(provider.available).not.toHaveBeenCalled(); expect(provider.complete).not.toHaveBeenCalled();
   expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=99999')).status).toBe(400);
+  vi.spyOn(value, 'list').mockRejectedValueOnce(new Error('storage failure'));
+  expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events')).status).toBe(503);
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'good', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }], stream: false }) });
   expect(response.status).toBe(200); const id = response.headers.get('x-grunt-request-id'); expect(id).toMatch(/^[a-f0-9-]{36}$/);
   const trace = await app.request('http://127.0.0.1:8788/v1/diagnostics/traces/' + id); expect((await trace.json()).events).toHaveLength(6);

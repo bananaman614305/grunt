@@ -201,7 +201,8 @@ it('adds a provider to the running daemon with the same unit and runtime', async
       approveDataSharing: async () => ({ approved: ['antseed-vikey'], skipped: [] })
     });
     expect((await sources()).some(source => source.id === 'antseed-vikey')).toBe(true);
-    expect(completion).not.toHaveBeenCalled();
+    expect(completion).toHaveBeenCalledOnce();
+    expect(completion.mock.calls[0]![0]).toMatchObject({ model: 'antseed-vikey', tools: [] });
     expect(fixture.spawn.mock.calls.map(([, args]) => args)).toEqual([['--user', 'show-environment']]);
     expect(fixture.copy).not.toHaveBeenCalled();
     expect(await readFile(unit, 'utf8')).toBe(original);

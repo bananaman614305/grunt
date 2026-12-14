@@ -1,3 +1,4 @@
+import { DiagnosticInputError } from './diagnostic-types.js';
 import type { Client, InValue, Transaction } from '@libsql/client';
 import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary } from './diagnostic-types.js';
 
@@ -193,7 +194,7 @@ export async function readDiagnosticLosses(db: Client) {
 
 export async function readDiagnosticMetrics(db: Client | undefined, streamId: string | null, options: { since?: number; until?: number }, now: number): Promise<DiagnosticMetrics> {
   const until = options.until ?? now, since = options.since ?? until - 86400000;
-  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since > until || until > now) throw new Error('Invalid diagnostic metrics window');
+  if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since > until || until > now) throw new DiagnosticInputError('Invalid diagnostic metrics window');
   const alignedSince = hour(since), alignedUntil = Math.ceil(until / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNOSTIC_METRIC_HOUR_MS;
   const result: DiagnosticMetrics = { version: 1, streamId, window: { since, until, alignedSince, alignedUntil },
     coverage: { startedAt: null, retainedFrom: null, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: !!db, droppedEvents: 0, persistentDroppedEvents: 0 },

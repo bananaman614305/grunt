@@ -244,7 +244,6 @@ export class SourceAvailability {
     }
   }
 
-  /** Run or join a shared metadata read without mutating `SourceStatus`. */
   readMetadata(source: Source, options?: ReadMetadataOptions): Promise<MetadataReadResult> {
     return this.runSharedRead(
       source.id,
@@ -261,7 +260,6 @@ export class SourceAvailability {
     );
   }
 
-  /** Run or join a shared read-only metadata availability probe for `source`. */
   async probeMetadata(source: Source, options?: ProbeMetadataOptions): Promise<boolean> {
     options?.signal?.throwIfAborted();
     if (this.closed) throw new SourceError('cancelled', 'Source metadata checks stopped');
@@ -284,7 +282,6 @@ export class SourceAvailability {
     }
   }
 
-  /** Run or join a shared explicit health probe (`health:${source.id}`) for `source`. */
   async probeHealth(source: Source, options?: ProbeHealthOptions): Promise<boolean> {
     options?.signal?.throwIfAborted();
     if (this.closed) throw new SourceError('cancelled', 'Source metadata checks stopped');
@@ -344,7 +341,6 @@ export class SourceAvailability {
   }
   isChecking(id: string) { return this.checking.has(id); }
 
-  /** Acquire the exclusive per-source proof-check slot, returning undefined if busy or closed. */
   async runExclusiveProof<T>(id: string, run: () => Promise<T>): Promise<T | undefined> {
     if (this.closed || this.checking.has(id)) return undefined;
     this.checking.add(id);

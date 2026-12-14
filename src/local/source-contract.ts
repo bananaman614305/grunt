@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
-import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+import type { diagnosticErrors, SafeDiagnosticMetadata } from './diagnostic-types.js';
 
-export type ErrorCode = 'not_installed' | 'logged_out' | 'quota' | 'timeout' | 'upstream' | 'refused' | 'cancelled';
+export type ErrorCode = typeof diagnosticErrors[number];
 
 export type ProviderFailureCause =
   | 'transient'
@@ -58,6 +58,46 @@ export class PoolExhaustedError extends SourceError {
     this.failureCause = options.terminal ? 'exhausted' : 'transient';
     this.requestRefusedRoutes = options.requestRefusedRoutes ?? [];
   }
+}
+
+export function poolExhausted(message: string, terminal: boolean, requestRefusedRoutes: readonly string[],
+  retryAfter?: number, diagnostics?: SafeDiagnosticMetadata, cause?: SourceError) {
+  const result = new PoolExhaustedError(message, {
+    terminal, requestRefusedRoutes,
+    ...(retryAfter === undefined ? {} : { retryAfter }),
+    ...(diagnostics && { diagnostics }),
+    ...(cause && { code: cause.code }),
+    ...(cause?.output === undefined ? {} : { output: cause.output })
+  });
+  if (cause) {
+    copyRetryMetadata(cause, result);
+    if (cause instanceof PoolExhaustedError && cause.failureCause) result.failureCause = cause.failureCause;
+  }
+  return result;
+}
+
+function copyRetryMetadata(from: SourceError, to: SourceError) {
+  if (from.retryReason) to.retryReason = from.retryReason;
+  if (from.rateLimited) to.rateLimited = true;
+  if (from.replay) to.replay = from.replay;
+  if (isProviderDeadlineFailure(from)) markProviderDeadlineFailure(to);
+}
+
+export function withSkippedRoutes(error: SourceError, skipped: Map<string, RouteSkip>) {
+  const pool = error instanceof PoolExhaustedError;
+  const details = error.message.includes(NO_TOOL_SOURCE) ? '' : [...skipped].map(([id, skip]) => `${id} (${skip.detail})`).join(', ');
+  const refused = [...new Set([
+    ...(error.requestRefusedRoutes ?? []),
+    ...[...skipped].filter(([, skip]) => skip.refusedRequest).map(([id]) => id)
+  ])];
+  if (!details && !(pool && refused.length)) return error;
+  const message = details ? `${error.message}${pool ? '' : '.'} Routes skipped: ${details}.` : error.message;
+  if (pool) return poolExhausted(message, error.terminal, refused, error.retryAfter, error.diagnostics, error);
+  const result = new SourceError(error.code, message, error.retryAfter, error.output, error.diagnostics);
+  if (error.failureCause) result.failureCause = error.failureCause;
+  if (refused.length) result.requestRefusedRoutes = refused;
+  copyRetryMetadata(error, result);
+  return result;
 }
 
 // Log label for a failure: Grunt's own pacing or busy guard is named as such instead of 'quota'.
@@ -1116,6 +1156,7 @@ export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
   // Optional maximum serialized request payload size in UTF-8 bytes accepted by this route.
+  acceptanceTimeoutMs?: number | undefined;
   maxRequestBytes?: number | undefined;
   // Optional verified input-token ceiling used as a conservative automatic-routing guard.
   maxInputTokens?: number | undefined;
