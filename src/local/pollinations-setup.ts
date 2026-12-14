@@ -11,8 +11,9 @@ import type { PollinationsGrant } from './pollinations.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { matchApiKeyCredential } from './setup-squire.js';
 import { SourceError } from './source-contract.js';
-import { isApiKeyFieldName, readVaultGrant, writeVaultEntry } from './vault.js';
+import { readVaultGrant, writeVaultEntry } from './vault.js';
 
 export const POLLINATIONS_STORE = { service: 'pollinations', label: 'grunt-free-pollinations', api_hosts: ['gen.pollinations.ai'], auth_shape: 'bearer' };
 // A fresh name per attempt: an earlier key keeps its name but its value is gone.
@@ -45,15 +46,11 @@ export interface PollinationsSetupOptions {
 }
 const failure = (cause?: unknown) => new Error('Pollinations free signup or key guard verification did not complete; rerun usegrunt setup', cause !== undefined ? { cause } : undefined);
 const foregroundNeeded = () => new Error('Pollinations needs foreground setup; run usegrunt setup to verify or reconnect access');
-const eligible = (credential: Credential) => credential.service?.trim().toLowerCase() === 'pollinations'
+const eligible = (credential: Credential) =>
+  matchApiKeyCredential(credential, 'pollinations') !== undefined
   // Squire's egress grant selects its upstream from the first allowed host.
   // A matching service label alone cannot bind an opaque grant to this API.
-  && Array.isArray(credential.allowed_hosts) && credential.allowed_hosts[0] === POLLINATIONS_STORE.api_hosts[0]!
-  // Summary metadata exposes auth_strategy, not the capture-time auth_shape.
-  // Older summaries may leave it unset; reject every explicit non-key strategy.
-  && (credential.auth_strategy == null || credential.auth_strategy === 'api_key')
-  && Array.isArray(credential.field_names)
-  && credential.field_names.some(field => isApiKeyFieldName(field, 'pollinations'));
+  && Array.isArray(credential.allowed_hosts) && credential.allowed_hosts[0] === POLLINATIONS_STORE.api_hosts[0]!;
 const owned = (credential: Credential) => (credential.label ?? credential.name)?.trim().toLowerCase() === POLLINATIONS_STORE.label;
 
 export async function setupPollinations(options: PollinationsSetupOptions): Promise<'reused' | void> {

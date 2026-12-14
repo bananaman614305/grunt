@@ -1,19 +1,18 @@
-import { executeOpenAiHttpCompletion, openAiHttpFailure } from './http-completion.js';
+import { executeOpenAiHttpCompletion, hasNonZeroCostKeys, hasNonZeroMonetaryField, openAiHttpFailure, throwEmbeddedHttpError } from './http-completion.js';
 import { providerLiveness } from './provider-liveness.js';
 import { bundledRuntimeRegistry, type Registry } from '../registry.js';
 import { observeAccountAvailable, diagnosticFetch } from './diagnostic-types.js';
-import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { assertFreshReceipt, createVaultReceiptStore, RECEIPT_MAX_AGE_MS, validatePinnedProviderGrant, type ProviderGrant } from './provider-grant.js';
 import { credentialFingerprint } from './vault.js';
 import { abortable, readBoundedJson, ResponseTooLarge } from './http-transport.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
+import { quotaBodyDelay, readQuotaError } from './quota-timing.js';
 import { catalogModelOrder } from './model-catalog.js';
 import { modelKey, noteLiveOffers } from '../model-gate.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
-import { clampMaxTokens, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal, rateLimit } from './source-contract.js';
-import { hasNonZeroMonetaryField, servesEnoughContext } from './declarative-api.js';
+import { observeAvailabilityFailure } from './provider-error.js';
+import { clampMaxTokens, extractCatalogTokenLimits, stripReasoningHistory, upstreamToolChoice, SourceError, requestRefusal } from './source-contract.js';
+import { servesEnoughContext } from './declarative-api.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source } from './source-contract.js';
 
@@ -239,7 +238,6 @@ export class BeatAPI implements Source {
     const liveness = providerLiveness();
     const signal = AbortSignal.any([caller, this.shutdown.signal, ...(liveness ? [] : [AbortSignal.timeout(this.options.timeout ?? 180000)])]);
     let awaitingInferenceResponse = false;
-    let streamFailure: SafeDiagnosticMetadata | undefined;
     try {
       signal.throwIfAborted(); if (![this.id, 'grunt'].includes(request.model) || request.imageInput) throw new SourceError('refused', 'BeatAPI requires its pinned free route and cannot accept images');
       if (request.tools.some(tool => tool.type !== 'function')) throw requestRefusal('BeatAPI supports function tools only', 'request_tools');
@@ -329,21 +327,22 @@ export class BeatAPI implements Source {
               stream: { maxBytes: 2 * 1024 * 1024 },
               jsonLimit: 2 * 1024 * 1024,
               event: chunk => {
-                const usage = obj(chunk.usage);
-                charged ||= ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0);
+                charged ||= hasNonZeroCostKeys(obj(chunk.usage));
                 if (Array.isArray(chunk.choices) && chunk.choices.some(choice => obj(obj(choice).delta).function_call != null)) invalidCalls(responseStatus);
               },
               body: body => {
-                if (hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal('BeatAPI refused the prompt');
-                const errCode = obj(body.error).code;
-                if (errCode === 429 || errCode === '429') {
-                  awaitingInferenceResponse = false;
-                  const retry = Math.max(httpRetryDelay(responseHeaders!, 429) ?? 0, quotaBodyDelay(body) ?? 0) || undefined;
-                  this.next = retry === undefined ? 0 : this.now() + retry * 1000;
-                  throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', retry, undefined, { httpStatus: 200, failureReason: 'response_body' }));
+                if (body.error == null) {
+                  throw new SourceError('upstream', 'BeatAPI did not return a completion stream', undefined, undefined, { httpStatus: responseStatus, failureReason: 'response_body' });
                 }
-                const message = body.error == null ? 'BeatAPI did not return a completion stream' : 'BeatAPI returned an upstream error in HTTP 200 response';
-                throw new SourceError('upstream', message, undefined, undefined, { httpStatus: responseStatus, failureReason: 'response_body' });
+                throwEmbeddedHttpError('BeatAPI', body, {
+                  headers: responseHeaders,
+                  httpStatus: responseStatus,
+                  includeBodyQuotaDelay: true,
+                  onRateLimit: retry => {
+                    awaitingInferenceResponse = false;
+                    this.next = retry === undefined ? 0 : this.now() + retry * 1000;
+                  }
+                });
               }
             }
           }, caller, this.shutdown.signal, undefined, { signal, touch() {}, clear() {} });
@@ -363,9 +362,6 @@ export class BeatAPI implements Source {
           }
           if (error instanceof SourceError && error.diagnostics?.failureReason === 'completion_model') {
             throw new SourceError('upstream', 'BeatAPI returned an unverified free model identity', undefined, undefined, error.diagnostics);
-          }
-          if (error instanceof SourceError && error.diagnostics?.failureReason) {
-            streamFailure = error.diagnostics;
           }
           throw error;
         } finally {
@@ -391,8 +387,7 @@ export class BeatAPI implements Source {
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'BeatAPI request cancelled during shutdown');
       if (signal.aborted) throw new SourceError('timeout', 'BeatAPI request timed out');
       if (error instanceof SourceError) throw error;
-      const message = streamFailure?.failureReason === 'completion_model' ? 'BeatAPI returned an unverified free model identity' : 'BeatAPI request failed';
-      throw new SourceError('upstream', message, undefined, undefined, streamFailure);
+      throw new SourceError('upstream', 'BeatAPI request failed');
     }
   }
   async close() { this.shutdown.abort(); this.metadata.close(); await Promise.allSettled([...this.pending]); }

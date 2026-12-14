@@ -1,4 +1,5 @@
 import { ensurePrivateDirectory } from './private-file.js';
+import { runSafeGit } from './git.js';
 import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { constants } from 'node:fs';
@@ -70,16 +71,22 @@ async function ensureHermes(directory: string, signal: AbortSignal) {
   await ensurePrivateDirectory(directory, { create: true, message: withRunHint('Nous installation needs a private Grunt configuration directory.', privateDirFixCommand(directory), 'usegrunt add nous') });
   const stage = await mkdtemp(join(directory, '.nous-client-'));
   try {
+    const gitOptions = {
+      binary: git,
+      cwd: stage,
+      signal,
+      timeoutMs: 420_000,
+      maxBufferBytes: 1024 * 1024,
+      isolatedConfig: true,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8' }
+    } as const;
+    await runSafeGit(['init', '--quiet'], gitOptions);
+    await runSafeGit(['fetch', '--quiet', '--no-tags', '--depth=1', 'https://github.com/NousResearch/hermes-agent.git', hermesRevision], gitOptions);
+    await runSafeGit(['checkout', '--quiet', '--detach', hermesRevision], gitOptions);
     const run = (command: string, args: string[], env: NodeJS.ProcessEnv = {}) => exec(command, args, {
       cwd: stage, signal, timeout: 420_000, maxBuffer: 1024 * 1024,
-      env: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_CONFIG_SYSTEM: '/dev/null', GIT_TERMINAL_PROMPT: '0', ...env
-      }
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', ...env }
     });
-    await run(git, ['init', '--quiet']);
-    await run(git, ['fetch', '--quiet', '--no-tags', '--depth=1', 'https://github.com/NousResearch/hermes-agent.git', hermesRevision]);
-    await run(git, ['checkout', '--quiet', '--detach', hermesRevision]);
     // This Hermes extra adds only aiohttp, which the official proxy requires.
     await run(uv, ['sync', '--no-config', '--frozen', '--no-dev', '--no-install-project', '--extra', 'homeassistant', '--python', '3.11'], {
       UV_PROJECT_ENVIRONMENT: join(stage, 'venv'),

@@ -142,6 +142,26 @@ it.each([[seller, 'address', 720], [seller, 'stake_required', undefined], ['othe
   }
 );
 
+it('forwards tool_choice and rejects oversized JSON bodies in AntseedVikey', async () => {
+  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(Response.json({
+      model: vik,
+      choices: [{ finish_reason: 'tool_calls', message: { content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] } }]
+    }, { headers: priceHeaders }))
+    .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'content-length': String(2 * 1024 * 1024) } }))
+    .mockResolvedValueOnce(Response.json(quote()))
+    .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { ...priceHeaders, 'content-length': String(5 * 1024 * 1024) } }));
+  const source = new AntseedVikey({ fetcher });
+  const reply = await source.complete({ ...req, tools: [tool], expectedFunctionCall: { name: 'read_file' } }, signal);
+  expect(reply.calls).toEqual([{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]);
+  const sentBody = JSON.parse(String(fetcher.mock.calls[1]![1]?.body));
+  expect(sentBody.tool_choice).toEqual({ type: 'function', function: { name: 'read_file' } });
+  await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'upstream' });
+  await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'response_body' } });
+});
+
 it('uses a validated Kilo model pool in setup and inference when Particle is absent', async () => {
   const promoted = 'example/promoted:free';
   const feed = structuredClone(rawKiloRegistry);

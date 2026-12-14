@@ -6,7 +6,7 @@ import type { AppSandboxPaths, SandboxBackend } from './app-sandbox.js';
 import { cliConversation, withCliToolChoice } from './cli-tool-choice.js';
 import type { CliConversation } from './cli-tool-choice.js';
 import type { ProviderPtyTurnContext, ProviderRuntimeHook } from './declarative-app-hook.js';
-import { withHermesProfileConfig } from './mcp-tool-proxy.js';
+import { HERMES_MCP_TOOL_PREFIX, withHermesProfileConfig } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { terminalPasteText } from './multiplexer.js';
 import { addUsageCounts } from './source-contract.js';
@@ -14,7 +14,7 @@ import type { UsageCounts } from './source-contract.js';
 
 export const HERMES_FREE_MODEL = 'upstage/solar-mini-4-5:free';
 export const HERMES_NOUS_API = 'https://inference-api.nousresearch.com/v1';
-export const HERMES_TOOL_PREFIX = 'mcp__grunt__';
+export const HERMES_TOOL_PREFIX = HERMES_MCP_TOOL_PREFIX;
 
 export function usesHermesNousRoute(adapter: DeclarativeAppAdapter): boolean {
   const { installer, transport } = adapter.declarativeApp;

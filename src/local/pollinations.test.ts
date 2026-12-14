@@ -13,6 +13,7 @@ import type { ModelRequest } from './source.js';
 import { clampMaxTokens } from './source-contract.js';
 import { withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
+import { withProviderLiveness } from './provider-liveness.js';
 
 const paths: string[] = [], sources: Pollinations[] = [];
 const access = { base_url: `https://trusty-squire-api.fly.dev/v1/egress/g_${'a'.repeat(24)}`, token: 'synthetic-squire-backend-token' };
@@ -362,4 +363,18 @@ it.each(['stop', 'length'])('keeps Pollinations text-only on %s', async finish =
   const reply = await source({ directory: path, fetcher }).complete(request, AbortSignal.timeout(1000));
   expect(reply).toEqual({ inputTokens: 23, outputTokens: 5,
     ...(finish === 'length' ? { text: '', finishReason: 'length' } : { text: 'answer' }) });
+});
+
+it('ignores flat options.timeout when providerLiveness is active', async () => {
+  const path = await directory();
+  const fetcher = mock({
+    infer: async () => {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return completion('alive');
+    }
+  });
+  const item = source({ directory: path, fetcher, timeout: 15 });
+  const liveness = { caller: AbortSignal.timeout(1000), awaitAcceptance: vi.fn(), accept: vi.fn(), activity: vi.fn() };
+  const reply = await withProviderLiveness(liveness, () => item.complete(request, AbortSignal.timeout(1000)));
+  expect(reply.text).toBe('alive');
 });

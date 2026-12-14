@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, symlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { executable } from './multiplexer.js';
-import { killProcessGroup } from './process-utils.js';
+import { killProcessGroup, runProcessGroup } from './process-utils.js';
 import { abortable } from './http-transport.js';
 import { removePrivateFile } from './private-file.js';
 import { currentAttemptTracker } from './signup-attempt.js';
@@ -110,33 +110,27 @@ except BaseException as error:
 
 const nativeSteps = new Set(['start', 'read_saved_key', 'start_pairing', 'complete_pairing', 'account_lookup', 'free_plan_check', 'load_config', 'save_key']);
 
-/** Kill only a subprocess group created by this module, including its children. */
-const stop = (child: ReturnType<typeof spawn>, force = false) => killProcessGroup(child.pid, force ? 'SIGKILL' : 'SIGTERM');
 async function command(binary: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal, cwd?: string) {
   signal?.throwIfAborted();
-  const child = spawn(binary, args, { env, ...(cwd ? { cwd } : {}), stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
-  let output = '', exceeded = false;
-  child.stdout.on('data', (chunk: Buffer) => {
-    if (output.length + chunk.length > 65536) { exceeded = true; abort(); }
-    else output += chunk.toString();
-  });
-  let force: ReturnType<typeof setTimeout> | undefined;
-  const abort = () => { stop(child); force ??= setTimeout(() => stop(child, true), 1000); force.unref(); };
-  signal?.addEventListener('abort', abort, { once: true });
-  const deadline = setTimeout(abort, 600000);
-  if (signal?.aborted) abort();
+  let result;
   try {
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once('error', () => reject(new Error('Mistral Vibe command could not start')));
-      child.once('close', resolve);
+    result = await runProcessGroup(binary, args, {
+      ...(cwd ? { cwd } : {}),
+      env,
+      signal,
+      timeoutMs: 600000,
+      maxStdoutBytes: 65536,
+      maxStderrBytes: 0
     });
+  } catch (error) {
     signal?.throwIfAborted();
-    if (code !== 0 || exceeded) throw new Error('Mistral Vibe command did not complete');
-    return output;
-  } finally {
-    clearTimeout(deadline); if (force) clearTimeout(force);
-    signal?.removeEventListener('abort', abort); stop(child, true);
+    throw new Error('Mistral Vibe command could not start', { cause: error });
   }
+  signal?.throwIfAborted();
+  if (result.timedOut || result.aborted || result.oversized || result.code !== 0) {
+    throw new Error('Mistral Vibe command did not complete');
+  }
+  return result.stdout;
 }
 
 /** Install only under Grunt's private Mistral directory; never modify PATH or a global Python environment. */
@@ -194,7 +188,7 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
   let buffer = '', ready = false, paired = false, failure: Error | undefined;
   let pairing: Promise<void> | undefined;
   let force: ReturnType<typeof setTimeout> | undefined;
-  const abort = () => { stop(child); force ??= setTimeout(() => stop(child, true), 1000); force.unref(); };
+  const abort = () => { killProcessGroup(child.pid, 'SIGTERM'); force ??= setTimeout(() => killProcessGroup(child.pid, 'SIGKILL'), 1000); force.unref(); };
   signal.addEventListener('abort', abort, { once: true });
   const deadline = setTimeout(() => lifetime.abort(new Error('Mistral Vibe sign-in timed out; rerun usegrunt setup to resume')), 600000);
   const protocolFailure = () => { failure = new Error('Mistral Vibe native sign-in did not complete'); abort(); };
@@ -233,7 +227,7 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
     if (staged && !await staged.publish()) throw new Error('Mistral Vibe native login changed during sign-in; rerun usegrunt setup');
   } finally {
     clearTimeout(deadline); if (force) clearTimeout(force);
-    signal.removeEventListener('abort', abort); stop(child, true);
+    signal.removeEventListener('abort', abort); killProcessGroup(child.pid, 'SIGKILL');
   }
 }
 

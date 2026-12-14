@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { recordVerifiedCredential } from './attempt-context.js';
-import { hasOwnerMode, readPrivateFileSnapshotUnlocked } from './private-file.js';
+import { hasOwnerMode, readPrivateJson } from './private-file.js';
 import { spawn } from 'node:child_process';
 import { constants, existsSync } from 'node:fs';
 import { access, lstat, mkdtemp, rm } from 'node:fs/promises';
@@ -548,15 +548,11 @@ export async function readNousCredentialVersion(directory: string, env = process
   try {
     const paths = nousHermesPaths(directory, env);
     const home = await lstat(paths.home);
-    const authPath = join(paths.home, authFilename);
-    const auth = await lstat(authPath);
-    if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)
-      || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600)) {
+    if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0o700)) {
       return undefined;
     }
-    const raw = await readPrivateFileSnapshotUnlocked(authPath);
-    if (!raw) return undefined;
-    const bearer = extractStoredNousBearer(JSON.parse(raw.toString('utf8')));
+    const parsed = await readPrivateJson(join(paths.home, authFilename), { mode: 0o600 });
+    const bearer = extractStoredNousBearer(parsed);
     return bearer ? nousBearerVersion(bearer) : undefined;
   } catch { return undefined; }
 }

@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
 import { chmod, link as hardLink, lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
@@ -9,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
-import { ensurePrivateDirectory, hasOwnerMode, openPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
+import { ensurePrivateDirectory, readPrivateFile, writeAtomicPrivateFileUnlocked } from './private-file.js';
 import { readBoundedBytes } from './http-transport.js';
 import { killProcessGroup } from './process-utils.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
@@ -60,7 +59,7 @@ export interface AntseedVikeySetupOptions {
 }
 const command: AntseedSetupCommand = async (binary, args, options) => {
   options.signal.throwIfAborted();
-  const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: 'ignore', detached: true });
+  const child = spawn(binary, args, { cwd: options.cwd, env: options.env, stdio: 'ignore', detached: process.platform !== 'win32' });
   let force: ReturnType<typeof setTimeout> | undefined;
   const kill = (signal: NodeJS.Signals) => killProcessGroup(child.pid, signal);
   const abort = () => { kill('SIGTERM'); force ??= setTimeout(() => kill('SIGKILL'), 1000); force.unref(); };
@@ -93,12 +92,8 @@ async function unitDirectoryReady(path: string) {
 }
 async function privateRead(path: string, limit = 256 * 1024) {
   await safeAncestors(dirname(path));
-  const file = await openPrivateFile(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0, 0o077) || stat.size > limit) throw failure();
-    return await file.readFile('utf8');
-  } finally { await file.close(); }
+  const content = await readPrivateFile(path, { maxBytes: limit, mode: 0, mask: 0o077, rawOpenErrors: true });
+  return content!.toString('utf8');
 }
 export function antseedBuyerConfig() {
   return { identity: { displayName: 'Grunt free buyer' }, seller: { providers: {} },
