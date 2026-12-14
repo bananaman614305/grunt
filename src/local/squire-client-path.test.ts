@@ -92,6 +92,7 @@ function createFakeInstaller(
 }
 
 beforeEach(async () => {
+  vi.stubEnv('GRUNT_SQUIRE_AUTO_UPDATE', '1');
   root = await mkdtemp(join(tmpdir(), 'grunt-squire-update-'));
   configDir = join(root, 'config');
   await mkdir(configDir, { mode: 0o700 });
@@ -99,6 +100,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   Object.defineProperty(process, 'platform', originalPlatform);
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await rm(root, { recursive: true, force: true });
 });
@@ -115,6 +117,21 @@ describe('semver helpers', () => {
 });
 
 describe('on-need @trusty-squire/mcp updates', () => {
+  it.each([
+    { setting: undefined, autoUpdate: undefined, checks: 1 },
+    { setting: '1', autoUpdate: undefined, checks: 1 },
+    { setting: '0', autoUpdate: undefined, checks: 0 },
+    { setting: '0', autoUpdate: true, checks: 1 },
+    { setting: '1', autoUpdate: false, checks: 0 }
+  ])('uses the update setting $setting unless autoUpdate is $autoUpdate', async ({ setting, autoUpdate, checks }) => {
+    vi.stubEnv('GRUNT_SQUIRE_AUTO_UPDATE', setting);
+    const packagedDir = join(root, 'packaged');
+    await writeFakeSquirePackage(packagedDir, '1.2.0');
+    const lookup = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    await resolveSquireCandidates(configDir, { packagedDir, bundled: false, ...(autoUpdate !== undefined ? { autoUpdate } : {}) });
+    expect(lookup).toHaveBeenCalledTimes(checks);
+  });
+
   it('refuses a package without the native browser client', async () => {
     const packagedDir = join(root, 'packaged-profile-kit');
     await writeFakeSquirePackage(packagedDir, '1.2.0', { clientBody: 'export const assertIsolatedProfileDir = dir => dir;\n' });
@@ -599,8 +616,7 @@ describe('on-need @trusty-squire/mcp updates', () => {
     expect(sdk.SDK_MARKER).toBe('packaged-healthy');
   });
 
-  it('ignores an unsafe managed runtime directory (symlink or group-writable)', async () => {
-    if (process.platform === 'win32') return;
+  it.skipIf(process.platform === 'win32')('ignores an unsafe managed runtime directory (symlink or group-writable)', async () => {
     const packagedDir = join(root, 'packaged-1.2.0');
     await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-safe' });
 

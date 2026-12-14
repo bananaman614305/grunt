@@ -99,12 +99,12 @@ it.each([false, true])('reuses a healthy saved grant with no browser or vault op
 });
 it('relays reuse of the installed BeatAPI grant through fallback setup', async () => {
   await savedReceipt();
-  const f = fixture(), onAccessReused = vi.fn();
+  const f = fixture(), onAttemptResult = vi.fn();
   vi.stubGlobal('fetch', f.fetcher);
   try {
     await expect(setupFallbacks({ directory, squire: f.squire, adapters: ['beatapi'], background: true, acquire: true,
-      connect: async () => {}, run: vi.fn(), notify: vi.fn(), onAccessReused })).resolves.toEqual({ unavailable: [] });
-    expect(onAccessReused).toHaveBeenCalledExactlyOnceWith('beatapi');
+      connect: async () => {}, run: vi.fn(), notify: vi.fn(), onAttemptResult })).resolves.toEqual({ unavailable: [] });
+    expect(onAttemptResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'beatapi', status: 'reused' }));
     expect(f.squire.signup).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
 });

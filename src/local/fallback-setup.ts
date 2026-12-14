@@ -117,9 +117,7 @@ export async function setupFallbacks(options: {
   // The synced registry; signup hints follow it.
   registry?: () => Registry;
   signedUp?: (id: string, ok: boolean) => void;
-  onSettled?: (id: string, available: boolean, reason?: string) => void | Promise<void>;
   onAttemptResult?: (result: SignupAttemptResult) => void | Promise<void>;
-  onAccessReused?: (id: string) => void;
   onStarted?: (id: string) => void;
 }) {
   const squire = options.squire ?? new BrowserSquire({ directory: options.directory, ...(options.signedUp ? { signedUp: options.signedUp } : {}), ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
@@ -135,13 +133,7 @@ export async function setupFallbacks(options: {
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
   const installOpenCodeIfMissing = async (signal: AbortSignal) => {
-    // Only the legacy wizard fixture supplies both retired login hooks.
-    const legacyWizard = !options.signal && !options.session && !(squire instanceof BrowserSquire)
-      && 'signedIn' in options && typeof options.signedIn === 'function'
-      && 'login' in options && typeof options.login === 'function';
-    const run = (binary: string, args: string[]) => legacyWizard
-      ? options.run(binary, args)
-      : options.run(binary, args, false, signal);
+    const run = (binary: string, args: string[]) => options.run(binary, args, false, signal);
     signal.throwIfAborted();
     try {
       await run('opencode', ['--version']);
@@ -150,8 +142,7 @@ export async function setupFallbacks(options: {
       signal.throwIfAborted();
       const failure = error as NodeJS.ErrnoException | null;
       if (failure?.name === 'AbortError') throw error;
-      const missing = legacyWizard && failure instanceof Error && failure.code === undefined && failure.message === 'missing';
-      if (failure?.code !== 'ENOENT' && !missing) throw error;
+      if (failure?.code !== 'ENOENT') throw error;
       await run('npm', ['install', '--global', 'opencode-ai']);
       return true;
     }
@@ -164,16 +155,8 @@ export async function setupFallbacks(options: {
   const publishResult = (result: SignupAttemptResult) => {
     if (results.has(result.id)) return;
     results.set(result.id, result);
-    const available = result.status === 'reused' || result.status === 'opened';
-    if (result.status === 'reused') options.onAccessReused?.(result.id);
     if (options.onAttemptResult) {
       callbacks.push(Promise.resolve().then(() => options.onAttemptResult!(result))
-        .catch(error => { callbackFailures.push(error); }));
-    }
-    if (options.onSettled) {
-      // Observers may verify the daemon or configure coding tools. Start that
-      // work immediately without holding a provider worker or rejecting early.
-      callbacks.push(Promise.resolve().then(() => options.onSettled!(result.id, available && !options.signal?.aborted, result.reason))
         .catch(error => { callbackFailures.push(error); }));
     }
   };

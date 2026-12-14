@@ -165,9 +165,9 @@ type DashboardOutput = Pick<NodeJS.WriteStream, 'write' | 'on' | 'off'> & { isTT
 type DashboardInput = Pick<NodeJS.ReadStream, 'on' | 'off' | 'resume' | 'pause' | 'isPaused'> & { isTTY?: boolean; isRaw?: boolean; readableFlowing?: boolean | null; ref?: () => unknown; unref?: () => unknown; setRawMode?: (mode: boolean) => unknown };
 export interface DashboardOptions {
   port: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal; fetcher?: typeof fetch; interval?: number;
-  input?: DashboardInput; output?: DashboardOutput; interactive?: boolean;
+  input?: DashboardInput; output?: DashboardOutput;
 }
-export interface DashboardHandle { stop(): Promise<void>; done: Promise<void>; pause(): void; resume(): void }
+export interface DashboardHandle { stop(): Promise<void>; done: Promise<void> }
 async function resolveWatchSnapshot(snapshot: PoolSnapshot, port: number, fetcher?: typeof fetch, signal?: AbortSignal): Promise<PoolSnapshot> {
   if (snapshot.pool || snapshot.poolState || isSnapshotStale(snapshot)) return snapshot;
   const observation = await fetchStatusObservation(port, fetcher, signal);
@@ -177,52 +177,34 @@ async function resolveWatchSnapshot(snapshot: PoolSnapshot, port: number, fetche
 
 export function startDashboard(options: DashboardOptions): DashboardHandle {
   const input = options.input ?? process.stdin, output = options.output ?? process.stdout;
-  if (!output.isTTY || (options.env ?? process.env).TERM === 'dumb' || options.signal?.aborted) return { done: Promise.resolve(), stop: async () => {}, pause: () => {}, resume: () => {} };
-  const interactive = options.interactive === true && input.isTTY === true;
+  if (!input.isTTY || !output.isTTY || (options.env ?? process.env).TERM === 'dumb' || options.signal?.aborted) return { done: Promise.resolve(), stop: async () => {} };
   const env = options.env ?? process.env, controller = new AbortController();
   let snapshot: PoolSnapshot = { version: 1, updatedAt: Date.now(), sources: [], activeRequests: 0 };
   let offline = false, selected = 0, details = false, showDisabled = false, notice = '';
-  let paused = false, screen = false, closed = false, pendingKey = '';
+  let screen = false, closed = false, pendingKey = '';
   let done!: () => void;
   const stopped = new Promise<void>(resolve => { done = resolve; });
   const previousRaw = input.isRaw ?? false, previousPaused = input.isPaused(), previousFlowing = input.readableFlowing;
   const leave = () => { if (screen) { output.write('\u001b[?25h\u001b[?1049l'); screen = false; } };
   const paint = () => {
-    if (closed || paused) { leave(); return; }
+    if (closed) return;
     if (!screen) { output.write('\u001b[?1049h\u001b[?25l'); screen = true; }
-    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), selected, details, offline, interactive, showDisabled, notice }));
+    output.write('\u001b[H\u001b[2J' + renderDashboard(snapshot, { width: output.columns ?? 80, height: output.rows ?? 24, color: supportsColor(output, env, DASHBOARD_COLOR_POLICY), selected, details, offline, interactive: true, showDisabled, notice }));
   };
   const close = () => {
     if (closed) return;
     closed = true; controller.abort();
-    process.off('SIGINT', close); process.off('SIGTERM', close); process.off('SIGINT', interrupt); process.off('SIGTERM', terminate); process.off('exit', leave); options.signal?.removeEventListener('abort', close);
+    process.off('SIGINT', close); process.off('SIGTERM', close); process.off('exit', leave); options.signal?.removeEventListener('abort', close);
     output.off('resize', paint);
-    if (interactive) {
-      input.off('data', key); input.off('end', close); input.off('close', close);
-      input.setRawMode?.(previousRaw);
-      // A fresh TTY starts with readableFlowing=null but isPaused()=false.
-      // Leaving it resumed after removing our listener keeps the CLI alive.
-      if (previousPaused || previousFlowing !== true) { input.pause(); input.unref?.(); }
-    }
+    input.off('data', key); input.off('end', close); input.off('close', close);
+    input.setRawMode?.(previousRaw);
+    // A fresh TTY starts with readableFlowing=null but isPaused()=false.
+    // Leaving it resumed after removing our listener keeps the CLI alive.
+    if (previousPaused || previousFlowing !== true) { input.pause(); input.unref?.(); }
     leave(); done();
   };
-  const signalClose = (signal: 'SIGINT' | 'SIGTERM', handler: () => void) => {
-    const ownedElsewhere = process.listeners(signal).some(listener => listener !== handler);
-    close();
-    // Passive rendering must restore the terminal without replacing setup's
-    // existing cancellation behavior or consuming the default signal action.
-    if (!ownedElsewhere) {
-      let relayed = false;
-      const relay = () => { if (!relayed) { relayed = true; clearTimeout(flushDeadline); process.kill(process.pid, signal); } };
-      // A custom output may ignore write callbacks; it must not consume Ctrl-C.
-      const flushDeadline = setTimeout(relay, 100);
-      output.write('', relay);
-    }
-  };
-  const interrupt = () => signalClose('SIGINT', interrupt);
-  const terminate = () => signalClose('SIGTERM', terminate);
   const key = (chunk: Buffer | string) => {
-    if (closed || paused) return;
+    if (closed) return;
     pendingKey += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk;
     while (pendingKey) {
       if ('\u001b[A'.startsWith(pendingKey) || '\u001b[B'.startsWith(pendingKey)) { if (pendingKey.length < 3) break; }
@@ -239,11 +221,11 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
     paint();
   };
   process.once('exit', leave);
-  if (interactive) { process.once('SIGINT', close); process.once('SIGTERM', close); }
-  else { process.prependOnceListener('SIGINT', interrupt); process.prependOnceListener('SIGTERM', terminate); }
+  process.once('SIGINT', close); process.once('SIGTERM', close);
   options.signal?.addEventListener('abort', close, { once: true });
   output.on('resize', paint);
-  if (interactive) { if (previousFlowing !== true) input.ref?.(); input.setRawMode?.(true); input.on('data', key); input.on('end', close); input.on('close', close); input.resume(); }
+  if (previousFlowing !== true) input.ref?.();
+  input.setRawMode?.(true); input.on('data', key); input.on('end', close); input.on('close', close); input.resume();
   const poll = (async () => {
     while (!closed) {
       try {
@@ -261,7 +243,7 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
       });
     }
   })().finally(close);
-  return { done: stopped.then(() => poll), stop: async () => { close(); await poll; }, pause: () => { paused = true; leave(); }, resume: () => { paused = false; paint(); } };
+  return { done: stopped.then(() => poll), stop: async () => { close(); await poll; } };
 }
 
 export interface StatusCommandOptions { env?: NodeJS.ProcessEnv; input?: DashboardInput; output?: DashboardOutput; fetcher?: typeof fetch; signal?: AbortSignal; interval?: number;
@@ -281,7 +263,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
   const port = parsePort(portText);
   if (json && watch) throw new Error('Use --json for one snapshot or --watch for the terminal dashboard. Run: usegrunt status --watch');
   if (watch && output.isTTY && input.isTTY && env.TERM !== 'dumb') {
-    await startDashboard({ ...options, env, input, output, port, interactive: true }).done;
+    await startDashboard({ ...options, env, input, output, port }).done;
     return;
   }
   let snapshot: PoolSnapshot;

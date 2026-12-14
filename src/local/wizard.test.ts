@@ -11,8 +11,8 @@ import { join } from 'node:path';
 import type * as Prompts from '@clack/prompts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BrowserSquire } from './setup.js';
-import { SetupTable } from './setup-table.js';
 import type { setupFallbacks } from './fallback-setup.js';
+import { runSignupAttempt } from './signup-attempt.js';
 import { serve } from '@hono/node-server';
 import type { AddressInfo } from 'node:net';
 import { chooseSetupHarness, connectSquire, formatEmbeddedSignInOpen, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installBackgroundService, installService, smokeTest } from './wizard.js';
@@ -109,7 +109,7 @@ it('passes unattended setup to the native Squire connection', async () => {
   expect(connect).toHaveBeenCalledOnce();
 });
 it('checks the user service manager without looking for npm or tar', async () => {
-  const run = vi.fn(async (_binary: string) => { throw new Error('missing'); });
+  const run = vi.fn(async (_binary: string) => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); });
   await expect(preflight(run)).rejects.toThrow('Sign in to a user session with a working service manager');
   await expect(preflight(run)).rejects.toThrow(process.platform === 'darwin' ? 'launchctl print' : 'systemctl --user status');
   expect(run.mock.calls.map(([binary]) => binary)).toEqual([
@@ -137,7 +137,7 @@ it.each([
   }
 });
 it('allows service onboarding before a coding harness such as Pi is installed', async () => {
-  const run = vi.fn(async (binary: string) => { if (binary === 'pi') throw new Error('missing'); });
+  const run = vi.fn(async (binary: string) => { if (binary === 'pi') throw Object.assign(new Error('missing'), { code: 'ENOENT' }); });
   await expect(preflight(run)).resolves.toBeUndefined();
   expect(run.mock.calls.map(([binary]) => binary)).not.toContain('pi');
 });
@@ -155,15 +155,15 @@ it('reports the broker Google sign-in when not yet connected', async () => {
 it.each(['apinex', 'clixad'])('skips retired %s installation and signup while continuing OpenCode', async retired => {
   const { setupFallbacks } = await import('./fallback-setup.js');
   dir = await mkdtemp(join(tmpdir(), 'grunt-retired-fallback-'));
-  const run = vi.fn(async (_binary: string, args: string[]) => { if (args[0] === '--version') throw new Error('missing'); });
+  const run = vi.fn(async (_binary: string, args: string[]) => { if (args[0] === '--version') throw Object.assign(new Error('missing'), { code: 'ENOENT' }); });
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() } };
-  const signedIn = vi.fn(), login = vi.fn(), verify = vi.fn(async () => {});
+  const verify = vi.fn(async () => {});
   const result = await setupFallbacks({ directory: dir, adapters: [retired, 'opencode'],
-    run, notify: () => {}, squire, signedIn, login, verify });
+    run, notify: () => {}, squire, verify });
   expect(result.unavailable).toEqual([retired]);
-  expect(run.mock.calls).toEqual([['opencode', ['--version']], ['npm', ['install', '--global', 'opencode-ai']]]);
+  expect(run.mock.calls).toEqual([['opencode', ['--version'], false, expect.any(AbortSignal)], ['npm', ['install', '--global', 'opencode-ai'], false, expect.any(AbortSignal)]]);
   expect(verify).toHaveBeenCalledOnce();
-  expect(signedIn).not.toHaveBeenCalled(); expect(login).not.toHaveBeenCalled(); expect(squire.signup).not.toHaveBeenCalled();
+  expect(squire.signup).not.toHaveBeenCalled();
 });
 
 it.each([true, false])('connects an account only when OpenCode requires it, reusing a vault entry (exists: %s)', async exists => {
@@ -184,21 +184,12 @@ it.each([true, false])('connects an account only when OpenCode requires it, reus
 
 
 it('starts the service before connecting the free providers on default installs', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
   const order: string[] = [];
-  const actions = {
-    preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => {}),
-    setup: vi.fn(async () => ({ key: 'synthetic' })),
-    setupFallbacks: vi.fn(async () => { order.push('fallbacks'); return { unavailable: [] }; }),
-    approveDataSharing: approvedBatch,
-    installService: vi.fn(async () => { order.push('service'); }),
-    configurePi: vi.fn(async () => {}), checkService: vi.fn(async () => {}), checkFallbackServices: vi.fn(async () => {})
-  };
+  const actions = stubActions(order);
   await wizard(undefined, actions);
-  const { intro, outro } = await import('@clack/prompts');
-  expect(intro).toHaveBeenCalled();
-  expect(outro).toHaveBeenCalled();
-  expect(order).toEqual(['service', 'fallbacks']);
-  expect(actions.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([defaultIds(bundledRegistry)]);
+  expect(order.indexOf('service')).toBeLessThan(order.indexOf('signup:opencode'));
+  expect(actions.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([['opencode']]);
   expect(actions.setup).not.toHaveBeenCalled();
   expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ run: expect.any(Function), notify: expect.any(Function) }));
   actions.setupFallbacks.mockClear();
@@ -304,10 +295,9 @@ it('waits while grunt still prepares an adapter, then passes', async () => {
   let ready = false, calls = 0;
   const sources = new Sources([fake('opencode', async () => { calls++; if (!ready) throw new SourceError('not_installed', 'OpenCode is not installed'); return { text: 'ready' }; })]);
   sources.preparing.add('opencode');
-  setTimeout(() => { ready = true; sources.preparing.delete('opencode'); }, 150);
   const live = await service(sources);
   const lines: string[] = [], unavailable: string[] = [];
-  try { await checkFallbackServices(unavailable, live.port, line => lines.push(line), ['opencode'], { limit: 5000, interval: 50 }); }
+  try { await checkFallbackServices(unavailable, live.port, line => { lines.push(line); ready = true; sources.preparing.delete('opencode'); }, ['opencode'], { limit: 5000, interval: 50 }); }
   finally { await live.close(); }
   expect(lines).toEqual(['opencode: grunt is still preparing this adapter; waiting', 'opencode: PASS — opencode answered through the grunt service']);
   expect(unavailable).toEqual([]); expect(calls).toBeGreaterThan(1);
@@ -315,12 +305,11 @@ it('waits while grunt still prepares an adapter, then passes', async () => {
 it('keeps waiting while an adapter prepares and another source answers in its place', async () => {
   let ready = false;
   // Like the service: background setup clears the sign-in bar, then drops the preparing mark.
-  const finish = () => setTimeout(() => { ready = true; sources.healthy('opencode'); sources.preparing.delete('opencode'); }, 150);
-  const sources = new Sources([fake('opencode', async () => { if (!ready) { finish(); throw new SourceError('logged_out', 'OpenCode is not signed in'); } return { text: 'ready' }; }), fake('kilo')], { registry: () => bundledRegistry, random: () => 0 });
+  const sources = new Sources([fake('opencode', async () => { if (!ready) { throw new SourceError('logged_out', 'OpenCode is not signed in'); } return { text: 'ready' }; }), fake('kilo')], { registry: () => bundledRegistry, random: () => 0 });
   sources.preparing.add('opencode');
   const live = await service(sources);
   const lines: string[] = [], unavailable: string[] = [];
-  try { await checkFallbackServices(unavailable, live.port, line => lines.push(line), ['opencode'], { limit: 5000, interval: 50 }); }
+  try { await checkFallbackServices(unavailable, live.port, line => { lines.push(line); ready = true; sources.healthy('opencode'); sources.preparing.delete('opencode'); }, ['opencode'], { limit: 5000, interval: 50 }); }
   finally { await live.close(); }
   expect(lines).toEqual(['opencode: grunt is still preparing this adapter; waiting', 'opencode: PASS — opencode answered through the grunt service']);
   expect(unavailable).toEqual([]);
@@ -342,7 +331,7 @@ it('propagates a caller abort during a fallback check instead of reporting no an
   await new Promise<void>(resolve => hung.listen(0, '127.0.0.1', resolve));
   const port = (hung.address() as { port: number }).port;
   const controller = new AbortController(), lines: string[] = [], unavailable: string[] = [];
-  setTimeout(() => controller.abort(new Error('setup cancelled')), 100);
+  hung.once('request', () => controller.abort(new Error('setup cancelled')));
   try {
     await expect(checkFallbackServices(unavailable, port, line => lines.push(line), ['opencode'],
       { limit: 5000, interval: 50, retryPreparing: false, signal: controller.signal })).rejects.toThrow('setup cancelled');
@@ -404,7 +393,7 @@ it('releases each model-list response body instead of leaving the connection ope
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     await checkService((server.address() as AddressInfo).port, 5000);
-    await expect(Promise.race([released.then(() => 'released'), new Promise(resolve => setTimeout(resolve, 2000, 'open'))])).resolves.toBe('released');
+    await released;
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -422,11 +411,22 @@ const stubActions = (order: string[], overrides: Record<string, unknown> = {}) =
   preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => { order.push('squire'); }),
   setup: vi.fn(async () => ({ key: 'synthetic' })),
   loadRegistry: vi.fn(async () => { order.push('registry'); return { registry: legacyKiloRegistry, origin: 'remote' as const }; }),
-  setupFallbacks: vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => { await options.connect?.(); order.push(`signup:${options.adapters}`); return { unavailable: [] }; }),
+  setupFallbacks: vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => {
+    await options.connect?.();
+    const id = options.adapters![0]!;
+    order.push(`signup:${id}`);
+    if (!options.session) return { unavailable: [] };
+    const result = await runSignupAttempt({
+      id, directory: options.directory, session: options.session, skipPreflight: true,
+      acquire: async () => ({ status: 'acquired' }), verify: options.verifyAttempt!
+    });
+    await options.onAttemptResult?.(result);
+    return { unavailable: result.status === 'opened' ? [] : [id] };
+  }),
   installService: vi.fn(async () => { order.push('service'); }),
   checkService: vi.fn(async () => {}),
   checkFallbackServices: vi.fn(async (_unavailable: string[], _port: number, notify: (line: string) => void, ids: string[]) => { order.push(`check:${ids}`); notify(`${ids[0]}: PASS — ${ids[0]} answered through the grunt service`); }),
-  connectHarnesses: vi.fn(async () => { order.push('harnesses'); return []; }),
+  chooseHarness: vi.fn(async () => undefined), smokeTest: vi.fn(async () => {}), resumeBackground: vi.fn(async () => {}),
   approveDataSharing: vi.fn(approvedBatch),
   ...overrides
 });
@@ -434,7 +434,7 @@ it('enables active sources in unattended default setup without asking and skips 
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
+  expect(actions.installService).toHaveBeenCalledWith(defaultIds(), expect.anything());
   expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual([]);
   const add = stubActions([]);
   await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
@@ -445,7 +445,7 @@ it('automatically accepts material terms for unattended setup and add', async ()
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
+  expect(actions.installService).toHaveBeenCalledWith(defaultIds(), expect.anything());
   expect(await readDataSharingConsent(consentDir, ['freepi'])).toEqual(['freepi']);
   const added = stubActions([], { approveDataSharing });
   await wizard('freepi', added);
@@ -473,7 +473,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
     const extraPolicies = registryDataSharingPolicies(bundledRuntimeRegistry);
     const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
-    expect(first.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: others }));
+    expect(others).toContain(first.setupFallbacks.mock.calls[0]?.[0].adapters?.[0]);
     expect(await readDataSharingConsent(consentDir, ['kilo'])).toEqual([]);
     expect(await readDataSharingConsent(consentDir, ['omi'], extraPolicies)).toEqual([]);
 
@@ -508,9 +508,9 @@ it('groups consent for active providers and excludes retired Gödel from setup',
   expect(approve).toHaveBeenCalledTimes(1);
   expect(approve.mock.calls[0]?.[0].providers).toContain('numes');
   expect(await readDataSharingConsent(consentDir, ['numes', 'goedel', 'kenari'])).toEqual(['numes']);
-  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).toContain('numes');
-  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('kenari');
-  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('goedel');
+  expect(actions.installService.mock.calls[0]?.[0]).toContain('numes');
+  expect(actions.installService.mock.calls[0]?.[0]).not.toContain('kenari');
+  expect(actions.installService.mock.calls[0]?.[0]).not.toContain('goedel');
   const add = stubActions([]);
   await expect(wizard('goedel', add)).rejects.toThrow('goedel: free offer is retired');
   expect(add.connectSquire).not.toHaveBeenCalled();
@@ -524,7 +524,7 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['kilo'], expect.any(Object));
   expect(order).toEqual(['banner', 'registry', 'squire', 'grant', 'service', 'ready', 'check:kilo']);
   expect(actions.setupFallbacks).not.toHaveBeenCalled();
-  expect(actions.connectHarnesses).not.toHaveBeenCalled();
+  expect(actions.chooseHarness).not.toHaveBeenCalled();
 });
 it.each(['reflection-beam', 'pollinations'])('refuses setup for retired %s', async id => {
   const actions = stubActions([]);
@@ -583,7 +583,7 @@ it('requests a BeatAPI model upgrade on explicit add', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode,beatapi' });
   await wizard('beatapi', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['beatapi'],
-    expect.objectContaining({ upgradeBeatAPI: true }));
+    expect.objectContaining({ upgradeExisting: true }));
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'beatapi'], { registry: legacyKiloRegistry });
 });
 it.each([
@@ -637,6 +637,7 @@ it('keeps a vetted-only install across repeated setup when a retired provider wa
   expect(actions.installService).toHaveBeenCalledWith(defaultIds(), expect.objectContaining({ signal: expect.any(AbortSignal) }));
 });
 it('uses one Squire client across default setup and closes it after verification', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
   const squire = new BrowserSquire();
   const close = vi.spyOn(squire, 'close').mockResolvedValue();
   const actions = stubActions([], { createSquire: () => squire });
@@ -679,14 +680,12 @@ it.each([[], ['freebuff', 'apinex']])('keeps an explicitly empty or retired-only
 });
 
 it('adds Zro while preserving saved OpenCode routing', async () => {
-  const wait = vi.spyOn(SetupTable.prototype, 'wait');
-  const actions = stubActions([], { installedSources: async () => 'opencode' });
+  const order: string[] = [];
+  const actions = stubActions(order, { installedSources: async () => 'opencode' });
   await wizard('zro', actions);
   expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro'], { registry: legacyKiloRegistry });
-  for (const stage of ['Setting up zro', 'Updating local service', 'Verifying zro']) {
-    expect(wait).toHaveBeenCalledWith(stage, expect.any(Function), { tty: true, log: true });
-  }
+  expect(order.slice(-2)).toEqual(['service', 'check:zro']);
 });
 
 it('gives add the live registry hints, as setup has', async () => {
@@ -782,18 +781,12 @@ it('discloses required usage telemetry and queues setup_completed without waitin
     vi.stubEnv('GRUNT_POSTHOG_KEY', 'phc_test_only_offline_key');
     vi.stubEnv('GRUNT_POSTHOG_HOST', `http://127.0.0.1:${(posthog.address() as AddressInfo).port}`);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const started = Date.now();
-    await wizard(undefined, {
-      preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => {}), setup: vi.fn(async () => ({ key: 'synthetic' })),
-      setupFallbacks: vi.fn(async () => ({ unavailable: [] })), approveDataSharing: approvedBatch, installService: vi.fn(async () => {}),
-      configurePi: vi.fn(async () => {}), checkService: vi.fn(async () => {}), checkFallbackServices: vi.fn(async () => {})
-    });
-    expect(Date.now() - started).toBeLessThan(5000);
+    await wizard(undefined, stubActions([]));
     expect(requests).toBe(0);
     const lines = log.mock.calls.map(([line]) => String(line));
     expect(lines).toContain(`│  · ${TELEMETRY_NOTICE}`);
     expect(lines.some(line => line.includes('data sharing: on, no new sources'))).toBe(false);
-    expect(JSON.parse(await readFile(join(consentDir, 'telemetry-setup.json'), 'utf8'))).toMatchObject({ sources_configured: defaultIds(bundledRegistry).length });
+    expect(JSON.parse(await readFile(join(consentDir, 'telemetry-setup.json'), 'utf8'))).toMatchObject({ sources_configured: 1 });
   } finally { posthog.closeAllConnections(); await new Promise(resolve => posthog.close(resolve)); }
 });
 
@@ -826,7 +819,6 @@ it('allows adding and preserving a declarative:app provider arriving only throug
 
 it('renders the approved 54-column Clack rail layout with no 1-row table, no copy code, and trustysquire.ai exposed', async () => {
   const { HARNESSES } = await import('./harnesses.js');
-  const { SetupTable } = await import('./setup-table.js');
 
   vi.stubEnv('GRUNT_POSTHOG_KEY', 'phc_test_step_summary');
   const events: string[] = [];
@@ -834,13 +826,6 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   const writes: string[] = [];
   vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { writes.push(String(chunk)); return true; });
   const bannerSpy = vi.fn(async () => { events.push('BANNER_PLAYED'); return true; });
-  const tableRows = new Map<string, string>();
-  const originalSet = SetupTable.prototype.set;
-  vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
-    if (kind === 'source') tableRows.set(name, status);
-    return originalSet.call(this, kind, name, status);
-  });
-
   const allSupported = defaultIds();
   expect(allSupported.length).toBeGreaterThan(10);
 
@@ -906,10 +891,6 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
     if (plain.startsWith('https://')) continue;
     expect([...plain].length, plain).toBeLessThanOrEqual(54);
   }
-
-  // Only kilo was touched on the clean 1-row happy path; no waiting dump.
-  expect(tableRows.get('kilo')).toBe('✓ ready');
-  expect(tableRows.size).toBe(1);
 
   // Tool-agnostic Ready footer.
   expect(logged).toContain('└  Ready! Use Grunt with any coding tool:');

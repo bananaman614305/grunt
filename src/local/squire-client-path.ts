@@ -249,10 +249,7 @@ const packagedClient = () => join(dirname(fileURLToPath(import.meta.resolve(SQUI
 function shouldAutoUpdate(options?: SquireResolutionOptions): boolean {
   if (options?.autoUpdate !== undefined) return options.autoUpdate;
   const env = options?.env ?? process.env;
-  if (env.GRUNT_SQUIRE_AUTO_UPDATE === '0') return false;
-  if (env.GRUNT_SQUIRE_AUTO_UPDATE === '1') return true;
-  if (env.VITEST && options?.fetcher === undefined && options?.run === undefined) return false;
-  return true;
+  return env.GRUNT_SQUIRE_AUTO_UPDATE !== '0';
 }
 
 const defaultRun: SquireInstallRun = async (binary, args, options = {}) => {

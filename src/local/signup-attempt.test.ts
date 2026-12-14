@@ -163,7 +163,6 @@ describe('SignupAttempt unified lifecycle owner', () => {
     };
 
     const published: SignupAttemptResult[] = [];
-    const onAccessReused = vi.fn();
     try {
       const outcome = await setupFallbacks({
         directory: dir,
@@ -175,7 +174,6 @@ describe('SignupAttempt unified lifecycle owner', () => {
         connect: async () => {},
         run: async () => {},
         notify: () => {},
-        onAccessReused,
         onAttemptResult: res => { published.push(res); },
         verifyAttempt: async ({ id, reused, signal }) => {
           // Provenance must mark newly provisioned Kilo as NOT reused.
@@ -191,7 +189,6 @@ describe('SignupAttempt unified lifecycle owner', () => {
 
       expect(outcome).toEqual({ unavailable: ['kilo'] });
       expect(daemonCalls).toBeGreaterThanOrEqual(1);
-      expect(onAccessReused).not.toHaveBeenCalled();
       expect(published).toEqual([{
         id: 'kilo',
         status: 'failed',
@@ -807,7 +804,7 @@ describe('SignupAttempt unified lifecycle owner', () => {
     const fgSession = await beginSetupSession(dir, ['kilo']);
     sessions.push(fgSession);
 
-    const setupSpy = vi.fn(async () => ({ unavailable: [] }));
+    const setupSpy = vi.fn<typeof setupFallbacks>();
     const blockedRecovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['kilo'],

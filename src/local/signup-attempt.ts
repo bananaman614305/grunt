@@ -790,8 +790,7 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
     };
 
     if (session?.release && (!options.claimLease || leaseClaimed)) {
-      let guardInvoked = false;
-      let commitOk = true;
+      let commitOk = false;
       let commitCancelled = false;
       let commitFailureReason: string | undefined;
       try {
@@ -800,7 +799,6 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
           signal: attemptSignal,
           onPublished: () => { leasePublished = true; },
           commit: async publish => {
-            guardInvoked = true;
             try {
               const outcome = await verifyAndAdmitLocked(publish);
               commitOk = outcome.ok;
@@ -828,19 +826,8 @@ export async function runSignupAttempt(options: SignupAttemptOptions): Promise<S
         if (commitCancelled || attemptSignal.aborted) {
           return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
         }
-        if (guardInvoked && (!commitOk || releaseResult === false)) {
+        if (!commitOk || releaseResult === false) {
           return await cleanupAndFinish('failed', 'commit', commitFailureReason ?? 'credential changed during verification');
-        }
-        if (!guardInvoked) {
-          // Mock/stub session.release did not execute the commit guard; verify
-          // under locks and re-hold on mismatch or rejection.
-          const outcome = await verifyAndAdmitLocked();
-          if (!outcome.ok) {
-            if (outcome.cancelled || attemptSignal.aborted) {
-              return await cleanupAndFinish('cancelled', 'commit', 'cancelled', { cancelBrowser: true });
-            }
-            return await cleanupAndFinish('failed', 'commit', outcome.reason);
-          }
         }
       } catch (error) {
         if (leasePublished) {

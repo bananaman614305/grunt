@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { SignupAttemptStatus } from './signup-attempt.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { BrowserSquire } from './setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -46,22 +47,22 @@ it('skips expired offers and refused accounts before starting any setup work', a
 });
 
 it('announces a completed provider while another signup still waits', async () => {
-  const slow = deferred(), events: [string, boolean][] = [];
+  const slow = deferred(), events: [string, SignupAttemptStatus][] = [];
   let finished = false;
   const pending = setupFallbacks(await fixture({ adapters: ['kilo', 'zro'],
     setupProvider: async (_notify, providers) => { if (providers?.includes('zro')) await slow.promise; return {}; },
-    onSettled: (id, available) => { events.push([id, available]); }
+    onAttemptResult: ({ id, status }) => { events.push([id, status]); }
   })).finally(() => { finished = true; });
   try {
-    await vi.waitFor(() => expect(events).toEqual([['kilo', true]]));
+    await vi.waitFor(() => expect(events).toEqual([['kilo', 'opened']]));
     expect(finished).toBe(false);
   } finally { slow.resolve(); }
   await expect(pending).resolves.toEqual({ unavailable: [] });
-  expect(events).toEqual([['kilo', true], ['zro', true]]);
+  expect(events).toEqual([['kilo', 'opened'], ['zro', 'opened']]);
 });
 
 it('starts anonymous routes before a reordered registry can fill every worker with Squire login', async () => {
-  const login = deferred(), events: [string, boolean][] = [], started: string[] = [];
+  const login = deferred(), events: [string, SignupAttemptStatus][] = [], started: string[] = [];
   const ids = ['zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch', 'millionseek', 'opencode', 'kilo'];
   const connect = vi.fn(async () => { await login.promise; });
   const verify = vi.fn(async () => {});
@@ -72,10 +73,10 @@ it('starts anonymous routes before a reordered registry can fill every worker wi
       if (id === 'zro' || id === 'perch') throw new Error('Free account needs verification');
       return {};
     },
-    onSettled: (id, available) => { events.push([id, available]); }
+    onAttemptResult: ({ id, status }) => { events.push([id, status]); }
   })).finally(() => { finished = true; });
   try {
-    await vi.waitFor(() => expect(events.slice().sort()).toEqual([['kilo', true], ['opencode', true]]));
+    await vi.waitFor(() => expect(events.slice().sort()).toEqual([['kilo', 'opened'], ['opencode', 'reused']]));
     expect(started).toEqual(['kilo']);
     expect(verify).toHaveBeenCalledOnce();
     expect(connect).toHaveBeenCalledOnce();
@@ -98,7 +99,7 @@ it('does not occupy a provider worker while an observer verifies a ready route',
       if (id !== 'kilo') await providers.promise;
       return {};
     },
-    onSettled: async id => { events.push(id); if (id === 'kilo') await observer.promise; }
+    onAttemptResult: async ({ id }) => { events.push(id); if (id === 'kilo') await observer.promise; }
   })).finally(() => { finished = true; });
   try {
     // More providers start than the worker limit, although the first callback
@@ -114,16 +115,16 @@ it('does not occupy a provider worker while an observer verifies a ready route',
 });
 
 it('settles retired and failed providers once without claiming readiness', async () => {
-  const events: [string, boolean][] = [], setupProvider = vi.fn<NonNullable<Options['setupProvider']>>(async (_notify, providers) => {
+  const events: [string, SignupAttemptStatus][] = [], setupProvider = vi.fn<NonNullable<Options['setupProvider']>>(async (_notify, providers) => {
     if (providers?.includes('zro')) throw new Error('Provider refused free access');
     return {};
   });
   const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'clixad', 'apinex', 'beatapi', 'opencode'],
-    setupProvider, onSettled: (id, available) => { events.push([id, available]); }
+    setupProvider, onAttemptResult: ({ id, status }) => { events.push([id, status]); }
   });
   await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'clixad', 'apinex'] });
   expect(events.sort()).toEqual([
-    ['apinex', false], ['beatapi', true], ['clixad', false], ['kilo', true], ['opencode', true], ['zro', false]
+    ['apinex', 'failed'], ['beatapi', 'opened'], ['clixad', 'failed'], ['kilo', 'opened'], ['opencode', 'reused'], ['zro', 'failed']
   ]);
   expect(setupProvider.mock.calls.map(([, providers]) => providers?.[0]).sort()).toEqual(['beatapi', 'kilo', 'zro']);
 });
@@ -135,7 +136,7 @@ it('waits for other providers and observers before surfacing a callback failure 
   const close = vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const options = await fixture({ adapters: ['zro', 'kilo'],
     setupProvider: async (_notify, providers) => { if (providers?.includes('kilo')) await provider.promise; return {}; },
-    onSettled: async id => {
+    onAttemptResult: async ({ id }) => {
       if (id === 'zro') throw error;
       observing.resolve(); await observer.promise;
     }
@@ -160,32 +161,32 @@ it('waits for other providers and observers before surfacing a callback failure 
 
 it('waits for successful provider observers even after an unsupported provider fails', async () => {
   const provider = deferred(), observer = deferred(), observed = deferred();
-  const events: [string, boolean][] = [];
+  const events: [string, SignupAttemptStatus][] = [];
   let finished = false;
   const pending = setupFallbacks(await fixture({ adapters: ['unsupported-provider', 'zro'],
     setupProvider: async () => { await provider.promise; return {}; },
-    onSettled: async (id, available) => {
-      events.push([id, available]);
+    onAttemptResult: async ({ id, status }) => {
+      events.push([id, status]);
       if (id === 'zro') { observed.resolve(); await observer.promise; }
     }
   })).then(value => { finished = true; return { value }; }, reason => { finished = true; return { reason }; });
   try {
-    await vi.waitFor(() => expect(events).toContainEqual(['unsupported-provider', false]));
+    await vi.waitFor(() => expect(events).toContainEqual(['unsupported-provider', 'failed']));
     expect(finished).toBe(false);
     provider.resolve(); await observed.promise;
     expect(finished).toBe(false);
   } finally { provider.resolve(); observer.resolve(); }
   expect((await pending as { reason: Error }).reason.message).toBe('Unsupported vetted adapter. Run: usegrunt --help');
-  expect(events).toContainEqual(['zro', true]);
+  expect(events).toContainEqual(['zro', 'opened']);
 });
 
 it('settles active and unstarted providers as unavailable on cancellation', async () => {
   const hold = deferred(), controller = new AbortController();
   const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi'];
-  const started: string[] = [], events: [string, boolean][] = [];
+  const started: string[] = [], events: [string, SignupAttemptStatus][] = [];
   const pending = setupFallbacks(await fixture({ adapters: ids, signal: controller.signal,
     setupProvider: async (_notify, providers) => { started.push(providers![0]!); await hold.promise; return {}; },
-    onSettled: (id, available) => { events.push([id, available]); }
+    onAttemptResult: ({ id, status }) => { events.push([id, status]); }
   })).then(value => ({ value }), reason => ({ reason }));
   try {
     await vi.waitFor(() => expect(started).toHaveLength(SETUP_CONCURRENCY));
@@ -195,18 +196,18 @@ it('settles active and unstarted providers as unavailable on cancellation', asyn
   expect(started).toHaveLength(SETUP_CONCURRENCY);
   expect(events).toHaveLength(ids.length);
   expect(new Set(events.map(([id]) => id)).size).toBe(ids.length);
-  expect(events.every(([, available]) => available === false)).toBe(true);
+  expect(events.every(([, status]) => status === 'cancelled')).toBe(true);
 });
 
 it('does not claim readiness when setup starts with an already aborted signal', async () => {
   const controller = new AbortController(); controller.abort();
-  const events: [string, boolean][] = [], setupProvider = vi.fn(async () => ({}));
+  const events: [string, SignupAttemptStatus][] = [], setupProvider = vi.fn(async () => ({}));
   const options = await fixture({ adapters: ['kilo', 'zro'], signal: controller.signal, setupProvider,
-    onSettled: (id, available) => { events.push([id, available]); }
+    onAttemptResult: ({ id, status }) => { events.push([id, status]); }
   });
   await expect(setupFallbacks(options)).rejects.toThrow();
   expect(setupProvider).not.toHaveBeenCalled();
-  expect(events).toEqual([['kilo', false], ['zro', false]]);
+  expect(events).toEqual([['kilo', 'cancelled'], ['zro', 'cancelled']]);
 });
 
 it('preserves cancellation while awaiting an observer and keeps Squire open until it finishes', async () => {
@@ -214,7 +215,7 @@ it('preserves cancellation while awaiting an observer and keeps Squire open unti
   vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   const close = vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const options = await fixture({ adapters: ['zro'], signal: controller.signal,
-    onSettled: async () => { observing.resolve(); await hold.promise; }
+    onAttemptResult: async () => { observing.resolve(); await hold.promise; }
   });
   delete options.squire;
   let finished = false;

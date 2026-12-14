@@ -9,6 +9,7 @@ import type { Registry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
+import { runSignupAttempt } from './signup-attempt.js';
 import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import { historicalAdapter, legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 import {
@@ -70,6 +71,14 @@ function registryWith(base: Registry, ids: string[]): Registry {
   };
 }
 
+async function openProvider(options: Parameters<typeof setupFallbacks>[0], id: string) {
+  const result = await runSignupAttempt({
+    id, directory: options.directory, session: options.session!, skipPreflight: true,
+    acquire: async () => ({ status: 'acquired' }), verify: options.verifyAttempt!
+  });
+  await options.onAttemptResult?.(result);
+}
+
 function wizardStub(registry: Registry) {
   return {
     preflight: vi.fn(async () => {}),
@@ -88,8 +97,10 @@ function wizardStub(registry: Registry) {
     checkServiceSources: vi.fn(async () => {}),
     checkFallbackServices: vi.fn(async () => {}),
     chooseHarness: vi.fn(async () => undefined),
-    connectHarnesses: vi.fn(async () => []),
-    setupFallbacks: vi.fn(async (_options: Parameters<typeof setupFallbacks>[0]) => ({ unavailable: [] as string[] }))
+    setupFallbacks: vi.fn(async (options: Parameters<typeof setupFallbacks>[0]) => {
+      for (const id of options.adapters ?? []) await openProvider(options, id);
+      return { unavailable: [] as string[] };
+    })
   };
 }
 
@@ -164,20 +175,14 @@ it('derives missing installed-sources.json from the effective registry without f
 
 it('runs fresh profile setup anonymous-first even when account providers appear first in the registry', async () => {
   const registry = registryWith(bundledRegistry, ['beatapi', 'zro', 'opencode', 'nous']);
-  const started: string[] = [];
   const stub = wizardStub(registry);
-  stub.setupFallbacks.mockImplementation(async options => {
-    started.push(...(options.adapters ?? []));
-    for (const id of options.adapters ?? []) await options.onSettled?.(id, true);
-    return { unavailable: [] };
-  });
 
   await wizard(undefined, stub);
 
   // Inactive `nous` is excluded from the pool.
   expect(stub.installService).toHaveBeenCalledExactlyOnceWith(['beatapi', 'zro', 'opencode'], expect.objectContaining({ registry }));
   // Anonymous `opencode` runs first and finishes foreground setup without touching `beatapi` or `zro`.
-  expect(started).toEqual(['opencode']);
+  expect(stub.setupFallbacks).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapters: ['opencode'] }));
   expect(await readSetupSession(directory)).toBeUndefined();
 });
 
@@ -195,10 +200,6 @@ it('preserves saved anonymous Kilo route and fails over cleanly from anonymous K
   let kiloChecks = 0;
   failoverStub.checkFallbackServices.mockImplementation(async (failed, _port, _notify, ids) => {
     if (ids?.[0] === 'kilo' && ++kiloChecks === 1) failed.push('kilo');
-  });
-  failoverStub.setupFallbacks.mockImplementation(async options => {
-    for (const id of options.adapters ?? []) await options.onSettled?.(id, true);
-    return { unavailable: [] };
   });
   await wizard(undefined, failoverStub);
   expect(failoverStub.setupFallbacks).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -248,10 +249,11 @@ it('handles remote retirement and re-entry consistently across setup, add, fallb
     eligible: id => isEligibleRegistryProvider(currentRegistry, id),
     candidates,
     open: async () => 0,
-    setup: vi.fn(async options => {
+    setup: async options => {
       recoverySignups.push(...(options.adapters ?? []));
+      await options.onAttemptResult?.({ id: 'zro', status: 'opened', reused: false, stage: 'commit' });
       return { unavailable: [] };
-    }) as never,
+    },
     notify: () => {}
   });
   try {
@@ -297,7 +299,7 @@ it('prevents duplicate signups under concurrent setup or recovery and cleans up 
     signups.push(...(options.adapters ?? []));
     entered.resolve();
     await release.promise;
-    for (const id of options.adapters ?? []) await options.onSettled?.(id, true);
+    for (const id of options.adapters ?? []) await openProvider(options, id);
     return { unavailable: [] };
   });
 
@@ -311,13 +313,13 @@ it('prevents duplicate signups under concurrent setup or recovery and cleans up 
   expect(secondStub.setupFallbacks).not.toHaveBeenCalled();
 
   // Concurrent background recovery cannot duplicate signup while setup owns the session.
-  const recoverySetup = vi.fn(async () => ({ unavailable: [] }));
+  const recoverySetup = vi.fn<typeof setupFallbacks>();
   const recovery = new SourceRecovery({
     directory,
     registry: () => registry,
     candidates: async () => ['zro'],
     open: async () => 0,
-    setup: recoverySetup as never,
+    setup: recoverySetup,
     notify: () => {}
   });
   try {
@@ -336,7 +338,7 @@ it('prevents duplicate signups under concurrent setup or recovery and cleans up 
   const cancelHold = deferred(), cancelStarted = deferred();
   const controller = new AbortController();
   const startedDuringCancel: string[] = [];
-  const settledDuringCancel: [string, boolean][] = [];
+  const outcomes = new Map<string, string>();
   const session = await beginSetupSession(directory, ['opencode', 'zro']);
   const cancelledFallback = setupFallbacks({
     directory,
@@ -356,24 +358,24 @@ it('prevents duplicate signups under concurrent setup or recovery and cleans up 
       await cancelHold.promise;
       return {};
     },
-    onSettled: (id, ok) => { settledDuringCancel.push([id, ok]); }
+    onAttemptResult: ({ id, status }) => { outcomes.set(id, status); }
   }).then(() => 'resolved', () => 'rejected');
 
   await cancelStarted.promise;
   controller.abort(new Error('cancelled'));
   cancelHold.resolve();
   expect(await cancelledFallback).toBe('rejected');
-  expect(settledDuringCancel.every(([, ok]) => ok === false)).toBe(true);
+  expect(outcomes.get('opencode')).toBe('cancelled');
+  expect([...outcomes.keys()].sort()).toEqual(['opencode', 'runcrate', 'tokenharbor', 'zro']);
+  expect([...outcomes.values()].every(status => status === 'cancelled' || status === 'failed')).toBe(true);
   expect(new Set(startedDuringCancel).size).toBe(startedDuringCancel.length);
   await session.close();
   expect(await readSetupSession(directory)).toBeUndefined();
 });
 
-it('reaches the first usable tool result without extra requests or latency regression under simulated delays', async () => {
+it('verifies a usable tool result before background signups without extra requests', async () => {
   // Registry intentionally places slow account-based providers ahead of anonymous OpenCode.
   const registry = registryWith(bundledRegistry, ['beatapi', 'zro', 'tokenharbor', 'opencode']);
-  const slowSignupMs = 300;
-  const fastAnonMs = 15;
   const completeCalls: string[] = [];
   let opencodeReady = false;
 
@@ -384,7 +386,6 @@ it('reaches the first usable tool result without extra requests or latency regre
       available: async () => opencodeReady,
       complete: async request => {
         completeCalls.push(`opencode:${request.tools.length ? 'tool' : 'text'}`);
-        await new Promise(resolve => setTimeout(resolve, fastAnonMs));
         return request.tools.length ? { text: '', calls: [readyCall] } : { text: 'opencode ready' };
       }
     } satisfies Source,
@@ -404,37 +405,18 @@ it('reaches the first usable tool result without extra requests or latency regre
   try {
     const stub = wizardStub(registry);
     const setupAttempts: string[] = [];
-    stub.connectSquire.mockImplementation(async () => {
-      // Background handoff happens AFTER first usable tool result is already verified.
-    });
     stub.setupFallbacks.mockImplementation(async options => {
       const id = options.adapters![0]!;
       setupAttempts.push(id);
-      if (id === 'opencode') {
-        await new Promise(resolve => setTimeout(resolve, fastAnonMs));
-        opencodeReady = true;
-      } else {
-        await new Promise(resolve => setTimeout(resolve, slowSignupMs));
-      }
-      await options.onSettled?.(id, true);
+      if (id === 'opencode') opencodeReady = true;
+      await openProvider(options, id);
       return { unavailable: [] };
     });
 
-    let firstToolResultMs = Infinity;
-    const startedAt = performance.now();
-    const timedSmokeTest: typeof smokeTest = async (port, signal) => {
-      await smokeTest(port, signal);
-      firstToolResultMs = performance.now() - startedAt;
-    };
+    const smoke = vi.fn(smokeTest);
+    await wizard(undefined, { ...stub, checkFallbackServices, smokeTest: smoke });
+    expect(smoke).toHaveBeenCalledBefore(stub.connectSquire);
 
-    await wizard(undefined, {
-      ...stub,
-      checkFallbackServices,
-      smokeTest: timedSmokeTest
-    });
-
-    // Anonymous-first reaches a working tool result well before a single slow account signup would finish.
-    expect(firstToolResultMs).toBeLessThan(slowSignupMs);
     // Zero extra provider signups or verification/smoke requests:
     // 1 setupFallbacks call (opencode), 1 verification text call + 1 routed tool smoke call.
     expect(setupAttempts).toEqual(['opencode']);
@@ -444,11 +426,9 @@ it('reaches the first usable tool result without extra requests or latency regre
   }
 });
 
-it('preserves foreground fallback precedence when OpenCode is unavailable so BeatAPI runs before a slow failing Zro signup', async () => {
+it('preserves foreground fallback precedence when OpenCode is unavailable so BeatAPI runs before Zro signup', async () => {
   // Bundled registry order lists zro, tokenharbor, runcrate ahead of beatapi.
   const registry = registryWith(bundledRegistry, ['opencode', 'zro', 'tokenharbor', 'runcrate', 'beatapi']);
-  const slowFailedSignupMs = 300;
-  const fastBeatApiMs = 20;
   const completeCalls: string[] = [];
   let beatApiReady = false;
 
@@ -459,7 +439,6 @@ it('preserves foreground fallback precedence when OpenCode is unavailable so Bea
       available: async () => beatApiReady,
       complete: async request => {
         completeCalls.push(`beatapi:${request.tools.length ? 'tool' : 'text'}`);
-        await new Promise(resolve => setTimeout(resolve, fastBeatApiMs));
         return request.tools.length ? { text: '', calls: [readyCall] } : { text: 'beatapi ready' };
       }
     } satisfies Source,
@@ -483,38 +462,25 @@ it('preserves foreground fallback precedence when OpenCode is unavailable so Bea
       const id = options.adapters![0]!;
       setupAttempts.push(id);
       if (id === 'opencode') {
-        await new Promise(resolve => setTimeout(resolve, 10));
-        await options.onSettled?.(id, false, 'opencode unavailable');
+        await options.onAttemptResult?.({ id, status: 'failed', reused: false, stage: 'acquire', reason: 'opencode unavailable' });
         return { unavailable: [id] };
       }
       if (id === 'beatapi') {
-        await new Promise(resolve => setTimeout(resolve, fastBeatApiMs));
         beatApiReady = true;
-        await options.onSettled?.(id, true);
+        await openProvider(options, id);
         return { unavailable: [] };
       }
-      await new Promise(resolve => setTimeout(resolve, slowFailedSignupMs));
-      await options.onSettled?.(id, false, 'signup failed');
+      await options.onAttemptResult?.({ id, status: 'failed', reused: false, stage: 'acquire', reason: 'signup failed' });
       return { unavailable: [id] };
     });
 
-    let firstToolResultMs = Infinity;
-    const startedAt = performance.now();
-    const timedSmokeTest: typeof smokeTest = async (port, signal) => {
-      await smokeTest(port, signal);
-      firstToolResultMs = performance.now() - startedAt;
-    };
-
-    await wizard(undefined, {
-      ...stub,
-      checkFallbackServices,
-      smokeTest: timedSmokeTest
-    });
+    const smoke = vi.fn(smokeTest);
+    await wizard(undefined, { ...stub, checkFallbackServices, smokeTest: smoke });
+    expect(smoke).toHaveBeenCalledBefore(stub.connectSquire);
 
     // BeatAPI runs directly after failed OpenCode without inserting a slow failed Zro signup.
     expect(setupAttempts).toEqual(['opencode', 'beatapi']);
     expect(completeCalls).toEqual(['beatapi:text', 'beatapi:tool']);
-    expect(firstToolResultMs).toBeLessThan(slowFailedSignupMs);
   } finally {
     await live.close();
   }

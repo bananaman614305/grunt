@@ -824,6 +824,7 @@ it('verifies Runcrate replacement keys and refreshed Squire egress grants throug
   });
 
   const runCliAddRuncrate = () => wizard('runcrate', {
+    chooseHarness: async () => undefined,
     preflight: async () => {},
     connectSquire: async () => ({}),
     createSquire: () => {

@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { localVaultReference } from './provider-grant.js';
 import { BrowserSquire, setup } from './setup.js';
-import type { InMemoryCapturedGrant } from './signup-mcp.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -33,14 +32,29 @@ it('reports a corrupt local vault instead of listing no credentials', async () =
 });
 
 it('drops a cached staged grant once its capture is discarded', async () => {
-  const squire = new BrowserSquire({ directory: await privateDirectory() });
-  const staged = squire as unknown as { capturedInMemory: Map<string, InMemoryCapturedGrant> };
-  const reference = localVaultReference('zro');
-  await squire.withStagedCapture('zro', async () => {
-    staged.capturedInMemory.set('zro', { provider: 'zro', base_url: 'https://zro.moonmath.ai', token: 'sk-staged-zro', label: 'grunt', allowed_hosts: ['zro.moonmath.ai'] });
-    await expect(squire.credentials.grant(reference)).resolves.toMatchObject({ token: 'sk-staged-zro' });
+  vi.stubEnv('GRUNT_SIGNUP_EMAIL', 'fixture@example.org');
+  const squire = new BrowserSquire({
+    directory: await privateDirectory(),
+    signupRuntime: { connect: async () => ({
+      state: 'existing',
+      openSession: async ({ captureDestination }) => {
+        if (captureDestination?.kind !== 'caller_sink') throw new Error('Missing capture sink');
+        await captureDestination.sink.store({
+          operationId: 'capture', kind: 'api_key', name: 'zro', origin: 'https://zro.moonmath.ai',
+          fields: { api_key: 'sk-staged-zro' }, createOnly: true
+        });
+        throw new Error('Browser closed after capture');
+      }
+    }) }
   });
-  await expect(squire.credentials.grant(reference)).rejects.toThrow('No stored local Grunt vault key for zro');
+  const reference = localVaultReference('zro');
+  try {
+    await squire.withStagedCapture('zro', async () => {
+      await expect(squire.signup('zro', 'https://zro.moonmath.ai/overview', 'Capture a key')).rejects.toThrow();
+      await expect(squire.credentials.grant(reference)).resolves.toMatchObject({ token: 'sk-staged-zro' });
+    });
+    await expect(squire.credentials.grant(reference)).rejects.toThrow('No stored local Grunt vault key for zro');
+  } finally { await squire.close(); }
 });
 
 it.each(['ifm', 'zro'])('connects a caller-supplied browser Squire before %s looks up its key', async provider => {

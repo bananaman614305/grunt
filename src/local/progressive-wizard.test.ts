@@ -1,3 +1,4 @@
+import type { SetupSession } from './setup-session.js';
 import { withHistoricalKilo } from './fixtures/kilo-registry.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -10,6 +11,7 @@ import { select } from '@clack/prompts';
 import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 import type { setupFallbacks } from './fallback-setup.js';
+import { HARNESSES } from './harnesses.js';
 
 vi.mock('node:child_process', async original => {
   const actual = await original<typeof childProcess>();
@@ -33,7 +35,7 @@ const actions = (ids = ['kilo', 'perch']) => ({
   installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
   smokeTest: vi.fn(async (_port: number, _signal: AbortSignal) => {}), resumeBackground: vi.fn(async (_port: number) => {}),
   checkServiceSources: vi.fn(async () => {}), checkFallbackServices: vi.fn(async () => {}),
-  connectHarnesses: vi.fn(async () => []),
+  chooseHarness: vi.fn(async () => HARNESSES[0]),
   // Never the real Pi/OpenCode configuration in tests.
   connectHarness: vi.fn(async (..._args: unknown[]) => ({ change: undefined, answer: 'ready' })),
   setupFallbacks: vi.fn(async (_options: Parameters<typeof setupFallbacks>[0]) => ({ unavailable: [] as string[] }))
@@ -72,141 +74,46 @@ it.each([true, false])('uses Pi directly without prompting and installs Pi autom
   }
 });
 
-it('serves and connects coding tools after the first verified provider while another signup is still waiting', async () => {
-  const first = deferred(), late = deferred(), stub = actions();
-  stub.setupFallbacks.mockImplementation(async options => {
-    await options.onSettled?.('kilo', true);
-    first.resolve();
-    await late.promise;
-    await options.onSettled?.('perch', false);
-    return { unavailable: ['perch'] };
-  });
-  const running = wizard(undefined, stub);
-  const finished = running.then(() => true, () => false);
-  await first.promise;
-  try {
-    expect(stub.installService).toHaveBeenCalledExactlyOnceWith(['kilo', 'perch'], expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    expect(stub.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['kilo'], expect.objectContaining({ signal: expect.any(AbortSignal) }));
-    expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-    expect(stub.connectSquire).not.toHaveBeenCalled();
-  } finally { late.resolve(); await finished; }
-});
-
-it('lets anonymous verification finish while the single shared Squire bootstrap is waiting', async () => {
-  const google = deferred(), first = deferred(), stub = actions();
-  stub.connectSquire.mockImplementation(async () => { await google.promise; });
-  stub.setupFallbacks.mockImplementation(async options => {
-    const bootstrap = Promise.all([options.connect?.(), options.connect?.()]);
-    await options.onSettled?.('kilo', true);
-    first.resolve();
-    await bootstrap;
-    await options.onSettled?.('perch', true);
-    return { unavailable: [] };
-  });
-  const running = wizard(undefined, stub);
-  await first.promise;
-  try {
-    expect(stub.connectSquire).toHaveBeenCalledOnce();
-    expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-    expect(stub.checkFallbackServices).toHaveBeenCalledTimes(1);
-  } finally { google.resolve(); await running; }
-  expect(stub.installService).toHaveBeenCalledOnce();
-  expect(stub.checkFallbackServices).toHaveBeenCalledTimes(2);
-});
-
-it('returns success when a later provider fails after a usable provider was verified', async () => {
-  const stub = actions();
-  stub.setupFallbacks.mockImplementation(async options => {
-    await options.onSettled?.('kilo', true);
-    await options.onSettled?.('perch', false);
-    return { unavailable: ['perch'] };
-  });
-  await expect(wizard(undefined, stub)).resolves.toBeUndefined();
-  expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-  expect(stub.checkFallbackServices).toHaveBeenCalledTimes(1);
-  const { readSetupSession } = await import('./setup-session.js');
-  expect(await readSetupSession(directory)).toBeUndefined();
-});
-
 it('fails when no provider can answer and closes only its setup lease', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
   const stub = actions();
-  stub.setupFallbacks.mockResolvedValue({ unavailable: ['kilo', 'perch'] });
+  stub.setupFallbacks.mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    await options.onAttemptResult?.({ id, status: 'failed', stage: 'acquire', reused: false });
+    return { unavailable: [id] };
+  });
   await expect(wizard(undefined, stub)).rejects.toThrow('No adapters passed verification');
-  expect(stub.connectHarnesses).not.toHaveBeenCalled();
+  expect(stub.connectHarness).not.toHaveBeenCalled();
   expect(stub.checkFallbackServices).not.toHaveBeenCalled();
   const { readSetupSession } = await import('./setup-session.js');
   expect(await readSetupSession(directory)).toBeUndefined();
 });
 
-it('checks each successful settlement once and rejects a provider outside the selected pool', async () => {
-  const stub = actions();
+it('applies a selected harness only once for duplicate results and rejects providers outside the pool', async () => {
+  const stub = actions(['opencode']);
   stub.setupFallbacks.mockImplementation(async options => {
-    await Promise.all([options.onSettled?.('kilo', true), options.onSettled?.('kilo', true)]);
-    await expect(options.onSettled?.('apinex', true)).rejects.toThrow('Unexpected provider setup result');
-    return { unavailable: ['perch'] };
-  });
-  await wizard(undefined, stub);
-  expect(stub.checkFallbackServices).toHaveBeenCalledTimes(1);
-  expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-});
-
-it('limits live source checks to three while admitting every later provider without a service restart', async () => {
-  const ids = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit'];
-  const stub = actions(ids), three = deferred(), release = deferred();
-  let active = 0, peak = 0;
-  stub.checkFallbackServices.mockImplementation(async () => {
-    active++; peak = Math.max(peak, active); if (active === 3) three.resolve();
-    await release.promise; active--;
-  });
-  stub.setupFallbacks.mockImplementation(async options => {
-    await Promise.all(ids.map(id => options.onSettled?.(id, true)));
+    const result = { id: 'opencode', status: 'opened', stage: 'commit', reused: false } as const;
+    await options.onAttemptResult?.(result);
+    await options.onAttemptResult?.(result);
+    expect(() => options.onAttemptResult?.({ ...result, id: 'apinex' })).toThrow('Unexpected provider');
     return { unavailable: [] };
   });
+  await wizard(undefined, stub);
+  expect(stub.connectHarness).toHaveBeenCalledOnce();
+  expect(stub.smokeTest).toHaveBeenCalledOnce();
+});
+
+it('configures the selected tool before waiting for Squire and resumes remaining signups afterwards', async () => {
+  const stub = actions(), entered = deferred(), release = deferred();
+  stub.connectSquire.mockImplementation(async () => { entered.resolve(); await release.promise; });
   const running = wizard(undefined, stub);
-  await three.promise;
-  try { expect(active).toBe(3); expect(stub.checkFallbackServices).toHaveBeenCalledTimes(3); }
-  finally { release.resolve(); await running; }
-  expect(peak).toBe(3);
-  expect(stub.checkFallbackServices).toHaveBeenCalledTimes(ids.length);
-  expect(stub.installService).toHaveBeenCalledOnce();
-  expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-});
-
-it('selects coding tools before provider jobs and applies those choices at the first answer', async () => {
-  const stub = actions(), late = deferred(), first = deferred(), order: string[] = [];
-  const apply = vi.fn(async () => { order.push('apply'); return []; });
-  const prepareHarnesses = vi.fn(async () => { order.push('choose'); return apply; });
-  stub.setupFallbacks.mockImplementation(async options => {
-    order.push('providers'); await options.onSettled?.('kilo', true); first.resolve();
-    await late.promise; return { unavailable: ['perch'] };
-  });
-  const running = wizard(undefined, { ...stub, prepareHarnesses });
-  await first.promise;
-  try { expect(order).toEqual(['choose', 'providers', 'apply']); expect(stub.connectHarnesses).not.toHaveBeenCalled(); }
-  finally { late.resolve(); await running; }
-  expect(apply).toHaveBeenCalledOnce();
-});
-
-it('rediscovers tools after installation only when none existed initially', async () => {
-  const stub = actions(), first = deferred(), late = deferred();
-  const plan = Object.assign(vi.fn(async () => []), { discoverLater: true as const });
-  stub.setupFallbacks.mockImplementation(async options => {
-    await options.onSettled?.('kilo', true); first.resolve();
-    await late.promise; return { unavailable: ['perch'] };
-  });
-  const running = wizard(undefined, { ...stub, prepareHarnesses: async () => plan });
-  await first.promise;
-  try { expect(plan).toHaveBeenCalledOnce(); expect(stub.connectHarnesses).not.toHaveBeenCalled(); }
-  finally { late.resolve(); await running; }
-  expect(stub.connectHarnesses).toHaveBeenCalledOnce();
-});
-
-it('does not rediscover tools when the user deliberately selected none', async () => {
-  const stub = actions();
-  const plan = vi.fn(async () => []);
-  await wizard(undefined, { ...stub, prepareHarnesses: async () => plan });
-  expect(plan).toHaveBeenCalledOnce();
-  expect(stub.connectHarnesses).not.toHaveBeenCalled();
+  await entered.promise;
+  try {
+    expect(stub.connectHarness).toHaveBeenCalledOnce();
+    expect(stub.resumeBackground).not.toHaveBeenCalled();
+    expect(stub.setupFallbacks).not.toHaveBeenCalled();
+  } finally { release.resolve(); await running; }
+  expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
 it('closes its private session and shared client when service installation fails before provider jobs', async () => {
@@ -225,7 +132,7 @@ it('closes its private session and shared client when service installation fails
 
 it('keeps a source out of automatic readiness until its attributed verification finishes', async () => {
   const { readSetupSession } = await import('./setup-session.js');
-  const stub = actions(), probe = deferred(), first = deferred(), late = deferred();
+  const stub = actions(), probe = deferred(), first = deferred();
   const verify = vi.fn(async (_unavailable: string[], _port: number, _notify: (line: string) => void, ids: string[]) => {
     if (ids[0] !== 'kilo') return;
     const state = await readSetupSession(directory);
@@ -234,26 +141,23 @@ it('keeps a source out of automatic readiness until its attributed verification 
     first.resolve();
     await probe.promise;
   });
-  stub.setupFallbacks.mockImplementation(async options => {
-    await options.onSettled?.('kilo', true);
+  stub.smokeTest.mockImplementation(async () => {
     const state = await readSetupSession(directory);
     expect(state?.pending.has('kilo')).toBe(false);
-    expect(state?.owned.has('kilo')).toBe(true);
     expect(state?.pending.has('perch')).toBe(true);
-    await late.promise;
-    return { unavailable: ['perch'] };
   });
   const running = wizard(undefined, { ...stub, checkFallbackServices: verify });
   await first.promise;
-  try { expect(stub.connectHarnesses).not.toHaveBeenCalled(); }
-  finally { probe.resolve(); late.resolve(); await running; }
+  try { expect(stub.connectHarness).not.toHaveBeenCalled(); }
+  finally { probe.resolve(); await running; }
 });
 
 it('does not announce readiness after losing its setup ownership during an exact-source check', async () => {
   const sessions = await import('./setup-session.js');
   const { BrowserSquire } = await import('./setup.js');
   const controller = new AbortController();
-  const fakeSession = { verify: vi.fn(async () => {}), release: vi.fn(async () => {}), hold: vi.fn(async () => {}),
+  const fakeSession = { verify: vi.fn(async () => {}), release: vi.fn<SetupSession['release']>(async (_id, options) =>
+    options?.commit?.(async () => true)), hold: vi.fn(async () => {}),
     setApprovals: vi.fn(async () => {}), useKiloAccount: vi.fn(async () => {}), close: vi.fn(async () => {}), signal: controller.signal };
   vi.spyOn(sessions, 'beginSetupSession').mockResolvedValue(fakeSession);
   const squire = new BrowserSquire(), close = vi.spyOn(squire, 'close').mockResolvedValue();
@@ -264,17 +168,13 @@ it('does not announce readiness after losing its setup ownership during an exact
       entered.resolve();
     });
   });
-  stub.setupFallbacks.mockImplementation(async options => {
-    const checking = options.onSettled?.('kilo', true);
-    await entered.promise;
-    controller.abort(new Error('setup ownership lost'));
-    await checking;
-    return { unavailable: ['perch'] };
-  });
-  await expect(wizard(undefined, { ...stub, createSquire: () => squire, checkFallbackServices: check })).rejects.toThrow('setup ownership lost');
+  const running = wizard(undefined, { ...stub, createSquire: () => squire, checkFallbackServices: check });
+  await entered.promise;
+  controller.abort(new Error('setup ownership lost'));
+  await expect(running).rejects.toThrow('setup ownership lost');
   expect(fakeSession.release).not.toHaveBeenCalled();
   expect(fakeSession.hold).toHaveBeenCalledWith('kilo');
-  expect(stub.connectHarnesses).not.toHaveBeenCalled();
+  expect(stub.connectHarness).not.toHaveBeenCalled();
   expect(close).toHaveBeenCalledOnce();
   expect(fakeSession.close).toHaveBeenCalledOnce();
 });
@@ -283,12 +183,13 @@ it('stops embedded signup connection immediately when the setup signal aborts', 
   const { connectSquire } = await import('./wizard.js');
   const { BrowserSquire } = await import('./setup.js');
   const controller = new AbortController();
-  vi.spyOn(BrowserSquire.prototype, 'connect').mockImplementation(async () => {
+  const squire = new BrowserSquire({ directory });
+  vi.spyOn(squire, 'connect').mockImplementation(async () => {
     controller.abort(new Error('cancel bootstrap'));
     throw new Error('connection closed');
   });
-  vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
-  await expect(connectSquire({ signal: controller.signal })).rejects.toThrow('connection closed');
+  try { await expect(connectSquire({ squire, signal: controller.signal })).rejects.toThrow('connection closed'); }
+  finally { await squire.close(); }
 });
 
 it('keeps the native Squire connection apart from concurrent OpenCode setup and inherited provider grants', async () => {
@@ -322,26 +223,17 @@ it('keeps the native Squire connection apart from concurrent OpenCode setup and 
 it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving signups to the background (harness available: %s)', async available => {
   const order: string[] = [];
   const stub = actions(['kilo', 'zro']);
-  const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
   const squire = new BrowserSquire();
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const selected = HARNESSES[0]!;
   const chooseHarness = vi.fn(async () => { order.push('harness'); return available ? selected : undefined; });
   const connectHarness = vi.fn(async () => { order.push('completion'); return { change: undefined, answer: 'ready' }; });
-  const signupHarness = vi.fn(() => async () => {});
-  const probeOperator = vi.fn(async () => true);
   stub.checkFallbackServices.mockImplementation(async (_failed, _port, _notify, ids) => { order.push(ids![0]!); });
   stub.connectSquire.mockImplementation(async () => {
     const { readSetupSession } = await import('./setup-session.js');
     expect(await readSetupSession(directory)).toBeDefined();
     order.push('squire');
-  });
-  stub.setupFallbacks.mockImplementation(async options => {
-    order.push('signup');
-    expect(options.adapters).toEqual(['zro']);
-    await options.onSettled?.('zro', false, 'needs human verification');
-    return { unavailable: ['zro'] };
   });
   stub.smokeTest.mockImplementation(async () => { order.push('smoke'); });
   stub.resumeBackground.mockImplementation(async () => {
@@ -350,12 +242,11 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
     const { readSetupSession } = await import('./setup-session.js');
     expect(await readSetupSession(directory)).toBeUndefined();
   });
-  await wizard(undefined, { ...stub, chooseHarness, connectHarness, signupHarness, probeOperator, createSquire: () => squire });
+  await wizard(undefined, { ...stub, chooseHarness, connectHarness, createSquire: () => squire });
   // The chosen coding tool is pointed at grunt even though no route drove a signup.
   expect(order).toEqual(['harness', 'kilo', 'smoke', ...(available ? ['completion'] : []), 'squire', 'background']);
   expect(stub.smokeTest).toHaveBeenCalledExactlyOnceWith(8788, expect.any(AbortSignal));
   expect(stub.setupFallbacks).not.toHaveBeenCalled();
-  expect(signupHarness).not.toHaveBeenCalled();
   expect(log.mock.calls.map(call => call[0])).toEqual([
     '┌  grunt setup',
     '│',
@@ -377,7 +268,6 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
 
 it('prints no launch line for a harness whose connection failed', async () => {
   const stub = actions(['kilo', 'zro']);
-  const { HARNESSES } = await import('./harnesses.js');
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => { throw new Error('check failed'); }) });
   const lines = log.mock.calls.map(call => String(call[0]));
@@ -403,7 +293,6 @@ it('starts the missing broker and opens Google sign-in from the wizard', async (
   const stub = actions(['kilo', 'zro']);
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-  const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
   const connect = vi.fn(async options => {
     options.onBrokerStart?.();
@@ -426,16 +315,9 @@ it('starts the missing broker and opens Google sign-in from the wizard', async (
 
 it('shows providers progressively as they start without dumping untouched waiting rows', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_ANONYMOUS', '1');
-  const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
-  const { SetupTable } = await import('./setup-table.js');
-  const rows = new Map<string, string>();
-  const history: string[] = [];
-  const set = SetupTable.prototype.set;
-  vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
-    if (kind === 'source') { rows.set(name, status); history.push(`${name}: ${status}`); }
-    return set.call(this, kind, name, status);
-  });
+  let output = '';
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { output += String(chunk); return true; });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const squire = new BrowserSquire();
   const stub = actions(['kilo', 'pollinations', 'zro']);
@@ -447,31 +329,27 @@ it('shows providers progressively as they start without dumping untouched waitin
     if (id === 'kilo' && ++kiloRuns === 1) {
       first.resolve();
       await release.promise;
-      await options.onSettled?.(id, false, 'needs human verification');
+      await options.onAttemptResult?.({ id, status: 'owner_action', stage: 'acquire', reused: false, reason: 'needs human verification' });
       return { unavailable: [id] };
     }
-    await options.onSettled?.(id, true);
+    await options.onAttemptResult?.({ id, status: 'opened', stage: 'commit', reused: false });
     return { unavailable: [] };
   });
   const running = wizard(undefined, {
     ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire,
-    probeOperator: vi.fn(async (_port: number, id: string) => id === 'pollinations'),
-    connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })), signupHarness: () => async () => {}
   });
   await first.promise;
   try {
     // Only kilo has started; untouched providers are not dumped as waiting.
-    expect(Object.fromEntries(rows)).toEqual({ kilo: 'connecting' });
+    expect(stub.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([['kilo']]);
+    expect(output).not.toMatch(/pollinations|zro/);
   } finally { release.resolve(); await running; }
   // A signup that needs the person is skipped, never retried for a hand-off.
   expect(kiloRuns).toBe(1);
   // Untouched zro never clutters the table; it is reported in the background handoff count.
-  expect(Object.fromEntries(rows)).toEqual({ kilo: 'skipped (needs human verification)', pollinations: '✓ ready' });
-  for (const id of ['kilo', 'pollinations']) {
-    const own = history.filter(line => line.startsWith(`${id}: `));
-    expect(own[0]).toBe(`${id}: connecting`);
-  }
-  expect(history.filter(line => line.startsWith('zro: '))).toEqual([]);
+  expect(output).toMatch(/kilo\s+skipped \(needs human verification\)/);
+  expect(output).toMatch(/pollinations\s+✓ ready/);
+  expect(output).not.toContain('zro');
   expect(log.mock.calls.map(call => String(call[0]))).toContain('│  ✓ Signed in — 1 more provider in background');
   expect(log.mock.calls.map(call => String(call[0]))).toContain('└  Ready! Use Grunt with any coding tool:');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
@@ -480,16 +358,9 @@ it('shows providers progressively as they start without dumping untouched waitin
 
 it('checks anonymous OpenCode before any signup, so its row shows the state its free-model check found', async () => {
   vi.stubEnv('PATH', '');
-  const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
-  const { SetupTable } = await import('./setup-table.js');
-  const background = vi.spyOn(SetupTable.prototype, 'setBackground');
-  const rows = new Map<string, string>();
-  const set = SetupTable.prototype.set;
-  vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
-    if (kind === 'source') rows.set(name, status);
-    return set.call(this, kind, name, status);
-  });
+  let output = '';
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { output += String(chunk); return true; });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const squire = new BrowserSquire();
   // The registry lists BeatAPI before OpenCode, as the owner's run did.
@@ -501,14 +372,13 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   stub.setupFallbacks.mockImplementation(async options => {
     const id = options.adapters![0]!;
     order.push(id);
-    await options.onSettled?.(id, true);
+    await options.onAttemptResult?.({ id, status: 'opened', stage: 'commit', reused: false });
     return { unavailable: [] };
   });
-  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire,
-    probeOperator: vi.fn(async () => false), signupHarness: () => async () => {} });
+  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire });
   expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['opencode']]);
-  expect(Object.fromEntries(rows)).toEqual({ kilo: 'waiting', opencode: '✓ ready' });
-  expect(background).toHaveBeenCalledExactlyOnceWith(['kilo', 'beatapi']);
+  expect(output).toMatch(/opencode\s+✓ ready/);
+  expect(output).not.toContain('beatapi');
   expect(log.mock.calls.map(call => String(call[0]))).toContain('│  ✓ Signed in — 2 more providers in background');
   expect(log.mock.calls.map(call => String(call[0]))).toContain('└  Ready! Use Grunt with any coding tool:');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();

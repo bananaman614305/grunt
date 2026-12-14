@@ -345,15 +345,15 @@ it('reports Free-Pi unavailable when its provider-side consent call is rejected 
   const squire = { signup: vi.fn(async () => {}), call: vi.fn(), runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(async () => []), grant: vi.fn() } };
   const zro = vi.fn(async () => ({}));
   const setupProvider = vi.fn<typeof setup>(async (notify, providers, options) => providers?.[0] === 'freepi' ? setup(notify, providers, options) : zro());
-  const onSettled = vi.fn();
+  const onAttemptResult = vi.fn();
   const result = await setupFallbacks({ directory: await directory(), adapters: ['freepi', 'zro'], squire, run: vi.fn(), notify: () => {},
-    connect: async () => {}, setupProvider, onSettled });
+    connect: async () => {}, setupProvider, onAttemptResult });
   expect(result).toEqual({ unavailable: ['freepi'] });
   expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain('/auth/consent');
   expect(squire.signup).not.toHaveBeenCalled();
   expect(zro).toHaveBeenCalledOnce();
-  expect(onSettled).toHaveBeenCalledWith('zro', true, undefined);
-  expect(onSettled).toHaveBeenCalledWith('freepi', false, expect.anything());
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'zro', status: 'opened', stage: 'commit' }));
+  expect(onAttemptResult).toHaveBeenCalledWith(expect.objectContaining({ id: 'freepi', status: 'failed', reason: expect.anything() }));
 });
 
 it('sets up every sharing service with its terms accepted by default', async () => {

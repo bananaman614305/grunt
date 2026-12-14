@@ -565,7 +565,6 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
       },
       smokeTest,
       resumeBackground: async () => {},
-      connectHarnesses: async () => []
     });
 
     logSpy.mockRestore();
@@ -606,6 +605,7 @@ describe('zero-code standard OpenAI-compatible provider end-to-end proof', () =>
     const verifiedUnavailable: string[][] = [];
 
     await wizard(ACME_ID, {
+      chooseHarness: async () => undefined,
       preflight: async () => {},
       loadRegistry: async () => ({ registry, origin: 'remote' }),
       approveDataSharing,

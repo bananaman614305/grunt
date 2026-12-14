@@ -38,6 +38,12 @@ import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry
 import { KILO_ORIGIN } from './kilo.js';
 import { writeVaultEntry } from './vault.js';
 
+async function opened(options: Parameters<typeof fallbackSetup.setupFallbacks>[0]) {
+  const id = options.adapters![0]!;
+  await options.onAttemptResult?.({ id, status: 'opened', reused: false, stage: 'commit' });
+  return { unavailable: [] };
+}
+
 // vi.waitFor defaults to a 1 s deadline, which a loaded CI runner can miss while the daemon
 // reads its state files; wait on the same conditions with a bounded but generous deadline.
 const WAIT = { timeout: 15_000 };
@@ -73,7 +79,7 @@ it.each([
   const openRoute = vi.spyOn(Sources.prototype, 'openRoute');
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate);
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
-  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(opened);
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
   const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
   const demandCheck = vi.spyOn(SourceRecovery.prototype, 'demandCheck').mockResolvedValue(undefined);
@@ -124,7 +130,9 @@ it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until 
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
   const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
     const id = options.adapters![0]!;
-    return id === 'cand-5' ? { unavailable: [] } : { unavailable: [id] };
+    if (id === 'cand-5') return opened(options);
+    await options.onAttemptResult?.({ id, status: 'failed', reused: false, stage: 'acquire' });
+    return { unavailable: [id] };
   });
   const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
   const demandCheck = vi.spyOn(SourceRecovery.prototype, 'demandCheck').mockResolvedValue(undefined);
@@ -176,7 +184,7 @@ it('triggers background signups dynamically on reserve dip (4->3), concurrency s
   });
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate.id);
   vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
-  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(opened);
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
   const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18797' });
@@ -363,7 +371,7 @@ it('shows all concurrently opening background providers as connecting in /v1/sta
     const id = options.adapters![0]!;
     await new Promise<void>(resolve => { gates.set(id, resolve); });
     opened.add(id);
-    return { unavailable: [] };
+    return opened(options);
   });
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
