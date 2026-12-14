@@ -174,6 +174,49 @@ it('cleans up raw mode, screen, handlers and paused stdin when the user quits', 
   expect(process.listenerCount('SIGINT')).toBe(before);
   expect(output.write.mock.calls.at(-1)![0]).toContain('\u001b[?1049l');
 });
+it('replaces healthy rows with the offline display when the next watch poll fails', async () => {
+  vi.useFakeTimers({ now });
+  const output = new Output();
+  const poll = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ ...snapshot(), poolState: 'idle' }))
+    .mockRejectedValueOnce(new Error('secret upstream failure'));
+  const dashboard = startDashboard({ port: 8792, input: new Input(), output, fetcher: poll, interval: 100, env: { NO_COLOR: '1' } });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(output.write.mock.calls.at(-1)?.[0]).toContain('✓ Ready');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(poll).toHaveBeenCalledTimes(2);
+    const frame = output.write.mock.calls.at(-1)?.[0];
+    expect(frame).toContain('Daemon offline or status stale');
+    expect(frame).not.toMatch(/✓ Ready|→ Answering|secret upstream failure/);
+  } finally {
+    vi.useRealTimers();
+    await dashboard.stop();
+  }
+});
+it('aborts the in-flight status request when watch stops', async () => {
+  const poll = vi.fn<typeof fetch>((_url, init) => new Promise<Response>((_resolve, reject) => {
+    const signal = init!.signal!;
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const dashboard = startDashboard({ port: 8792, input: new Input(), output: new Output(), fetcher: poll, env: {} });
+  const signal = poll.mock.calls[0]?.[1]?.signal;
+  const wasAborted = signal?.aborted;
+  const stopped = dashboard.stop();
+  expect(wasAborted).toBe(false);
+  expect(signal?.aborted).toBe(true);
+  await stopped;
+});
+it.each(['input', 'output', 'dumb'])('does not start polling with a non-interactive terminal (%s)', async mode => {
+  const input = new Input(), output = new Output(), poll = fetcher();
+  input.isTTY = mode !== 'input';
+  output.isTTY = mode !== 'output';
+  const dashboard = startDashboard({ port: 8792, input, output, fetcher: poll, env: { TERM: mode === 'dumb' ? 'dumb' : 'xterm' } });
+  await dashboard.stop();
+  expect(poll).not.toHaveBeenCalled();
+  expect(input.setRawMode).not.toHaveBeenCalled();
+  expect(output.write).not.toHaveBeenCalled();
+});
 it('shows all ten sources in a normal 80 by 24 setup terminal', () => {
   const data = snapshot();
   data.sources = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch'].map(id => ({ id, state: 'ready', active: 0 }));

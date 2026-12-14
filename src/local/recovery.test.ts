@@ -592,9 +592,10 @@ describe('confirmed exhaustion and demand checks', () => {
       // Once every failing candidate is in failedSinceSync (with only failing ones left), repeated exhausted triggers do not spin.
       setup.mockClear();
       const failSetup = vi.fn((options: SetupOptions) => finishAttempt(options, 'failed'));
+      const discover = vi.fn(async () => ['zro', 'runcrate']);
       const allFail = new SourceRecovery({
         directory: dir,
-        candidates: async () => ['zro', 'runcrate'],
+        candidates: discover,
         open: async () => 0,
         notify: () => {},
         setup: failSetup
@@ -603,14 +604,14 @@ describe('confirmed exhaustion and demand checks', () => {
         allFail.exhausted();
         await vi.waitFor(() => expect(failSetup).toHaveBeenCalledTimes(2));
         await finished(dir);
-        const before = failSetup.mock.calls.length;
-        expect(before).toBe(2);
+        expect(discover).toHaveBeenCalledOnce();
         allFail.exhausted();
+        await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
         await finished(dir);
-        expect(failSetup.mock.calls.length).toBe(before);
+        expect(failSetup).toHaveBeenCalledTimes(2);
         // Registry sync clears failedSinceSync so candidates can be retried after a fresh sync.
         allFail.synced();
-        await vi.waitFor(() => expect(failSetup.mock.calls.length).toBe(before + 2));
+        await vi.waitFor(() => expect(failSetup).toHaveBeenCalledTimes(4));
         await finished(dir);
       } finally { await allFail.close(); }
     } finally { await recovery.close(); }
