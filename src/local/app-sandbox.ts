@@ -1174,55 +1174,61 @@ export async function validateTarGzArchive(
     skipBytes = Math.ceil(size / TAR_BLOCK_BYTES) * TAR_BLOCK_BYTES;
   };
 
+  let validationError: SourceError | undefined;
   try {
     await pipeline(
       createReadStream(archivePath),
       createGunzip(),
       async (source: AsyncIterable<Buffer>) => {
-        for await (const chunk of source) {
-          streamBytes += chunk.length;
-          if (streamBytes > maxStreamBytes) {
-            throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
-          }
-          if (eofReached) continue;
-          let offset = 0;
-          while (offset < chunk.length && !eofReached) {
-            if (collectMeta) {
-              const need = collectMeta.padded - collectMeta.collected;
-              const take = Math.min(need, chunk.length - offset);
-              collectMeta.chunks.push(chunk.subarray(offset, offset + take));
-              collectMeta.collected += take;
-              offset += take;
-              if (collectMeta.collected === collectMeta.padded) {
-                const payload = Buffer.concat(collectMeta.chunks).subarray(0, collectMeta.size);
-                if (collectMeta.kind === 'pax') nextPax = { ...nextPax, ...parsePaxRecords(payload) };
-                else if (collectMeta.kind === 'pax-global') globalPax = { ...globalPax, ...parsePaxRecords(payload) };
-                else nextLongName = payload.toString('utf8').replace(/\0+$/, '');
-                collectMeta = undefined;
+        try {
+          for await (const chunk of source) {
+            streamBytes += chunk.length;
+            if (streamBytes > maxStreamBytes) {
+              throw new SourceError('refused', 'Archive exceeds maximum uncompressed size');
+            }
+            if (eofReached) continue;
+            let offset = 0;
+            while (offset < chunk.length && !eofReached) {
+              if (collectMeta) {
+                const need = collectMeta.padded - collectMeta.collected;
+                const take = Math.min(need, chunk.length - offset);
+                collectMeta.chunks.push(chunk.subarray(offset, offset + take));
+                collectMeta.collected += take;
+                offset += take;
+                if (collectMeta.collected === collectMeta.padded) {
+                  const payload = Buffer.concat(collectMeta.chunks).subarray(0, collectMeta.size);
+                  if (collectMeta.kind === 'pax') nextPax = { ...nextPax, ...parsePaxRecords(payload) };
+                  else if (collectMeta.kind === 'pax-global') globalPax = { ...globalPax, ...parsePaxRecords(payload) };
+                  else nextLongName = payload.toString('utf8').replace(/\0+$/, '');
+                  collectMeta = undefined;
+                }
+                continue;
               }
-              continue;
-            }
-            if (skipBytes > 0) {
-              const skip = Math.min(skipBytes, chunk.length - offset);
-              skipBytes -= skip;
-              offset += skip;
-              continue;
-            }
-            if (pending.length === 0 && chunk.length - offset >= TAR_BLOCK_BYTES) {
-              processHeader(chunk.subarray(offset, offset + TAR_BLOCK_BYTES));
-              offset += TAR_BLOCK_BYTES;
-              continue;
-            }
-            const need = TAR_BLOCK_BYTES - pending.length;
-            const take = Math.min(need, chunk.length - offset);
-            pending = pending.length ? Buffer.concat([pending, chunk.subarray(offset, offset + take)]) : Buffer.from(chunk.subarray(offset, offset + take));
-            offset += take;
-            if (pending.length === TAR_BLOCK_BYTES) {
-              const header = pending;
-              pending = Buffer.alloc(0);
-              processHeader(header);
+              if (skipBytes > 0) {
+                const skip = Math.min(skipBytes, chunk.length - offset);
+                skipBytes -= skip;
+                offset += skip;
+                continue;
+              }
+              if (pending.length === 0 && chunk.length - offset >= TAR_BLOCK_BYTES) {
+                processHeader(chunk.subarray(offset, offset + TAR_BLOCK_BYTES));
+                offset += TAR_BLOCK_BYTES;
+                continue;
+              }
+              const need = TAR_BLOCK_BYTES - pending.length;
+              const take = Math.min(need, chunk.length - offset);
+              pending = pending.length ? Buffer.concat([pending, chunk.subarray(offset, offset + take)]) : Buffer.from(chunk.subarray(offset, offset + take));
+              offset += take;
+              if (pending.length === TAR_BLOCK_BYTES) {
+                const header = pending;
+                pending = Buffer.alloc(0);
+                processHeader(header);
+              }
             }
           }
+        } catch (err) {
+          if (err instanceof SourceError) validationError ??= err;
+          throw err;
         }
       },
       { signal }
@@ -1238,6 +1244,7 @@ export async function validateTarGzArchive(
       }
     }
   } catch (error) {
+    if (validationError) throw validationError;
     if (error instanceof SourceError) throw error;
     signal.throwIfAborted();
     throw new SourceError('refused', 'Could not parse archive entry metadata');
