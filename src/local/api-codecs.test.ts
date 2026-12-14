@@ -1,3 +1,4 @@
+import { recordVerifiedCredential } from './attempt-context.js';
 import { expect, it, vi } from 'vitest';
 import { createLocalApp, decode, encode, events } from './api.js';
 import { Sources } from './source.js';
@@ -72,6 +73,25 @@ it('keeps inherited reasoning settings when rewriting image content', () => {
 it('rejects a relative working directory before converting the model to a string', () => {
   const body = { cwd: 'relative', model: { toString: null }, messages: [question] };
   expect(() => decode(body, 'chat')).toThrow('Working directory must be an absolute path');
+});
+
+it.each([false, true])('reports only the answering credential on verification requests (stream=%s)', async stream => {
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async () => {
+    recordVerifiedCredential('fixture', 'verified-version');
+    recordVerifiedCredential('other', 'unrelated-version');
+    return { text: 'done' };
+  } }]);
+  const app = createLocalApp(pool);
+  const post = (verify: boolean) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Verify-Credential': verify ? '1' : '0' },
+    body: JSON.stringify({ model: 'fixture', messages: [question], stream })
+  });
+  try {
+    const [verified, ordinary] = await Promise.all([post(true), post(false)]);
+    expect(verified.headers.get('X-Grunt-Verified-Credential-Version')).toBe('verified-version');
+    expect(ordinary.headers.has('X-Grunt-Verified-Credential-Version')).toBe(false);
+    await Promise.all([verified.text(), ordinary.text()]);
+  } finally { await pool.close(); }
 });
 
 it('matches session retry metadata to a live, admitted alternate and clears it on success', async () => {

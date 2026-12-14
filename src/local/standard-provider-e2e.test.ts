@@ -40,7 +40,7 @@ import {
   setupDeclarativeApi
 } from './declarative-api.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { configure, wrapVerifiedCompletionFetch } from './main.js';
+import { configure } from './main.js';
 import { readDeclarativeProviderGrant } from './provider-grant.js';
 import { BrowserSquire, PROVIDERS, setup } from './setup.js';
 import { SignupModels } from './signup-models.js';
@@ -293,7 +293,7 @@ async function startLocalDaemon(registryFeed: () => Registry, envDir: string) {
   let port = 0;
   const sources = configure({ GRUNT_CONFIG_DIR: envDir }, registryFeed);
   const app = createLocalApp(sources, { get port() { return port; } });
-  const server = serve({ fetch: wrapVerifiedCompletionFetch(app.fetch, () => sources.verifying), hostname: '127.0.0.1', port: 0 });
+  const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
   await new Promise<void>(resolve => {
     if (server.listening) resolve();
     else server.once('listening', () => resolve());

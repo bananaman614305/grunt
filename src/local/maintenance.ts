@@ -1,3 +1,4 @@
+import { diagnosticErrors } from './diagnostic-types.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { constants } from 'node:fs';
 import { lstat, mkdir, rename, rm } from 'node:fs/promises';
@@ -16,8 +17,8 @@ const CRASH_RESERVATION = MAINTENANCE_CHECK_TIMEOUT + MAINTENANCE_GAP + MAINTENA
 const DEFER_INTERVAL = 5 * 60000;
 const outcomes = new Set(['passed', 'failed', 'deferred']);
 const evidence = new Set(['reply', 'metadata', 'local']);
-const codes = new Set(['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled', 'busy', 'foreground', 'consent']);
-export type MaintenanceCode = 'not_installed' | 'logged_out' | 'quota' | 'timeout' | 'upstream' | 'refused' | 'cancelled' | 'busy' | 'foreground' | 'consent';
+const codes = new Set<string>([...diagnosticErrors, 'busy', 'foreground', 'consent']);
+export type MaintenanceCode = typeof diagnosticErrors[number] | 'busy' | 'foreground' | 'consent';
 export interface MaintenanceResult {
   outcome: 'passed' | 'failed' | 'deferred';
   evidence?: 'reply' | 'metadata' | 'local';

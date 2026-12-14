@@ -130,7 +130,6 @@ export async function readProviderRefusal(directory: string, provider: string): 
   }
   return { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
 }
-// Records the refusal and returns the error that stops setup for this provider.
 export async function recordProviderRefusal(directory: string, provider: string, error: unknown, routed = false, id: string = randomUUID()): Promise<ProviderRefusedError> {
   if (error instanceof ProviderRefusedError && error.provider === provider) return error;
   const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
@@ -154,7 +153,6 @@ export async function recordProviderRefusal(directory: string, provider: string,
     return new ProviderRefusedError(provider, refusal);
   });
 }
-// Clears exactly the refusal record with this id. A newer record, whatever its timestamp, stays active.
 export async function clearRefusalById(directory: string, provider: string, id: string) {
   await mkdir(clearanceDirectory(directory, provider), { recursive: true, mode: 0o700 });
   await writePrivateFileAtomic(clearancePath(directory, provider, id), '');
@@ -172,7 +170,6 @@ export async function clearProviderRefusal(directory: string, provider: string, 
 export function accountParkedLocally(directory: string, provider: string): AccountParkingReason | undefined {
   return parkingReason(activeProviderRefusal(directory, provider));
 }
-// Throws when the person has not cleared a recorded refusal for this provider.
 export async function assertProviderNotRefused(directory: string, provider: string) {
   const refusal = await readProviderRefusal(directory, provider);
   if (refusal) throw new ProviderRefusedError(provider, refusal);
@@ -183,7 +180,6 @@ export class RefusalSource extends DelegatingSource {
   constructor(source: Source, private directory: string, private now: () => number = Date.now) { super(source); }
   override refusalRecorded() { return activeProviderRefusal(this.directory, this.id) !== undefined; }
   override accountParked() { return accountParkedLocally(this.directory, this.id); }
-  // When a refused routed request stops keeping this route out of automatic routing.
   override refusalDeadline() {
     const refusal = activeProviderRefusal(this.directory, this.id);
     const refusedAt = refusal?.routed === true && !parkingReason(refusal) ? Date.parse(String(refusal.refused_at)) : NaN;

@@ -13,6 +13,7 @@ export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as
 export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
   'input_unsupported', 'context_not_approved', 'request_too_large', 'unavailable', 'already_attempted', 'request_refused', 'quality_tier_preferred', 'native_tools_preferred',
   'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
+export class DiagnosticInputError extends Error {}
 export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'] as const;
 export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;
 export const diagnosticNetworks = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'] as const;

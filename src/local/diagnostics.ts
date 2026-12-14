@@ -10,6 +10,7 @@ import type { DiagnosticUsageSnapshot } from './diagnostic-metrics.js';
 export type { DiagnosticMetrics, DiagnosticMetricBucket } from './diagnostic-metrics.js';
 import { addUsageCounts } from './source-contract.js';
 import {
+  DiagnosticInputError,
   currentDiagnosticContext,
   detailTypes,
   diagnosticIdentifier,
@@ -531,19 +532,19 @@ export class DiagnosticsStore {
   }
   private async rows(sql: string, args: InValue[]): Promise<StoredDiagnosticEvent[]> {
     await this.flush();
-    if (!this.db || this.closed) return [];
+    if (!this.db || this.closed) throw new Error('Diagnostics unavailable');
     try {
       return (await this.db.execute({ sql, args })).rows.flatMap(row => {
         try { const event = sanitizeDiagnosticEvent(JSON.parse(String(row.data))); const seq = Number(row.seq); return event && integer(seq) && seq > 0 ? [{ ...event, seq }] : []; }
         catch { return []; }
       });
-    } catch { this.error = 'write_failed'; return []; }
+    } catch (error) { this.error = 'storage_unavailable'; throw error; }
   }
   async list(options: DiagnosticListOptions = {}): Promise<DiagnosticList> {
     const after = options.after === undefined ? 0 : /^\d{1,16}$/.test(options.after) ? Number(options.after) : NaN;
-    if (!integer(after) || (options.source !== undefined && !identifier.test(options.source)) || (options.requestId !== undefined && !uuid.test(options.requestId))) throw new Error('Invalid diagnostic filter');
+    if (!integer(after) || (options.source !== undefined && !identifier.test(options.source)) || (options.requestId !== undefined && !uuid.test(options.requestId))) throw new DiagnosticInputError('Invalid diagnostic filter');
     const limit = options.limit ?? 200;
-    if (!integer(limit) || limit < 1 || limit > 500 || (options.outcome !== undefined && !member(['passed', 'failed', 'cancelled', 'skipped'] as const, options.outcome))) throw new Error('Invalid diagnostic filter');
+    if (!integer(limit) || limit < 1 || limit > 500 || (options.outcome !== undefined && !member(['passed', 'failed', 'cancelled', 'skipped'] as const, options.outcome))) throw new DiagnosticInputError('Invalid diagnostic filter');
     const where = ['seq>?', 'at>=?'], args: InValue[] = [after, this.options.now() - this.options.maxAgeMs];
     for (const [key, value] of [['source', options.source], ['request_id', options.requestId], ['outcome', options.outcome]] as const) if (value !== undefined) { where.push(key + '=?'); args.push(value); }
     const excluded = options.includeDetails === false ? [...observationTypes, ...detailTypes] : observationTypes;
@@ -565,13 +566,13 @@ export class DiagnosticsStore {
     };
     try { return attachHealth(await readDiagnosticMetrics(this.closed ? undefined : this.db, this.streamId, options, this.options.now())); }
     catch (error) {
-      if (error instanceof Error && error.message === 'Invalid diagnostic metrics window') throw error;
+      if (error instanceof DiagnosticInputError) throw error;
       this.error = 'write_failed'; return attachHealth(await readDiagnosticMetrics(undefined, this.streamId, options, this.options.now()));
     }
   }
   async summary(options: { since?: number } = {}): Promise<DiagnosticSummary> {
     const until = this.options.now(), since = options.since ?? until - 86400000;
-    if (!finite(since) || since > until) throw new Error('Invalid diagnostic time');
+    if (!finite(since) || since > until) throw new DiagnosticInputError('Invalid diagnostic time');
     const rows = await this.rows('SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? ORDER BY seq ASC LIMIT ?', [Math.max(since, until - this.options.maxAgeMs), until, this.options.maxEvents]);
     const result: DiagnosticSummary = { streamId: this.streamId, window: { since, until }, requests: { total: 0, succeeded: 0, failed: 0, cancelled: 0 }, attempts: attemptSummary(), providers: [], health: this.health() };
     const providers = new Map<string, DiagnosticAttemptSummary>();

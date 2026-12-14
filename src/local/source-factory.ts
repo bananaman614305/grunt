@@ -55,23 +55,34 @@ export function configure(
   const numesModel = gruntEnv('NUMES_MODEL', env);
   const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
   const directory = configDir(env);
-  const registered: Source[] = [
-    new Codex(codexModel ? { model: codexModel } : {}),
-    new Kilo({ directory, anonymous: anonymousKilo, registry }),
-    new Nvidia({ directory }),
-    new MistralVibe({ directory }),
-    new LiveKit({ directory }),
-    new Pollinations({ directory }),
-    new BeatAPI({ directory, registry }),
-    new Perch({ directory }),
-    new Nous({ directory, env, registry }),
-    new Numes({ directory, deepSeekFlash, registry }),
-    new CrowLLM({ directory }),
-    new Ifm({ directory }),
-    new GeminiApi(directory),
-    new FreePi({ directory, registry }),
-    openCodeApp(directory, opencodeModels, registry)
-  ];
+  const built = new Map<string, Source>();
+  const liveCatalogs = new Set<string>();
+  // Some clients fetch live offers even when their registry entry pins a model.
+  const liveCatalog = (source: Source) => {
+    liveCatalogs.add(source.id);
+    return source;
+  };
+  const factories = new Map<string, () => Source>([
+    ['codex', () => new Codex(codexModel ? { model: codexModel } : {})],
+    ['kilo', () => liveCatalog(new Kilo({ directory, anonymous: anonymousKilo, registry }))],
+    ['nvidia', () => liveCatalog(new Nvidia({ directory }))],
+    ['mistral-vibe', () => new MistralVibe({ directory })],
+    ['livekit', () => new LiveKit({ directory })],
+    ['pollinations', () => new Pollinations({ directory })],
+    ['beatapi', () => new BeatAPI({ directory, registry })],
+    ['perch', () => new Perch({ directory })],
+    ['nous', () => new Nous({ directory, env, registry })],
+    ['numes', () => new Numes({ directory, deepSeekFlash, registry })],
+    ['crowllm', () => new CrowLLM({ directory })],
+    ['ifm', () => liveCatalog(new Ifm({ directory }))],
+    ['gemini', () => new GeminiApi(directory)],
+    ['freepi', () => new FreePi({ directory, registry })],
+    ['opencode', () => openCodeApp(directory, opencodeModels, registry)],
+    ['antseed-vikey', () => {
+      const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
+      return liveCatalog(new AntseedVikey(port ? { port } : {}));
+    }]
+  ]);
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
   const serviceSources = declared && [...new Set(declared)];
@@ -94,29 +105,27 @@ export function configure(
     throw new Error('The Numes qualification model requires the exact Numes-only source');
   }
   const localOptIns = new Set<string>();
-  const updateOptIns = (selected: typeof selection) => {
+  // A local opt-in may start unpublished. Once published, its removal revokes it.
+  const publishedOptIns = new Set<string>();
+  const updateOptIns = (selected: typeof selection, current: Registry) => {
     const explicit = new Set([...(selected.explicit ?? declared ?? []), ...optedIn]);
     localOptIns.clear();
-    for (const adapter of localOptInAdapters) if (explicit.has(adapter.id)) localOptIns.add(adapter.id);
+    for (const { id } of localOptInAdapters) {
+      if (current.adapters.some(adapter => adapter.id === id)) publishedOptIns.add(id);
+      if (explicit.has(id)) localOptIns.add(id);
+    }
   };
-  updateOptIns(selection);
+  updateOptIns(selection, registry());
   const routingRegistry = () => {
     const current = registry();
-    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id));
+    const unpublished = localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)
+      && !current.adapters.some(entry => entry.id === adapter.id));
+    if (!unpublished.length) return current;
     return {
       ...current,
-      adapters: [
-        ...adapters,
-        ...localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)).map(adapter => {
-          const published = current.adapters.find(item => item.id === adapter.id);
-          return {
-            ...adapter,
-            ...(current.retired?.includes(adapter.id) ? { status: 'inactive' as const }
-              : published?.status !== undefined ? { status: published.status } : {}),
-            ...(published?.expires !== undefined ? { expires: published.expires } : {})
-          };
-        })
-      ]
+      adapters: [...current.adapters, ...unpublished.map(adapter =>
+        current.retired?.includes(adapter.id) || publishedOptIns.has(adapter.id)
+          ? { ...adapter, status: 'inactive' as const } : adapter)]
     };
   };
   // A manual GRUNT_SOURCES list containing an unregistered source like Codex
@@ -135,25 +144,26 @@ export function configure(
     console.error(`grunt routing: ${[...unrouted].join(', ')} ${unrouted.size === 1 ? 'is' : 'are'} not in the provider registry, so ${unrouted.size === 1 ? 'it is' : 'they are'} not weighted or sticky-routed; ${unrouted.size === 1 ? 'it runs' : 'they run'} only when named as a model or after every routed source fails.`);
   }
   const build = (id: string, current: Registry = routingRegistry()) => {
-    let source = registered.find(item => item.id === id);
-    if (!source && id === 'antseed-vikey') {
-      const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
-      source = new AntseedVikey(port ? { port } : {});
-    }
+    const existing = built.get(id);
+    if (existing) return existing;
+    let source = factories.get(id)?.();
     const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
     if (!source && isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway === 'kilo') {
-      source = new Kilo({ directory, registry, pinned: entry });
+      source = liveCatalog(new Kilo({ directory, registry, pinned: entry }));
     }
     const declarative = isDeclarative(id, current) || retiredMigration(id, current);
     const declarativeApp = isDeclarativeApp(id, current);
     if (!source && declarative) source = new DeclarativeApi(id, { directory, registry: routingRegistry });
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory, registry: routingRegistry });
-    if (source && !registered.includes(source)) registered.push(source);
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    const consent = !declarative && requiresDataSharing(id) && !['nous', 'crowllm'].includes(id) ? new ConsentSource(source, directory) : source;
+    const synced = !knownAdapters.has(id) && (declarative || declarativeApp);
+    const consent = (synced || !declarative && requiresDataSharing(id)) && !['nous', 'crowllm'].includes(id)
+      ? new ConsentSource(source, registry) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, directory);
-    return new RegistrySource(guarded, registry);
+    const wrapped = new RegistrySource(guarded, routingRegistry, unrouted.has(id));
+    built.set(id, wrapped);
+    return wrapped;
   };
   const modelOverride = (id: string) => {
     if (id === 'opencode') return opencodeModel();
@@ -165,11 +175,11 @@ export function configure(
   // The managed pool can enroll sources through its setup receipt or a registry publication.
   const adopt = (current: Registry) => {
     const selected = select(current);
-    updateOptIns(selected);
+    updateOptIns(selected, current);
     if (!selected.automatic) return;
     for (const id of selected.sources) {
       if (!sources.sources.some(source => source.id === id) && supported(id, current)) sources.add(build(id, current));
     }
   };
-  return Object.assign(sources, { adopt, refreshPool: () => { if (managed && declared) adopt(registry()); } });
+  return Object.assign(sources, { adopt, liveCatalogs, refreshPool: () => { if (managed && declared) adopt(registry()); } });
 }

@@ -158,13 +158,14 @@ it('reports the default timing windows', () => {
 
 it.each([
   { id: 'millionseek', acceptanceMs: 120_000 },
-  { id: 'opencode', acceptanceMs: 30_000 }
-])('$id allows $acceptanceMs ms to accept without extending the silence deadline', async ({ id, acceptanceMs }) => {
+  { id: 'opencode', acceptanceMs: 30_000 },
+  { id: 'custom', acceptanceMs: 45_000, acceptanceTimeoutMs: 45_000 }
+])('$id allows $acceptanceMs ms to accept without extending the silence deadline', async ({ id, acceptanceMs, acceptanceTimeoutMs }) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const started = Promise.withResolvers<void>();
   let accept: (() => void) | undefined;
-  const primary: Source = { id, available: async () => true, complete: async () => {
+  const primary: Source = { id, acceptanceTimeoutMs, available: async () => true, complete: async () => {
     const liveness = providerLiveness()!;
     liveness.awaitAcceptance();
     accept = liveness.accept;
@@ -181,7 +182,7 @@ it.each([
     expect(await pending).toMatchObject({ code: 'timeout', message: 'millionseek was silent for 90 seconds' });
   } else {
     await vi.advanceTimersByTimeAsync(1);
-    expect(await pending).toMatchObject({ code: 'timeout', message: 'opencode did not accept the request for 30 seconds' });
+    expect(await pending).toMatchObject({ code: 'timeout', message: `${id} did not accept the request for ${acceptanceMs / 1000} seconds` });
   }
 });
 

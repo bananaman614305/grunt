@@ -12,11 +12,11 @@ import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredMode
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
-import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
+import { currentStreamReplyId, takeBufferedStreamReasoning, withVerifiedCredentialCapture } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
 import type { StreamTextObserver } from './attempt-context.js';
-import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
+import { DiagnosticInputError, currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext } from './diagnostic-types.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
@@ -125,6 +125,11 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   codec.validateToolChoice?.(body);
   return { ...decoded, ...settings, cwd, cwdSource, ...(sessionId ? { sessionId } : {}) };
 }
+function diagnosticFailure(c: Context, error: unknown, invalid: string) {
+  return error instanceof DiagnosticInputError ? c.json({ error: invalid }, 400)
+    : c.json({ error: 'Diagnostics unavailable' }, 503);
+}
+
 const removedWorkers = (c: Context) => {
   c.header('Cache-Control', 'no-store');
   return c.json({ ok: false, code: 'unavailable', error: { type: 'removed', message: 'Grunt subworkers were removed. Use your coding harness\'s own subagents; update or stop the installed grunt_delegate/grunt_spawn tools.' } }, 410);
@@ -234,7 +239,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : entry?.toolsRequired ?? true;
     let retryAt = Infinity;
     const context = entry?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
-    const ready = sources.status(true, context).sources.some(row => {
+    const ready = sources.status(context).sources.some(row => {
       // Only the original wire estimate changes when dispatch strips historical images.
       const textOnly = entry?.textOnly && sources.usesTextOnlyInput(row.id) ? entry.textOnly : undefined;
       if (refused.has(row.id)
@@ -255,8 +260,6 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     catch { return c.json({ error: 'Observation limit must be a nonnegative integer' }, 400); }
     return c.json(await observeDaemon(sources, limit, options.observation?.() ?? { port: options.port ?? 8788, startedAt }));
   });
-  // Grunt subworkers were removed. Older installed Pi extensions and MCP servers get a clear
-  // error shaped like their old failure response (code 'unavailable') instead of a bare 404.
   app.all('/v1/workers/*', removedWorkers);
   app.all('/v1/workers', removedWorkers);
   app.get('/v1/diagnostics/events', async c => {
@@ -266,13 +269,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const after = c.req.query('after'), source = c.req.query('source'), requestId = c.req.query('requestId'), limit = c.req.query('limit');
       return c.json(await store.list({ ...(after === undefined ? {} : { after }), ...(source === undefined ? {} : { source }), ...(requestId === undefined ? {} : { requestId }),
         ...(limit === undefined ? {} : { limit: Number(limit) }), includeDetails: c.req.query('details') === '1' }));
-    } catch { return c.json({ error: 'Invalid diagnostic filter' }, 400); }
+    } catch (error) { return diagnosticFailure(c, error, 'Invalid diagnostic filter'); }
   });
   app.get('/v1/diagnostics/summary', async c => {
     c.header('Cache-Control', 'no-store'); const store = sources.diagnosticStore();
     if (!store) return c.json({ error: 'Diagnostics are not enabled' }, 503);
     try { const since = c.req.query('since'); return c.json(await store.summary(since === undefined ? {} : { since: Number(since) })); }
-    catch { return c.json({ error: 'Invalid diagnostic time' }, 400); }
+    catch (error) { return diagnosticFailure(c, error, 'Invalid diagnostic time'); }
   });
   app.get('/v1/diagnostics/metrics', async c => {
     c.header('Cache-Control', 'no-store'); const store = sources.diagnosticStore();
@@ -281,13 +284,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const since = c.req.query('since'), until = c.req.query('until');
       const result = await store.metrics({ ...(since === undefined ? {} : { since: Number(since) }), ...(until === undefined ? {} : { until: Number(until) }) });
       return c.json({ ...result, adapters: sources.auditAdapters() }, result.coverage.available ? 200 : 503);
-    } catch { return c.json({ error: 'Invalid diagnostic metrics window' }, 400); }
+    } catch (error) { return diagnosticFailure(c, error, 'Invalid diagnostic metrics window'); }
   });
   app.get('/v1/diagnostics/traces/:id', async c => {
     c.header('Cache-Control', 'no-store'); const store = sources.diagnosticStore();
     if (!store) return c.json({ error: 'Diagnostics are not enabled' }, 503);
     try { return c.json(await store.trace(c.req.param('id'))); }
-    catch { return c.json({ error: 'Invalid diagnostic identifier' }, 400); }
+    catch (error) { return diagnosticFailure(c, error, 'Invalid diagnostic identifier'); }
   });
   app.get('/v1/models', async c => c.json({ object: 'list', data: (await sources.models()).map(id => ({ id, object: 'model', created: 0, owned_by: 'grunt' })) }));
   for (const [path, api] of inferenceEndpoints) {
@@ -348,7 +351,14 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const local = request.requireImage || request.expectedFunctionCall || request.setupProbe ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
-      const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
+      const requested = c.req.header('x-grunt-verify-credential') === '1';
+      const verifying = new Set(sources.verifying);
+      const versions = path === '/v1/chat/completions' && (requested || verifying.size) ? new Map<string, string>() : undefined;
+      const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => {
+        if (local !== undefined) return Promise.resolve({ text: local });
+        const dispatch = () => sources.complete(request, signal, onStreamText);
+        return versions ? withVerifiedCredentialCapture((id, version) => versions.set(id, version), dispatch) : dispatch();
+      };
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
@@ -357,7 +367,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (qualification && source === request.model && sources.qualificationConfig(source) === qualification) {
           c.header('X-Grunt-Adapter-SHA256', qualification);
         }
-        if (source) c.header('X-Grunt-Source', source);
+        if (source) {
+          c.header('X-Grunt-Source', source);
+          const version = versions?.get(source);
+          if (version && (requested || verifying.has(source) || sources.verifying.has(source))) {
+            c.header('X-Grunt-Verified-Credential-Version', version);
+          }
+        }
         if (model) c.header('X-Grunt-Model', model);
         c.header('X-Grunt-Pool-State', sources.poolState());
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));

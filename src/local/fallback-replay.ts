@@ -1,3 +1,4 @@
+import { diagnosticErrors } from './diagnostic-types.js';
 import { providerLiveness } from './provider-liveness.js';
 import { performance } from 'node:perf_hooks';
 import { SourceError, Sources } from './source.js';
@@ -38,7 +39,7 @@ export interface ReplayRuntime {
   };
   SourceError: ReplayError;
 }
-const codes: readonly ErrorCode[] = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'];
+const codes: readonly ErrorCode[] = diagnosticErrors;
 const bounded = (value: number, max: number) => Number.isFinite(value) && value >= 0 && value <= max;
 
 export function createReplaySource(id: string, attempts: readonly ReplayAttempt[], options: { reportsProgress?: boolean; SourceError?: ReplayError } = {}) {
