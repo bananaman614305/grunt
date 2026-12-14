@@ -939,7 +939,9 @@ function parseAnswer(message, tools, history, sample) {
     try {
       args = JSON.parse(call.function.arguments);
     } catch (error) {
-      recordArgumentEvidence(sample, call, `invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+      // Node's parse message can quote argument text past the excerpt cutoff, so keep only its offset.
+      const position = /\bat position (\d+)\b/.exec(error instanceof Error ? error.message : '')?.[1];
+      recordArgumentEvidence(sample, call, position === undefined ? 'invalid JSON' : `invalid JSON at position ${position}`);
       throw new ProbeError('Tool arguments are not valid JSON', 'model');
     }
     const validate = validators.get(call.function.name);

@@ -13,7 +13,7 @@ interface ProbeRequest {
 }
 
 interface FixtureOptions {
-  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
+  auto?: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'long-bad-args' | 'invalid-json' | 'long-invalid-json' | 'truncated-long-json' | 'numeric-id' | 'null-id' | 'null-id-only' | 'truncated-reasoning';
   required?: 'call' | 'text';
   named?: 'chosen' | 'other';
   l1?: 'pass' | 'pass-with-dollar-amp' | 'read-only' | 'skip-tests' | 'loop-after-green' | 'hallucinated-edit-schema' | 'fails-hidden-mutation' | 'edit-test-file';
@@ -70,7 +70,17 @@ function fixture(options: FixtureOptions = {}) {
             return reply({ reasoning_content: 'Thinking deeply about READY...' }, 'length');
           }
           if (opts.auto === 'bad-args') return call('read_file', { ...args, start_line: 0 });
-          if (opts.auto === 'long-bad-args') return call('read_file', { ...args, path: `src/${'a'.repeat(600)}.ts`, start_line: 0 });
+          if (opts.auto === 'long-bad-args') return call('read_file', { ...args, path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0 });
+          if (opts.auto === 'long-invalid-json' || opts.auto === 'truncated-long-json') {
+            // Node quotes text around an unexpected token and reports a position for a missing comma;
+            // the bad spot sits past the 500-character excerpt cutoff in both.
+            const text = opts.auto === 'long-invalid-json'
+              ? `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`
+              : `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`;
+            return reply({
+              tool_calls: [{ index: 0, id: 'call-long-json', type: 'function', function: { name: 'read_file', arguments: text } }]
+            }, 'tool_calls');
+          }
           if (opts.auto === 'invalid-json') {
             return reply({
               tool_calls: [{ index: 0, id: 'call-json', type: 'function', function: { name: 'read_file', arguments: '{"path": "src/status.ts", ' } }]
@@ -395,7 +405,7 @@ describe('qualify-tool-route coding competency suite', () => {
       label: 'schema violation over 500 characters',
       auto: 'long-bad-args' as const,
       failure: 'Tool arguments do not match the JSON schema',
-      excerpt: JSON.stringify({ path: `src/${'a'.repeat(600)}.ts`, start_line: 0, end_line: 2 }).slice(0, 500),
+      excerpt: JSON.stringify({ path: `src/${'a'.repeat(600)}BEYOND_CUTOFF.ts`, start_line: 0, end_line: 2 }).slice(0, 500),
       argumentError: '/start_line minimum: must be >= 1'
     },
     {
@@ -403,7 +413,21 @@ describe('qualify-tool-route coding competency suite', () => {
       auto: 'invalid-json' as const,
       failure: 'Tool arguments are not valid JSON',
       excerpt: '{"path": "src/status.ts", ',
-      argumentError: expect.stringMatching(/^invalid JSON: /)
+      argumentError: 'invalid JSON at position 26'
+    },
+    {
+      label: 'invalid JSON over 500 characters without a parse position',
+      auto: 'long-invalid-json' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: `{"path": "src/${'a'.repeat(600)}", "replacement": function BEYOND_CUTOFF() {}}`.slice(0, 500),
+      argumentError: 'invalid JSON'
+    },
+    {
+      label: 'invalid JSON over 500 characters with a parse position',
+      auto: 'truncated-long-json' as const,
+      failure: 'Tool arguments are not valid JSON',
+      excerpt: `{"path": "src/${'a'.repeat(600)}" "BEYOND_CUTOFF": 1}`.slice(0, 500),
+      argumentError: 'invalid JSON at position 616'
     }
   ])('records the tool name, argument excerpt, and failing check on $label', async ({ auto, failure, excerpt, argumentError }) => {
     const { fetcher } = fixture({ auto });
@@ -419,6 +443,8 @@ describe('qualify-tool-route coding competency suite', () => {
       argumentError
     });
     expect(result.turns[0].bodyExcerpt.length).toBeLessThanOrEqual(500);
+    // No argument text past the cutoff may reach the sample through any field.
+    expect(JSON.stringify(result.turns[0])).not.toContain('BEYOND_CUTOFF');
   });
 
   it('retries transient 429/5xx/empty-stream errors with Retry-After and backoff, passing when upstream recovers', async () => {
