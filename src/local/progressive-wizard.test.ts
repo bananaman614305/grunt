@@ -273,7 +273,7 @@ it('does not announce readiness after losing its setup ownership during an exact
   });
   await expect(wizard(undefined, { ...stub, createSquire: () => squire, checkFallbackServices: check })).rejects.toThrow('setup ownership lost');
   expect(fakeSession.release).not.toHaveBeenCalled();
-  expect(fakeSession.hold).not.toHaveBeenCalled();
+  expect(fakeSession.hold).toHaveBeenCalledWith('kilo');
   expect(stub.connectHarnesses).not.toHaveBeenCalled();
   expect(close).toHaveBeenCalledOnce();
   expect(fakeSession.close).toHaveBeenCalledOnce();

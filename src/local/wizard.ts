@@ -8,8 +8,6 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { setupFallbacks } from './fallback-setup.js';
-import { runSignupAttempt } from './signup-attempt.js';
-import type { SignupAttemptResult } from './signup-attempt.js';
 import { parallelMap } from './parallel.js';
 import { withTerminal } from './terminal.js';
 import { BrowserSquire, setup } from './setup.js';
@@ -926,7 +924,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     let firstReadyId: string | undefined;
     let tableStarted = false;
     let harnessReady = false;
-    const acquiredAttempts = new Map<string, SignupAttemptResult>();
     // Foreground setup ends at the first ready route that also answers a real
     // request through model grunt. The daemon's route pass opens the rest.
     let smoked = false, passes = 0, smokedAt = 0;
@@ -947,26 +944,21 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const existing = settled.get(id);
       if (existing) return existing;
       const task = (async () => {
-        const outcome = await runSignupAttempt({ id, session: session!, signal: session!.signal,
-          acquire: async () => {
-            if (!available) throw new Error(reason ?? 'setup failed');
-            const acquired = acquiredAttempts.get(id);
-            acquiredAttempts.delete(id);
-            return { ...(acquired ? { reused: acquired.reused } : {}), ...(acquired?.rollback ? { rollback: acquired.rollback } : {}) };
-          },
-          verify: async () => {
+        let passed = false;
+        if (available) {
+          try {
             await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
               session!.signal.throwIfAborted();
+              await session!.verify(id);
               await actions.checkServiceSources?.(unavailable, notify, [id]);
               if (!unavailable.includes(id)) await actions.checkFallbackServices(unavailable, port, line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; }, [id], { limit: 180000, interval: 2000, signal: session!.signal, retryPreparing: false });
               session!.signal.throwIfAborted();
-              if (unavailable.includes(id)) throw new Error(reason ?? 'key test failed');
+              passed = !unavailable.includes(id);
             }), checkLabel ? { tty: true, log: false } : false);
-          },
-          cancel: async provider => { await squire?.cancelSignup?.(provider); }
-        });
-        const passed = outcome.status === 'opened' || outcome.status === 'reused';
+          } catch { passed = false; }
+        }
         if (passed) {
+          await session!.release(id);
           readyCount++;
           passes++;
           if (!firstReadyId) firstReadyId = id;
@@ -977,7 +969,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           }
         } else {
           if (!unavailable.includes(id)) unavailable.push(id);
-          const why = outcome.reason ?? reason ?? (available ? 'key test failed' : 'setup failed');
+          await session!.hold(id);
+          const why = reason ?? (available ? 'key test failed' : 'setup failed');
           table.set('source', id, `skipped (${why})`);
         }
       })();
@@ -988,8 +981,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       if (ids.includes(id) && !settled.has(id)) table.set('source', id, state === 'waiting' ? 'waiting' : 'connecting');
     });
     const provision = async (adapters: string[], kiloAccount = false) => {
-      const outcome = await actions.setupFallbacks({ directory: configRoot(), run: command, adapters, notify, onSettled,
-        onAttemptResult: result => { acquiredAttempts.set(result.id, result); }, connect,
+      const outcome = await actions.setupFallbacks({ directory: configRoot(), run: command, adapters, notify, onSettled, connect,
         registry: () => registry,
         onStarted: (id: string) => { if (!settled.has(id)) table.set('source', id, 'connecting'); },
         signal: session!.signal, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });

@@ -1,5 +1,5 @@
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -9,8 +9,6 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { SETUP_CONCURRENCY } from './parallel.js';
 import { publishedRegistry } from '../registry.js';
 import { recordProviderRefusal } from './provider-refusal.js';
-import type { SignupAttemptResult } from './signup-attempt.js';
-import { SourceError } from './source-contract.js';
 
 type Options = Parameters<typeof setupFallbacks>[0];
 const directories: string[] = [];
@@ -128,47 +126,6 @@ it('settles retired and failed providers once without claiming readiness', async
     ['apinex', false], ['beatapi', true], ['clixad', false], ['kilo', true], ['opencode', true], ['zro', false]
   ]);
   expect(setupProvider.mock.calls.map(([, providers]) => providers?.[0]).sort()).toEqual(['beatapi', 'kilo', 'zro']);
-});
-
-it('reports typed per-provider reuse and acquisition outcomes while keeping the legacy return shape', async () => {
-  const results: SignupAttemptResult[] = [];
-  const options = await fixture({ adapters: ['kilo', 'zro'],
-    setupProvider: async (_notify, providers, setupOptions) => {
-      if (providers?.[0] === 'kilo') setupOptions?.onAccessReused?.('kilo');
-      return {};
-    },
-    onAttemptResult: result => { results.push(result); }
-  });
-  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: [] });
-  expect(results).toEqual(expect.arrayContaining([
-    expect.objectContaining({ id: 'kilo', status: 'reused', reused: true }),
-    expect.objectContaining({ id: 'zro', status: 'opened', reused: false })
-  ]));
-});
-
-it('removes a newly staged OpenCode config when cancellation lands during verification', async () => {
-  const controller = new AbortController(), results: SignupAttemptResult[] = [];
-  const squire = {
-    signup: vi.fn(async () => {}), cancelSignup: vi.fn(async () => {}),
-    credentials: {
-      list: vi.fn(async () => [{ service: 'opencode', auth_strategy: 'api_key', field_names: ['api_key'], reference: 'vault://synthetic' }]),
-      grant: vi.fn(async () => ({ base_url: 'https://api.example.test', token: 'synthetic-token' }))
-    }
-  };
-  let checks = 0;
-  const options = await fixture({ adapters: ['opencode'], squire, signal: controller.signal,
-    connect: async () => {},
-    verify: async () => {
-      if (checks++ === 0) throw new SourceError('logged_out', 'OpenCode needs login');
-      controller.abort(new Error('cancel after capture'));
-      throw new Error('cancel after capture');
-    },
-    onAttemptResult: result => { results.push(result); }
-  });
-  await expect(setupFallbacks(options)).rejects.toThrow();
-  await expect(readFile(join(options.directory, 'opencode-free.json'))).rejects.toMatchObject({ code: 'ENOENT' });
-  expect(squire.cancelSignup).toHaveBeenCalledWith('opencode');
-  expect(results).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'opencode', status: 'cancelled' })]));
 });
 
 it('waits for other providers and observers before surfacing a callback failure and closing Squire', async () => {

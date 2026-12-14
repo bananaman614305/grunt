@@ -126,8 +126,6 @@ export interface PerchSetupOptions {
   identity?: typeof Perch.verifyPerchIdentity;
   configureMemory?: typeof Perch.configurePerchMemory;
   verifyMemory?: typeof Perch.verifyPerchMemory;
-  verifyWorkspace?: typeof Perch.verifyPerchWorkspace;
-  createWorkspace?: typeof Perch.createPerchWorkspace;
 }
 const sameEmail = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 function email(value: unknown): string {
@@ -140,7 +138,7 @@ async function browser(options: PerchSetupOptions, url: string, goal: string, si
 }
 async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expectedEmail?: string) {
   const paths = Perch.perchPaths(options.directory), run = options.processes?.command ?? runPerchCommand;
-  const temporary = await (options.createWorkspace ?? Perch.createPerchWorkspace)(options.directory, 'login-');
+  const temporary = await Perch.createPerchWorkspace(options.directory, 'login-');
   const lifetime = new AbortController(), combined = AbortSignal.any([signal, lifetime.signal]);
   let pairing: Promise<void> | undefined, pairingURL: string | undefined;
   try {
@@ -188,7 +186,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       await (options.install ?? installPerch)(options.directory, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}), ...(options.processes ? { command: options.processes.command } : {}) });
     }
     stage = 'startup isolation check';
-    await (options.verifyWorkspace ?? Perch.verifyPerchWorkspace)(options.directory);
+    await Perch.verifyPerchWorkspace(options.directory);
     stage = 'Starter receipt check';
     let saved: Perch.PerchFreePlanReceipt | undefined;
     try { saved = await Perch.readPerchFreePlanReceipt(options.directory); } catch { /* A fresh foreground check is required. */ }

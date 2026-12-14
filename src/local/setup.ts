@@ -61,7 +61,6 @@ import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
-import type { SignupAttemptAcquired } from './signup-attempt.js';
 
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run } from './setup-squire.js';
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
@@ -121,7 +120,7 @@ const rejectedStatus = (error: unknown) => error instanceof SourceError && [401,
 const transientFailure = (error: unknown) => error instanceof Error && error.name === 'TimeoutError' || error instanceof SourceError && (error.code === 'timeout'
   || error.code === 'upstream' && (error.diagnostics?.httpStatus === undefined || error.diagnostics.httpStatus >= 500));
 
-export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void; onAttemptAcquired?: (id: string, acquired: SignupAttemptAcquired) => void } ) {
+export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean; staged?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void } ) {
   const pending: string[] = [];
   const dropped: string[] = [];
   const drop = (provider: string, reason?: string, diagnostic?: SquireDiagnostic) => {
@@ -148,7 +147,6 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
       if (await router.hasKey?.(provider)) {
         options.signal?.throwIfAborted();
         options.onAccessReused?.(provider);
-        options.onAttemptAcquired?.(provider, { reused: true });
         options.notify(`${provider}: connected`);
         continue;
       }
@@ -168,7 +166,6 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             if (router.addVerifiedGrant) await router.addVerifiedGrant(provider, { base_url: vaulted.base_url, token: vaulted.token });
             else await router.addGrant(provider, { base_url: vaulted.base_url, token: vaulted.token });
             options.signal?.throwIfAborted();
-            options.onAttemptAcquired?.(provider, { reused: true });
             await clearDeadKeys(directory, provider).catch(() => {});
             options.notify(`${provider}: connected through local Grunt vault`);
             continue;
@@ -226,12 +223,6 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           const keyField = apiKeyField(credential, provider);
           const secretPlaceholder = credential.field_names.length > 1 && keyField ? `\${SECRET.${keyField}}` : '${SECRET}';
           const context: GrantContext = { reference: credential.reference, secretPlaceholder };
-          const rollback = materialized && isVaultProvider(provider)
-            ? async (error?: unknown) => {
-              if (!(error instanceof SourceError && error.code === 'quota') && !transientFailure(error)) await deleteVaultEntry(provider, directory).catch(() => {});
-            }
-            : undefined;
-          options.onAttemptAcquired?.(provider, { reused: !materialized, ...(rollback ? { rollback } : {}) });
           if (router.addVerifiedGrant) await router.addVerifiedGrant(provider, { base_url: resolved.base_url, token: resolved.token }, context);
           else if (resolved.exported || stagedCapture) await router.addGrant(provider, { base_url: resolved.base_url, token: resolved.token }, { ...(resolved.exported ? { exported: true } : {}), ...(stagedCapture ? { staged: true } : {}) });
           else await router.addGrant(provider, { base_url: resolved.base_url, token: resolved.token });
@@ -242,7 +233,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             : `${provider}: connected through Squire grant`);
           return true;
         } catch (error) {
-          if (!options.onAttemptAcquired && materialized && isVaultProvider(provider)
+          if (materialized && isVaultProvider(provider)
             && !(error instanceof SourceError && error.code === 'quota')
             && !transientFailure(error)) {
             await deleteVaultEntry(provider, directory).catch(() => {});
@@ -298,7 +289,6 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
   directory: string; registry: Registry; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
   onAccessReused?: (id: string) => void;
-  onAttemptAcquired?: (id: string, acquired: SignupAttemptAcquired) => void;
 }) {
   const { id } = adapter;
   const { directory, registry, signal } = options;
@@ -999,7 +989,7 @@ export async function bootstrapKilo(
   squire: SetupSquire,
   directory: string,
   notify: (line: string) => void,
-  options: { fetcher?: typeof fetch; signal?: AbortSignal; onAccessReused?: (id: string) => void; onAttemptAcquired?: (id: string, acquired: SignupAttemptAcquired) => void } = {}
+  options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}
 ) {
   const result = await setupProviders(squire, {
     addGrant: async (_provider, grant) => {
@@ -1020,25 +1010,23 @@ export async function bootstrapKilo(
       }
       await clearDeadKeys(directory, 'kilo').catch(() => {});
     }
-  }, { providers: ['kilo'], notify, directory, ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.onAccessReused ? { onAccessReused: options.onAccessReused } : {}),
-    ...(options.onAttemptAcquired ? { onAttemptAcquired: options.onAttemptAcquired } : {}) });
+  }, { providers: ['kilo'], notify, directory, ...(options.signal ? { signal: options.signal } : {}) });
   if (result.dropped.length) throw new SetupFailure('no verified Kilo credential');
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; preflightComplete?: boolean; onAccessReused?: (id: string) => void; onAttemptAcquired?: (id: string, acquired: SignupAttemptAcquired) => void } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void } = {}) {
   const retired = providers.find(provider => disabledAdapters.has(provider));
-  if (retired && !options.preflightComplete) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
+  if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
   const location = options.directory ?? configRoot();
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
-  if (ended && !options.preflightComplete) throw new Error(`${ended}: free offer is retired. Run: usegrunt status`);
+  if (ended) throw new Error(`${ended}: free offer is retired. Run: usegrunt status`);
   const unsupported = providers.find(id => !isSupportedRuntimeAdapter(id, currentRegistry));
   if (unsupported) throw new Error('Choose a supported Grunt provider. Run: usegrunt --help');
   // A provider that refused this account gets no new signup until the person
   // clears the refusal with `usegrunt add <provider> --force`.
   const refused: string[] = [];
-  if (!options.preflightComplete) for (const provider of providers) {
+  for (const provider of providers) {
     if (options.force) await clearProviderRefusal(location, provider);
     else if (await readProviderRefusal(location, provider)) refused.push(provider);
   }
@@ -1048,29 +1036,20 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     providers = providers.filter(id => !refused.includes(id));
   }
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
-  if (!options.preflightComplete) {
-    const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
-    if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
-  }
+  const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
+  if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
   const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
   if (options.squire instanceof BrowserSquire && options.registry) options.squire.useRegistry(options.registry);
   const squire = options.squire ?? owned!;
   const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
   const signalOpt = options.signal ? { signal: options.signal } : {};
   const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
-  const acquiredProviders = new Set<string>();
-  const onAttemptAcquired = (id: string, acquired: SignupAttemptAcquired) => {
-    acquiredProviders.add(id);
-    options.onAttemptAcquired?.(id, acquired);
-  };
   const recordReuse = (id: string, result: unknown) => {
     if (result === 'reused') options.onAccessReused?.(id);
   };
   const consume = async (id: string, task: () => Promise<unknown>) => {
     if (!providers.includes(id)) return;
-    const result = await task();
-    if (!acquiredProviders.has(id)) onAttemptAcquired(id, { reused: result === 'reused' });
-    recordReuse(id, result);
+    recordReuse(id, await task());
     providers = providers.filter(provider => provider !== id);
   };
   try {
@@ -1190,7 +1169,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     for (const entry of compatible.sort((a, b) => setupOrder(a) - setupOrder(b))) {
       await consume(entry.id, () => setupCompatibleApi(entry, squire, {
         directory: location, registry: currentRegistry, notify, signal: options.signal, ...reuseOpt,
-        ...(options.onAttemptAcquired ? { onAttemptAcquired } : {}),
         ...(options.background !== undefined ? { background: options.background } : {}),
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
       }));
@@ -1223,7 +1201,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           }
         }, {
           providers: ['nvidia'], notify, directory: location, ...signalOpt, ...reuseOpt,
-          ...(options.onAttemptAcquired ? { onAttemptAcquired } : {}),
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
         });
