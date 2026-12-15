@@ -5,16 +5,23 @@ import { parse } from 'jsonc-parser';
 import { bundledRuntimeRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { recordVerifiedCredential } from './attempt-context.js';
+import { cliConversation } from './cli-tool-choice.js';
 import { DeclarativeApp } from './declarative-app.js';
+import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
 import { openCodeApiKeyVersion, readOpenCodeCatalog } from './opencode-catalog.js';
 import { bundleOpenCodeRuntimePlugin } from './opencode-runtime-bundle.mjs';
-import { ACP_NATIVE_TOOL_NAMES, OPENCODE_RUNTIME_READY_FILE } from './opencode-runtime-plugin.js';
+import {
+  ACP_NATIVE_TOOL_NAMES,
+  OPENCODE_CONVERSATION_FILE,
+  OPENCODE_HAS_TOOLS_ENV,
+  OPENCODE_RUNTIME_READY_FILE
+} from './opencode-runtime-plugin.js';
 import { readPrivateJson } from './private-file.js';
 import { extractUsageCounts, noModelRefusal, SourceError } from './source-contract.js';
-import type { Source, UsageCounts } from './source-contract.js';
+import type { ModelRequest, Source, UsageCounts } from './source-contract.js';
 import type { AcpStderrEvent } from './acp-client.js';
 import { PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -86,6 +93,7 @@ export function acpDiagnosticError(source: string, line: string): SourceError | 
     const name = native[1] && ACP_NATIVE_TOOL_NAMES.includes(native[1]) ? ` (${native[1]})` : '';
     return new SourceError('refused', `${source} attempted an unexpected native action${name}`);
   }
+  if (line === 'GRUNT_ACP_HISTORY_REPLAY_FAILED') return new SourceError('upstream', `${source} failed to replay conversation history`);
   if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
   const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
   if (!http) return;
@@ -163,11 +171,43 @@ export async function readOpenCodeEffectiveVersion(directory: string): Promise<s
   return auth.opencode ? openCodeApiKeyVersion(auth.opencode.key) : undefined;
 }
 
+export async function stageOpenCodeConversation(
+  request: ModelRequest,
+  prompt: string,
+  hostWorkspace: string,
+  endpoint?: McpToolEndpoint
+): Promise<string | undefined> {
+  const conversation = cliConversation(request, prompt);
+  if (!conversation) return undefined;
+  const aliases = endpoint?.toolAliases;
+  const messages = aliases?.size
+    ? conversation.messages.map(message => {
+      if (message.role !== 'assistant' || !message.tool_calls?.length) return message;
+      return {
+        ...message,
+        tool_calls: message.tool_calls.map(call => {
+          const alias = aliases.get(call.function.name);
+          return alias
+            ? { ...call, function: { ...call.function, name: `grunt_${alias}` } }
+            : call;
+        })
+      };
+    })
+    : conversation.messages;
+  await writeFile(
+    join(hostWorkspace, OPENCODE_CONVERSATION_FILE),
+    JSON.stringify({ marker: conversation.marker, messages }),
+    { mode: 0o600, flag: 'wx' }
+  );
+  return conversation.marker;
+}
+
 export function openCodeApp(directory: string, models?: () => readonly string[] | undefined, registry: () => Registry = () => bundledRuntimeRegistry, signupModel?: string) {
   const catalogReads = new MetadataFlights(15000);
   return new DeclarativeApp('opencode', {
     directory,
     registry,
+    replaysHistory: true,
     installOnDemand: async () => Boolean(await executable('opencode').catch(() => undefined)),
     adapter: () => {
       const entry = registry().adapters.find(adapter => adapter.id === 'opencode');
@@ -175,7 +215,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     },
     allowAcpToolUpdates: true,
     acpStderr: openCodeAcpStderr,
-    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
+    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace, request) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), await loadOpenCodeRuntimePlugin(), { mode: 0o600, flag: 'wx' });
       const auth = signupModel === undefined ? await readOpenCodeLogin(directory) : {};
@@ -185,6 +225,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
       return {
         ...env,
         OPENCODE_AUTH_CONTENT: JSON.stringify(auth),
+        [OPENCODE_HAS_TOOLS_ENV]: request && request.tools.length > 0 ? '1' : '0',
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),
@@ -204,6 +245,8 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
         throw new SourceError('upstream', 'OpenCode did not load its native tool guard');
       });
     },
+    prepareAcpPrompt: ({ request, prompt, hostWorkspace, endpoint }) =>
+      stageOpenCodeConversation(request, prompt, hostWorkspace, endpoint),
     prepare: async (adapter, signal) => {
       const catalog = await catalogReads.run('models', shared => readOpenCodeCatalog(shared, fetch, signupModel === undefined ? 'coding' : 'signup'), signal);
       const model = signupModel === undefined

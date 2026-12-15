@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
+import { hasMultiTurnHistory } from './cli-tool-choice.js';
 import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, LocalLimitReason, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
@@ -50,6 +51,7 @@ export const COLD_POOL_PROBE_BUDGET_MS = 6000;
 // higher-ranked peer probes in the same batch are still running.
 export const COLD_PROBE_SETTLE_MS = 350;
 export const ATTEMPT_ACCEPTANCE_MS = PROVIDER_TIMING.acceptanceMs;
+export const RECOVERY_ATTEMPT_ACCEPTANCE_MS = 12_000;
 export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 // How long a route's missing gate-eligible live model keeps it out of automatic draws.
@@ -63,7 +65,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
-export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -111,6 +113,10 @@ export function requestLimitCheck(observation: SourceStatus, explicit: boolean) 
   };
 }
 
+export function multiTurnHistoryUnsupported(source: Source, request: ModelRequest | undefined): boolean {
+  return Boolean(request && source.supportsMultiTurnHistory === false && hasMultiTurnHistory(request) && !source.canResumeSession?.(request));
+}
+
 export function sourceBlock(source: Source, request: ModelRequest | undefined, checkInput: ReturnType<typeof requestLimitCheck>,
   pending?: ReadonlySet<string>, router?: StickyRouter, route?: { weighted: boolean; sizeRefused: boolean; cooling: () => boolean }) {
   if (source.accountParked?.()) return 'unavailable';
@@ -118,6 +124,7 @@ export function sourceBlock(source: Source, request: ModelRequest | undefined, c
   if (automatic) {
     const toolBlock = request && needsFunctionTools(request) ? toolRouteBlockReason(source) : undefined;
     if (toolBlock) return toolBlock;
+    if (multiTurnHistoryUnsupported(source, request)) return 'request_refused';
   }
   // Fixed chains skip retired routes before sizing. Weighted pools count request refusals first.
   const retired = automatic && router?.retired(source.id);
@@ -925,6 +932,12 @@ export class StickyRouter {
             continue;
           }
           if (blocked === 'request_refused') {
+            if (multiTurnHistoryUnsupported(source, request)) {
+              counts.errored++;
+              this.options.observe?.(source.id, blocked, true);
+              skipped.set(source.id, { detail: 'multi-turn conversation history unsupported' });
+              continue;
+            }
             const missUntil = this.gateMissUntil(source.id);
             if (missUntil) { retryTimes.push(missUntil); transient = true; }
             counts.errored++;
@@ -1136,11 +1149,17 @@ export class StickyRouter {
             ? { endsAt: recoveryDeadline(), error: recoveryError }
             : undefined;
           const configuredAcceptanceCap = this.options.attemptAcceptanceMs ?? ATTEMPT_ACCEPTANCE_MS;
+          const recoveryAcceptanceCap = this.options.recoveryAttemptAcceptanceMs ?? RECOVERY_ATTEMPT_ACCEPTANCE_MS;
+          const effectiveAcceptanceCap = recoveryStart !== undefined && liveBudget !== undefined
+            && Number.isFinite(configuredAcceptanceCap) && configuredAcceptanceCap > 0
+            && Number.isFinite(recoveryAcceptanceCap) && recoveryAcceptanceCap > 0
+            ? Math.min(configuredAcceptanceCap, recoveryAcceptanceCap)
+            : configuredAcceptanceCap;
           const budgetRemainingMs = liveBudget ? Math.max(0, liveBudget.endsAt - Date.now()) : Infinity;
           const preAcceptanceCapMs = !explicit && otherCandidates.length > 0
-            && Number.isFinite(configuredAcceptanceCap) && configuredAcceptanceCap > 0
-            && configuredAcceptanceCap < budgetRemainingMs
-            ? configuredAcceptanceCap : undefined;
+            && Number.isFinite(effectiveAcceptanceCap) && effectiveAcceptanceCap > 0
+            && effectiveAcceptanceCap < budgetRemainingMs
+            ? effectiveAcceptanceCap : undefined;
           const result = await this.runAttempt(primary, signal, run, source => { task.source = source.id; },
             unreserve, fail, { budget: liveBudget, preAcceptanceCapMs, hasEligibleBackup });
           signal.throwIfAborted();

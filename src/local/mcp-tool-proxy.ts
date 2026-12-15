@@ -57,6 +57,8 @@ export interface McpToolEndpoint extends ToolEndpointBase {
   url: string;
   headers: { Authorization: string };
   tools: readonly string[];
+  /** Maps client tool names to the MCP tool aliases exposed on the grunt server. */
+  toolAliases?: ReadonlyMap<string, string>;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -425,6 +427,7 @@ class Session {
       url: `http://127.0.0.1:${addr.port}/mcp`,
       headers: { Authorization: `Bearer ${token}` },
       tools: [...this.names.keys()],
+      toolAliases: new Map([...this.names.entries()].map(([alias, original]) => [original, alias])),
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
@@ -587,6 +590,19 @@ class Session {
 export class McpToolProxy {
   private sessions = new Map<Session, Promise<void>>();
   constructor(private readonly options?: McpToolProxyOptions) {}
+
+  hasPausedSession(request: ModelRequest): boolean {
+    const messages = request.messages;
+    const last = messages.findLastIndex(m => m.role !== 'tool');
+    const results = messages.slice(last + 1);
+    if (!results.length) return false;
+    const ids = new Set(results.map(m => m.tool_call_id).filter((id): id is string => typeof id === 'string' && id.length > 0));
+    if (!ids.size) return false;
+    for (const session of this.sessions.keys()) {
+      if (!session.lifetime.signal.aborted && session.issued.some(call => ids.has(call.id))) return true;
+    }
+    return false;
+  }
 
   resume(request: ModelRequest, signal: AbortSignal, options?: { replayHistory: boolean }): Promise<Completion> | undefined {
     const key = conversationKey(request);

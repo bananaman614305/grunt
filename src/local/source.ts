@@ -16,7 +16,7 @@ import { currentRoutingWorkload, localRequestRefusal, outputTruncation, quotaHin
 import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip } from './routing.js';
+import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip, multiTurnHistoryUnsupported } from './routing.js';
 import type { AcceptanceCap, RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -830,8 +830,14 @@ export class Sources {
         continue;
       }
       if (blocked === 'request_refused') {
-        const missUntil = chain?.gateMissUntil(source.id) ?? 0;
         this.observeRoute(source.id, 'request_refused', true);
+        if (multiTurnHistoryUnsupported(source, payload)) {
+          const detail = 'multi-turn conversation history unsupported';
+          skipped.set(source.id, { detail });
+          if (!attempted && !routedFailure) last = new SourceError('refused', detail);
+          continue;
+        }
+        const missUntil = chain?.gateMissUntil(source.id) ?? 0;
         const detail = gateSkip(missUntil);
         skipped.set(source.id, { detail });
         if (!attempted && !routedFailure) {

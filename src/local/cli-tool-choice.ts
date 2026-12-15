@@ -51,6 +51,17 @@ export function cliConversation(request: ModelRequest, prompt: string, exactProm
   return { marker: randomUUID(), messages };
 }
 
+export function hasMultiTurnHistory(request: ModelRequest): boolean {
+  let users = 0;
+  for (const message of request.messages) {
+    if (message.role === 'assistant' || message.role === 'tool') return true;
+    if (message.role === 'user' && cliUserMessage(message)) {
+      if (++users > 1) return true;
+    }
+  }
+  return false;
+}
+
 interface CliToolChoiceOptions {
   upstreamBase: string;
   label: string;

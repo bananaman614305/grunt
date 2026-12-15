@@ -72,6 +72,10 @@ export class McpSessionManager {
     return this.proxy.resume(request, this.turnSignal(signal), options);
   }
 
+  hasPausedSession(request: ModelRequest): boolean {
+    return this.proxy.hasPausedSession(request);
+  }
+
   registerOperation(epoch: CancelEpoch, operation: Promise<void>): void {
     epoch.operations.add(operation);
     void operation.finally(() => { epoch.operations.delete(operation); });
