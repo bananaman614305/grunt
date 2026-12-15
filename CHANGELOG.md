@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.88 — 2026-12-14
+
+- Replay multi-turn conversation history in OpenCode over `/chat/completions` using shared marker expansion, failing fast on unsupported endpoints or replay misses so Grunt fails over cleanly without context loss (#600).
+- Guard automatic multi-turn routing against CLI backends that do not support multi-turn history replay, remove post-denial native-tool retries in OpenCode so native-tool attempts fail over immediately without leaking denial text, and tighten the recovery acceptance cap (#600).
+
 ## 0.10.87 — 2026-12-14
 
 - Add new free routes for NaraRouter with verified free account setup (#589) and BazaarLink with tool-calling support while keeping released registry feeds compatible with older clients (#588).
