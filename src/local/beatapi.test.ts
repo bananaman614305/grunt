@@ -583,14 +583,27 @@ it('shares a single fixed deadline across preflight and active stream and record
     expire();
     await expect(preflightRun).rejects.toMatchObject({ code: 'timeout' });
 
-    // Phase 2: the same single deadline, started before preflight, still bounds a stream that keeps making progress.
+    // Phase 2: the same single deadline, started before preflight, still bounds the stream reader. The stream
+    // hands out one SSE chunk, then holds the reader's next read open until the deadline passes.
     deadlines.length = 0;
     const releasePreflight = Promise.withResolvers<void>();
-    const streaming = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+    const nextReadRequested = Promise.withResolvers<void>();
+    const streamCancelled = Promise.withResolvers<unknown>();
+    let pulls = 0;
     const streamFetcher = vi.fn<typeof fetch>(async url => {
       if (String(url).endsWith('/usage')) { await releasePreflight.promise; return new Response(JSON.stringify(usage())); }
       if (String(url).endsWith('/models')) return modelsReply();
-      const active = new ReadableStream<Uint8Array>({ start(controller) { streaming.resolve(controller); } });
+      const active = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (++pulls === 1) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'a' } }] })}\n\n`));
+            return;
+          }
+          nextReadRequested.resolve();
+          return new Promise<void>(() => {});
+        },
+        cancel(reason) { streamCancelled.resolve(reason); }
+      }, { highWaterMark: 0 });
       return new Response(active, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
     });
     const timed = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: streamFetcher, timeout: 60 });
@@ -598,12 +611,13 @@ it('shares a single fixed deadline across preflight and active stream and record
     await vi.waitFor(() => expect(streamFetcher).toHaveBeenCalled());
     expect(deadlines).toHaveLength(1);
     releasePreflight.resolve();
-    const stream = await streaming.promise;
-    for (let i = 0; i < 3; i++) stream.enqueue(encoder.encode(`data: ${JSON.stringify({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'a' } }] })}\n\n`));
+    // The reader consumed the first chunk and is waiting on the next one.
+    await nextReadRequested.promise;
     // Neither the preflight nor stream progress started a new deadline.
     expect(deadlines).toHaveLength(1);
     expire();
     await expect(streamRun).rejects.toMatchObject({ code: 'timeout' });
+    await streamCancelled.promise;
   } finally {
     timeoutSpy.mockRestore();
   }

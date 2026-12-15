@@ -94,8 +94,9 @@ it('does not wait when the ready source is idle', async () => {
 
 it('stops waiting after FIRST_DRAW_IDLE_WAIT_MS and shares the busy source', async () => {
   const items = [make('kilo'), make('livekit', hang()), make('runcrate', hang())];
-  const { picked, hold, router, main } = await busyMain(items);
+  // The fake clock is installed before any work starts, so no admission probe runs on real timers.
   fakeClock();
+  const { picked, hold, router, main } = await busyMain(items);
   const sub = router.complete(ask('subagent'), AbortSignal.timeout(20000));
   const waited = await advanceUntil(() => picked.length === 2);
   expect(picked).toEqual(['kilo', 'kilo']);
@@ -109,8 +110,8 @@ it('stops waiting after FIRST_DRAW_IDLE_WAIT_MS and shares the busy source', asy
 it('shares the busy source as soon as every pending check has settled negatively', async () => {
   const livekit = deferredCheck(false), runcrate = deferredCheck(false);
   const items = [make('kilo'), make('livekit', livekit.available), make('runcrate', runcrate.available)];
-  const { picked, hold, router, main } = await busyMain(items);
   fakeClock();
+  const { picked, hold, router, main } = await busyMain(items);
   const sub = router.complete(ask('subagent'), AbortSignal.timeout(10000));
   // The subagent is still waiting on the pending checks after 100ms.
   await advanceBy(100);
@@ -127,13 +128,13 @@ it('shares the busy source as soon as every pending check has settled negatively
 
 it('never makes a healthy bound task wait for pending checks', async () => {
   const items = [make('kilo'), make('livekit', hang())];
+  fakeClock();
   const { picked, hold, router, main, attempts } = await busyMain(items);
   hold.open(); await main;
   const other = gate(), again = picked.length;
   attempts.run = async (source: Source) => { picked.push(source.id); await other.promise; return { text: source.id }; };
   const occupied = router.complete(ask('another task'), AbortSignal.timeout(10000));
   await vi.waitFor(() => expect(picked).toHaveLength(again + 1));
-  fakeClock();
   const resumed = router.complete(ask('main task'), AbortSignal.timeout(10000));
   // The bound task resumes on its source without waiting for the hung check or the idle window.
   await advanceUntil(() => picked.length === again + 2, 500);

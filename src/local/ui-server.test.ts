@@ -1212,6 +1212,13 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     // Chart bar.
     expect(dom.el('chartBars').children).toHaveLength(1);
     expect(dom.el('chartBars').children[0]!.getAttribute('aria-label')).toMatch(new RegExp(`, ${total} tokens$`));
+    // The bar's segments split the 1,300 tokens 1,000 input, 100 non-reasoning output and 200 reasoning.
+    const svg = dom.el('chartBars').children[0]!.children[0]!;
+    const segments = Object.fromEntries(svg.children.map(rect => [rect.getAttribute('class'), Number(rect.getAttribute('height'))]));
+    expect(Object.keys(segments)).toEqual(['fill-in', 'fill-out', 'fill-rsn']);
+    expect(segments['fill-in']).toBeCloseTo(100 * 1000 / 1300, 1);
+    expect(segments['fill-out']).toBeCloseTo(100 * 100 / 1300, 1);
+    expect(segments['fill-rsn']).toBeCloseTo(100 * 200 / 1300, 1);
     // Route row.
     const routeRow = dom.el('routesTbody').children.find(row => row.textContent.includes('tokenharbor') || row.textContent.includes('TokenHarbor'));
     expect(routeRow).toBeDefined();

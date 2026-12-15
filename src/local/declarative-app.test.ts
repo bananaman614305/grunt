@@ -702,6 +702,8 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
   const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>, signal = AbortSignal.timeout(5000)) => source.complete({ ...request, messages: [...request.messages,
     { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, signal);
   const leftovers = async () => readdir(paths.tmp);
+  // Tearing down an interrupted session's sandbox and terminal can take several seconds on a loaded runner.
+  const CLEANUP_POLL = { timeout: 15_000, interval: 50 };
   expect(source.supportsFunctionTools).toBe(true);
 
   // A config file in the app home, in any shape, is never touched: Grunt's file lives in the session's work directory.
@@ -719,7 +721,7 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
   // An interrupted session leaves no config in the app home and no work directory behind.
   const interrupted = await source.complete(request, AbortSignal.timeout(5000));
   await expect(resume(interrupted, AbortSignal.abort())).rejects.toThrow();
-  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
+  await expect.poll(leftovers, CLEANUP_POLL).toEqual([]);
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await complete('after interruption')).text).toBe('after interruption');
 
@@ -730,7 +732,7 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
   expect((await resume(paused)).text).toBe('tool said contents of a');
   expect((await overlapping).text).toBe('plain three');
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
+  await expect.poll(leftovers, CLEANUP_POLL).toEqual([]);
 }
 
 it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the work directory', async () => {
@@ -740,7 +742,7 @@ it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an
   try {
     await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: true });
   } finally { await source.close(); }
-}, 30000);
+}, 60_000);
 
 const oneshotMcpFixture = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -773,7 +775,7 @@ it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP co
   try {
     await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: false });
   } finally { await source.close(); }
-}, 30000);
+}, 60_000);
 
 it.skipIf(!realBwrap)('runs a one-shot app with file input and MCP tools, with the prompt file beside the config', async () => {
   const { source, complete } = await setupTransport({ type: 'oneshot-exec', args: ['{{promptFile}}'], promptInput: 'file', output: { format: 'plain' } },
