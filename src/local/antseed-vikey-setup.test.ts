@@ -58,9 +58,25 @@ function fixture() {
 it('pins every npm dependency and the exact reviewed native asset instead of using latest or native lifecycle scripts', () => {
   const lock = JSON.parse(antseedLock());
   expect(lock.packages[''].dependencies).toEqual({ '@antseed/cli': '0.1.253', '@antseed/router-local': '0.1.53' });
-  expect(Object.keys(lock.packages)).toHaveLength(340);
-  for (const [name, value] of Object.entries(lock.packages) as [string, { version: string; resolved?: string; integrity?: string }][]) {
+  expect(lock.lockfileVersion).toBe(3);
+  type Entry = { version: string; resolved?: string; integrity?: string; link?: boolean; dependencies?: Record<string, string> };
+  const packages = lock.packages as Record<string, Entry>;
+  // Node resolution: look for node_modules/<dependency> beside the dependent, then in each ancestor.
+  const resolves = (from: string, dependency: string) => {
+    for (let base = from; ; base = base.includes('/node_modules/') ? base.slice(0, base.lastIndexOf('/node_modules/')) : '') {
+      if (packages[`${base ? `${base}/` : ''}node_modules/${dependency}`]) return true;
+      if (!base) return false;
+    }
+  };
+  for (const [name, version] of Object.entries(lock.packages[''].dependencies as Record<string, string>)) {
+    expect(packages[`node_modules/${name}`]?.version).toBe(version);
+  }
+  for (const [name, value] of Object.entries(packages)) {
+    // Every required dependency is pinned inside this lockfile, so npm ci never resolves a range itself.
+    for (const dependency of Object.keys(value.dependencies ?? {})) expect(resolves(name, dependency), `${name || '(root)'} -> ${dependency}`).toBe(true);
     if (!name) continue;
+    expect(name).toMatch(/^(?:node_modules\/(?:@[^/]+\/)?[^/]+\/?)+$/);
+    expect(value.link).toBeUndefined();
     expect(value.version).toMatch(/^\d+\.\d+\.\d+/);
     expect(value.resolved).toMatch(/^https:\/\/registry\.npmjs\.org\//);
     expect(value.integrity).toMatch(/^sha512-/);

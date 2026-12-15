@@ -27,6 +27,21 @@ const next = () => ({ id: 'opencode', available: async () => true, complete: vi.
 let log: ReturnType<typeof vi.spyOn>;
 afterEach(() => { log?.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
+// Runs work on a fake clock that advances only when timers are due, so millisecond deadlines and
+// budgets below measure logical time and machine load cannot reorder them.
+const realSetImmediate = globalThis.setImmediate;
+async function onFakeClock<T>(work: () => Promise<T>): Promise<{ result: T; elapsedMs: number; finishedAt: number }> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  try {
+    const started = Date.now();
+    let settled = false;
+    const running = work().finally(() => { settled = true; });
+    // Routing yields real setImmediate turns between metadata reads; let them run before the clock moves.
+    while (!settled) { await new Promise(resolve => realSetImmediate(resolve)); await vi.advanceTimersByTimeAsync(1); }
+    return { result: await running, elapsedMs: Date.now() - started, finishedAt: Date.now() };
+  } finally { vi.useRealTimers(); }
+}
+
 it.each([false, true])('an unaccepted source falls through to the next source at the deadline (sticky=%s)', async sticky => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   let seen: AbortSignal | undefined;
@@ -38,9 +53,8 @@ it.each([false, true])('an unaccepted source falls through to the next source at
       return new Promise<Completion>(() => {});
     } };
   const after = next();
-  const started = Date.now();
+  // The hung source never settles, so only the 100ms acceptance deadline can hand the request on.
   expect(await chain([hang, after], sticky, 100).complete(request, new AbortController().signal)).toEqual({ text: 'next answer' });
-  expect(Date.now() - started).toBeLessThan(1000);
   expect(seen?.aborted).toBe(true);
   expect(after.complete).toHaveBeenCalledOnce();
   expect(failed).toHaveBeenCalledOnce();
@@ -65,11 +79,17 @@ it.each([false, true])('an accepted source may answer after the acceptance deadl
 it('caller cancellation is not a source failure', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const failed = vi.fn();
+  const called = Promise.withResolvers<void>();
   const hang: Source = { id: 'kilo', reportsOutput: true, available: async () => true, failed,
-    complete: (_request, signal) => new Promise<Completion>((_, reject) => signal.addEventListener('abort', () => reject(new SourceError('cancelled', 'stopped')))) };
+    complete: (_request, signal) => new Promise<Completion>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new SourceError('cancelled', 'stopped')));
+      called.resolve();
+    }) };
   const after = next();
   const controller = new AbortController();
   const pending = chain([hang, after], false, 5000).complete(request, controller.signal);
+  // Cancel only once the source is running, so the cancellation reaches the source attempt.
+  await called.promise;
   controller.abort();
   await expect(pending).rejects.toThrow();
   expect(failed).not.toHaveBeenCalled();
@@ -276,6 +296,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
   const ids = ['beatapi', 'zro', 'runcrate', 'kilo'] as const;
   const adapters = ids.map(id => ({ ...legacyKiloRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
   const calls: string[] = [];
+  let firstCallAt: number | undefined;
   const hang = (id: string): Source => ({
     id,
     inferenceOnly: true,
@@ -283,6 +304,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     available: async () => true,
     complete: vi.fn((_req, signal) => {
       calls.push(id);
+      firstCallAt ??= Date.now();
       return new Promise<Completion>((_resolve, reject) => {
         signal.addEventListener('abort', () => reject(signal.reason), { once: true });
       });
@@ -294,15 +316,16 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     failedAttemptBudgetMs: 90
   }, new Set(), 50);
   try {
-    const started = Date.now();
-    await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+    const { result, finishedAt } = await onFakeClock(() => pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(result).toMatchObject({
       code: 'timeout',
       replay: 'safe',
       diagnostics: { failureReason: 'deadline' }
     });
     // Two 50ms hangs exceed the 90ms failed-attempt budget and stop the chain before burning routes 3 and 4.
     expect(calls).toEqual(['beatapi', 'zro']);
-    expect(Date.now() - started).toBeLessThan(600);
+    // Measured on the fake clock from the first attempt, so setup work before it cannot count.
+    expect(finishedAt - firstCallAt!).toBeLessThan(150);
   } finally {
     await pool.close();
   }
@@ -341,9 +364,11 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   // 1. First attempt hangs with the 90s silence window while failedAttemptBudgetMs is 70ms:
   //    aborted live at ~70ms without waiting for 90s or dispatching a second route.
   let firstAborted = false;
+  let attemptAt: number | undefined;
   const firstHang: Source = {
     id: 'beatapi', inferenceOnly: true, reportsOutput: true, available: async () => true,
     complete: vi.fn((_req, signal) => new Promise<Completion>((_resolve, reject) => {
+      attemptAt = Date.now();
       signal.addEventListener('abort', () => { firstAborted = true; reject(signal.reason); }, { once: true });
     }))
   };
@@ -354,11 +379,11 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     failedAttemptBudgetMs: 70
   });
   try {
-    const t0 = Date.now();
-    await expect(firstPool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+    const { result, finishedAt } = await onFakeClock(() => firstPool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(result).toMatchObject({
       code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' }
     });
-    expect(Date.now() - t0).toBeLessThan(400);
+    expect(finishedAt - attemptAt!).toBeLessThan(100);
     expect(firstAborted).toBe(true);
     expect(neverCalled.complete).not.toHaveBeenCalled();
     expect(firstPool.status().sources.find(source => source.id === 'beatapi')).not.toHaveProperty('retryAt');
@@ -372,6 +397,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   const slowFail1: Source = {
     id: 'beatapi', inferenceOnly: true, reportsOutput: true, available: async () => true,
     complete: vi.fn(async () => {
+      attemptAt = Date.now();
       await new Promise(resolve => setTimeout(resolve, 60));
       throw new SourceError('upstream', 'slow 503', undefined, undefined, { httpStatus: 503 });
     })
@@ -389,11 +415,11 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     failedAttemptBudgetMs: 110
   });
   try {
-    const t0 = Date.now();
-    await expect(followPool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+    const { result, finishedAt } = await onFakeClock(() => followPool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expect(result).toMatchObject({
       code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' }
     });
-    expect(Date.now() - t0).toBeLessThan(450);
+    expect(finishedAt - attemptAt!).toBeLessThan(150);
     expect(secondAborted).toBe(true);
     expect(third.complete).not.toHaveBeenCalled();
     expect(followPool.status().sources.find(source => source.id === 'beatapi')?.retryAt).toBeGreaterThan(Date.now());
@@ -421,10 +447,11 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     failedAttemptBudgetMs: 40
   });
   try {
-    await expect(streamPool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_src, text) => {
+    const { result } = await onFakeClock(() => streamPool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_src, text) => {
       emitted.push(text);
       return true;
-    })).rejects.toMatchObject({ code: 'upstream', replay: 'unsafe' });
+    }).catch(e => e));
+    expect(result).toMatchObject({ code: 'upstream', replay: 'unsafe' });
     expect(emitted).toEqual(['Visible chunk']);
     expect(streamBackup.complete).not.toHaveBeenCalled();
   } finally {

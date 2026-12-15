@@ -175,12 +175,18 @@ it('does not fall back onto a busy source while idle sources still have pending 
   const failing = source('kilo'), busy = source('livekit'), idle = source('runcrate');
   const items = [failing, busy, idle], value = pool(items);
   await warm(value, [failing, busy]);
-  idle.available.mockImplementation(async () => { await new Promise(resolve => setTimeout(resolve, 100)); return true; });
-  failing.complete.mockRejectedValueOnce(new SourceError('upstream', 'overloaded', 4));
+  // The idle source's admission check stays pending until the failed attempt is known.
+  const check = hold();
+  idle.available.mockImplementation(() => check.promise);
+  failing.complete.mockImplementationOnce(async () => {
+    setImmediate(() => check.release(true));
+    throw new SourceError('upstream', 'overloaded', 4);
+  });
   const other = occupy(value, busy);
   try {
     await vi.waitFor(() => expect(busy.complete).toHaveBeenCalledOnce());
-    const answer = await value.complete({ ...request, userMessages: ['new task'] }, AbortSignal.timeout(2000));
+    const answer = await value.complete({ ...request, userMessages: ['new task'] }, AbortSignal.timeout(10_000));
+    expect(failing.complete).toHaveBeenCalledOnce();
     expect(answer.text).toBe(idle.id);
     expect(busy.complete).toHaveBeenCalledOnce();
   } finally { await other.release(); }

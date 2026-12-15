@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SQUIRE_CONNECT_COMMAND,
@@ -45,10 +47,86 @@ import { observeCommand } from './observe-cli.js';
 import { vaultCommand } from './vault-cli.js';
 import { installMistralVibe } from './mistral-vibe-setup.js';
 import { setupNous } from './nous-setup.js';
-import { installDeclarativeApp } from './app-sandbox.js';
-import { command } from './wizard.js';
+import { currentPlatform, installDeclarativeApp, requireSandboxBackend, type SandboxBackend } from './app-sandbox.js';
+import { command, installService, preflight } from './wizard.js';
+import type * as WindowsService from './windows-service.js';
+
+// The caller tests below control the Windows task state and skip writing the Squire client hint.
+const fixture = vi.hoisted(() => ({ windowsService: vi.fn() }));
+vi.mock('./windows-service.js', async original => ({ ...await original<typeof WindowsService>(), windowsService: fixture.windowsService }));
+vi.mock('./squire-client-path.js', async original => ({ ...await original<object>(), saveSquireClientPath: vi.fn(async () => {}) }));
 
 const has = (...bins: string[]) => (name: string) => bins.includes(name);
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+// The Trusty Squire version Grunt pins in package.json; recovery commands must install exactly that build.
+const PINNED_SQUIRE_VERSION = (JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
+  dependencies: Record<string, string>;
+}).dependencies['@trusty-squire/mcp']!;
+
+// Returns the inline ES module a Squire recovery command runs, checking the shell wrapper around it.
+function squireProgram(command: string) {
+  const prefix = `npx --yes --package=@trusty-squire/mcp@${PINNED_SQUIRE_VERSION} node --input-type=module -e '`;
+  expect(command.startsWith(prefix), command.slice(0, prefix.length)).toBe(true);
+  expect(command.endsWith("'")).toBe(true);
+  const program = command.slice(prefix.length, -1);
+  // A single quote would end the shell argument early.
+  expect(program).not.toContain("'");
+  return program;
+}
+
+// Checks that the program parses and that every Squire module and export it loads exists in the pinned package.
+function expectSquireProgramMatchesPinnedPackage(program: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'grunt-squire-program-'));
+  tempDirs.push(dir);
+  const file = join(dir, 'program.mjs');
+  writeFileSync(file, program);
+  execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  const imports = [...program.matchAll(/(?:const|let)\s*\{([^{}]*)\}\s*=\s*await import\(u\(([^()]*)\)\)/g)].map(([, names, path]) => ({
+    path: (JSON.parse(`[${path}]`) as string[]).join('/'),
+    names: names!.split(',').map(name => name.split(':')[0]!.trim()).filter(Boolean)
+  }));
+  expect(imports.length).toBe([...program.matchAll(/import\(u\(/g)].length);
+  // Read the exports statically. Importing Squire modules would run their native SQLite loader,
+  // which rebuilds the addon in the shared workspace when the binding is missing.
+  const squireDist = join(realpathSync(join(repoRoot, 'node_modules', '@trusty-squire', 'mcp')), 'dist');
+  const missing = imports.flatMap(({ path, names }) => {
+    const exported = moduleExports(join(squireDist, path));
+    return names.filter(name => !exported.has(name)).map(name => `${path} ${name}`);
+  });
+  expect(imports.length).toBeGreaterThan(0);
+  expect(missing).toEqual([]);
+}
+
+// Collects the names an ES module exports, following `export * from` re-exports.
+function moduleExports(file: string, seen = new Set<string>()): Set<string> {
+  const names = new Set<string>();
+  if (seen.has(file)) return names;
+  seen.add(file);
+  const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const exported = (node: ts.Node) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+  for (const statement of source.statements) {
+    if (ts.isExportDeclaration(statement)) {
+      if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+        for (const element of statement.exportClause.elements) names.add(element.name.text);
+      } else if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)) {
+        names.add(statement.exportClause.name.text);
+      } else if (statement.moduleSpecifier && ts.isStringLiteral(statement.moduleSpecifier)) {
+        for (const name of moduleExports(join(dirname(file), statement.moduleSpecifier.text), seen)) if (name !== 'default') names.add(name);
+      }
+    } else if (ts.isExportAssignment(statement)) {
+      names.add('default');
+    } else if (exported(statement)) {
+      if (ts.isVariableStatement(statement)) {
+        for (const declaration of statement.declarationList.declarations) {
+          if (ts.isIdentifier(declaration.name)) names.add(declaration.name.text);
+        }
+      } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name) {
+        names.add(statement.name.text);
+      }
+    }
+  }
+  return names;
+}
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -230,12 +308,8 @@ describe('dependency-hints', () => {
   });
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {
-    expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
-    expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
-    expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
+    expect(squireProgram(SQUIRE_CONNECT_COMMAND)).toContain('--profile-name=grunt');
+    squireProgram(SQUIRE_UPDATE_COMMAND);
 
     expect(harnessInstallCommand('pi')).toBe('npm install --global @earendil-works/pi-coding-agent');
     expect(harnessInstallCommand('opencode')).toBe('npm install --global opencode-ai');
@@ -313,26 +387,9 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
       expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
-      expect(SQUIRE_CONNECT_COMMAND).toContain('@trusty-squire/mcp@1.4.1-rc.9');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('--profile-name=grunt');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('AGENTS');
-      expect(SQUIRE_CONNECT_COMMAND).toContain('SKIP_VERSION_CHECK');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('installBrokerService');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('BrokerClient.connect');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('isRelayProfileAck');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('SKIP_VERSION_CHECK');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerUnitMarkerSync(CHROME_PROFILE_DIR).kind === "absent"');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('/trusty-squire-broker');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('parseSquireBrokerArgv');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('versionFromBrokerEntry');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('processBirthIdentityState');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('lsof is unavailable');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('/proc/net/unix');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('launchctl');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('if (process.platform !== "linux") return true;');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('b.version === null');
-      expect(SQUIRE_UPDATE_COMMAND).toContain('readBrokerAccountBinding(resolveNamedProfileDir(p))');
-      expect(SQUIRE_UPDATE_COMMAND).not.toContain('!b.profileDir');
+      // Contract: both commands run a valid module against the pinned package and load only modules and
+      // exports that package provides. squire-connection.test.ts runs the update program against live brokers.
+      for (const command of [SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND]) expectSquireProgramMatchesPinnedPackage(squireProgram(command));
       expect(SQUIRE_CONNECT_COMMAND).not.toContain('\\');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('\\');
       expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
@@ -451,18 +508,122 @@ describe('dependency-hints', () => {
         expect(content, `${file} must not suggest removed @trusty-squire/mcp install/login subcommands`)
           .not.toMatch(/npx\s+@trusty-squire\/mcp(?:@latest)?\s+(?:install|login)\b/);
       }
+    });
 
-      const appSandboxSrc = await readFile(join(localDir, 'app-sandbox.ts'), 'utf8');
-      expect(appSandboxSrc).toContain('bwrapInstallCommand(');
-      expect(appSandboxSrc).toContain('npmInstallCommand(');
-      expect(appSandboxSrc).toContain('uvInstallCommand(');
-      expect(appSandboxSrc).toContain('tarInstallCommand(');
+    it.skipIf(process.platform !== 'linux')('tells a Linux user without bubblewrap how to install it', async () => {
+      vi.stubEnv('PATH', '');
+      const err = await requireSandboxBackend().then(() => undefined, e => e as SourceError);
+      expect(err).toBeInstanceOf(SourceError);
+      expect(err!.code).toBe('not_installed');
+      expect(err!.message).toContain(`Run: ${bwrapInstallCommand()}`);
+      expect(setupFailureReason(err)).toBe('required software unavailable');
+    });
 
-      const wizardSrc = await readFile(join(localDir, 'wizard.ts'), 'utf8');
-      expect(wizardSrc).toContain('nodeVersionError(');
-      expect(wizardSrc).toContain('serviceManagerCheckCommand(');
-      expect(wizardSrc).toContain('serviceStatusCommand(');
-      expect(wizardSrc).toContain('windowsTaskEnableCommand(');
+    it('tells setup how to check the service manager, or how to install a supported Node.js', async () => {
+      const linux = { platform: 'linux' as const, hasCommand: has() };
+      const run = vi.fn(async () => { throw new Error('no user service manager'); });
+      const err = await preflight(run, linux).then(() => undefined, e => e as Error);
+      expect(err).toBeInstanceOf(Error);
+      // preflight checks the running Node.js version before it probes the service manager.
+      if (run.mock.calls.length) expect(err!.message).toContain(`Run: ${serviceManagerCheckCommand(linux)}`);
+      else expect(err!.message).toBe(nodeVersionError(process.versions.node, linux));
+    });
+  });
+});
+
+// The callers below must hand users the recovery commands from dependency-hints. These tests drive
+// each failure path and check the command reaches the error, so a caller cannot drop it silently.
+describe('dependency hint callers', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const execPath = Object.getOwnPropertyDescriptor(process, 'execPath')!;
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platform);
+    Object.defineProperty(process, 'execPath', execPath);
+    fixture.windowsService.mockReset();
+  });
+  async function makeTemp(prefix: string) {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  // A sandbox backend whose every command exits with status 2, standing in for a failed tool inside the sandbox.
+  async function failingBackend(): Promise<SandboxBackend> {
+    const dir = await makeTemp('grunt-hint-backend-');
+    const binary = join(dir, 'bwrap');
+    await writeFile(binary, '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+    return { kind: 'bwrap', binary };
+  }
+
+  async function installError(...args: Parameters<typeof installDeclarativeApp>) {
+    const err = await installDeclarativeApp(...args).then(() => undefined, (caught: unknown) => caught);
+    expect(err).toBeInstanceOf(SourceError);
+    expect((err as SourceError).code).toBe('not_installed');
+    return (err as Error).message;
+  }
+
+  describe.skipIf(process.platform === 'win32')('declarative app installer recovery commands', () => {
+    it('gives the npm install command when no npm sits beside Node.js', async () => {
+      // A Node.js path with no npm next to it, as on hosts that ship node without npm.
+      const nodeDir = await makeTemp('grunt-hint-node-');
+      const fakeNode = join(nodeDir, 'node');
+      await writeFile(fakeNode, '', { mode: 0o755 });
+      Object.defineProperty(process, 'execPath', { ...execPath, value: fakeNode });
+      const message = await installError('hint-npm', { type: 'npm', package: 'hint-cli', bin: 'hint-cli' }, {
+        directory: await makeTemp('grunt-hint-config-'), signal: AbortSignal.timeout(30_000), backend: await failingBackend(),
+      });
+      expect(message).toContain('hint-npm requires npm alongside Node.js.');
+      expect(message).toContain(npmInstallCommand());
+      expect(message).toContain('usegrunt add hint-npm');
+    });
+
+    it('gives the uv install command when uv is not on PATH', async () => {
+      vi.stubEnv('PATH', await makeTemp('grunt-hint-empty-path-'));
+      const message = await installError('hint-uv', { type: 'uv', package: 'hint-cli', bin: 'hint-cli' }, {
+        directory: await makeTemp('grunt-hint-config-'), signal: AbortSignal.timeout(30_000), backend: await failingBackend(),
+      });
+      expect(message).toContain('hint-uv requires uv to be installed on PATH.');
+      expect(message).toContain(uvInstallCommand());
+      expect(message).toContain('usegrunt add hint-uv');
+    });
+
+    it.skipIf(currentPlatform() === undefined)('gives the tar install command when archive extraction fails', async () => {
+      const archiveSrc = await makeTemp('grunt-hint-archive-');
+      await writeFile(join(archiveSrc, 'hint-cli'), '#!/bin/sh\n', { mode: 0o755 });
+      execFileSync('tar', ['-czf', join(archiveSrc, 'hint.tar.gz'), '-C', archiveSrc, 'hint-cli']);
+      const archive = await readFile(join(archiveSrc, 'hint.tar.gz'));
+      const message = await installError('hint-tar', {
+        type: 'archive', urls: { [currentPlatform()!]: 'https://releases.hint.example/hint.tar.gz' }, bin: 'hint-cli',
+      }, {
+        directory: await makeTemp('grunt-hint-config-'), signal: AbortSignal.timeout(30_000), backend: await failingBackend(),
+        fetcher: async () => new Response(archive, { status: 200 }),
+      });
+      expect(message).toContain('hint-tar archive extraction failed.');
+      expect(message).toContain(`Ensure tar is installed (${tarInstallCommand()})`);
+      expect(message).toContain('usegrunt add hint-tar');
+    });
+  });
+
+  describe('wizard recovery commands', () => {
+    it('gives the service status command when a service command exits with an error', async () => {
+      const err = await command(process.execPath, ['-e', 'process.exit(3)']).then(() => undefined, (caught: unknown) => caught as Error);
+      expect(err).toBeInstanceOf(Error);
+      expect(err!.message).toContain(`${process.execPath} failed`);
+      expect(err!.message).toContain(`Run: ${serviceStatusCommand()}`);
+    });
+
+    it('gives the task enable command when the installed Windows task is disabled', async () => {
+      const directory = await makeTemp('grunt-hint-windows-');
+      vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+      vi.stubEnv('GRUNT_PORT', '');
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      // Task Scheduler state 1 is a disabled task.
+      fixture.windowsService.mockResolvedValue({ identity: 'Grunt-1234abcd', node: process.execPath, state: 1, environment: undefined });
+      const err = await installService(['opencode']).then(() => undefined, (caught: unknown) => caught as Error);
+      expect(fixture.windowsService).toHaveBeenCalledOnce();
+      expect(err).toBeInstanceOf(Error);
+      expect(err!.message).toContain('Enable the installed Grunt task in Task Scheduler, then rerun setup.');
+      expect(err!.message).toContain(windowsTaskEnableCommand('Grunt-1234abcd'));
     });
   });
 });

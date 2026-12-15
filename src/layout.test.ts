@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 import { vetArchive } from "./local/update.js";
 import { PI_BUNDLES } from "./local/pi-bundles.js";
@@ -55,11 +55,16 @@ it("packages usegrunt with the primary command and compatibility aliases", () =>
 
 it("packs a release archive accepted by vetArchive with the skill inside dist/", () => {
   const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { name: string; version: string };
-  execFileSync(process.execPath, ["scripts/build.mjs"], { stdio: "pipe" });
+  // Build and pack from a private staging directory so parallel tests never race on the shared repo dist/.
+  const stage = mkdtempSync(join(tmpdir(), "grunt-pack-stage-"));
   const destination = mkdtempSync(join(tmpdir(), "grunt-pack-test-"));
   try {
+    for (const file of ["package.json", "README.md"]) copyFileSync(file, join(stage, file));
+    // The build imports its own output, which resolves dependencies and registry data beside dist/.
+    for (const entry of ["node_modules", "registry"]) symlinkSync(resolve(entry), join(stage, entry));
+    execFileSync(process.execPath, ["scripts/build.mjs", "--out-dir", join(stage, "dist")], { stdio: "pipe" });
     const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-    execFileSync(npm, ["pack", "--ignore-scripts", "--pack-destination", destination], { stdio: "pipe" });
+    execFileSync(npm, ["pack", "--ignore-scripts", "--pack-destination", destination], { cwd: stage, stdio: "pipe" });
     const archive = join(destination, `${pkg.name}-${pkg.version}.tgz`);
     const names = execFileSync("tar", ["-tzf", archive], { encoding: "utf8", maxBuffer: 2 * 1024 * 1024 });
     const verbose = execFileSync("tar", ["-tvzf", archive], { encoding: "utf8", maxBuffer: 2 * 1024 * 1024 });
@@ -79,6 +84,7 @@ it("packs a release archive accepted by vetArchive with the skill inside dist/",
       `${verbose}-rw-r--r-- 0/0 100 2026-11-28 00:00 package/skills/grunt-status/SKILL.md\n`,
     )).toThrow("unsafe path or link");
   } finally {
+    rmSync(stage, { recursive: true, force: true });
     rmSync(destination, { recursive: true, force: true });
   }
 }, 60000);

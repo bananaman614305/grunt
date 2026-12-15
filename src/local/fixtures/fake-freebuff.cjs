@@ -1,11 +1,9 @@
 #!/usr/bin/env node
-const testEnv = name => process.env['GRUNT_TEST_' + name];
 /* eslint-disable @typescript-eslint/no-require-imports */
 // Offline TUI stand-in: accept bracketed paste on the PTY and persist Freebuff's real message shape.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-if (process.argv.includes('doctor')) { setTimeout(() => { process.stdout.write(testEnv('DOCTOR_ERROR') || 'Freebuff doctor: checks passed'); process.exit(0); }, Number(testEnv('DOCTOR_DELAY') || 0)); return; }
 const cwd = process.argv.includes('--cwd') ? process.argv[process.argv.indexOf('--cwd') + 1] : process.cwd();
 const continued = process.argv[process.argv.indexOf('--continue') + 1];
 const chatId = process.argv.includes('--continue') ? continued : crypto.randomUUID();
@@ -30,22 +28,16 @@ process.stdin.on('data', async chunk => {
   if (end < 0 || !input.slice(end + 6).includes('\r')) return;
   const prompt = input.slice(input.indexOf('\x1b[200~') + 6, end).replaceAll('\r', '\n');
   input = '';
-  if (prompt.includes('NEVER_COMPLETE')) return;
   // Another session holds the account: wait for Enter on the take-over prompt.
   if (prompt === 'TAKEOVER') {
     process.stdout.write('\nAnother session is active. Enter: take over\n');
     await new Promise(resolve => { takeover = resolve; });
   }
-  const dir = path.join(testEnv('HOME') ?? process.env.HOME, '.config/manicode/projects', path.basename(cwd), 'chats', chatId);
+  const dir = path.join(process.env.HOME, '.config/manicode/projects', path.basename(cwd), 'chats', chatId);
   fs.mkdirSync(dir, { recursive: true });
-  if (prompt.startsWith('STARTUP_')) {
-    const code = prompt === 'STARTUP_LOGIN' ? 'logged_out' : 'quota';
-    fs.writeFileSync(path.join(dir,'log.jsonl'),JSON.stringify({code,message:code === 'logged_out' ? 'Login required' : 'Free hours exhausted'})+'\n');
-    return;
-  }
   const file = path.join(dir, 'chat-messages.json');
   const messages = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
-  let reply = (testEnv('UNIQUE') || prompt === 'UNIQUE_REPLY') ? chatId : prompt;
+  let reply = prompt;
   if (prompt === 'MCP') reply = 'tool said ' + await mcpCall({ path: 'a.txt' });
   const unsupportedClient = prompt === 'UNSUPPORTED_CLIENT';
   const refused = prompt === 'REFUSE' || prompt === 'REFUSE_WITH_TEXT' || unsupportedClient;
@@ -54,7 +46,6 @@ process.stdin.on('data', async chunk => {
   if (refused) messages.at(-1).userError = unsupportedClient
     ? 'Free mode is only available through the freebuff CLI. Calling the API directly is not supported.'
     : 'Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).';
-  if (testEnv('REASONING')) messages.at(-1).blocks.unshift({ type: 'text', content: 'private deliberation' }, { type: 'tool', name: 'read_files' });
   if (prompt === 'REFUSE') fs.appendFileSync(path.join(dir, 'log.jsonl'), JSON.stringify({status:403, code:'prompt_policy_refused', message:'Freebuff is not a worker for other agents.'}) + '\n');
   if (prompt === 'STREAMED') {
     // The reply is saved part-way, then rewritten complete while the TUI keeps redrawing.

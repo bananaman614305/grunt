@@ -41,6 +41,10 @@ import { FREEBUFF_ARCHIVE_ENTRIES, FREEBUFF_BINARY, resolveFreebuffTargetKey } f
 import { freebuffPinnedInstaller } from './declarative-app-freebuff.js';
 import { runtimeCustomInstaller } from './declarative-app-runtime-hooks.js';
 
+const detectedBackend = await detectSandboxBackend();
+// Real sandbox tests need Linux bwrap; elsewhere they report as skipped instead of passing silently.
+const realBwrap = detectedBackend?.kind === 'bwrap' ? detectedBackend : undefined;
+
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -201,9 +205,8 @@ describe('app-sandbox', () => {
     }
   });
 
-  it('proves real bwrap containment: blocks host-home and runtime-sibling canaries, mounts pkg read-only, captures xdg-open via host pipe FD, and cleans up completely', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('proves real bwrap containment: blocks host-home and runtime-sibling canaries, mounts pkg read-only, captures xdg-open via host pipe FD, and cleans up completely', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-bwrap-cfg-');
     const hostHomePath = homedir();
@@ -352,12 +355,11 @@ describe('app-sandbox', () => {
     }
   });
 
-  it('runs npm postinstall scripts with the exact mounted npm version on PATH inside real bwrap', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('runs npm postinstall scripts with the exact mounted npm version on PATH inside real bwrap', async ctx => {
+    const backend = realBwrap!;
 
     const runtime = await collectHostRuntimeMounts({ needsNpm: true });
-    if (!runtime.hostNpmCliPath) return;
+    if (!runtime.hostNpmCliPath) return ctx.skip('host npm CLI not found');
     const expectedNpmVersion = execFileSync(runtime.hostNodeBin, [runtime.hostNpmCliPath, '--version'], { encoding: 'utf8' }).trim();
 
     // Build an offline npm tarball whose postinstall script records `npm --version` and `which npm`.
@@ -469,9 +471,8 @@ describe('app-sandbox', () => {
     expect(await resolveInstalledBinary(pkgDir, 'bin')).toBeUndefined();
   });
 
-  it('delivers stdin as a regular-file FD inside bwrap so CLIs checking fstat(0).isFile() read it cleanly', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('delivers stdin as a regular-file FD inside bwrap so CLIs checking fstat(0).isFile() read it cleanly', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-stdin-fd-');
     const paths = await prepareAppDirectories('stdin-app', configDir);
@@ -501,9 +502,8 @@ describe('app-sandbox', () => {
     });
   });
 
-  it('keeps multi-byte characters intact when output arrives split across chunks', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('keeps multi-byte characters intact when output arrives split across chunks', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-utf8-');
     const paths = await prepareAppDirectories('utf8-app', configDir);
@@ -525,7 +525,8 @@ describe('app-sandbox', () => {
     expect(lines).toEqual(['é']);
   });
 
-  it('cleanAppSandbox removes read-only 0o500 cache directories created by sandboxed CLIs', async () => {
+  // POSIX permission bits only; Windows ignores chmod modes.
+  it.skipIf(process.platform === 'win32')('cleanAppSandbox removes read-only 0o500 cache directories created by sandboxed CLIs', async () => {
     const configDir = await makeTemp('grunt-clean-ro-');
     const paths = await prepareAppDirectories('ro-app', configDir);
     const cacheDir = join(paths.home, '.cache', 'locked-dir');
@@ -582,9 +583,8 @@ describe('app-sandbox', () => {
     expect(existsSync(join(outsideDir, 'file.json'))).toBe(false);
   });
 
-  it('runs best-effort sandboxed logoutArgs before cleanAppSandbox deletes the sandbox', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('runs best-effort sandboxed logoutArgs before cleanAppSandbox deletes the sandbox', async () => {
+    const backend = realBwrap!;
 
     const configDir = await makeTemp('grunt-clean-logout-');
     const paths = await prepareAppDirectories('logout-app', configDir);
@@ -645,12 +645,11 @@ describe('app-sandbox', () => {
     }
   });
 
-  it('pins and SHA-256 verifies the Freebuff binary inside read-only pkgDir without installing launcher.js', async () => {
-    const backend = await detectSandboxBackend();
-    if (!backend || backend.kind !== 'bwrap') return;
+  it.skipIf(!realBwrap)('pins and SHA-256 verifies the Freebuff binary inside read-only pkgDir without installing launcher.js', async ctx => {
+    const backend = realBwrap!;
 
     const targetKey = resolveFreebuffTargetKey();
-    if (!targetKey) return;
+    if (!targetKey) return ctx.skip('Freebuff has no pinned binary for this platform');
 
     const work = await makeTemp('grunt-freebuff-pin-');
     const makeArchive = async (files: Record<string, string>) => {

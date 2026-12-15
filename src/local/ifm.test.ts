@@ -253,8 +253,17 @@ it('records IFM by default and refreshes an old receipt without separate approva
 });
 
 it('lets another source take over after an inference timeout', async () => {
-  // Routing treats a timeout as replayable only for inference-only sources; IFM runs no native work.
-  expect(source(api(() => Response.json(reply({ content: 'hi' })))).inferenceOnly).toBe(true);
+  // Routing replays a timeout only for inference-only sources; IFM runs no native work, so the backup answers.
+  await approved();
+  const fetcher = api(() => new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+  // A short silence window turns the stalled IFM stream into a timeout; the stream never resumes, so load cannot change the outcome.
+  const pool = new Sources([source(fetcher), backup], undefined, new Set(), 50);
+  try {
+    await expect(pool.complete({ ...ask(), model: 'grunt' }, AbortSignal.timeout(10000))).resolves.toMatchObject({ text: 'backup reply' });
+    expect(posts(fetcher)).toHaveLength(1);
+    expect(backup.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); }
 });
 
 // Regression for the first live builder request: IFM's gateway answered HTTP 422 to a conversation whose history came
@@ -646,30 +655,34 @@ it('enforces the fixed total deadline on active streams, skips stalled 401 bodie
   expect(recorded).toContainEqual({ id: 'ifm', version: credentialFingerprint(grant) });
 
   const stalledBody = new ReadableStream<Uint8Array>({ start() {} });
-  const started = Date.now();
-  await expect(source(api(() => new Response(stalledBody, { status: 401 }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'logged_out' });
-  expect(Date.now() - started).toBeLessThan(400);
+  // A stalled 401 body must not hold the classification open until the caller's deadline.
+  await expect(source(api(() => new Response(stalledBody, { status: 401 }))).complete(ask(), AbortSignal.timeout(60_000))).rejects.toMatchObject({ code: 'logged_out' });
 
   let cancelled429 = false;
   const throttleBody = new ReadableStream<Uint8Array>({ cancel() { cancelled429 = true; } });
   await expect(source(api(() => new Response(throttleBody, { status: 429, headers: { 'retry-after': '12' } }))).complete(ask(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 12 });
   expect(cancelled429).toBe(true);
 
+  // IFM bounds a whole answer by IFM_TOTAL_MS even while tokens keep arriving. Hand it a deadline the test
+  // fires once the stream is active, instead of shrinking the real timeout.
   const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => realTimeout(ms === IFM_TOTAL_MS ? 40 : ms));
+  const deadline = new AbortController();
+  const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === IFM_TOTAL_MS ? deadline.signal : realTimeout(ms));
   const encoder = new TextEncoder();
-  const activeFetcher = api(() => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const tick = setInterval(() => {
-          try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: { content: 'x' } }] })}\n\n`)); }
-          catch { clearInterval(tick); }
-        }, 10);
-      }
-    });
-    return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-  });
+  let streamed!: () => void;
+  const streaming = new Promise<void>(resolve => { streamed = resolve; });
+  const activeFetcher = api(() => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: IFM_MODEL, choices: [{ index: 0, delta: { content: 'x' } }] })}\n\n`));
+      streamed();
+      return new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
   try {
-    await expect(source(activeFetcher).complete(ask(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+    const completion = source(activeFetcher).complete(ask(), new AbortController().signal);
+    await streaming;
+    expect(timeoutSpy).toHaveBeenCalledWith(IFM_TOTAL_MS);
+    deadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    await expect(completion).rejects.toMatchObject({ code: 'timeout' });
   } finally { timeoutSpy.mockRestore(); }
 });

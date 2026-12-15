@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
 import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
 import { RETIRE_AFTER_FAILURES } from './routing-history.js';
+import type { RoutingHistory } from './routing-history.js';
 import { providerLiveness } from './provider-liveness.js';
 import { AVAILABILITY_POSITIVE_MS, SourceStatus } from './source-status.js';
 import type { ModelRequest, Source } from './source.js';
@@ -1009,11 +1010,49 @@ it('applies the remaining recovery deadline to the automatic unrouted fallback',
   } finally { await pool.close(); }
 });
 
-const busyWait = (ms: number) => { const until = Date.now() + ms; while (Date.now() < until) { /* block the event loop */ } };
 const unroutedRegistry = { ...legacyKiloRegistry, retired: [], adapters: [legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
 
+// Runs routing work on a fake clock that advances only when timers are due, so the 250ms recovery
+// deadline below measures logical time and machine load cannot move it.
+const realSetImmediate = globalThis.setImmediate;
+async function onFakeClock<T>(work: () => Promise<T>): Promise<{ result: T; elapsedMs: number }> {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  try {
+    const started = Date.now();
+    let settled = false;
+    const running = work().finally(() => { settled = true; });
+    // Routing yields real setImmediate turns between metadata reads; let them run before the clock moves.
+    while (!settled) { await new Promise(resolve => realSetImmediate(resolve)); await vi.advanceTimersByTimeAsync(1); }
+    return { result: await running, elapsedMs: Date.now() - started };
+  } finally { vi.useRealTimers(); }
+}
+// Lets time pass without running timers, like a provider that blocks the event loop.
+const blockFor = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+// An in-memory routing history attached through Sources.setRoutingHistory. Each write for `id` waits
+// until the test releases it, so a test can hold a health write past the recovery deadline.
+function heldHistory(id: string) {
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const writes = { performance: [] as boolean[], failures: 0, finished: 0 };
+  const hold = async () => { await released; writes.finished++; };
+  const history = {
+    snapshot: async () => ({ performance: [], backoff: [] }),
+    record: async (source: string, _profile: unknown, success: boolean) => {
+      if (source === id) { writes.performance.push(success); if (!success) await hold(); }
+      return [];
+    },
+    // Rejecting keeps Grunt's in-memory backoff, as when private storage is unavailable.
+    failure: async (source: string) => {
+      if (source === id) { writes.failures++; await hold(); }
+      throw new Error('in-memory test history');
+    },
+    updateInputLimit: async () => {}, clear: async () => {}, recoverHolds: async () => {}, flush: async () => {}
+  };
+  return { history: history as unknown as RoutingHistory, writes, release };
+}
+
 it('applies the deadline again when the route that accepted fails, without waiting for its failure write', async () => {
-  let written = false;
   const primary: Source = { ...source('kilo'), complete: vi.fn(async () => {
     await delay(100);
     providerLiveness()?.accept();
@@ -1021,20 +1060,20 @@ it('applies the deadline again when the route that accepted fails, without waiti
     throw new SourceError('upstream', 'accepted route failed');
   }) };
   const backup: Source = source('zro');
-  const record = StickyRouter.prototype.recordFailure;
-  const spy = vi.spyOn(StickyRouter.prototype, 'recordFailure').mockImplementation(async function (this: StickyRouter, id, ...rest) {
-    if (id === 'kilo') { await delay(800); written = true; }
-    return record.call(this, id, ...rest);
-  });
+  const store = heldHistory('kilo');
   const pool = new Sources([primary, backup], { registry: () => recoveryRegistry(['kilo', 'zro']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
+    await pool.setRoutingHistory(store.history);
     await pool.available(backup);
-    const started = Date.now();
-    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
-    expect(Date.now() - started).toBeLessThan(700);
+    const { result, elapsedMs } = await onFakeClock(() => pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expectDeadline(result);
+    expect(elapsedMs).toBeLessThan(700);
     expect(backup.complete).not.toHaveBeenCalled();
-    expect(written).toBe(false);
-  } finally { await pool.close(); spy.mockRestore(); }
+    // The reply did not wait for the failed attempt's health and failure writes, which land once released.
+    expect(store.writes.finished).toBe(0);
+    store.release();
+    await vi.waitFor(() => expect(store.writes.failures).toBe(1));
+  } finally { store.release(); await pool.close(); }
 });
 
 it('applies the deadline to the next unrouted provider after an accepted one fails', async () => {
@@ -1048,7 +1087,7 @@ it('applies the deadline to the next unrouted provider after an accepted one fai
   const next = source('codex-next');
   const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    expectDeadline(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expectDeadline((await onFakeClock(() => pool.complete(request, AbortSignal.timeout(2000)).catch(e => e))).result);
     expect(next.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });
@@ -1057,14 +1096,15 @@ it('never forwards unrouted stream text that arrives after the recovery deadline
   const routed = failing('zro', 0, failAfter(0));
   const late = { ...source('codex'), complete: vi.fn(async () => {
     await delay(20);
-    busyWait(400);
+    blockFor(400);
     emitStreamText('late chunk');
     return { text: 'late chunk' };
   }) };
   const pool = new Sources([routed, late], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
   const emitted: string[] = [];
   try {
-    expectDeadline(await pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_source, text) => { emitted.push(text); return true; }).catch(e => e));
+    expectDeadline((await onFakeClock(() => pool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_source, text) => { emitted.push(text); return true; }).catch(e => e))).result);
+    expect(late.complete).toHaveBeenCalledOnce();
     expect(emitted).toEqual([]);
   } finally { await pool.close(); }
 });
@@ -1072,25 +1112,27 @@ it('never forwards unrouted stream text that arrives after the recovery deadline
 it('returns at the recovery deadline while unrouted native work cleans up, without allowing replay', async () => {
   const routed = failing('zro', 0, failAfter(0));
   let cleaned = false;
+  let finishCleanup!: () => void;
+  const cleanup = new Promise<void>(resolve => { finishCleanup = resolve; });
   const native = { ...source('codex'), complete: vi.fn((_input: ModelRequest, signal: AbortSignal, _output?: () => void, beforeNativeWork?: () => void) => {
     beforeNativeWork?.();
     return new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => {
-      // Native cleanup takes longer than the remaining budget.
-      setTimeout(() => { cleaned = true; reject(signal.reason); }, 500);
+      // Native cleanup outlasts the remaining budget; it ends only when the test releases it.
+      void cleanup.then(() => { cleaned = true; reject(signal.reason); });
     }, { once: true }));
   }) };
   const pool = new Sources([routed, native], { registry: () => unroutedRegistry, unrouted: new Set(['codex']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    const started = Date.now();
-    const error = await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e);
+    const { result: error, elapsedMs } = await onFakeClock(() => pool.complete(request, AbortSignal.timeout(2000)).catch(e => e));
     expect(error).toMatchObject({ code: 'timeout', replay: 'unsafe', diagnostics: { failureReason: 'deadline' } });
-    expect(Date.now() - started).toBeLessThan(450);
+    expect(elapsedMs).toBeLessThan(450);
     expect(cleaned).toBe(false);
     // The task stays reserved while the earlier native work cleans up.
     await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toThrow('A request for this task is already running');
     expect(native.complete).toHaveBeenCalledOnce();
-    await vi.waitFor(() => expect(cleaned).toBe(true), { timeout: 2000 });
-  } finally { await pool.close(); }
+    finishCleanup();
+    await vi.waitFor(() => expect(cleaned).toBe(true));
+  } finally { finishCleanup(); await pool.close(); }
 });
 
 it('does not invoke a backup when a selection diagnostic used up the recovery deadline', async () => {
@@ -1102,10 +1144,10 @@ it('does not invoke a backup when a selection diagnostic used up the recovery de
     random: () => 0,
     failedAttemptBudgetMs: 250,
     // Recording the backup's selection takes past the deadline.
-    observe: (id, reason) => { if (id === 'zro' && reason === 'fallback') busyWait(300); }
+    observe: (id, reason) => { if (id === 'zro' && reason === 'fallback') blockFor(300); }
   });
   try {
-    expectDeadline(await router.complete(request, AbortSignal.timeout(2000)).catch(e => e));
+    expectDeadline((await onFakeClock(() => router.complete(request, AbortSignal.timeout(2000)).catch(e => e))).result);
     expect(backup.complete).not.toHaveBeenCalled();
   } finally { await router.close(); }
 });
@@ -1117,21 +1159,17 @@ it('ends acceptance before the health write when an accepted route fails after t
     await delay(300);
     throw new SourceError('upstream', 'accepted route failed');
   }) };
-  const performance = (SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }).performance;
-  let written = false;
-  const spy = vi.spyOn(SourceStatus.prototype as unknown as { performance: (...args: unknown[]) => Promise<void> }, 'performance')
-    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
-      // A slow routing-history write for the failed attempt.
-      if (args[0] === 'kilo' && args[1] === false) { await delay(800); written = true; }
-      return performance.apply(this, args);
-    });
+  const store = heldHistory('kilo');
   const pool = new Sources([primary], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    const started = Date.now();
-    expectDeadline(await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
-    expect(Date.now() - started).toBeLessThan(700);
-    expect(written).toBe(false);
-  } finally { await pool.close(); spy.mockRestore(); }
+    await pool.setRoutingHistory(store.history);
+    const { result, elapsedMs } = await onFakeClock(() => pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    expectDeadline(result);
+    expect(elapsedMs).toBeLessThan(700);
+    // The failed attempt's health write is still held.
+    expect(store.writes.performance).toContain(false);
+    expect(store.writes.finished).toBe(0);
+  } finally { store.release(); await pool.close(); }
 });
 
 it.each([
@@ -1152,7 +1190,7 @@ it.each([
   const next = source('codex-next');
   const pool = new Sources([routed, accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    expect(await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e)).toMatchObject(expected);
+    expect((await onFakeClock(() => pool.complete(request, AbortSignal.timeout(2000)).catch(e => e))).result).toMatchObject(expected);
     expect(next.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });
@@ -1171,30 +1209,25 @@ it.each(['routed', 'unrouted'] as const)('keeps a %s provider\'s unsafe failure 
     throw unsafeFailure();
   }) };
   const next = source('codex-next');
-  type Performance = { performance: (...args: unknown[]) => Promise<void> };
-  const performance = (SourceStatus.prototype as unknown as Performance).performance;
-  let written = false;
-  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
-    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
-      // The failure's health write is held past the 250ms deadline.
-      if (args[0] === id && args[1] === false) { await delay(400); written = true; }
-      return performance.apply(this, args);
-    });
-  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const store = heldHistory(id);
   const pool = mode === 'routed'
     ? new Sources([accepting], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 })
     : new Sources([failing('zro', 0, failAfter(0)), accepting, next], { registry: () => unroutedRegistry, unrouted: new Set(['codex', 'codex-next']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    const error = await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
+    await pool.setRoutingHistory(store.history);
+    // The failure's health write is held past the 250ms deadline.
+    const { result: error } = await onFakeClock(() => pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
     expect(error).toMatchObject({ code: 'upstream', replay: 'unsafe', message: 'side effects started' });
     expect(next.complete).not.toHaveBeenCalled();
-    // The known failure is still recorded once its write finishes.
+    expect(store.writes.finished).toBe(0);
+    // The known failure is still recorded once its write finishes. Only routed providers keep cooldowns in the router.
+    store.release();
     await vi.waitFor(() => {
-      expect(written).toBe(true);
-      // Only routed providers keep cooldowns in the router.
-      if (mode === 'routed') expect(recorded.mock.calls.some(([source]) => source === id)).toBe(true);
-    }, { timeout: 2000 });
-  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+      expect(store.writes.performance).toContain(false);
+      expect(store.writes.finished).toBeGreaterThan(0);
+      expect(store.writes.failures).toBe(mode === 'routed' ? 1 : 0);
+    });
+  } finally { store.release(); await pool.close(); }
 });
 
 it('records a known failure once when its health write crosses the recovery deadline', async () => {
@@ -1204,23 +1237,17 @@ it('records a known failure once when its health write crosses the recovery dead
     failure.replay = 'unsafe';
     throw failure;
   }) };
-  type Performance = { performance: (...args: unknown[]) => Promise<void> };
-  const performance = (SourceStatus.prototype as unknown as Performance).performance;
-  const writes = vi.spyOn(SourceStatus.prototype as unknown as Performance, 'performance')
-    .mockImplementation(async function (this: SourceStatus, ...args: unknown[]) {
-      // The primary's failure write is held across the 250ms deadline.
-      if (args[0] === 'kilo' && args[1] === false) await delay(400);
-      return performance.apply(this, args);
-    });
-  const recorded = vi.spyOn(StickyRouter.prototype, 'recordFailure');
+  const store = heldHistory('kilo');
   const pool = new Sources([primary], { registry: () => recoveryRegistry(['kilo']), random: () => 0, failedAttemptBudgetMs: 250 });
   try {
-    await pool.complete(request, AbortSignal.timeout(3000)).catch(e => e);
-    const kiloRecords = () => recorded.mock.calls.filter(([id]) => id === 'kilo').length;
-    await vi.waitFor(() => expect(kiloRecords()).toBe(1), { timeout: 2000 });
-    await delay(100);
-    expect(kiloRecords()).toBe(1);
-  } finally { await pool.close(); writes.mockRestore(); recorded.mockRestore(); }
+    await pool.setRoutingHistory(store.history);
+    // The primary's failure write is held across the 250ms deadline.
+    await onFakeClock(() => pool.complete(request, AbortSignal.timeout(3000)).catch(e => e));
+    store.release();
+    await vi.waitFor(() => expect(store.writes.failures).toBe(1));
+    await pool.flushRoutingHistory();
+    expect(store.writes.failures).toBe(1);
+  } finally { store.release(); await pool.close(); }
 });
 
 it('tries a pending backup when the original cold-probe window ends, not a fresh window per retry', async () => {

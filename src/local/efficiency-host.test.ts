@@ -4,13 +4,14 @@ import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFil
 import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { acquireExecutionHostLease, createPublicationFileChannel, executionHostCommand, executionHostExec, executionHostPolicy, loadExecutionHostChannels, loadExecutionHostPolicy, openExecutionHost } from './efficiency-host.js';
 import type { ExecutionHostPolicy, HostExec } from './efficiency-host.js';
 import { createVerificationBrokerFileClient } from './verification-broker-client.js';
 
 const finalLinkCheck = vi.hoisted(() => ({ path: '', descriptorStats: 0, pathStats: 0 }));
+// Counts the serve loop's hold-file checks; it checks each hold file once per poll.
+const pollProbe = vi.hoisted(() => ({ path: '', checks: 0 }));
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof FsPromises>();
   const additionalLink = <T extends { nlink: number }>(stats: T) => new Proxy(stats, {
@@ -33,6 +34,7 @@ vi.mock('node:fs/promises', async importOriginal => {
       });
     },
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      if (pollProbe.path && String(args[0]) === pollProbe.path) pollProbe.checks++;
       const stats = await actual.lstat(...args);
       return String(args[0]) === finalLinkCheck.path && ++finalLinkCheck.pathStats === 1 ? additionalLink(stats) : stats;
     }
@@ -184,31 +186,44 @@ it('awaits a pending synthetic verification in one-shot mode and stops a managed
 
 it('observes a pending verification once while the execution host continues polling', async () => {
   const f = await fixture();
+  // An absent hold file never holds the host, but each poll checks it once.
+  pollProbe.path = join(f.root, 'poll-probe-hold');
+  pollProbe.checks = 0;
+  f.policy.holdFiles = [pollProbe.path];
   const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
+  let runs = 0;
   const host = await openExecutionHost(f.policy, { exec: f.exec, runner: async () => {
+    runs++;
     started.resolve();
     await finish.promise;
     return { exitCode: 0 };
   } });
   const verification = createVerificationBrokerFileClient({ projectRoot: f.projectRoot, inboxDirectory: join(f.policy.channelDirectory, 'verification-inbox'), resultDirectory: join(f.policy.channelDirectory, 'verification-results') });
   const check = await verification.start({ planId: 'release', checkId: 'tests' }, { cwd: f.projectRoot });
+  // Each launch attaches one failure observer to its run. Observing the same pending run again would repeat a context.
   const observeRejection = vi.spyOn(Promise.prototype, 'catch');
   const controller = new AbortController();
   const serving = host.serve(controller.signal);
   try {
     await started.promise;
-    await delay(750);
+    // Wait for two more complete polls while the check is still pending.
+    const polled = pollProbe.checks;
+    await expect.poll(() => pollProbe.checks, { timeout: 10_000, interval: 20 }).toBeGreaterThanOrEqual(polled + 2);
     expect(new Set(observeRejection.mock.contexts).size).toBe(observeRejection.mock.contexts.length);
+    expect(runs).toBe(1);
+    expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).not.toMatchObject({ state: 'completed' });
     finish.resolve();
-    await vi.waitFor(async () => expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).toMatchObject({ state: 'completed' }));
+    await vi.waitFor(async () => expect(await verification.result({ id: check.id }, { cwd: f.projectRoot })).toMatchObject({ state: 'completed' }), { timeout: 15_000, interval: 50 });
+    expect(runs).toBe(1);
   } finally {
     observeRejection.mockRestore();
+    pollProbe.path = '';
     finish.resolve();
     controller.abort();
     await serving;
   }
-});
+}, 30_000);
 
 it('refuses mutable config includes and fails closed before any release work', async () => {
   const f = await fixture();
@@ -352,7 +367,7 @@ it('awaits group escalation after a redirected descendant ignores TERM and its p
   const root = await mkdtemp(join(tmpdir(), 'grunt-host-cancellation-')); roots.push(root); const marker = join(root, 'descendant.pid');
   const controller = new AbortController();
   const running = executionHostExec(['/bin/sh', '-c', 'sh -c \'trap "" TERM; echo $$ > "$1"; exec sleep 30\' child "$1" >/dev/null 2>&1 & wait', 'parent', marker], { signal: controller.signal, timeoutMs: 5000 });
-  for (let retry = 0; retry < 100; retry++) { try { await readFile(marker); break; } catch { await new Promise(done => setTimeout(done, 10)); } }
+  await expect.poll(() => readFile(marker, 'utf8').then(() => true, () => false), { timeout: 4000, interval: 10 }).toBe(true);
   const pid = Number(await readFile(marker, 'utf8')); controller.abort(); await running;
   let live = false;
   try { const stat = await readFile('/proc/' + pid + '/stat', 'utf8'); live = stat.split(') ').at(-1)!.split(' ')[0] !== 'Z'; } catch { /* process already reaped */ }

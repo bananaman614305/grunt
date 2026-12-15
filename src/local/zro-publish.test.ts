@@ -10,7 +10,11 @@ import type * as Vault from './vault.js';
 const crash = vi.hoisted(() => ({
   mode: undefined as undefined | 'before' | 'after',
   // Per-key behaviour for overlapping runs: waits before the vault write, and where to stop.
-  keys: {} as Record<string, { wait?: () => Promise<void>; stop?: 'before' | 'after' }>
+  keys: {} as Record<string, { wait?: () => Promise<void>; stop?: 'before' | 'after' }>,
+  // Each crash point a run reached, as `<key>:<before|after>`.
+  reached: [] as string[],
+  // Publication lock requests, and how many of them got the lock.
+  locks: { requested: 0, entered: 0 }
 }));
 vi.mock('./vault.js', async importOriginal => {
   const actual = await importOriginal<typeof Vault>();
@@ -20,10 +24,17 @@ vi.mock('./vault.js', async importOriginal => {
       const key = args[1].api_key;
       const plan = crash.keys[key] ?? (key === 'working' && crash.mode ? { stop: crash.mode } : {});
       await plan.wait?.();
-      if (plan.stop === 'before') throw new Error('setup stopped before the vault write');
+      if (plan.stop === 'before') { crash.reached.push(`${key}:before`); throw new Error('setup stopped before the vault write'); }
       const written = await actual.writeVaultEntry(...args);
+      if (plan.stop === 'after') crash.reached.push(`${key}:after`);
       if (plan.stop === 'after') throw new Error('setup stopped after the vault write');
       return written;
+    },
+    withNamedLock: <T>(...args: Parameters<typeof actual.withNamedLock<T>>) => {
+      const [lockDirectory, name, work, options] = args;
+      if (name !== 'zro-publish') return actual.withNamedLock(lockDirectory, name, work, options);
+      crash.locks.requested++;
+      return actual.withNamedLock(lockDirectory, name, async () => { crash.locks.entered++; return work(); }, options);
     }
   };
 });
@@ -36,7 +47,7 @@ let directory: string;
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-zro-publish-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
-  crash.mode = undefined; crash.keys = {};
+  crash.mode = undefined; crash.keys = {}; crash.reached = []; crash.locks = { requested: 0, entered: 0 };
   await writeVaultEntry('zro', { api_key: 'vault-limited', origin: ZRO_ORIGIN, source: 'local' }, directory);
   await writeZroGrant({ base_url: ZRO_ORIGIN, token: 'vault-limited' }, directory);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -79,23 +90,34 @@ it.each([
 });
 
 it('keeps a loadable Zro key when two overlapping setup runs publish different replacements and both stop partway', async () => {
-  const { credentialFingerprint } = await import('./vault.js');
-  const { readFile } = await import('node:fs/promises');
-  const receiptNames = async (token: string) => (await readFile(join(directory, 'zro.json'), 'utf8')).includes(credentialFingerprint({ base_url: ZRO_ORIGIN, token }));
-  // Run A waits before its vault write until run B has written its transition receipt
-  // (or a short time passes, as when B is held off), then writes the vault and stops.
+  // Run A reaches its vault write while holding the publication lock and pauses there. Only then does run B start,
+  // so B always verifies its own replacement and waits for that lock while A holds it. A then writes the vault and stops.
+  const aPaused = Promise.withResolvers<void>();
+  let overlapped = false;
   crash.keys['working-a'] = { stop: 'after', wait: async () => {
-    for (let i = 0; i < 30 && !await receiptNames('working-b'); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    expect(crash.locks).toEqual({ requested: 1, entered: 1 });
+    aPaused.resolve();
+    await expect.poll(() => crash.locks.requested - crash.locks.entered, { timeout: 10_000, interval: 10 }).toBe(1);
+    overlapped = true;
   } };
   crash.keys['working-b'] = { stop: 'before' };
   const runs = [squire('working-a'), squire('working-b')];
-  const results = await Promise.allSettled(runs.map(run => setup(() => {}, ['zro'], { directory, squire: run, exportToVault: true })));
+  const runA = setup(() => {}, ['zro'], { directory, squire: runs[0], exportToVault: true });
+  // If A fails before pausing, stop waiting and report its result below.
+  await Promise.race([aPaused.promise, runA.then(() => undefined, () => undefined)]);
+  const runB = setup(() => {}, ['zro'], { directory, squire: runs[1], exportToVault: true });
+  const results = await Promise.allSettled([runA, runB]);
   expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
+  expect(overlapped).toBe(true);
+  // B only reaches its publication lock after verifying its replacement.
+  expect(vi.mocked(globalThis.fetch).mock.calls.some(([, init]) => new Headers(init?.headers).get('authorization') === 'Bearer working-b')).toBe(true);
+  expect(crash.reached).toEqual(['working-a:after', 'working-b:before']);
+  expect(await daemonKey()).toBe('working-a');
   const vault = (await readVaultEntry('zro', directory))?.api_key;
   expect(await daemonKey()).toBe(vault);
   await expect(new DeclarativeApi('zro', { directory }).available()).resolves.toBe(true);
   for (const run of runs) expect(run.runs.start).not.toHaveBeenCalled();
-});
+}, 20_000);
 
 it('never lets an interrupted replacement authorize a vault key that the old receipt did not verify', async () => {
   // The vault key and the receipt disagree, so the daemon already rejects the vault key.
