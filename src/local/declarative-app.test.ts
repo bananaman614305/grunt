@@ -3737,11 +3737,13 @@ it('exposes supportsMultiTurnHistory accurately across DeclarativeApp transports
   expect(perchApp.supportsMultiTurnHistory).toBe(false);
   expect(new DelegatingSource(perchApp).supportsMultiTurnHistory).toBe(false);
 
-  // Dispatch recheck: a non-replaying DeclarativeApp must refuse an automatic multi-turn request
-  // before spawning a fresh CLI process when no paused session resumes (even if handoffPrompt is set).
+  // Dispatch recheck: under automatic routing (dispatchGate), a non-replaying DeclarativeApp must
+  // refuse a multi-turn request before spawning a fresh CLI process when no paused session resumes
+  // (even if handoffPrompt is set).
+  const { dispatchGate } = await import('../model-gate.js');
   const appSandbox = await import('./app-sandbox.js');
   const spawnSpy = vi.spyOn(appSandbox, 'spawnSandboxed');
-  await expect(nonReplayingAcp.complete({
+  await expect(dispatchGate.run({ automatic: true }, () => nonReplayingAcp.complete({
     model: 'grunt',
     cwd: '/tmp',
     stream: false,
@@ -3752,7 +3754,7 @@ it('exposes supportsMultiTurnHistory accurately across DeclarativeApp transports
       { role: 'assistant', content: 'reply 1' },
       { role: 'user', content: 'follow up' }
     ]
-  }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+  }, AbortSignal.timeout(1000)))).rejects.toMatchObject({
     code: 'refused',
     message: 'custom-acp does not support multi-turn conversation history'
   });

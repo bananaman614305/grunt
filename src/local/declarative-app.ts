@@ -463,7 +463,7 @@ export class DeclarativeApp implements Source {
     throwIfTimedOut();
 
     const guardFreshMultiTurn = () => {
-      if (request.model !== this.id && !this.supportsMultiTurnHistory && hasMultiTurnHistory(request)) {
+      if (dispatchGate.getStore()?.automatic && !this.supportsMultiTurnHistory && hasMultiTurnHistory(request)) {
         throw requestRefusal(`${this.id} does not support multi-turn conversation history`, 'request_body');
       }
     };
