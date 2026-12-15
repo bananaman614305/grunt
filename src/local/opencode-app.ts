@@ -16,7 +16,6 @@ import { bundleOpenCodeRuntimePlugin } from './opencode-runtime-bundle.mjs';
 import {
   ACP_NATIVE_TOOL_NAMES,
   OPENCODE_CONVERSATION_FILE,
-  OPENCODE_HAS_TOOLS_ENV,
   OPENCODE_RUNTIME_READY_FILE
 } from './opencode-runtime-plugin.js';
 import { readPrivateJson } from './private-file.js';
@@ -215,7 +214,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
     },
     allowAcpToolUpdates: true,
     acpStderr: openCodeAcpStderr,
-    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace, request) => {
+    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), await loadOpenCodeRuntimePlugin(), { mode: 0o600, flag: 'wx' });
       const auth = signupModel === undefined ? await readOpenCodeLogin(directory) : {};
@@ -225,7 +224,6 @@ export function openCodeApp(directory: string, models?: () => readonly string[] 
       return {
         ...env,
         OPENCODE_AUTH_CONTENT: JSON.stringify(auth),
-        [OPENCODE_HAS_TOOLS_ENV]: request && request.tools.length > 0 ? '1' : '0',
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),

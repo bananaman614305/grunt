@@ -1,7 +1,8 @@
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UsageCounts } from './source-contract.js';
-import { createWireUsageTap, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse } from './wire-inspection.js';
+import { createWireUsageTap, expandChatCompletionsConversation, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse } from './wire-inspection.js';
+import type { ConversationMarkerPayload } from './wire-inspection.js';
 
 export const ACP_NATIVE_TOOL_NAMES: readonly string[] = [
   'bash',
@@ -19,25 +20,6 @@ export const ACP_NATIVE_TOOL_NAMES: readonly string[] = [
 
 export const OPENCODE_RUNTIME_READY_FILE = '.grunt-opencode-ready';
 export const OPENCODE_CONVERSATION_FILE = 'grunt-opencode-conversation.json';
-export const OPENCODE_HAS_TOOLS_ENV = 'GRUNT_OPENCODE_HAS_TOOLS';
-
-export interface OpenCodeConversationToolCall {
-  id: string;
-  type: 'function';
-  function: { name: string; arguments: string };
-}
-
-export interface OpenCodeConversationMessage {
-  role: 'user' | 'assistant' | 'tool';
-  content: string;
-  tool_calls?: OpenCodeConversationToolCall[];
-  tool_call_id?: string;
-}
-
-export interface OpenCodeConversation {
-  marker: string;
-  messages: OpenCodeConversationMessage[];
-}
 
 export interface OpenCodeWireUsageState {
   anthropicInput?: number;
@@ -69,7 +51,6 @@ export interface OpenCodeRuntimePluginOptions {
   fetcher?: typeof fetch | undefined;
   nativeToolNames?: ReadonlySet<string> | undefined;
   writeReady?: boolean | undefined;
-  hasGruntTools?: boolean | undefined;
 }
 
 const defaultReport = (line: string): void => {
@@ -82,177 +63,6 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
-
-function parseToolArgsObject(raw: unknown): Record<string, unknown> {
-  if (typeof raw !== 'string') return asRecord(raw) ?? {};
-  try {
-    return asRecord(JSON.parse(raw)) ?? {};
-  } catch {
-    return {};
-  }
-}
-
-function isBootstrapUserMessage(value: unknown, marker: string): boolean {
-  const message = asRecord(value);
-  if (!message || message.role !== 'user') return false;
-  if (typeof message.content === 'string') return message.content.includes(marker);
-  if (Array.isArray(message.content)) {
-    return message.content.some(part => {
-      const record = asRecord(part);
-      return (record?.type === 'text' || record?.type === 'input_text')
-        && typeof record.text === 'string'
-        && record.text.includes(marker);
-    });
-  }
-  return false;
-}
-
-function toOpenAiChatMessages(messages: readonly OpenCodeConversationMessage[]): Record<string, unknown>[] {
-  return messages.map(msg => {
-    if (msg.role === 'assistant') {
-      return {
-        role: 'assistant',
-        content: msg.content,
-        ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {})
-      };
-    }
-    if (msg.role === 'tool') {
-      return {
-        role: 'tool',
-        tool_call_id: msg.tool_call_id ?? '',
-        content: msg.content
-      };
-    }
-    return { role: 'user', content: msg.content };
-  });
-}
-
-function toAnthropicContentBlocks(content: unknown): Record<string, unknown>[] {
-  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
-  if (!Array.isArray(content)) return [];
-  return content.filter((part): part is Record<string, unknown> => asRecord(part) !== undefined);
-}
-
-function mergeAnthropicMessages(items: unknown[]): unknown[] {
-  const merged: unknown[] = [];
-  for (const item of items) {
-    const current = asRecord(item);
-    const prev = asRecord(merged.at(-1));
-    if (current && prev && (current.role === 'user' || current.role === 'assistant') && prev.role === current.role) {
-      const combined = [...toAnthropicContentBlocks(prev.content), ...toAnthropicContentBlocks(current.content)];
-      merged[merged.length - 1] = {
-        ...prev,
-        content: combined.length ? combined : ''
-      };
-      continue;
-    }
-    merged.push(item);
-  }
-  return merged;
-}
-
-function toAnthropicMessages(messages: readonly OpenCodeConversationMessage[]): Record<string, unknown>[] {
-  const out: Record<string, unknown>[] = [];
-  for (const msg of messages) {
-    if (msg.role === 'assistant') {
-      const blocks: Record<string, unknown>[] = [];
-      if (msg.content) blocks.push({ type: 'text', text: msg.content });
-      for (const call of msg.tool_calls ?? []) {
-        blocks.push({
-          type: 'tool_use',
-          id: call.id,
-          name: call.function.name,
-          input: parseToolArgsObject(call.function.arguments)
-        });
-      }
-      out.push({ role: 'assistant', content: blocks.length ? blocks : '' });
-    } else if (msg.role === 'tool') {
-      out.push({
-        role: 'user',
-        content: [{
-          type: 'tool_result',
-          tool_use_id: msg.tool_call_id ?? '',
-          content: msg.content
-        }]
-      });
-    } else {
-      out.push({ role: 'user', content: [{ type: 'text', text: msg.content }] });
-    }
-  }
-  return out;
-}
-
-function toResponsesInput(messages: readonly OpenCodeConversationMessage[]): Record<string, unknown>[] {
-  const out: Record<string, unknown>[] = [];
-  for (const msg of messages) {
-    if (msg.role === 'assistant') {
-      if (msg.content || !msg.tool_calls?.length) {
-        out.push({
-          type: 'message',
-          role: 'assistant',
-          content: [{ type: 'output_text', text: msg.content }]
-        });
-      }
-      for (const call of msg.tool_calls ?? []) {
-        out.push({
-          type: 'function_call',
-          call_id: call.id,
-          name: call.function.name,
-          arguments: call.function.arguments
-        });
-      }
-    } else if (msg.role === 'tool') {
-      out.push({
-        type: 'function_call_output',
-        call_id: msg.tool_call_id ?? '',
-        output: msg.content
-      });
-    } else {
-      out.push({
-        type: 'message',
-        role: 'user',
-        content: [{ type: 'input_text', text: msg.content }]
-      });
-    }
-  }
-  return out;
-}
-
-export function expandOpenCodeConversation(
-  url: string,
-  body: Record<string, unknown>,
-  conversation: OpenCodeConversation
-): boolean {
-  const { marker, messages } = conversation;
-  if (!marker || !messages.length) return false;
-  const isResponses = url.includes('/responses') || (!Array.isArray(body.messages) && (Array.isArray(body.input) || typeof body.input === 'string'));
-  if (isResponses) {
-    if (typeof body.input === 'string') {
-      if (!body.input.includes(marker)) return false;
-      body.input = toResponsesInput(messages);
-      return true;
-    }
-    if (!Array.isArray(body.input)) return false;
-    let matched = false;
-    body.input = body.input.flatMap(item => {
-      if (!isBootstrapUserMessage(item, marker)) return [item];
-      matched = true;
-      return toResponsesInput(messages);
-    });
-    return matched;
-  }
-  if (!Array.isArray(body.messages)) return false;
-  const isAnthropic = url.includes('/messages');
-  let matched = false;
-  const expanded = body.messages.flatMap(item => {
-    if (!isBootstrapUserMessage(item, marker)) return [item];
-    matched = true;
-    return isAnthropic ? toAnthropicMessages(messages) : toOpenAiChatMessages(messages);
-  });
-  if (!matched) return false;
-  body.messages = isAnthropic ? mergeAnthropicMessages(expanded) : expanded;
-  return true;
-}
 
 export function nonNegInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -393,22 +203,18 @@ export default async function createOpenCodeRuntimePlugin({
   report = defaultReport,
   fetcher,
   nativeToolNames = defaultNativeToolNames,
-  writeReady = true,
-  hasGruntTools = process.env[OPENCODE_HAS_TOOLS_ENV] !== '0'
+  writeReady = true
 }: OpenCodeRuntimePluginOptions = {}): Promise<OpenCodeRuntimePluginInstance> {
   const doFetch = fetcher ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   let nextRequestAllowed = true;
   let received: { statusCode: number; responseHeaders: { 'retry-after': string | null } } | undefined;
-  let deniedNativeTool: string | undefined;
-  let pendingNativeDenial: string | undefined;
-  let continuedAfterDenial = false;
   let fetchEmittedUsage = false;
   let requestSeq = 0;
   let activeReqId = 0;
   let conversationLoaded = false;
-  let loadedConversation: OpenCodeConversation | undefined;
+  let loadedConversation: ConversationMarkerPayload | undefined;
   const reportedEvents = new Set<string>();
-  const loadConversation = (): OpenCodeConversation | undefined => {
+  const loadConversation = (): ConversationMarkerPayload | undefined => {
     if (conversationLoaded) return loadedConversation;
     conversationLoaded = true;
     if (!directory) return undefined;
@@ -428,7 +234,7 @@ export default async function createOpenCodeRuntimePlugin({
       if (typeof marker !== 'string' || !marker || !Array.isArray(messages) || !messages.length) {
         throw new Error('Invalid OpenCode conversation payload');
       }
-      loadedConversation = { marker, messages: messages as OpenCodeConversationMessage[] };
+      loadedConversation = { marker, messages };
       return loadedConversation;
     } catch (error) {
       report('GRUNT_ACP_HISTORY_REPLAY_FAILED');
@@ -440,11 +246,8 @@ export default async function createOpenCodeRuntimePlugin({
       const provider = config.provider.opencode;
       provider.options ??= {};
       provider.options.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        const continuedFrom = deniedNativeTool;
-        if (continuedFrom ? continuedAfterDenial : !nextRequestAllowed) throw new Error('OpenCode retry stopped');
-        if (continuedFrom) continuedAfterDenial = true;
+        if (!nextRequestAllowed) throw new Error('OpenCode retry stopped');
         nextRequestAllowed = false;
-        deniedNativeTool = undefined;
         received = undefined;
         fetchEmittedUsage = false;
         const conversation = loadConversation();
@@ -465,10 +268,14 @@ export default async function createOpenCodeRuntimePlugin({
           } catch { /* Leave non-JSON request body unchanged unless history replay is required. */ }
         }
         if (conversation) {
-          if (!parsed || !expandOpenCodeConversation(url, parsed, conversation)) {
+          const expanded = url.includes('/chat/completions') && parsed && Array.isArray(parsed.messages)
+            ? expandChatCompletionsConversation(parsed.messages, conversation)
+            : undefined;
+          if (!expanded?.matched) {
             report('GRUNT_ACP_HISTORY_REPLAY_FAILED');
-            throw new Error('OpenCode history replay marker not found in provider request');
+            throw new Error('OpenCode history replay failed');
           }
+          parsed!.messages = expanded.messages;
           const headers = new Headers(init?.headers);
           headers.delete('content-length');
           baseInit = { ...init, headers, body: JSON.stringify(parsed) };
@@ -613,26 +420,10 @@ export default async function createOpenCodeRuntimePlugin({
       }
     },
     'tool.execute.before'({ tool }) {
-      if (tool.startsWith('grunt_')) {
-        pendingNativeDenial = undefined;
-        return;
-      }
+      if (tool.startsWith('grunt_')) return;
       const name = nativeToolNames.has(tool) ? tool : undefined;
-      if (!hasGruntTools) {
-        continuedAfterDenial = true;
-        pendingNativeDenial = undefined;
-        report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
-        throw new Error(`Native tool ${JSON.stringify(tool)} is disabled in this session.`);
-      }
-      deniedNativeTool ??= name ?? 'native';
-      if (continuedAfterDenial) {
-        pendingNativeDenial = undefined;
-        report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
-      } else {
-        pendingNativeDenial ??= name ?? 'native';
-      }
-      // OpenCode serializes the pre-execution failure as a matching tool error.
-      throw new Error(`Native tool ${JSON.stringify(tool)} is disabled in this session. Call the matching grunt_* tool instead.`);
+      report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
+      throw new Error(`Native tool ${JSON.stringify(tool)} is disabled in this session.`);
     },
     'tool.execute.after'({ tool }) {
       if (tool.startsWith('grunt_')) nextRequestAllowed = true;
@@ -668,17 +459,9 @@ export default async function createOpenCodeRuntimePlugin({
         }
       }
       const status = asRecord(properties?.status);
-      if (event?.type === 'session.status' && status?.type === 'idle' && (!received || received.statusCode < 400)) {
-        if (pendingNativeDenial) {
-          const name = nativeToolNames.has(pendingNativeDenial) ? pendingNativeDenial : undefined;
-          pendingNativeDenial = undefined;
-          report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
-          return;
-        }
-        if (received) {
-          report(`GRUNT_ACP_HTTP_${received.statusCode}`);
-          return;
-        }
+      if (event?.type === 'session.status' && status?.type === 'idle' && received && received.statusCode < 400) {
+        report(`GRUNT_ACP_HTTP_${received.statusCode}`);
+        return;
       }
       const retry = event?.type === 'session.status' && status?.type === 'retry';
       if (event?.type !== 'session.error' && !retry) return;

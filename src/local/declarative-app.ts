@@ -175,7 +175,7 @@ export interface DeclarativeAppOptions {
   backend?: SandboxBackend;
   installOnDemand?: () => Promise<boolean>;
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
-  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string, request?: ModelRequest) => Promise<Record<string, string>>;
+  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
   beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
   prepareAcpPrompt?: (context: { request: ModelRequest; prompt: string; hostWorkspace: string; endpoint?: McpToolEndpoint | undefined }) => Promise<string | undefined>;
   replaysHistory?: boolean;
@@ -391,7 +391,7 @@ export class DeclarativeApp implements Source {
         workDir: reqDir,
         ...(requestCwd === undefined ? {} : { requestCwd }),
         extraRuntimeMounts: mounts,
-        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir, request)
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
           ?? adapter.declarativeApp.env ?? {},
       };
       observeAttemptDispatch({ account: 'local_session', ...(adapter.model ? { model: adapter.model } : {}) });
@@ -798,6 +798,22 @@ export class DeclarativeApp implements Source {
                 collected += content.text;
               }
             }
+            const awaitingStderrDiagnostic = sawToolUpdate && (!endpoint || endpoint.completedToolTurns() === 0);
+            if (awaitingStderrDiagnostic && !stderrError && !runSignal.aborted) {
+              await new Promise<void>(resolveDone => {
+                const finish = () => {
+                  clearTimeout(timer);
+                  onUsageWake = undefined;
+                  runSignal.removeEventListener('abort', finish);
+                  resolveDone();
+                };
+                const timer = setTimeout(finish, 25);
+                onUsageWake = () => { if (stderrError) finish(); };
+                runSignal.addEventListener('abort', finish, { once: true });
+                if (runSignal.aborted || stderrError) finish();
+              });
+            }
+            if (stderrError) throw stderrError;
             if (!collected.trim() && result.stopReason !== 'max_tokens') {
               throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
             }
@@ -819,8 +835,7 @@ export class DeclarativeApp implements Source {
               });
             }
             if (stderrError) throw stderrError;
-            const awaitingStderrDiagnostic = sawToolUpdate && (!endpoint || endpoint.completedToolTurns() === 0);
-            if ((!hasUsage() || awaitingStderrDiagnostic) && !runSignal.aborted) {
+            if (!hasUsage() && !runSignal.aborted) {
               await new Promise<void>(resolveDone => {
                 const finish = () => {
                   clearTimeout(timer);
@@ -829,9 +844,9 @@ export class DeclarativeApp implements Source {
                   resolveDone();
                 };
                 const timer = setTimeout(finish, 25);
-                onUsageWake = () => { if (stderrError || (!awaitingStderrDiagnostic && hasUsage())) finish(); };
+                onUsageWake = finish;
                 runSignal.addEventListener('abort', finish, { once: true });
-                if (runSignal.aborted || stderrError || (!awaitingStderrDiagnostic && hasUsage())) finish();
+                if (runSignal.aborted || stderrError || hasUsage()) finish();
               });
             }
             if (stderrError) throw stderrError;

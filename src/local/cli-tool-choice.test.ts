@@ -58,6 +58,49 @@ it.each([false, true])('restores verbatim user text and any prior tool results b
   ]);
 });
 
+it('expands conversation markers inside structured text-part arrays on /chat/completions', async () => {
+  const multiTurn: ModelRequest = {
+    ...request,
+    messages: [
+      { role: 'user', content: 'first prompt' },
+      { role: 'assistant', content: 'first reply' },
+      { role: 'user', content: 'sure' }
+    ]
+  };
+  const conversation = cliConversation(multiTurn, 'sure')!;
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ choices: [] }));
+
+  await withCliToolChoice({
+    upstreamBase: 'https://provider.example/v1',
+    label: 'Fixture',
+    model: request.model,
+    toolNames: [],
+    expectedTool: () => undefined,
+    wireName: name => name,
+    conversation
+  }, AbortSignal.timeout(5000), async base => {
+    const response = await fetch(`${base}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        model: request.model,
+        messages: [
+          { role: 'system', content: 'sys' },
+          { role: 'user', content: [{ type: 'text', text: conversation.marker }] }
+        ]
+      })
+    });
+    expect(response.status).toBe(200);
+  }, fetcher);
+
+  const body = JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body));
+  expect(body.messages).toEqual([
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'first prompt' },
+    { role: 'assistant', content: 'first reply' },
+    { role: 'user', content: 'sure' }
+  ]);
+});
+
 it('Reproduction cli-history-user-turn-1: replays multi-turn history ending in a user message while keeping single-turn fast path', async () => {
   const resumeText = 'Providers are back. Continue where you left off.';
   const multiTurn: ModelRequest = {

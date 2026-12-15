@@ -23,7 +23,6 @@ import { openCodeApiKeyVersion } from './opencode-catalog.js';
 import createOpenCodeRuntimePlugin, {
   OPENCODE_CONVERSATION_FILE,
   OPENCODE_RUNTIME_READY_FILE,
-  expandOpenCodeConversation,
   extractEventTokens,
   extractWireUsage,
   formatAcpUsageLine,
@@ -1190,23 +1189,25 @@ it('directly unit-tests extracted OpenCode plugin usage helpers, and native tool
   const res2 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
   await res2.json();
 
-  // 3. Native tool in ACP_NATIVE_TOOL_NAMES is denied with grunt_* guidance, permits exactly one continuation, then emits GRUNT_ACP_NATIVE_ACTION on repeat.
+  // 3. Any non-grunt_* tool fails immediately with GRUNT_ACP_NATIVE_ACTION and never allows a post-denial continuation.
   expect(() => plugin['tool.execute.before']({ tool: 'bash' }))
-    .toThrow('Native tool "bash" is disabled in this session. Call the matching grunt_* tool instead.');
-  expect(reports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([]);
-
-  const res3 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(res3.status).toBe(429);
+    .toThrow('Native tool "bash" is disabled in this session.');
   expect(() => plugin['tool.execute.before']({ tool: 'edit' }))
-    .toThrow('Native tool "edit" is disabled in this session. Call the matching grunt_* tool instead.');
+    .toThrow('Native tool "edit" is disabled in this session.');
   expect(() => plugin['tool.execute.before']({ tool: 'custom_unknown_tool' }))
-    .toThrow('Native tool "custom_unknown_tool" is disabled in this session. Call the matching grunt_* tool instead.');
+    .toThrow('Native tool "custom_unknown_tool" is disabled in this session.');
   expect(reports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([
+    'GRUNT_ACP_NATIVE_ACTION bash',
     'GRUNT_ACP_NATIVE_ACTION edit',
     'GRUNT_ACP_NATIVE_ACTION'
   ]);
   await expect(wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
     .rejects.toThrow('OpenCode retry stopped');
+
+  // 4. Subsequent grunt_* tool execution unlocks fetch; HTTP 429 retry event reports GRUNT_ACP_HTTP_429.
+  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
+  const res3 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  expect(res3.status).toBe(429);
 
   plugin.event({ event: { type: 'session.status', properties: { status: { type: 'retry' } } } });
   plugin.event({ event: { type: 'session.error', properties: { error: { name: 'ContentFilterError' } } } });
@@ -1625,74 +1626,53 @@ it('Reproduction arcadr-opencode-amnesia: replays >200 KB multi-turn history via
   expect(reports.filter(line => line.includes('HISTORY_REPLAY_FAILED'))).toEqual([]);
 });
 
-it('expands OpenCode conversation markers across OpenAI Chat, Anthropic Messages, and Responses wire formats and fails fast on miss', async () => {
+it('fails fast with GRUNT_ACP_HISTORY_REPLAY_FAILED on non-/chat/completions endpoints or marker miss', async () => {
   const conversation = {
     marker: 'marker-uuid-1234',
     messages: [
       { role: 'user' as const, content: 'Inspect repo' },
-      {
-        role: 'assistant' as const,
-        content: 'Checking',
-        tool_calls: [
-          { id: 'g00000001', type: 'function' as const, function: { name: 'grunt_read', arguments: '{"path":"a.ts"}' } },
-          { id: 'g00000002', type: 'function' as const, function: { name: 'grunt_bash', arguments: '{"cmd":"ls"}' } }
-        ]
-      },
-      { role: 'tool' as const, tool_call_id: 'g00000001', content: 'file-a' },
-      { role: 'tool' as const, tool_call_id: 'g00000002', content: 'dir-list' },
+      { role: 'assistant' as const, content: 'Done' },
       { role: 'user' as const, content: 'sure' }
     ]
   };
-
-  // 1. Anthropic /messages: tool_calls -> tool_use, parallel tools + trailing user merged into one user message.
-  const anthropicBody: Record<string, unknown> = {
-    model: 'claude-sonnet',
-    messages: [{ role: 'user', content: [{ type: 'text', text: conversation.marker }] }]
-  };
-  expect(expandOpenCodeConversation('https://opencode.ai/zen/v1/messages', anthropicBody, conversation)).toBe(true);
-  expect(anthropicBody.messages).toEqual([
-    { role: 'user', content: [{ type: 'text', text: 'Inspect repo' }] },
-    {
-      role: 'assistant',
-      content: [
-        { type: 'text', text: 'Checking' },
-        { type: 'tool_use', id: 'g00000001', name: 'grunt_read', input: { path: 'a.ts' } },
-        { type: 'tool_use', id: 'g00000002', name: 'grunt_bash', input: { cmd: 'ls' } }
-      ]
-    },
-    {
-      role: 'user',
-      content: [
-        { type: 'tool_result', tool_use_id: 'g00000001', content: 'file-a' },
-        { type: 'tool_result', tool_use_id: 'g00000002', content: 'dir-list' },
-        { type: 'text', text: 'sure' }
-      ]
-    }
-  ]);
-
-  // 2. OpenAI /responses: input items with function_call and function_call_output.
-  const responsesBody: Record<string, unknown> = {
-    model: 'gpt-5',
-    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: conversation.marker }] }]
-  };
-  expect(expandOpenCodeConversation('https://opencode.ai/zen/v1/responses', responsesBody, conversation)).toBe(true);
-  expect(responsesBody.input).toEqual([
-    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Inspect repo' }] },
-    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Checking' }] },
-    { type: 'function_call', call_id: 'g00000001', name: 'grunt_read', arguments: '{"path":"a.ts"}' },
-    { type: 'function_call', call_id: 'g00000002', name: 'grunt_bash', arguments: '{"cmd":"ls"}' },
-    { type: 'function_call_output', call_id: 'g00000001', output: 'file-a' },
-    { type: 'function_call_output', call_id: 'g00000002', output: 'dir-list' },
-    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'sure' }] }
-  ]);
-
-  // 3. Fail-fast when staged marker is missing from outgoing request body (never silently send raw UUID).
-  const dir = await makeTemp('grunt-opencode-replay-miss-');
+  const dir = await makeTemp('grunt-opencode-replay-failfast-');
   await writeFile(join(dir, OPENCODE_CONVERSATION_FILE), JSON.stringify(conversation), { mode: 0o600 });
+
+  for (const [label, url, body] of [
+    ['Anthropic /messages', 'https://opencode.ai/zen/v1/messages', { model: 'claude-sonnet', messages: [{ role: 'user', content: conversation.marker }] }],
+    ['OpenAI /responses', 'https://opencode.ai/zen/v1/responses', { model: 'gpt-5', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: conversation.marker }] }] }],
+    ['missing marker on /chat/completions', 'https://opencode.ai/zen/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: 'different prompt' }] }]
+  ] as const) {
+    const reports: string[] = [];
+    const fetcher = vi.fn(async () => Response.json({ ok: true }));
+    const plugin = await createOpenCodeRuntimePlugin({
+      directory: dir,
+      writeReady: false,
+      report: line => reports.push(line),
+      fetcher: fetcher as unknown as typeof fetch
+    });
+    const cfg: { provider: { opencode: { options?: { fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } } } } = {
+      provider: { opencode: {} }
+    };
+    plugin.config(cfg);
+    await expect(cfg.provider.opencode.options!.fetch!(url, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }), label).rejects.toThrow(/history replay/);
+    expect(fetcher, label).not.toHaveBeenCalled();
+    expect(reports, label).toContain('GRUNT_ACP_HISTORY_REPLAY_FAILED');
+  }
+  expect(acpDiagnosticError('opencode', 'GRUNT_ACP_HISTORY_REPLAY_FAILED')).toMatchObject({
+    code: 'upstream',
+    message: 'opencode failed to replay conversation history'
+  });
+});
+
+it('Reproduction arcadr-opencode-amnesia: fails immediately on first native-tool attempt with zero post-denial continuation', async () => {
   const reports: string[] = [];
-  const fetcher = vi.fn(async () => Response.json({ ok: true }));
+  const fetcher = vi.fn(async () => Response.json({ choices: [{ message: { content: 'ok' } }] }));
   const plugin = await createOpenCodeRuntimePlugin({
-    directory: dir,
+    writeReady: false,
     report: line => reports.push(line),
     fetcher: fetcher as unknown as typeof fetch
   });
@@ -1700,83 +1680,16 @@ it('expands OpenCode conversation markers across OpenAI Chat, Anthropic Messages
     provider: { opencode: {} }
   };
   plugin.config(cfg);
-  await expect(cfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', {
-    method: 'POST',
-    body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'different prompt' }] })
-  })).rejects.toThrow(/history replay/);
-  expect(fetcher).not.toHaveBeenCalled();
-  expect(reports).toContain('GRUNT_ACP_HISTORY_REPLAY_FAILED');
-  expect(acpDiagnosticError('opencode', 'GRUNT_ACP_HISTORY_REPLAY_FAILED')).toMatchObject({
-    code: 'upstream',
-    message: 'opencode failed to replay conversation history'
-  });
-});
-
-it('Reproduction arcadr-opencode-amnesia: emits GRUNT_ACP_NATIVE_ACTION when native-tool denial is unrecovered or no grunt_* tools exist, while allowing grunt_* recovery', async () => {
-  // 1. No grunt_* tools registered -> immediate GRUNT_ACP_NATIVE_ACTION and no continuation allowed.
-  const noToolReports: string[] = [];
-  const noToolFetch = vi.fn(async () => Response.json({ choices: [{ message: { content: 'ok' } }] }));
-  const noToolPlugin = await createOpenCodeRuntimePlugin({
-    writeReady: false,
-    hasGruntTools: false,
-    report: line => noToolReports.push(line),
-    fetcher: noToolFetch as unknown as typeof fetch
-  });
-  const noToolCfg: { provider: { opencode: { options?: { fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } } } } = {
-    provider: { opencode: {} }
-  };
-  noToolPlugin.config(noToolCfg);
-  await noToolCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(() => noToolPlugin['tool.execute.before']({ tool: 'read' }))
-    .toThrow('Native tool "read" is disabled in this session.');
-  expect(noToolReports).toContain('GRUNT_ACP_NATIVE_ACTION read');
-  await expect(noToolCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
+  await cfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  expect(() => plugin['tool.execute.before']({ tool: 'bash' }))
+    .toThrow('Native tool "bash" is disabled in this session.');
+  expect(reports).toContain('GRUNT_ACP_NATIVE_ACTION bash');
+  await expect(cfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
     .rejects.toThrow('OpenCode retry stopped');
-
-  // 2. grunt_* tools registered, model tries native tool, continues in plain text without calling grunt_* -> idle emits GRUNT_ACP_NATIVE_ACTION.
-  const unrecoveredReports: string[] = [];
-  const unrecoveredPlugin = await createOpenCodeRuntimePlugin({
-    writeReady: false,
-    hasGruntTools: true,
-    report: line => unrecoveredReports.push(line),
-    fetcher: (async () => Response.json({ choices: [{ message: { content: 'my lookups were declined' } }] })) as typeof fetch
-  });
-  const unrecoveredCfg: { provider: { opencode: { options?: { fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } } } } = {
-    provider: { opencode: {} }
-  };
-  unrecoveredPlugin.config(unrecoveredCfg);
-  await unrecoveredCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(() => unrecoveredPlugin['tool.execute.before']({ tool: 'bash' }))
-    .toThrow('Native tool "bash" is disabled in this session. Call the matching grunt_* tool instead.');
-  expect(unrecoveredReports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([]);
-  await unrecoveredCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  unrecoveredPlugin.event({ event: { type: 'session.status', properties: { status: { type: 'idle' } } } });
-  expect(unrecoveredReports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual(['GRUNT_ACP_NATIVE_ACTION bash']);
-
-  // 3. grunt_* tools registered, model tries native tool, continues and switches to grunt_bash -> idle does NOT emit GRUNT_ACP_NATIVE_ACTION.
-  const recoveredReports: string[] = [];
-  const recoveredPlugin = await createOpenCodeRuntimePlugin({
-    writeReady: false,
-    hasGruntTools: true,
-    report: line => recoveredReports.push(line),
-    fetcher: (async () => Response.json({ choices: [{ message: { content: 'recovered' } }] })) as typeof fetch
-  });
-  const recoveredCfg: { provider: { opencode: { options?: { fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } } } } = {
-    provider: { opencode: {} }
-  };
-  recoveredPlugin.config(recoveredCfg);
-  await recoveredCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(() => recoveredPlugin['tool.execute.before']({ tool: 'bash' }))
-    .toThrow('Native tool "bash" is disabled in this session. Call the matching grunt_* tool instead.');
-  await recoveredCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(() => recoveredPlugin['tool.execute.before']({ tool: 'grunt_bash' })).not.toThrow();
-  recoveredPlugin['tool.execute.after']({ tool: 'grunt_bash' });
-  await recoveredCfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  recoveredPlugin.event({ event: { type: 'session.status', properties: { status: { type: 'idle' } } } });
-  expect(recoveredReports.filter(line => line.startsWith('GRUNT_ACP_NATIVE_ACTION'))).toEqual([]);
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
-it('Reproduction arcadr-opencode-amnesia: strips pre-denial ACP text, fails on unrecovered native-action stderr, and stages marker + GRUNT_OPENCODE_HAS_TOOLS end-to-end', async () => {
+it('Reproduction arcadr-opencode-amnesia: strips pre-tool ACP text, fails on native-action stderr, and stages marker + rewritten tool history end-to-end', async () => {
   const configDir = await makeTemp('grunt-opencode-e2e-');
   const scriptDir = await makeTemp('grunt-opencode-e2e-bin-');
   const scriptPath = join(scriptDir, 'mock-opencode.cjs');
@@ -1803,19 +1716,16 @@ rl.on('line', async line => {
     const promptText = msg.params.prompt[0].text;
     const convPath = path.join(process.cwd(), ${JSON.stringify(OPENCODE_CONVERSATION_FILE)});
     const conv = fs.existsSync(convPath) ? JSON.parse(fs.readFileSync(convPath, 'utf8')) : null;
-    fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({ promptText, hasTools: process.env.GRUNT_OPENCODE_HAS_TOOLS, conv }));
-    if (mode === 'unrecovered-denial') {
-      // Simulate pre-denial text + native tool denial + stitched prose + idle GRUNT_ACP_NATIVE_ACTION right as end_turn emits.
+    fs.writeFileSync(process.env.CAPTURE_FILE, JSON.stringify({ promptText, conv }));
+    if (mode === 'native-denial') {
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Let me check the repo.' } } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'tool_call', kind: 'execute' } } }));
-      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'My lookups were declined.' } } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
       setTimeout(() => console.error('GRUNT_ACP_NATIVE_ACTION bash'), 5);
       return;
     }
-    if (mode === 'recovered-tool') {
-      // Simulate pre-denial text, native tool_call, then real grunt_* tool recovery, then clean final text.
-      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pre-denial prose that must not leak.' } } } }));
+    if (mode === 'grunt-tool') {
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pre-tool prose that must not leak.' } } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'tool_call', kind: 'execute' } } }));
       const response = await fetch(mcpServer.url, {
         method: 'POST',
@@ -1834,7 +1744,7 @@ rl.on('line', async line => {
   const installed = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'opencode');
   if (!isDeclarativeAppAdapter(installed)) throw new Error('Missing OpenCode app migration');
 
-  let testMode = 'unrecovered-denial';
+  let testMode = 'native-denial';
   let captureFile = join(scriptDir, 'capture-1.json');
 
   vi.spyOn(sandbox, 'readAppState').mockResolvedValue({
@@ -1866,7 +1776,7 @@ rl.on('line', async line => {
   const source = openCodeApp(configDir, () => ['deepseek-v4.1-flash-free']);
   const tools = [{ type: 'function' as const, function: { name: 'lookup', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }];
   try {
-    // 1. Unrecovered native-tool denial must fail with SourceError('refused') instead of returning stitched prose as 200 OK.
+    // 1. Native-tool denial fails with SourceError('refused') instead of returning prose as 200 OK.
     await expect(source.complete({
       model: 'opencode',
       cwd: configDir,
@@ -1881,13 +1791,12 @@ rl.on('line', async line => {
       code: 'refused',
       message: 'opencode attempted an unexpected native action (bash)'
     });
-    const cap1 = JSON.parse(await readFile(captureFile, 'utf8')) as { promptText: string; hasTools?: string; conv: { marker: string; messages: unknown[] } };
-    expect(cap1.hasTools).toBe('0');
+    const cap1 = JSON.parse(await readFile(captureFile, 'utf8')) as { promptText: string; conv: { marker: string; messages: unknown[] } };
     expect(cap1.conv.marker).toBe(cap1.promptText);
     expect(cap1.conv.messages).toHaveLength(3);
 
-    // 2. Recovered tool turn must stage tool-rewritten conversation, set GRUNT_OPENCODE_HAS_TOOLS=1, and strip pre-denial text from final reply.
-    testMode = 'recovered-tool';
+    // 2. Multi-turn grunt_* tool turn stages tool-rewritten conversation and strips pre-tool prose from final reply.
+    testMode = 'grunt-tool';
     captureFile = join(scriptDir, 'capture-2.json');
     const firstTurn = await source.complete({
       model: 'opencode',
@@ -1908,10 +1817,8 @@ rl.on('line', async line => {
 
     const cap2 = JSON.parse(await readFile(captureFile, 'utf8')) as {
       promptText: string;
-      hasTools?: string;
       conv: { marker: string; messages: Array<{ role: string; tool_calls?: Array<{ function: { name: string } }> }> };
     };
-    expect(cap2.hasTools).toBe('1');
     expect(cap2.conv.marker).toBe(cap2.promptText);
     expect(cap2.conv.messages[1]?.tool_calls?.[0]?.function.name).toBe('grunt_lookup');
 
@@ -1931,7 +1838,7 @@ rl.on('line', async line => {
       ]
     }, AbortSignal.timeout(5000));
     expect(secondTurn.text).toBe('Clean answer: fresh-42');
-    expect(secondTurn.text).not.toContain('Pre-denial prose');
+    expect(secondTurn.text).not.toContain('Pre-tool prose');
   } finally {
     await source.close();
   }

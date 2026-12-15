@@ -815,3 +815,47 @@ export function createWireUsageTap(options: WireUsageTapOptions): WireUsageTap {
     }
   };
 }
+
+export interface ConversationMarkerPayload {
+  marker: string;
+  messages: readonly unknown[];
+}
+
+const asPlainRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+
+function hasConversationMarker(value: unknown, marker: string): boolean {
+  const message = asPlainRecord(value);
+  if (!message || message.role !== 'user') return false;
+  if (typeof message.content === 'string') return message.content.includes(marker);
+  if (Array.isArray(message.content)) {
+    return message.content.some(part => {
+      const block = asPlainRecord(part);
+      return (block?.type === 'text' || block?.type === 'input_text')
+        && typeof block.text === 'string'
+        && block.text.includes(marker);
+    });
+  }
+  return false;
+}
+
+/**
+ * Replaces the bootstrap user message containing `conversation.marker` inside an
+ * OpenAI `/chat/completions` `messages` array with the full normalized history.
+ */
+export function expandChatCompletionsConversation(
+  messages: readonly unknown[],
+  conversation: ConversationMarkerPayload
+): { messages: unknown[]; matched: boolean } {
+  const { marker, messages: replay } = conversation;
+  if (!marker || !replay.length) return { messages: [...messages], matched: false };
+  let matched = false;
+  const expanded = messages.flatMap(value => {
+    if (!hasConversationMarker(value, marker)) return [value];
+    matched = true;
+    return replay;
+  });
+  return { messages: expanded, matched };
+}
