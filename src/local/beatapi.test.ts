@@ -113,7 +113,7 @@ async function routedFixture(respond: Parameters<typeof rotatingFixture>[0], acc
 }
 
 it('serves a slow accepted BeatAPI stream beyond the failed-attempt recovery budget', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const dispatched = Promise.withResolvers<void>();
   const encoder = new TextEncoder();
   const { sources, chat } = await routedFixture((model, streaming) => {
@@ -151,7 +151,7 @@ it.each([
   { label: 'caller cancellation', acceptanceMs: 30, code: 'cancelled', backoff: false },
   { label: 'caller cancellation after SSE headers', acceptanceMs: 30, code: 'cancelled', backoff: false, streaming: true }
 ])('classifies $label and retains pacing for a dispatched BeatAPI request', async ({ acceptanceMs, code, backoff, streaming }) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const dispatched = Promise.withResolvers<void>();
   const cancelStream = vi.fn();
   const { source, sources, chat, advance } = await routedFixture(() => {

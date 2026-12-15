@@ -90,16 +90,23 @@ it.each([
 });
 
 it('keeps a loadable Zro key when two overlapping setup runs publish different replacements and both stop partway', async () => {
-  // Run A holds its vault write, inside the publication lock, until run B has verified its own replacement
-  // and is waiting for that lock. Both replacements are then in flight at once; A writes the vault and stops.
+  // Run A reaches its vault write while holding the publication lock and pauses there. Only then does run B start,
+  // so B always verifies its own replacement and waits for that lock while A holds it. A then writes the vault and stops.
+  const aPaused = Promise.withResolvers<void>();
   let overlapped = false;
   crash.keys['working-a'] = { stop: 'after', wait: async () => {
+    expect(crash.locks).toEqual({ requested: 1, entered: 1 });
+    aPaused.resolve();
     await expect.poll(() => crash.locks.requested - crash.locks.entered, { timeout: 10_000, interval: 10 }).toBe(1);
     overlapped = true;
   } };
   crash.keys['working-b'] = { stop: 'before' };
   const runs = [squire('working-a'), squire('working-b')];
-  const results = await Promise.allSettled(runs.map(run => setup(() => {}, ['zro'], { directory, squire: run, exportToVault: true })));
+  const runA = setup(() => {}, ['zro'], { directory, squire: runs[0], exportToVault: true });
+  // If A fails before pausing, stop waiting and report its result below.
+  await Promise.race([aPaused.promise, runA.then(() => undefined, () => undefined)]);
+  const runB = setup(() => {}, ['zro'], { directory, squire: runs[1], exportToVault: true });
+  const results = await Promise.allSettled([runA, runB]);
   expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
   expect(overlapped).toBe(true);
   // B only reaches its publication lock after verifying its replacement.

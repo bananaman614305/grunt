@@ -549,7 +549,8 @@ it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app ann
     const refused = complete('never sent').catch(error => error);
     const file = join(paths.home, 'fixture-origin');
     await expect.poll(() => readFile(file, 'utf8').catch(() => '')).toMatch(/^http:/);
-    await expect(fetch((await readFile(file, 'utf8')) + '/health', { signal: AbortSignal.timeout(300) })).rejects.toThrow();
+    // The fixture answers /health with 204; the host must not reach it.
+    expect((await fromHost((await readFile(file, 'utf8')) + '/health'))?.status).not.toBe(204);
     expect(await refused).toMatchObject({ code: 'refused' });
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
@@ -561,7 +562,7 @@ it.skipIf(!realBwrap)('contains other wildcard listeners opened during a warm tu
     await expect(complete('initial turn')).resolves.toMatchObject({ text: expect.stringContaining(':1:initial turn') });
     await expect(complete('open a wildcard port')).resolves.toMatchObject({ text: expect.stringContaining(':2:open a wildcard port') });
     const port = await readFile(join(paths.home, 'fixture-extra'), 'utf8');
-    await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow();
+    expect((await fromHost(`http://127.0.0.1:${port}/`))?.body).not.toBe('sandbox only');
     await expect(complete('must be refused')).rejects.toMatchObject({ code: 'refused' });
     await expect(complete('new isolated process')).resolves.toMatchObject({ text: expect.stringContaining(':1:new isolated process') });
     await expect(complete('test egress')).resolves.toMatchObject({ text: expect.stringContaining(':2:test egress') });
@@ -689,6 +690,10 @@ process.stdin.on('data', part => {
 const mcpConfigFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } } satisfies Pick<DeclarativeAppConfig, 'mcpToolProxy'>;
 const foreignConfig = JSON.stringify({ mcpServers: { mine: { command: 'my-server' } } });
 const staleConfig = JSON.stringify({ mcpServers: { grunt: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } } } });
+// What the host gets from a URL, or undefined when nothing answers. The sandbox's port number can belong to an
+// unrelated host server under parallel load, so callers check that the reply is not the sandbox fixture's.
+const fromHost = (url: string) => fetch(url, { signal: AbortSignal.timeout(300) })
+  .then(async response => ({ status: response.status, body: await response.text() }), () => undefined);
 const settledWithin = (promise: Promise<unknown>, ms: number) =>
   Promise.race([promise.then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
 
