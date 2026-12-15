@@ -64,6 +64,15 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
     ? value as Record<string, unknown>
     : undefined;
 
+function isChatCompletionsUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return pathname === '/chat/completions' || pathname.endsWith('/chat/completions');
+  } catch {
+    return false;
+  }
+}
+
 export function nonNegInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
@@ -207,6 +216,7 @@ export default async function createOpenCodeRuntimePlugin({
 }: OpenCodeRuntimePluginOptions = {}): Promise<OpenCodeRuntimePluginInstance> {
   const doFetch = fetcher ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   let nextRequestAllowed = true;
+  let nativeActionDenied = false;
   let received: { statusCode: number; responseHeaders: { 'retry-after': string | null } } | undefined;
   let fetchEmittedUsage = false;
   let requestSeq = 0;
@@ -246,7 +256,7 @@ export default async function createOpenCodeRuntimePlugin({
       const provider = config.provider.opencode;
       provider.options ??= {};
       provider.options.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        if (!nextRequestAllowed) throw new Error('OpenCode retry stopped');
+        if (nativeActionDenied || !nextRequestAllowed) throw new Error('OpenCode retry stopped');
         nextRequestAllowed = false;
         received = undefined;
         fetchEmittedUsage = false;
@@ -256,6 +266,7 @@ export default async function createOpenCodeRuntimePlugin({
         let injectedStreamOptions = false;
         let isStreamRequest = false;
         const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.href;
+        const isChatCompletions = isChatCompletionsUrl(url);
         const rawBody = typeof init?.body === 'string'
           ? init.body
           : init?.body instanceof Uint8Array
@@ -268,7 +279,7 @@ export default async function createOpenCodeRuntimePlugin({
           } catch { /* Leave non-JSON request body unchanged unless history replay is required. */ }
         }
         if (conversation) {
-          const expanded = url.includes('/chat/completions') && parsed && Array.isArray(parsed.messages)
+          const expanded = isChatCompletions && parsed && Array.isArray(parsed.messages)
             ? expandChatCompletionsConversation(parsed.messages, conversation)
             : undefined;
           if (!expanded?.matched) {
@@ -283,7 +294,7 @@ export default async function createOpenCodeRuntimePlugin({
         }
         if (parsed && parsed.stream === true) {
           isStreamRequest = true;
-          if (url.includes('/chat/completions') && injectIncludeUsage(parsed)) {
+          if (isChatCompletions && injectIncludeUsage(parsed)) {
             const headers = new Headers(baseInit?.headers);
             headers.delete('content-length');
             requestInit = { ...baseInit, headers, body: JSON.stringify(parsed) };
@@ -421,12 +432,14 @@ export default async function createOpenCodeRuntimePlugin({
     },
     'tool.execute.before'({ tool }) {
       if (tool.startsWith('grunt_')) return;
+      nativeActionDenied = true;
+      nextRequestAllowed = false;
       const name = nativeToolNames.has(tool) ? tool : undefined;
       report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
       throw new Error(`Native tool ${JSON.stringify(tool)} is disabled in this session.`);
     },
     'tool.execute.after'({ tool }) {
-      if (tool.startsWith('grunt_')) nextRequestAllowed = true;
+      if (tool.startsWith('grunt_') && !nativeActionDenied) nextRequestAllowed = true;
     },
     event({ event }) {
       const properties = asRecord(event?.properties);

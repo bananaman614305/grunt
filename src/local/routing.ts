@@ -854,8 +854,10 @@ export class StickyRouter {
       const detail = liveLocal ? localLimitDetail(liveLocal) : observation.routeSkip(source, reason, code);
       if (detail) skipped.set(source, { detail, refusedRequest: reason === 'request_too_large' || reason === 'request_refused' });
     };
+    const routedRequest = request.cwd === cwd ? request : { ...request, cwd };
+    const routedTextRequest = textRequest && (textRequest.cwd === cwd ? textRequest : { ...textRequest, cwd });
     const blockReason = (source: Source, registry = this.options.registry()) =>
-      this.evaluateRouteEligibility(source, request, registry, textRequest, checkInput, sizeRefused.has(source.id));
+      this.evaluateRouteEligibility(source, routedRequest, registry, routedTextRequest, checkInput, sizeRefused.has(source.id));
     // Subscribe per request so a shared availability probe can identify
     // eligible backups while the current attempt is still running.
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
@@ -932,7 +934,7 @@ export class StickyRouter {
             continue;
           }
           if (blocked === 'request_refused') {
-            if (multiTurnHistoryUnsupported(source, request)) {
+            if (multiTurnHistoryUnsupported(source, routedRequest)) {
               counts.errored++;
               this.options.observe?.(source.id, blocked, true);
               skipped.set(source.id, { detail: 'multi-turn conversation history unsupported' });

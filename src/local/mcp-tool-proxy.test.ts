@@ -491,4 +491,57 @@ describe('blocking MCP calls', () => {
     timeoutController.abort(timeoutReason);
     await expect(pendingNonPty).rejects.toBe(timeoutReason);
   });
+
+  it('hasPausedSession matches exact conversation key, history, tool calls, and scope so another conversation cannot reuse a paused tool ID', async () => {
+    const reqA: ModelRequest = {
+      ...request,
+      model: 'grunt',
+      sessionId: 'sess-a',
+      messages: [{ role: 'user', content: 'run read_file in session A' }]
+    };
+    const first = await proxy.startNative(reqA, AbortSignal.timeout(5000), 5000, async endpoint => {
+      const reply = await endpoint.callTool('read_file', { path: 'a.txt' });
+      return { text: `done:${reply}` };
+    });
+    expect(first.calls).toHaveLength(1);
+    const [call] = first.calls!;
+
+    const exactResume: ModelRequest = {
+      ...reqA,
+      messages: [
+        ...reqA.messages,
+        { role: 'assistant', content: '', tool_calls: [call!] },
+        { role: 'tool', tool_call_id: call!.id, content: 'contents-a' }
+      ]
+    };
+    expect(proxy.hasPausedSession(exactResume)).toBe(true);
+
+    // Different sessionId reusing the same tool_call_id must NOT match.
+    expect(proxy.hasPausedSession({ ...exactResume, sessionId: 'sess-b' })).toBe(false);
+    // Different cwd reusing the same tool_call_id must NOT match.
+    expect(proxy.hasPausedSession({ ...exactResume, cwd: '/other' })).toBe(false);
+    // Different prior conversation history reusing the same tool_call_id must NOT match.
+    expect(proxy.hasPausedSession({
+      ...exactResume,
+      messages: [
+        { role: 'user', content: 'different prior prompt' },
+        { role: 'assistant', content: '', tool_calls: [call!] },
+        { role: 'tool', tool_call_id: call!.id, content: 'contents-a' }
+      ]
+    })).toBe(false);
+    // Non-empty assistant content or altered tool arguments must NOT match.
+    expect(proxy.hasPausedSession({
+      ...exactResume,
+      messages: [
+        ...reqA.messages,
+        { role: 'assistant', content: 'extra prose', tool_calls: [call!] },
+        { role: 'tool', tool_call_id: call!.id, content: 'contents-a' }
+      ]
+    })).toBe(false);
+
+    // Cleanly resume and finish session A.
+    const resumed = await proxy.resume(exactResume, AbortSignal.timeout(5000), { replayHistory: false });
+    expect(resumed).toMatchObject({ text: 'done:contents-a' });
+    expect(proxy.hasPausedSession(exactResume)).toBe(false);
+  });
 });

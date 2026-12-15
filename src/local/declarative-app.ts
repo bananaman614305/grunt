@@ -49,6 +49,7 @@ import { classifyCliError, getByDotPath, McpSessionManager } from './declarative
 import { stripTerminalAnsi } from './process-utils.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
+import { hasMultiTurnHistory } from './cli-tool-choice.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
 import { openSandboxPane } from './multiplexer.js';
 import { observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
@@ -461,6 +462,11 @@ export class DeclarativeApp implements Source {
     };
     throwIfTimedOut();
 
+    const guardFreshMultiTurn = () => {
+      if (request.model !== this.id && !this.supportsMultiTurnHistory && hasMultiTurnHistory(request)) {
+        throw requestRefusal(`${this.id} does not support multi-turn conversation history`, 'request_body');
+      }
+    };
     const tryResume = (activeSignal: AbortSignal) => {
       if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
         return this.session.resume(request, activeSignal, {
@@ -472,6 +478,7 @@ export class DeclarativeApp implements Source {
     if (transportType !== 'pty-tui' || isPtyNativeToolRequest(initial, request)) {
       const resumed = tryResume(signal);
       if (resumed) return resumed;
+      guardFreshMultiTurn();
     }
 
     let dispatched = false;
@@ -488,7 +495,12 @@ export class DeclarativeApp implements Source {
           request,
           signal,
           dispatch,
-          onLockAcquired: activeSignal => tryResume(activeSignal),
+          onLockAcquired: activeSignal => {
+            const resumed = tryResume(activeSignal);
+            if (resumed) return resumed;
+            guardFreshMultiTurn();
+            return undefined;
+          },
           resolveTarget: async ({ signal: activeSignal }) => {
             throwIfTimedOut();
             const ready = await this.resolveReadyAdapter(request, activeSignal, { requireNonEmptyPrompt: true });
@@ -789,9 +801,7 @@ export class DeclarativeApp implements Source {
               const params = object(notification.params), update = object(params.update), content = object(update.content);
               if (params.sessionId !== session.sessionId) continue;
               if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-                // Never concatenate pre-tool or pre-denial text across a retry into the final response.
                 sawToolUpdate = true;
-                collected = '';
                 continue;
               }
               if (update.sessionUpdate === 'agent_message_chunk' && content.type === 'text' && typeof content.text === 'string') {

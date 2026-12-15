@@ -1189,7 +1189,12 @@ it('directly unit-tests extracted OpenCode plugin usage helpers, and native tool
   const res2 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
   await res2.json();
 
-  // 3. Any non-grunt_* tool fails immediately with GRUNT_ACP_NATIVE_ACTION and never allows a post-denial continuation.
+  // 3. Subsequent grunt_* tool execution unlocks fetch; HTTP 429 retry event reports GRUNT_ACP_HTTP_429.
+  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
+  const res3 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
+  expect(res3.status).toBe(429);
+
+  // 4. Any non-grunt_* tool fails immediately with GRUNT_ACP_NATIVE_ACTION and permanently blocks further fetches even if a grunt_* tool finishes afterwards.
   expect(() => plugin['tool.execute.before']({ tool: 'bash' }))
     .toThrow('Native tool "bash" is disabled in this session.');
   expect(() => plugin['tool.execute.before']({ tool: 'edit' }))
@@ -1201,13 +1206,9 @@ it('directly unit-tests extracted OpenCode plugin usage helpers, and native tool
     'GRUNT_ACP_NATIVE_ACTION edit',
     'GRUNT_ACP_NATIVE_ACTION'
   ]);
+  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
   await expect(wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
     .rejects.toThrow('OpenCode retry stopped');
-
-  // 4. Subsequent grunt_* tool execution unlocks fetch; HTTP 429 retry event reports GRUNT_ACP_HTTP_429.
-  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
-  const res3 = await wrappedFetch('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' });
-  expect(res3.status).toBe(429);
 
   plugin.event({ event: { type: 'session.status', properties: { status: { type: 'retry' } } } });
   plugin.event({ event: { type: 'session.error', properties: { error: { name: 'ContentFilterError' } } } });
@@ -1641,6 +1642,8 @@ it('fails fast with GRUNT_ACP_HISTORY_REPLAY_FAILED on non-/chat/completions end
   for (const [label, url, body] of [
     ['Anthropic /messages', 'https://opencode.ai/zen/v1/messages', { model: 'claude-sonnet', messages: [{ role: 'user', content: conversation.marker }] }],
     ['OpenAI /responses', 'https://opencode.ai/zen/v1/responses', { model: 'gpt-5', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: conversation.marker }] }] }],
+    ['path suffix containing /chat/completions', 'https://opencode.ai/zen/v1/chat/completions/extra', { model: 'm', messages: [{ role: 'user', content: conversation.marker }] }],
+    ['query value containing /chat/completions', 'https://opencode.ai/zen/v1/responses?from=/chat/completions', { model: 'm', messages: [{ role: 'user', content: conversation.marker }] }],
     ['missing marker on /chat/completions', 'https://opencode.ai/zen/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: 'different prompt' }] }]
   ] as const) {
     const reports: string[] = [];
@@ -1684,12 +1687,14 @@ it('Reproduction arcadr-opencode-amnesia: fails immediately on first native-tool
   expect(() => plugin['tool.execute.before']({ tool: 'bash' }))
     .toThrow('Native tool "bash" is disabled in this session.');
   expect(reports).toContain('GRUNT_ACP_NATIVE_ACTION bash');
+  // Even if a sibling grunt_* tool finishes after the native denial, no further provider fetch is allowed.
+  plugin['tool.execute.after']({ tool: 'grunt_lookup' });
   await expect(cfg.provider.opencode.options!.fetch!('https://opencode.ai/zen/v1/chat/completions', { method: 'POST', body: '{}' }))
     .rejects.toThrow('OpenCode retry stopped');
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
-it('Reproduction arcadr-opencode-amnesia: strips pre-tool ACP text, fails on native-action stderr, and stages marker + rewritten tool history end-to-end', async () => {
+it('Reproduction arcadr-opencode-amnesia: preserves ACP assistant text across trailing tool_call_update, rejects denied native turns via stderr, and stages marker + rewritten tool history end-to-end', async () => {
   const configDir = await makeTemp('grunt-opencode-e2e-');
   const scriptDir = await makeTemp('grunt-opencode-e2e-bin-');
   const scriptPath = join(scriptDir, 'mock-opencode.cjs');
@@ -1725,7 +1730,6 @@ rl.on('line', async line => {
       return;
     }
     if (mode === 'grunt-tool') {
-      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pre-tool prose that must not leak.' } } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'tool_call', kind: 'execute' } } }));
       const response = await fetch(mcpServer.url, {
         method: 'POST',
@@ -1733,8 +1737,9 @@ rl.on('line', async line => {
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'lookup', arguments: { query: 'x' } } })
       });
       const toolOut = (await response.json()).result.content[0].text;
-      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'tool_call_update', kind: 'other' } } }));
+      // Assistant text arrives BEFORE a trailing tool_call_update completion status; it must be preserved.
       console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Clean answer: ' + toolOut } } } }));
+      console.log(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's_e2e', update: { sessionUpdate: 'tool_call_update', kind: 'other', status: 'completed' } } }));
       console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }));
     }
   }
@@ -1838,7 +1843,6 @@ rl.on('line', async line => {
       ]
     }, AbortSignal.timeout(5000));
     expect(secondTurn.text).toBe('Clean answer: fresh-42');
-    expect(secondTurn.text).not.toContain('Pre-tool prose');
   } finally {
     await source.close();
   }
