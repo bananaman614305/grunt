@@ -57,6 +57,8 @@ export interface McpToolEndpoint extends ToolEndpointBase {
   url: string;
   headers: { Authorization: string };
   tools: readonly string[];
+  /** Maps client tool names to the MCP tool aliases exposed on the grunt server. */
+  toolAliases?: ReadonlyMap<string, string>;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -425,6 +427,7 @@ class Session {
       url: `http://127.0.0.1:${addr.port}/mcp`,
       headers: { Authorization: `Bearer ${token}` },
       tools: [...this.names.keys()],
+      toolAliases: new Map([...this.names.entries()].map(([alias, original]) => [original, alias])),
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
@@ -534,13 +537,35 @@ class Session {
     }
   }
 
-  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
+  matchesTurnState(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number): boolean {
     const assistant = messages[assistantIndex];
     const results = messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (this.history !== this.historyFor(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
-      || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
-      || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
+    return this.history === this.historyFor(messages.slice(0, assistantIndex))
+      && assistant?.role === 'assistant'
+      && assistant.content === ''
+      && isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall))
+      && this.issued.length > 0
+      && ids.size === results.length
+      && ids.size === this.issued.length
+      && this.issued.every(c => ids.has(c.id))
+      && (!request.tools.length || canonicalJson(request.tools) === this.scope);
+  }
+
+  matchesResume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number): boolean {
+    if (!this.matchesTurnState(request, messages, assistantIndex)) return false;
+    if (this.strictToolChoice) {
+      const selected = request.expectedFunctionCall?.name;
+      if (selected && (!this.validators.has(selected) || ![...this.names.values()].includes(selected))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
+    const results = messages.slice(assistantIndex + 1);
+    if (!this.matchesTurnState(request, messages, assistantIndex)) {
       this.close(mismatch());
       throw mismatch();
     }
@@ -588,7 +613,7 @@ export class McpToolProxy {
   private sessions = new Map<Session, Promise<void>>();
   constructor(private readonly options?: McpToolProxyOptions) {}
 
-  resume(request: ModelRequest, signal: AbortSignal, options?: { replayHistory: boolean }): Promise<Completion> | undefined {
+  private lookupSession(request: ModelRequest) {
     const key = conversationKey(request);
     const messages = request.messages;
     const last = messages.findLastIndex(m => m.role !== 'tool');
@@ -596,6 +621,16 @@ export class McpToolProxy {
     const candidates = [...this.sessions.keys()].filter(s => s.key === key && !s.lifetime.signal.aborted);
     const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
+    return { messages, last, results, candidates, session };
+  }
+
+  hasPausedSession(request: ModelRequest): boolean {
+    const { messages, last, results, session } = this.lookupSession(request);
+    return Boolean(results.length && last >= 0 && session?.matchesResume(request, messages, last));
+  }
+
+  resume(request: ModelRequest, signal: AbortSignal, options?: { replayHistory: boolean }): Promise<Completion> | undefined {
+    const { messages, last, results, candidates, session } = this.lookupSession(request);
     if (session) {
       session.resume(request, messages, last);
       return session.wait(signal);

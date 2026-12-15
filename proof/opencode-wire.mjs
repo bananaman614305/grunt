@@ -50,7 +50,7 @@ async function captureServer() {
       headers: request.headers, size: bytes.length, toolResult,
     });
     response.setHeader('x-opencode-log-id', 'oc-proof-' + requests.length);
-    if (responseKind === 'quota' || responseKind === 'quota-after-denial' && toolResult) {
+    if (responseKind === 'quota') {
       response.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0' });
       response.end(JSON.stringify({ type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached' } }));
       return;
@@ -60,8 +60,7 @@ async function captureServer() {
       response.end(JSON.stringify({ type: 'error', error: { type: 'ContentFilterError', message: 'Request refused by content policy' } }));
       return;
     }
-    const nativeTool = responseKind === 'native-tool'
-      || (responseKind === 'pnpm-after-denial' || responseKind === 'quota-after-denial') && !toolResult;
+    const nativeTool = responseKind === 'native-tool';
     const callId = `call_denied_${requests.length}`;
     if (nativeTool) requests.at(-1).callId = callId;
     const delta = nativeTool ? { role: 'assistant', tool_calls: [{
@@ -106,19 +105,8 @@ function assertStockShape([stock, grunt]) {
   console.log(`Stock OpenCode tools captured on both paths: ${stock.tools.join(', ')}`);
 }
 
-function assertDenialContinuation(initial, continued, toolChoice) {
-  assert.ok(initial?.callId && continued, 'Expected one continuation after the native call');
-  assert.equal(initial.toolChoice, toolChoice);
-  assert.equal(continued.toolChoice, toolChoice);
-  assert.deepEqual(continued.tools, initial.tools);
-  assert.equal(continued.headers['x-opencode-session-id'], initial.headers['x-opencode-session-id']);
-  assert.equal(continued.toolResult?.tool_call_id, initial.callId);
-  assert.match(continued.toolResult?.content ?? '', /rejected permission to use this specific tool call/);
-}
-
 function assertComparisonReceipts(receipts) {
-  assert.ok(receipts.length === 1 || receipts.length === 2, 'Expected one provider response and at most one continuation');
-  if (receipts.length === 2) assert.ok(receipts[1].deniedNativeTool, 'Expected the continuation to follow a native tool denial');
+  assert.equal(receipts.length, 1, 'Expected exactly one provider response without post-denial continuation');
 }
 
 async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, projectRules) {
@@ -272,33 +260,19 @@ async function main() {
       if (fixture) {
         assert.equal(fixture.requests.length, 2, 'Plain replies should use one inference request each');
         assertStockShape(fixture.requests);
-        fixture.respondWith('pnpm-after-denial');
-        const recovered = await request();
-        const recoveredBody = await recovered.json();
-        const finalReply = recoveredBody.output?.[0]?.content?.[0]?.text;
-        await record('Grunt OpenCode after native tool denial', recovered.status, finalReply ?? recoveredBody.error?.message ?? 'No final reply.');
-        assert.equal(recovered.status, 200);
-        assert.equal(finalReply, 'Run `pnpm add lodash`.');
-        assert.equal(fixture.requests.length, 4);
-        assertDenialContinuation(fixture.requests[2], fixture.requests[3], 'auto');
-        assert.equal(recorder.receipts[3]?.deniedNativeTool, 'bash');
-        const stockRecovered = await stockRun(sandbox, installed, join(directory, 'stock-after-denial'),
+        fixture.respondWith('native-tool');
+        const denied = await request();
+        const deniedBody = await denied.json();
+        await record('Grunt OpenCode on native tool denial', denied.status, deniedBody.error?.message ?? 'No error message.');
+        assert.equal(denied.status, 424);
+        assert.match(deniedBody.error?.message ?? '', /unexpected native action \(bash\)/);
+        assert.equal(fixture.requests.length, 3, 'Native tool denial must fail immediately without a continuation request');
+        const stockDenied = await stockRun(sandbox, installed, join(directory, 'stock-after-denial'),
           instrument(openCodeRuntimePlugin, receiptEndpoint), fixture, prompt, projectInstructions(input));
-        await record('Stock OpenCode after native tool denial', stockRecovered.status, stockRecovered.reply);
-        assert.equal(stockRecovered.status, 200);
-        assert.equal(stockRecovered.reply, 'Run `pnpm add lodash`.');
-        assert.equal(fixture.requests.length, 6);
-        assertDenialContinuation(fixture.requests[4], fixture.requests[5], 'auto');
-        assert.equal(recorder.receipts[5]?.deniedNativeTool, 'bash');
-        fixture.respondWith('quota-after-denial');
-        const limited = await request();
-        assert.equal(limited.status, 429);
-        assertDenialContinuation(fixture.requests[6], fixture.requests[7], 'auto');
-        assert.deepEqual(recorder.receipts[7], {
-          status: 429, logId: 'oc-proof-8', deniedNativeTool: 'bash', retryAfter: '0', errorType: 'FreeUsageLimitError',
-        });
-        assert.equal(recorder.receipts.length, 8);
-        assert.equal(fixture.requests.length, 8, 'Quota after a denial caused another provider request');
+        await record('Stock OpenCode on native tool denial', stockDenied.status, stockDenied.reply);
+        assert.match(stockDenied.reply, /OpenCode native action denied \(bash\)/);
+        assert.equal(fixture.requests.length, 4, 'Stock native tool denial must fail immediately without a continuation request');
+        assert.equal(recorder.receipts.length, 4);
       }
       return;
     }
@@ -313,17 +287,16 @@ async function main() {
       const denied = await request([{ type: 'function', name: 'client_tool', parameters: { type: 'object' } }]);
       assert.equal(denied.status, 424);
       assert.match((await denied.json()).error.message, /unexpected native action \(bash\)/);
-      assert.equal(fixture.requests.length, 4, 'Repeated native tool denial caused another provider request');
-      assertDenialContinuation(fixture.requests[2], fixture.requests[3], 'auto');
+      assert.equal(fixture.requests.length, 3, 'Native tool denial caused another provider request');
       fixture.respondWith('policy');
       const refused = await request();
       assert.equal(refused.status, 424);
-      assert.equal(fixture.requests.length, 5, 'Provider refusal caused another request');
+      assert.equal(fixture.requests.length, 4, 'Provider refusal caused another request');
       fixture.respondWith('quota');
       const limited = await request();
       assert.equal(limited.status, 429);
       assert.equal((await limited.json()).error.code, 'quota');
-      assert.equal(fixture.requests.length, 6, 'Quota triggered another provider request');
+      assert.equal(fixture.requests.length, 5, 'Quota triggered another provider request');
     }
   } finally {
     server?.close();

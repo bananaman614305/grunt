@@ -49,6 +49,7 @@ import { classifyCliError, getByDotPath, McpSessionManager } from './declarative
 import { stripTerminalAnsi } from './process-utils.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
+import { hasMultiTurnHistory } from './cli-tool-choice.js';
 import type { McpToolEndpoint, UsageTracker } from './mcp-tool-proxy.js';
 import { openSandboxPane } from './multiplexer.js';
 import { observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
@@ -177,6 +178,8 @@ export interface DeclarativeAppOptions {
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
   launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
   beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
+  prepareAcpPrompt?: (context: { request: ModelRequest; prompt: string; hostWorkspace: string; endpoint?: McpToolEndpoint | undefined }) => Promise<string | undefined>;
+  replaysHistory?: boolean;
   allowAcpToolUpdates?: boolean;
   /** Decodes the agent's stderr side channel (usage and diagnostic markers). */
   acpStderr?: (source: string, line: string) => AcpStderrEvent | undefined;
@@ -225,9 +228,25 @@ export class DeclarativeApp implements Source {
     return augmentAdapter(structuredClone(candidate));
   }
 
+  private replaysHistoryFor(adapter: DeclarativeAppAdapter | undefined = this.entry()): boolean {
+    return this.options.replaysHistory === true || Boolean(adapter && replaysHistory(adapter));
+  }
+
   // Client tools reach inference apps through their native API or the MCP tool proxy.
   get supportsFunctionTools(): boolean {
     return forwardsFunctionTools(this.entry()?.declarativeApp);
+  }
+
+  get supportsMultiTurnHistory(): boolean {
+    const entry = this.entry();
+    if (!entry) return false;
+    if (this.replaysHistoryFor(entry)) return true;
+    const { transport } = entry.declarativeApp;
+    return transport.type === 'local-http' || (transport.type === 'oneshot-exec' && Boolean(transport.resumeArgs?.length));
+  }
+
+  canResumeSession(request: ModelRequest): boolean {
+    return this.session.hasPausedSession(request);
   }
 
   get reportsOutput(): boolean {
@@ -443,10 +462,15 @@ export class DeclarativeApp implements Source {
     };
     throwIfTimedOut();
 
+    const guardFreshMultiTurn = () => {
+      if (dispatchGate.getStore()?.automatic && !this.supportsMultiTurnHistory && hasMultiTurnHistory(request)) {
+        throw requestRefusal(`${this.id} does not support multi-turn conversation history`, 'request_body');
+      }
+    };
     const tryResume = (activeSignal: AbortSignal) => {
       if (initial.declarativeApp.mcpToolProxy && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
         return this.session.resume(request, activeSignal, {
-          replayHistory: replaysHistory(initial)
+          replayHistory: this.replaysHistoryFor(initial)
         });
       }
       return undefined;
@@ -454,6 +478,7 @@ export class DeclarativeApp implements Source {
     if (transportType !== 'pty-tui' || isPtyNativeToolRequest(initial, request)) {
       const resumed = tryResume(signal);
       if (resumed) return resumed;
+      guardFreshMultiTurn();
     }
 
     let dispatched = false;
@@ -470,7 +495,12 @@ export class DeclarativeApp implements Source {
           request,
           signal,
           dispatch,
-          onLockAcquired: activeSignal => tryResume(activeSignal),
+          onLockAcquired: activeSignal => {
+            const resumed = tryResume(activeSignal);
+            if (resumed) return resumed;
+            guardFreshMultiTurn();
+            return undefined;
+          },
           resolveTarget: async ({ signal: activeSignal }) => {
             throwIfTimedOut();
             const ready = await this.resolveReadyAdapter(request, activeSignal, { requireNonEmptyPrompt: true });
@@ -653,6 +683,7 @@ export class DeclarativeApp implements Source {
             backend
           });
           let acpUsage: UsageCounts | undefined;
+          let stderrError: SourceError | undefined;
           let onUsageWake: (() => void) | undefined;
           const trackers = new Map<number, UsageTracker>();
           const pendingAcpIds = new Set<number>();
@@ -710,10 +741,17 @@ export class DeclarativeApp implements Source {
                 return;
               }
               if (!dispatched) return;
-              if (event?.type === 'error') return event.error;
+              if (event?.type === 'error') {
+                stderrError ??= event.error;
+                onUsageWake?.();
+                return event.error;
+              }
               if (!transport.errors) return;
               const error = this.classifyCliError(line, transport.errors);
-              return error.code === 'upstream' ? undefined : error;
+              if (error.code === 'upstream') return undefined;
+              stderrError ??= error;
+              onUsageWake?.();
+              return error;
             },
             spawnChild: () => child
           });
@@ -741,23 +779,51 @@ export class DeclarativeApp implements Source {
               });
             }
             await this.options.beforeAcpPrompt?.(reqDir);
+            const acpPrompt = await this.options.prepareAcpPrompt?.({
+              request,
+              prompt,
+              hostWorkspace: reqDir,
+              endpoint
+            }) ?? prompt;
             dispatch();
             const result = object(await client.request('session/prompt', {
               sessionId: session.sessionId,
-              prompt: [{ type: 'text', text: prompt }]
+              prompt: [{ type: 'text', text: acpPrompt }]
             }));
+            if (stderrError) throw stderrError;
             if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
             if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
               throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
             }
             let collected = '';
+            let sawToolUpdate = false;
             for (const notification of client.notifications) {
               const params = object(notification.params), update = object(params.update), content = object(update.content);
               if (params.sessionId !== session.sessionId) continue;
+              if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+                sawToolUpdate = true;
+                continue;
+              }
               if (update.sessionUpdate === 'agent_message_chunk' && content.type === 'text' && typeof content.text === 'string') {
                 collected += content.text;
               }
             }
+            const awaitingStderrDiagnostic = sawToolUpdate && (!endpoint || endpoint.completedToolTurns() === 0);
+            if (awaitingStderrDiagnostic && !stderrError && !runSignal.aborted) {
+              await new Promise<void>(resolveDone => {
+                const finish = () => {
+                  clearTimeout(timer);
+                  onUsageWake = undefined;
+                  runSignal.removeEventListener('abort', finish);
+                  resolveDone();
+                };
+                const timer = setTimeout(finish, 25);
+                onUsageWake = () => { if (stderrError) finish(); };
+                runSignal.addEventListener('abort', finish, { once: true });
+                if (runSignal.aborted || stderrError) finish();
+              });
+            }
+            if (stderrError) throw stderrError;
             if (!collected.trim() && result.stopReason !== 'max_tokens') {
               throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
             }
@@ -773,11 +839,12 @@ export class DeclarativeApp implements Source {
                   runSignal.removeEventListener('abort', finish);
                   resolveDone();
                 };
-                onUsageWake = () => { if (!hasPendingResponse()) finish(); };
+                onUsageWake = () => { if (stderrError || !hasPendingResponse()) finish(); };
                 runSignal.addEventListener('abort', finish, { once: true });
-                if (runSignal.aborted || !hasPendingResponse()) finish();
+                if (runSignal.aborted || stderrError || !hasPendingResponse()) finish();
               });
             }
+            if (stderrError) throw stderrError;
             if (!hasUsage() && !runSignal.aborted) {
               await new Promise<void>(resolveDone => {
                 const finish = () => {
@@ -789,9 +856,10 @@ export class DeclarativeApp implements Source {
                 const timer = setTimeout(finish, 25);
                 onUsageWake = finish;
                 runSignal.addEventListener('abort', finish, { once: true });
-                if (runSignal.aborted || hasUsage()) finish();
+                if (runSignal.aborted || stderrError || hasUsage()) finish();
               });
             }
+            if (stderrError) throw stderrError;
             if (result.stopReason === 'max_tokens') {
               return withUsageCounts(withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false)), acpUsage);
             }

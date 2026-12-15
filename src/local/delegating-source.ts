@@ -15,6 +15,8 @@ export class DelegatingSource implements Source {
   get id() { return this.source.id; }
   get supportsFunctionTools() { return this.hasSupportsFunctionToolsOverride ? this.supportsFunctionToolsOverride : this.source.supportsFunctionTools; }
   set supportsFunctionTools(value: boolean | undefined) { this.supportsFunctionToolsOverride = value; this.hasSupportsFunctionToolsOverride = true; }
+  get supportsMultiTurnHistory() { return this.source.supportsMultiTurnHistory; }
+  canResumeSession(request: ModelRequest) { return this.source.canResumeSession?.(request) ?? false; }
   get metadataOnlyMaintenance() { return this.hasMetadataOnlyMaintenanceOverride ? this.metadataOnlyMaintenanceOverride : this.source.metadataOnlyMaintenance; }
   set metadataOnlyMaintenance(value: boolean | undefined) { this.metadataOnlyMaintenanceOverride = value; this.hasMetadataOnlyMaintenanceOverride = true; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }

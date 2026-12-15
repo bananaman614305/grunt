@@ -3662,3 +3662,107 @@ it('throws generic MCP transport mismatch on non-config-file oneshot MCP and del
   const refused = classifyCliError('freebuff-cli', 'Free mode is only available through the freebuff CLI. Calling the API directly is not supported.', undefined, [hermesRuntimeHook, freebuffRuntimeHook]);
   expect(refused).toMatchObject({ code: 'refused', replay: 'unsafe' });
 });
+
+it('exposes supportsMultiTurnHistory accurately across DeclarativeApp transports, OpenCode, Hermes, Perch, and DelegatingSource', async () => {
+  const { DelegatingSource } = await import('./delegating-source.js');
+  const { openCodeApp } = await import('./opencode-app.js');
+  const { Perch } = await import('./perch.js');
+  const { HERMES_FREE_MODEL } = await import('./declarative-app-hermes.js');
+
+  const makeAdapter = (id: string, transport: DeclarativeAppAdapter['declarativeApp']['transport'], extra?: Partial<DeclarativeAppAdapter>): DeclarativeAppAdapter => ({
+    id,
+    kind: 'model',
+    weight: 0.01,
+    modalities: ['text'],
+    install: DECLARATIVE_APP_INSTALL,
+    ...extra,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'npm', package: id, bin: id },
+      auth: { type: 'none' },
+      transport,
+      disclosure: 'Multi-turn capability check.',
+      policyUrl: 'https://example.com/privacy',
+      policyVersion: '2026-12-03',
+      ...extra?.declarativeApp
+    }
+  });
+
+  const nonReplayingAcp = new DeclarativeApp('custom-acp', {
+    adapter: () => makeAdapter('custom-acp', { type: 'acp', args: ['acp'] })
+  });
+  const replayingAcp = new DeclarativeApp('custom-acp-replay', {
+    replaysHistory: true,
+    adapter: () => makeAdapter('custom-acp-replay', { type: 'acp', args: ['acp'] })
+  });
+  const freebuffApp = new DeclarativeApp('freebuff-cli', {
+    adapter: () => makeAdapter('freebuff-cli', { type: 'pty-tui', args: [], output: freebuffOutput })
+  });
+  const hermesApp = new DeclarativeApp('hermes', {
+    adapter: () => makeAdapter('hermes', { type: 'pty-tui', args: ['--provider', 'nous', '--toolsets', 'none'], output: { format: 'screen' } }, {
+      model: HERMES_FREE_MODEL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: { type: 'uv', package: 'hermes-agent', bin: 'hermes' },
+        auth: { type: 'none' },
+        transport: { type: 'pty-tui', args: ['--provider', 'nous', '--toolsets', 'none'], output: { format: 'screen' } },
+        disclosure: 'Hermes test',
+        policyUrl: 'https://example.com/privacy',
+        policyVersion: '2026-12-03'
+      }
+    })
+  });
+  const localHttpApp = new DeclarativeApp('local-http-app', {
+    adapter: () => makeAdapter('local-http-app', { type: 'local-http', args: ['serve'], healthPath: '/health', apiPath: '/v1/chat/completions' })
+  });
+  const oneshotWithResume = new DeclarativeApp('oneshot-resume', {
+    adapter: () => makeAdapter('oneshot-resume', { type: 'oneshot-exec', args: ['run'], resumeArgs: ['--resume', '{{sessionId}}'], output: { format: 'json' } })
+  });
+  const oneshotNoResume = new DeclarativeApp('oneshot-plain', {
+    adapter: () => makeAdapter('oneshot-plain', { type: 'oneshot-exec', args: ['run'], output: { format: 'plain' } })
+  });
+  const ocApp = openCodeApp('/tmp');
+  const perchApp = new Perch();
+
+  expect(nonReplayingAcp.supportsMultiTurnHistory).toBe(false);
+  expect(new DelegatingSource(nonReplayingAcp).supportsMultiTurnHistory).toBe(false);
+  expect(replayingAcp.supportsMultiTurnHistory).toBe(true);
+  expect(freebuffApp.supportsMultiTurnHistory).toBe(false);
+  expect(hermesApp.supportsMultiTurnHistory).toBe(true);
+  expect(localHttpApp.supportsMultiTurnHistory).toBe(true);
+  expect(oneshotWithResume.supportsMultiTurnHistory).toBe(true);
+  expect(oneshotNoResume.supportsMultiTurnHistory).toBe(false);
+  expect(ocApp.supportsMultiTurnHistory).toBe(true);
+  expect(new DelegatingSource(ocApp).supportsMultiTurnHistory).toBe(true);
+  expect(perchApp.supportsMultiTurnHistory).toBe(false);
+  expect(new DelegatingSource(perchApp).supportsMultiTurnHistory).toBe(false);
+
+  // Dispatch recheck: under automatic routing (dispatchGate), a non-replaying DeclarativeApp must
+  // refuse a multi-turn request before spawning a fresh CLI process when no paused session resumes
+  // (even if handoffPrompt is set).
+  const { dispatchGate } = await import('../model-gate.js');
+  const appSandbox = await import('./app-sandbox.js');
+  const spawnSpy = vi.spyOn(appSandbox, 'spawnSandboxed');
+  await expect(dispatchGate.run({ automatic: true }, () => nonReplayingAcp.complete({
+    model: 'grunt',
+    cwd: '/tmp',
+    stream: false,
+    tools: [],
+    handoffPrompt: 'follow up',
+    messages: [
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: 'reply 1' },
+      { role: 'user', content: 'follow up' }
+    ]
+  }, AbortSignal.timeout(1000)))).rejects.toMatchObject({
+    code: 'refused',
+    message: 'custom-acp does not support multi-turn conversation history'
+  });
+  expect(spawnSpy).not.toHaveBeenCalled();
+
+  await Promise.all([
+    nonReplayingAcp.close(), replayingAcp.close(), freebuffApp.close(),
+    hermesApp.close(), localHttpApp.close(), oneshotWithResume.close(),
+    oneshotNoResume.close(), ocApp.close()
+  ]);
+});

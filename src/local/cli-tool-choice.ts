@@ -14,7 +14,7 @@ import { cliUserMessage } from './harness.js';
 import { extractUsageCounts, messageText } from './source-contract.js';
 import type { Message, ModelRequest, UsageCounts } from './source-contract.js';
 import { coalesceParallelToolCalls } from './tool-schema.js';
-import { createWireUsageTap, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse, peekResponsePrefix } from './wire-inspection.js';
+import { createWireUsageTap, expandChatCompletionsConversation, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse, peekResponsePrefix } from './wire-inspection.js';
 
 export interface CliConversation {
   marker: string;
@@ -49,6 +49,17 @@ export function cliConversation(request: ModelRequest, prompt: string, exactProm
     return exactPrompt ? { marker: randomUUID(), messages: [{ role: 'user', content: prompt }] } : undefined;
   }
   return { marker: randomUUID(), messages };
+}
+
+export function hasMultiTurnHistory(request: ModelRequest): boolean {
+  let users = 0;
+  for (const message of request.messages) {
+    if (message.role === 'assistant' || message.role === 'tool') return true;
+    if (message.role === 'user' && cliUserMessage(message)) {
+      if (++users > 1) return true;
+    }
+  }
+  return false;
 }
 
 interface CliToolChoiceOptions {
@@ -93,10 +104,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       if (body.model !== options.model) { response.writeHead(400).end(); return; }
       const conversation = options.conversation;
       if (conversation && Array.isArray(body.messages)) {
-        body.messages = body.messages.flatMap((value: unknown) => {
-          const message = record(value);
-          return message.role === 'user' && message.content === conversation.marker ? conversation.messages : [value];
-        });
+        body.messages = expandChatCompletionsConversation(body.messages, conversation).messages;
       }
       if (options.rewriteMessages && Array.isArray(body.messages)) options.rewriteMessages(body.messages);
       const expected = options.expectedTool();

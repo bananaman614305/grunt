@@ -425,3 +425,159 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed 
     } finally { await sources.close(); }
   }
 });
+
+it('blocks automatic multi-turn routing to non-replaying sources while allowing single-turn, explicit, and live paused-session requests', async () => {
+  const nonReplaying: Source = {
+    ...source('opencode'),
+    supportsMultiTurnHistory: false,
+    canResumeSession: request => request.messages.at(-1)?.tool_call_id === 'call_live_paused'
+  };
+  const replaying = source('kilo');
+  const sources = new Sources([nonReplaying, replaying], { registry: () => registry, random: () => 0 });
+  try {
+    // 1. Single-turn automatic request may use the non-replaying source (and binds sticky to it).
+    await expect(sources.complete({
+      ...ask('first turn'),
+      sessionId: 'sess-mt-1'
+    }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
+    expect(nonReplaying.complete).toHaveBeenCalledTimes(1);
+
+    // 2. Follow-up multi-turn automatic request in the same sticky session skips non-replaying source.
+    await expect(sources.complete({
+      ...ask('sure'),
+      sessionId: 'sess-mt-1',
+      messages: [
+        { role: 'user', content: 'first turn' },
+        { role: 'assistant', content: 'opencode done' },
+        { role: 'user', content: 'sure' }
+      ]
+    }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
+    expect(nonReplaying.complete).toHaveBeenCalledTimes(1);
+    expect(replaying.complete).toHaveBeenCalledTimes(1);
+
+    // 3. Explicit named model request still reaches the non-replaying source even with multi-turn history.
+    await expect(sources.complete({
+      ...ask('explicit multi-turn'),
+      model: 'opencode',
+      messages: [
+        { role: 'user', content: 'first turn' },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: 'explicit multi-turn' }
+      ]
+    }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
+    expect(nonReplaying.complete).toHaveBeenCalledTimes(2);
+
+    // 4. Live paused MCP session can still resume its own pending tool result.
+    await expect(sources.complete({
+      ...ask('first turn', true),
+      sessionId: 'sess-paused',
+      messages: [
+        { role: 'user', content: 'first turn' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'call_live_paused', type: 'function', function: { name: 'operate_drive', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'call_live_paused', content: 'ok' }
+      ]
+    }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
+    expect(nonReplaying.complete).toHaveBeenCalledTimes(3);
+  } finally {
+    await sources.close();
+  }
+});
+
+it('Reproduction arcadr-opencode-amnesia: tightens pre-acceptance cap during recovery so a hung fallback cannot burn the 45s recovery budget', async () => {
+  const triRegistry: Registry = admitListed({
+    ...legacyKiloRegistry,
+    adapters: ['opencode', 'kilo', 'zro'].map(id => ({
+      ...legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!,
+      weight: id === 'opencode' ? 0.8 : id === 'kilo' ? 0.15 : 0.05
+    }))
+  });
+  const failingPrimary: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => { throw new SourceError('quota', 'Primary 429', 60); })
+  };
+  const hungFallback: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }))
+  };
+  const healthyFallback = source('zro');
+
+  // Primary fails immediately (entering recovery). Without recoveryAttemptAcceptanceMs (60ms),
+  // hungFallback would wait for attemptAcceptanceMs (500ms) and blow the 250ms recovery budget.
+  const sources = new Sources([failingPrimary, hungFallback, healthyFallback], {
+    registry: () => triRegistry,
+    random: () => 0,
+    attemptAcceptanceMs: 500,
+    recoveryAttemptAcceptanceMs: 60,
+    failedAttemptBudgetMs: 250
+  });
+  try {
+    const started = Date.now();
+    await expect(sources.complete(ask('recover past hung fallback'), AbortSignal.timeout(2000)))
+      .resolves.toEqual({ text: 'zro done' });
+    expect(Date.now() - started).toBeLessThan(240);
+    expect(failingPrimary.complete).toHaveBeenCalledTimes(1);
+    expect(hungFallback.complete).toHaveBeenCalledTimes(1);
+    expect(healthyFallback.complete).toHaveBeenCalledTimes(1);
+  } finally {
+    await sources.close();
+  }
+
+  // Verify the first attempt (before recovery starts) keeps full attemptAcceptanceMs, not recoveryAttemptAcceptanceMs.
+  const slowPrimary: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve({ text: 'slow primary answered' }), 110);
+      signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+    }))
+  };
+  const backup = source('kilo');
+  const primarySources = new Sources([slowPrimary, backup], {
+    registry: () => registry,
+    random: () => 0,
+    attemptAcceptanceMs: 300,
+    recoveryAttemptAcceptanceMs: 40,
+    failedAttemptBudgetMs: 500
+  });
+  try {
+    await expect(primarySources.complete(ask('slow primary first attempt'), AbortSignal.timeout(2000)))
+      .resolves.toEqual({ text: 'slow primary answered' });
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally {
+    await primarySources.close();
+  }
+
+  // Verify explicit smaller attemptAcceptanceMs is honored over larger recoveryAttemptAcceptanceMs.
+  const smallerCapPrimary = source('opencode', () => new SourceError('quota', '429', 60));
+  const smallerCapHung: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }))
+  };
+  const smallerCapHealthy = source('zro');
+  const smallerCapSources = new Sources([smallerCapPrimary, smallerCapHung, smallerCapHealthy], {
+    registry: () => triRegistry,
+    random: () => 0,
+    attemptAcceptanceMs: 50,
+    recoveryAttemptAcceptanceMs: 400,
+    failedAttemptBudgetMs: 250
+  });
+  try {
+    const started = Date.now();
+    await expect(smallerCapSources.complete(ask('smaller configured cap wins'), AbortSignal.timeout(2000)))
+      .resolves.toEqual({ text: 'zro done' });
+    expect(Date.now() - started).toBeLessThan(220);
+  } finally {
+    await smallerCapSources.close();
+  }
+});

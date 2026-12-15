@@ -334,6 +334,7 @@ export class Perch implements Source {
   // The pinned ACP session ignores supplied MCP servers. Its isolated Ask
   // configuration disables the local tool runtime, including file-based MCP.
   readonly supportsFunctionTools = false;
+  readonly supportsMultiTurnHistory = false;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private busy = false;
   constructor(private options: { directory?: string; timeout?: number; processes?: PerchProcesses } = {}) {}
   private get directory() { return this.options.directory ?? configRoot(); }

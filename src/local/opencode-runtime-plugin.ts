@@ -1,7 +1,8 @@
-import { writeFileSync, writeSync } from 'node:fs';
+import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import type { UsageCounts } from './source-contract.js';
-import { createWireUsageTap, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse } from './wire-inspection.js';
+import { createWireUsageTap, expandChatCompletionsConversation, fetchWithStreamOptionsFallback, injectIncludeUsage, isSseResponse } from './wire-inspection.js';
+import type { ConversationMarkerPayload } from './wire-inspection.js';
 
 export const ACP_NATIVE_TOOL_NAMES: readonly string[] = [
   'bash',
@@ -18,6 +19,7 @@ export const ACP_NATIVE_TOOL_NAMES: readonly string[] = [
 ];
 
 export const OPENCODE_RUNTIME_READY_FILE = '.grunt-opencode-ready';
+export const OPENCODE_CONVERSATION_FILE = 'grunt-opencode-conversation.json';
 
 export interface OpenCodeWireUsageState {
   anthropicInput?: number;
@@ -61,6 +63,15 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+
+function isChatCompletionsUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return pathname === '/chat/completions' || pathname.endsWith('/chat/completions');
+  } catch {
+    return false;
+  }
+}
 
 export function nonNegInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -205,47 +216,95 @@ export default async function createOpenCodeRuntimePlugin({
 }: OpenCodeRuntimePluginOptions = {}): Promise<OpenCodeRuntimePluginInstance> {
   const doFetch = fetcher ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
   let nextRequestAllowed = true;
+  let nativeActionDenied = false;
   let received: { statusCode: number; responseHeaders: { 'retry-after': string | null } } | undefined;
-  let deniedNativeTool: string | undefined;
-  let continuedAfterDenial = false;
   let fetchEmittedUsage = false;
   let requestSeq = 0;
   let activeReqId = 0;
+  let conversationLoaded = false;
+  let loadedConversation: ConversationMarkerPayload | undefined;
   const reportedEvents = new Set<string>();
+  const loadConversation = (): ConversationMarkerPayload | undefined => {
+    if (conversationLoaded) return loadedConversation;
+    conversationLoaded = true;
+    if (!directory) return undefined;
+    const filePath = join(directory, OPENCODE_CONVERSATION_FILE);
+    let raw: string;
+    try {
+      raw = readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      report('GRUNT_ACP_HISTORY_REPLAY_FAILED');
+      throw error;
+    }
+    try {
+      const parsed = asRecord(JSON.parse(raw));
+      const marker = parsed?.marker;
+      const messages = parsed?.messages;
+      if (typeof marker !== 'string' || !marker || !Array.isArray(messages) || !messages.length) {
+        throw new Error('Invalid OpenCode conversation payload');
+      }
+      loadedConversation = { marker, messages };
+      return loadedConversation;
+    } catch (error) {
+      report('GRUNT_ACP_HISTORY_REPLAY_FAILED');
+      throw error;
+    }
+  };
   return {
     config(config: OpenCodePluginConfig) {
       const provider = config.provider.opencode;
       provider.options ??= {};
       provider.options.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-        const continuedFrom = deniedNativeTool;
-        if (continuedFrom ? continuedAfterDenial : !nextRequestAllowed) throw new Error('OpenCode retry stopped');
-        if (continuedFrom) continuedAfterDenial = true;
+        if (nativeActionDenied || !nextRequestAllowed) throw new Error('OpenCode retry stopped');
         nextRequestAllowed = false;
-        deniedNativeTool = undefined;
         received = undefined;
         fetchEmittedUsage = false;
+        const conversation = loadConversation();
+        let baseInit = init;
         let requestInit = init;
         let injectedStreamOptions = false;
         let isStreamRequest = false;
         const url = typeof input === 'string' ? input : input instanceof Request ? input.url : input.href;
-        if (typeof init?.body === 'string') {
+        const isChatCompletions = isChatCompletionsUrl(url);
+        const rawBody = typeof init?.body === 'string'
+          ? init.body
+          : init?.body instanceof Uint8Array
+            ? new TextDecoder().decode(init.body)
+            : undefined;
+        let parsed: Record<string, unknown> | undefined;
+        if (rawBody !== undefined) {
           try {
-            const parsed = asRecord(JSON.parse(init.body));
-            if (parsed && parsed.stream === true) {
-              isStreamRequest = true;
-              if (url.includes('/chat/completions') && injectIncludeUsage(parsed)) {
-                const headers = new Headers(init.headers);
-                headers.delete('content-length');
-                requestInit = { ...init, headers, body: JSON.stringify(parsed) };
-                injectedStreamOptions = true;
-              }
-            }
-          } catch { /* Leave non-JSON request body unchanged. */ }
+            parsed = asRecord(JSON.parse(rawBody));
+          } catch { /* Leave non-JSON request body unchanged unless history replay is required. */ }
+        }
+        if (conversation) {
+          const expanded = isChatCompletions && parsed && Array.isArray(parsed.messages)
+            ? expandChatCompletionsConversation(parsed.messages, conversation)
+            : undefined;
+          if (!expanded?.matched) {
+            report('GRUNT_ACP_HISTORY_REPLAY_FAILED');
+            throw new Error('OpenCode history replay failed');
+          }
+          parsed!.messages = expanded.messages;
+          const headers = new Headers(init?.headers);
+          headers.delete('content-length');
+          baseInit = { ...init, headers, body: JSON.stringify(parsed) };
+          requestInit = baseInit;
+        }
+        if (parsed && parsed.stream === true) {
+          isStreamRequest = true;
+          if (isChatCompletions && injectIncludeUsage(parsed)) {
+            const headers = new Headers(baseInit?.headers);
+            headers.delete('content-length');
+            requestInit = { ...baseInit, headers, body: JSON.stringify(parsed) };
+            injectedStreamOptions = true;
+          }
         }
         const { response: fetched, inspected } = await fetchWithStreamOptionsFallback({
           injected: injectedStreamOptions,
           maxInspectBytes: maxErrorInspectBytes,
-          send: withIncludeUsage => doFetch(input, withIncludeUsage ? requestInit : init)
+          send: withIncludeUsage => doFetch(input, withIncludeUsage ? requestInit : baseInit)
         });
         let response = inspected
           ? new Response(inspected.toStream(), { status: fetched.status, statusText: fetched.statusText, headers: fetched.headers })
@@ -373,14 +432,14 @@ export default async function createOpenCodeRuntimePlugin({
     },
     'tool.execute.before'({ tool }) {
       if (tool.startsWith('grunt_')) return;
+      nativeActionDenied = true;
+      nextRequestAllowed = false;
       const name = nativeToolNames.has(tool) ? tool : undefined;
-      deniedNativeTool ??= name ?? 'native';
-      if (continuedAfterDenial) report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
-      // OpenCode serializes the pre-execution failure as a matching tool error.
-      throw new Error('The user rejected permission to use this specific tool call.');
+      report(`GRUNT_ACP_NATIVE_ACTION${name ? ` ${name}` : ''}`);
+      throw new Error(`Native tool ${JSON.stringify(tool)} is disabled in this session.`);
     },
     'tool.execute.after'({ tool }) {
-      if (tool.startsWith('grunt_')) nextRequestAllowed = true;
+      if (tool.startsWith('grunt_') && !nativeActionDenied) nextRequestAllowed = true;
     },
     event({ event }) {
       const properties = asRecord(event?.properties);

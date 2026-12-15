@@ -679,6 +679,10 @@ export type AccountParkingReason = 'banned' | 'no_credit';
 export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
+  // False for CLI apps that do not replay prior conversation history on new turns.
+  // Omitted/true means the source preserves multi-turn history.
+  supportsMultiTurnHistory?: boolean | undefined;
+  canResumeSession?(request: ModelRequest): boolean;
   acceptanceTimeoutMs?: number | undefined;
   // Maximum serialized request size in UTF-8 bytes.
   maxRequestBytes?: number | undefined;
