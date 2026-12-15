@@ -40,11 +40,16 @@ function baseRegistry(): Registry {
   return structuredClone(publishedRegistry(rawKiloRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
 }
 
-function healthyAdapterCatalog(target: { id?: string; install?: string; model?: string; models?: string[] }, registry?: Registry) {
+function healthyAdapterCatalog(
+  target: { id?: string; install?: string; model?: string; models?: string[]; declarative?: { catalogModel?: string } },
+  registry?: Registry
+) {
   const migration = target.id && target.install === `builtin:${target.id}`
     ? registry?.declarativeMigrations?.[target.id] ?? registry?.openAiMigrations?.[target.id]
     : undefined;
-  const migratedModel = typeof migration?.catalog?.equals?.id === 'string' ? migration.catalog.equals.id : undefined;
+  const migratedModel = typeof target.declarative?.catalogModel === 'string'
+    ? target.declarative.catalogModel
+    : typeof migration?.catalog?.equals?.id === 'string' ? migration.catalog.equals.id : undefined;
   const old = legacyPublication.adapters.find(entry => entry.id === target.id);
   const fallback = target.id ? fixtureOffers[target.id] : undefined;
   const model = migratedModel ?? target.model ?? fallback ?? old?.model;
@@ -99,6 +104,103 @@ it('prefers openAiMigrations over declarativeMigrations consistently in effectiv
   expect(result.reports[0]?.endpoint).toBe('https://openai.example.test/v1/models');
   expect(result.reports[0]?.evidence[0]?.expected).toEqual(['openai-migrated-model']);
   expect(result.reports[0]?.evidence[0]?.present).toEqual(['openai-migrated-model']);
+});
+
+it('validates declarative.catalogModel instead of the inference alias without false eviction', async () => {
+  const bazaarlinkAdapter = {
+    id: 'bazaarlink',
+    kind: 'model' as const,
+    modalities: ['text' as const],
+    install: 'declarative:openai' as const,
+    signup: 'https://bazaarlink.ai/free',
+    model: 'deepseek/deepseek-flash-free',
+    expires: '2027-02-12',
+    hints: 'Create a standard inference key and press Copy.',
+    declarative: {
+      baseUrl: 'https://api.bazaarlink.ai',
+      apiPath: '/v1/chat/completions',
+      modelsEndpoint: '/v1/models',
+      catalogModel: 'deepseek/deepseek-flash-free:free',
+      requestHeaders: { 'x-free-fallback': 'false' },
+      rejectResponseHeaders: ['x-bl-free-fallback'],
+      zeroPriceCheck: 'models_catalog' as const,
+      stream: true,
+      disclosure: 'Prompts go to BazaarLink.',
+      policyVersion: '2026-11-01',
+      policyUrl: 'https://bazaarlink.ai/en/privacy',
+      name: 'BazaarLink'
+    }
+  };
+  const registry: Registry = {
+    ...baseRegistry(),
+    adapters: [bazaarlinkAdapter],
+    candidates: [],
+    retired: [],
+    modelScores: [
+      {
+        family: 'DeepSeek Flash (BazaarLink)',
+        aliases: ['deepseek/deepseek-flash-free'],
+        score: 0,
+        routeScores: { bazaarlink: 1 }
+      }
+    ]
+  };
+
+  // Live catalog lists paid inference alias alongside the $0 catalogModel offer.
+  const healthyProbe = parseCatalogProbe({
+    data: [
+      {
+        id: 'deepseek/deepseek-flash-free',
+        context_length: 1048576,
+        pricing: { prompt: '2e-7', completion: '4e-7' }
+      },
+      {
+        id: 'deepseek/deepseek-flash-free:free',
+        context_length: 1048576,
+        pricing: { prompt: '0', completion: '0' }
+      }
+    ]
+  });
+  const healthy = await scan(registry, {}, {}, '2026-12-15', async () => healthyProbe);
+  expect(healthy.retirements).toEqual([]);
+  expect(healthy.reports[0]?.evidence[0]?.expected).toEqual(['deepseek/deepseek-flash-free:free']);
+  expect(healthy.reports[0]?.evidence[0]?.present).toEqual(['deepseek/deepseek-flash-free:free']);
+  expect(classifyEviction(bazaarlinkAdapter, healthyProbe, undefined, undefined, '2026-12-15').retire).toBe(false);
+
+  // If declarative.catalogModel itself becomes paid, the route must still retire immediately.
+  const paidCatalogProbe = parseCatalogProbe({
+    data: [
+      {
+        id: 'deepseek/deepseek-flash-free',
+        context_length: 1048576,
+        pricing: { prompt: '2e-7', completion: '4e-7' }
+      },
+      {
+        id: 'deepseek/deepseek-flash-free:free',
+        context_length: 1048576,
+        pricing: { prompt: '2e-7', completion: '4e-7' }
+      }
+    ]
+  });
+  const paidResult = await scan(registry, healthy.state, {}, '2026-12-16', async () => paidCatalogProbe);
+  expect(paidResult.retirements).toEqual([
+    expect.objectContaining({ route: 'bazaarlink', speed: 'immediate', reason: 'configured models became paid' })
+  ]);
+
+  // If declarative.catalogModel disappears from the catalog, the route must retire immediately.
+  const missingCatalogProbe = parseCatalogProbe({
+    data: [
+      {
+        id: 'deepseek/deepseek-flash-free',
+        context_length: 1048576,
+        pricing: { prompt: '2e-7', completion: '4e-7' }
+      }
+    ]
+  });
+  const missingResult = await scan(registry, healthy.state, {}, '2026-12-16', async () => missingCatalogProbe);
+  expect(missingResult.retirements).toEqual([
+    expect.objectContaining({ route: 'bazaarlink', speed: 'immediate', reason: 'previously listed models disappeared' })
+  ]);
 });
 
 it.each([

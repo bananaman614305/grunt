@@ -484,6 +484,13 @@ async function probe(url) {
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
+function expectedModels(adapter) {
+  if (typeof adapter?.declarative?.catalogModel === 'string' && adapter.declarative.catalogModel.length > 0 && (adapter.model || adapter.models)) {
+    return [adapter.declarative.catalogModel];
+  }
+  return adapter.models ?? (adapter.model ? [adapter.model] : []);
+}
+
 export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = undefined, fastArg = undefined, dateArg = undefined, liveProbeArg = undefined, optionsArg = {}) {
   const bag = adapterOrInput && typeof adapterOrInput === 'object' && 'adapter' in adapterOrInput && adapterOrInput.adapter
     ? adapterOrInput
@@ -567,7 +574,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
       : 0;
 
   const completeCatalog = hasCompleteCatalog(catalogProbe);
-  const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
+  const expected = expectedModels(adapter);
   const priorSeen = new Set([
     ...(Array.isArray(previous?.seenModels) ? previous.seenModels : []),
     ...(previous?.catalogDate && Array.isArray(previous?.models) ? previous.models : [])
@@ -747,7 +754,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
 export function classify(adapter, catalogProbe, previous, fast, date, liveProbe = undefined, options = {}) {
   const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe, options);
   const completeCatalog = hasCompleteCatalog(catalogProbe);
-  const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
+  const expected = expectedModels(adapter);
   const promotions = !adapter.model && !adapter.models ? []
     : (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const { failures, deadDays, failureDays, signupDays, toolDays } = eviction.streaks;
@@ -813,10 +820,15 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 }
 
 function effectiveAdapter(registry, adapter) {
-  if (adapter.install !== `builtin:${adapter.id}`) return adapter;
-  const migration = adapterMigration(registry, adapter.id);
-  const catalogModel = migration?.catalog?.equals?.id;
-  if ((!adapter.model && !adapter.models) || typeof catalogModel !== 'string') return adapter;
+  if (!adapter.model && !adapter.models) return adapter;
+  const declarativeCatalogModel = typeof adapter.declarative?.catalogModel === 'string' && adapter.declarative.catalogModel.length > 0
+    ? adapter.declarative.catalogModel
+    : undefined;
+  const migratedCatalogModel = adapter.install === `builtin:${adapter.id}`
+    ? adapterMigration(registry, adapter.id)?.catalog?.equals?.id
+    : undefined;
+  const catalogModel = declarativeCatalogModel ?? migratedCatalogModel;
+  if (typeof catalogModel !== 'string' || !catalogModel.length) return adapter;
   const { models: _models, ...rest } = adapter;
   return { ...rest, model: catalogModel };
 }
