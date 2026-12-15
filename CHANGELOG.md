@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.87 — 2026-12-14
+
+- Add new free routes for NaraRouter with verified free account setup (#589) and BazaarLink with tool-calling support while keeping released registry feeds compatible with older clients (#588).
+- Improve Freebuff and CLI transport reliability: pin Freebuff `0.2.39` inside a read-only package directory and classify PTY auth expiry as `logged_out` (#584), stage Perch and Mistral Vibe native logins (#572), bundle the OpenCode runtime plugin from TypeScript (#571), and fix IFM, Mistral Vibe, and Freebuff bridge bugs while moving Freebuff-specific logic out of the generic sandbox and PTY layers (#594).
+- Consolidate core lifecycles and boundaries across routing, route availability, HTTP completion, signup attempts, vault and credential resolution, Pi runtime bundles and harnesses, declarative engines, and CLI/dashboard read models (#554–#570, #574–#575, #577–#583, #587, #590–#593, #595–#597), including keeping provider keys in the selected vault, respecting setup cancellation and service overrides, fixing `setupAccountPath` reuse options, and defaulting Trusty Squire interactions and hints to profile `grunt` (#563).
+- Harden tool qualification, Fleet Signals, and tests: stop `qualify-tool-route` from failing routes on valid tool calls or null stream IDs and add flat `apply_edit` and tool-error recovery support (#576, #585), fix Fleet Signals app routes and migrations while switching to its dedicated deployment secret (#573, #586), and remove passive dashboard and production test-stub paths while hardening the test suite with explicit skips, isolated builds, and deterministic timing (#596, #598).
+
 ## 0.10.86 — 2026-12-13
 
 - Simplify `StickyRouter` to sequential fallback while unpinning stalled sticky routes (#552), bound post-failure route checks and automatic retries to a single wall-clock recovery deadline (#543), consolidate eligible provider filtering and candidate ordering (#548), remove legacy adapter weights in favor of pure Thompson sampling with conservative speed defaults for zero-win fleet priors (#538), and fix silent-stream acceptance hangs, post-acceptance retry budget accounting, and per-endpoint preflight timeout classification (#528).
