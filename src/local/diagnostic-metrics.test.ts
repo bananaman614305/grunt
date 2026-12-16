@@ -170,14 +170,14 @@ it('marks version transitions once and labels metrics windows as whole hours', a
   await expect(second.value.metrics({ since: start + 10001 })).rejects.toThrow('Invalid diagnostic metrics window');
 });
 
-it('scopes aggregated display request and attempt totals to user traffic while preserving provider quota routeHours', async () => {
+it('scopes aggregated display request and attempt counts to user traffic while keeping metered probe spend and quota routeHours', async () => {
   const { value } = await open();
   value.record(event({ type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 250 }));
-  value.record(event({ type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 100, outputTokens: 20 }));
-  value.record(event({ type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'failed', durationMs: 10 }));
-  value.record(event({ type: 'attempt.finish', kind: 'maintenance', source: 'kilo', outcome: 'failed', inputTokens: 15, outputTokens: 5 }));
-  value.record(event({ type: 'request.finish', kind: 'setup', source: 'kilo', outcome: 'failed', durationMs: 10 }));
-  value.record(event({ type: 'attempt.finish', kind: 'setup', source: 'kilo', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ type: 'request.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', durationMs: 10 }));
+  value.record(event({ type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ type: 'request.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', durationMs: 10 }));
+  value.record(event({ type: 'attempt.finish', kind: 'setup', source: 'setup-src', outcome: 'failed' }));
 
   const metrics = await value.metrics({ since: start, until: start + 10000 });
   const aggregated = aggregateDiagnosticMetrics(metrics);
@@ -185,9 +185,13 @@ it('scopes aggregated display request and attempt totals to user traffic while p
   expect(aggregated.totals).toMatchObject({
     requests: 1, requestsPassed: 1, requestsFailed: 0, requestsCancelled: 0,
     attempts: 1, succeeded: 1, failed: 0, cancelled: 0, failovers: 0,
-    input: 100, output: 20
+    input: 20, output: 4, unknownInput: 0, unknownOutput: 0
   });
-  expect(aggregated.routeTokens.get('kilo')).toMatchObject({ attempts: 1, input: 100, output: 20 });
-  // Quota accounting in routeHours still tracks all provider spend across user, maintenance, and setup probes.
-  expect(aggregated.routeHours.get('kilo')?.get(start)).toMatchObject({ attempts: 3, input: 125, output: 27 });
+  expect(aggregated.routeTokens.get('kilo')).toMatchObject({ attempts: 1, input: 10, output: 2 });
+  expect(aggregated.routeTokens.get('probe')).toMatchObject({ attempts: 0, input: 10, output: 2 });
+  expect(aggregated.routeTokens.has('setup-src')).toBe(false);
+  expect(aggregated.history).toEqual([expect.objectContaining({ hour: start, attempts: 1, input: 20, output: 4 })]);
+  // Quota accounting in routeHours still tracks all provider spend and attempts across user, maintenance, and setup probes.
+  expect(aggregated.routeHours.get('probe')?.get(start)).toMatchObject({ attempts: 1, input: 10, output: 2 });
+  expect(aggregated.routeHours.get('setup-src')?.get(start)).toMatchObject({ attempts: 1, failed: 1 });
 });

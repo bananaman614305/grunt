@@ -4,7 +4,7 @@ import { chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, InValue, Transaction } from '@libsql/client';
-import { backfillDiagnosticMetricUsage, diagnosticMetricSchema, pruneDiagnosticMetrics, readDiagnosticLosses, readDiagnosticMetrics, recordDiagnosticMetrics } from './diagnostic-metrics.js';
+import { DIAGNOSTIC_METRIC_HOUR_MS, backfillDiagnosticMetricUsage, diagnosticMetricSchema, pruneDiagnosticMetrics, readDiagnosticLosses, readDiagnosticMetricBuckets, readDiagnosticMetrics, recordDiagnosticMetrics } from './diagnostic-metrics.js';
 export type { DiagnosticMetrics, DiagnosticMetricBucket } from './diagnostic-metrics.js';
 import { addUsageCounts } from './source-contract.js';
 import {
@@ -46,14 +46,13 @@ const attemptSummary = (): DiagnosticAttemptSummary => ({
   ...emptyDiagnosticUsageCounters()
 });
 
-const evictionPriority = `CASE WHEN incident=1 THEN 2
-  WHEN type='route.skip' OR outcome='skipped'
-    OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.kind')='maintenance' END) THEN 0
-  ELSE 1 END`;
+const evictionPriority = "CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END";
 const userRequestLifecycleMarkers = `type IN ('request.start','request.finish') AND CASE WHEN json_valid(data)
   THEN json_extract(data,'$.kind')='user' END`;
 const userAttemptMarkers = `type IN ('attempt.start','attempt.finish') AND CASE WHEN json_valid(data)
   THEN json_extract(data,'$.kind')='user' AND json_extract(data,'$.attemptId') IS NOT NULL END`;
+const maintenanceSkippedMarkers = `incident=0 AND outcome='skipped' AND CASE WHEN json_valid(data)
+  THEN json_extract(data,'$.kind')='maintenance' END`;
 const diagnosticBatchSize = 64;
 const maxInFlightRequests = 64;
 const maxInFlightEvents = 64;
@@ -81,6 +80,7 @@ async function initializeIncidentRetention(tx: Transaction) {
           OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.failureReason') END)='length')
           OR sum(type='attempt.start')>1
       );
+      CREATE INDEX diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq);
       CREATE INDEX diagnostic_events_incidents ON diagnostic_events(request_id) WHERE incident=1;
       CREATE TRIGGER diagnostic_events_mark_incident AFTER INSERT ON diagnostic_events
       WHEN NEW.outcome='failed' OR NEW.type='attempt.failure' OR json_extract(NEW.data,'$.failureReason')='length'
@@ -93,16 +93,50 @@ async function initializeIncidentRetention(tx: Transaction) {
       END;
     `);
   }
-  // Upgrade older journals to user-scoped lifecycle and eviction indexes.
+  // Upgrade older journals to user-scoped lifecycle and skipped-maintenance eviction indexes.
   await tx.executeMultiple(`
-    CREATE INDEX IF NOT EXISTS diagnostic_events_eviction_v2 ON diagnostic_events(${evictionPriority},seq);
-    DROP INDEX IF EXISTS diagnostic_events_eviction;
+    CREATE INDEX IF NOT EXISTS diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq);
+    CREATE INDEX IF NOT EXISTS diagnostic_events_maintenance_skipped ON diagnostic_events(seq,request_id) WHERE ${maintenanceSkippedMarkers};
     DROP INDEX IF EXISTS diagnostic_events_request_lifecycle;
+    DROP INDEX IF EXISTS diagnostic_events_eviction_v2;
   `);
 }
 
 async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents: number) {
   await tx.execute({ sql: 'DELETE FROM diagnostic_events WHERE at<?', args: [cutoff] });
+  const total = Number((await tx.execute('SELECT count(*) AS count FROM diagnostic_events')).rows[0]?.count ?? 0);
+  const excess = total - maxEvents;
+  if (excess <= 0) return;
+
+  // Evict lowest-priority churn first (route.skip, skipped maintenance probes,
+  // and their matching request.start markers) in FIFO order, leaving successful
+  // maintenance probes and passed user traces at normal priority.
+  await tx.execute({ sql: `
+    DELETE FROM diagnostic_events WHERE seq IN (
+      SELECT seq FROM (
+        SELECT seq FROM (SELECT seq FROM diagnostic_events WHERE ${evictionPriority}=0 ORDER BY seq LIMIT ?)
+        UNION
+        SELECT seq FROM (SELECT seq FROM diagnostic_events WHERE ${maintenanceSkippedMarkers} ORDER BY seq LIMIT ?)
+        UNION
+        SELECT start.seq FROM (
+          SELECT request_id FROM diagnostic_events
+          WHERE ${maintenanceSkippedMarkers} AND type='request.finish'
+          ORDER BY seq LIMIT ?
+        ) AS skipped
+        JOIN diagnostic_events AS start
+          ON start.request_id=skipped.request_id
+          AND start.type='request.start'
+          AND start.incident=0
+          AND CASE WHEN json_valid(start.data) THEN json_extract(start.data,'$.kind')='maintenance' END
+      )
+      ORDER BY seq
+      LIMIT ?
+    )
+  `, args: [excess, excess, excess, excess] });
+
+  const remaining = Number((await tx.execute('SELECT count(*) AS count FROM diagnostic_events')).rows[0]?.count ?? 0);
+  if (remaining <= maxEvents) return;
+
   // Keep recent user request and attempt lifecycle markers even when older
   // incidents fill the raw cap, so maintenance churn cannot evict user passes
   // or split user request and attempt chains.
@@ -560,21 +594,104 @@ export class DiagnosticsStore {
   async summary(options: { since?: number } = {}): Promise<DiagnosticSummary> {
     const until = this.options.now(), since = options.since ?? until - 86400000;
     if (!finite(since) || since > until) throw new DiagnosticInputError('Invalid diagnostic time');
-    const rows = await this.rows(
-      "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
-      [Math.max(since, until - this.options.maxAgeMs), until, this.options.maxEvents]
-    );
+    await this.flush();
+    if (!this.db || this.closed) throw new Error('Diagnostics unavailable');
+    const effectiveSince = Math.max(since, until - this.options.maxAgeMs);
     const result: DiagnosticSummary = { streamId: this.streamId, window: { since, until }, requests: { total: 0, succeeded: 0, failed: 0, cancelled: 0 }, attempts: attemptSummary(), providers: [], health: this.health() };
     const providers = new Map<string, DiagnosticAttemptSummary>();
-    for (const row of rows) {
-      if (row.kind !== 'user') continue;
-      if (row.type === 'request.finish' && row.outcome !== 'skipped') { result.requests.total++; if (row.outcome === 'passed') result.requests.succeeded++; else if (row.outcome === 'cancelled') result.requests.cancelled++; else result.requests.failed++; }
-      if (row.type !== 'attempt.finish') continue;
-      const source = row.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }
-      for (const summary of [result.attempts, provider]) {
-        summary.total++; if (row.outcome === 'passed') summary.succeeded++; else if (row.outcome === 'cancelled') summary.cancelled++; else summary.failed++;
-        applyDiagnosticUsage(summary, row);
+    const addRawRows = (rows: StoredDiagnosticEvent[]) => {
+      for (const row of rows) {
+        if (row.kind !== 'user') continue;
+        if (row.type === 'request.finish' && row.outcome !== 'skipped') {
+          result.requests.total++;
+          if (row.outcome === 'passed') result.requests.succeeded++;
+          else if (row.outcome === 'cancelled') result.requests.cancelled++;
+          else result.requests.failed++;
+        }
+        if (row.type !== 'attempt.finish') continue;
+        const source = row.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }
+        for (const summary of [result.attempts, provider]) {
+          summary.total++; if (row.outcome === 'passed') summary.succeeded++; else if (row.outcome === 'cancelled') summary.cancelled++; else summary.failed++;
+          applyDiagnosticUsage(summary, row);
+        }
       }
+    };
+    let rawPruned = false;
+    let rollupStart = until + 1;
+    let rollupEnd = until;
+    try {
+      const floor = Number((await this.db.execute("SELECT value FROM diagnostic_metric_meta WHERE key='deduplication_floor'")).rows[0]?.value ?? 0);
+      const missing = (await this.db.execute({
+        sql: `SELECT 1 FROM diagnostic_metric_seen s
+          WHERE s.at>=? AND s.at<=?
+            AND NOT EXISTS (SELECT 1 FROM diagnostic_events e WHERE e.id=s.id)
+          LIMIT 1`,
+        args: [effectiveSince, until]
+      })).rows.length > 0;
+      rawPruned = missing || floor > effectiveSince;
+      if (rawPruned) {
+        const firstHourRow = (await this.db.execute('SELECT min(hour) AS hour FROM diagnostic_metric_hours')).rows[0]?.hour;
+        const retainedFrom = firstHourRow === null || firstHourRow === undefined ? null : Number(firstHourRow);
+        const firstFullHour = Math.ceil(effectiveSince / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNOSTIC_METRIC_HOUR_MS;
+        rollupStart = retainedFrom !== null ? Math.max(firstFullHour, retainedFrom) : until + 1;
+        const lastHourStart = Math.floor(until / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNOSTIC_METRIC_HOUR_MS;
+        if (until % DIAGNOSTIC_METRIC_HOUR_MS !== 0 && rollupStart <= lastHourStart) {
+          const hasFuture = (await this.db.execute({
+            sql: 'SELECT 1 FROM diagnostic_metric_seen WHERE at>? AND at<? LIMIT 1',
+            args: [until, lastHourStart + DIAGNOSTIC_METRIC_HOUR_MS]
+          })).rows.length > 0;
+          rollupEnd = hasFuture ? lastHourStart : until;
+        }
+      }
+    } catch (error) { this.error = 'storage_unavailable'; throw error; }
+
+    if (rawPruned && rollupStart < rollupEnd) {
+      if (effectiveSince < rollupStart) {
+        addRawRows(await this.rows(
+          "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
+          [effectiveSince, rollupStart, this.options.maxEvents]
+        ));
+      }
+      try {
+        const buckets = await readDiagnosticMetricBuckets(this.db, rollupStart, rollupEnd);
+        for (const bucket of buckets) {
+          if (bucket.dimensions.kind !== 'user') continue;
+          if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
+            result.requests.total += bucket.count;
+            if (bucket.dimensions.outcome === 'passed') result.requests.succeeded += bucket.count;
+            else if (bucket.dimensions.outcome === 'cancelled') result.requests.cancelled += bucket.count;
+            else result.requests.failed += bucket.count;
+          }
+          if (bucket.dimensions.type !== 'attempt.finish') continue;
+          const source = bucket.dimensions.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }
+          for (const summary of [result.attempts, provider]) {
+            summary.total += bucket.count;
+            if (bucket.dimensions.outcome === 'passed') summary.succeeded += bucket.count;
+            else if (bucket.dimensions.outcome === 'cancelled') summary.cancelled += bucket.count;
+            else summary.failed += bucket.count;
+            summary.inputTokens += bucket.inputTokens;
+            summary.cachedInputTokens += bucket.cachedInputTokens;
+            summary.uncachedInputTokens += bucket.uncachedInputTokens;
+            summary.outputTokens += bucket.outputTokens;
+            summary.reasoningTokens += bucket.reasoningTokens;
+            summary.unknownInput += bucket.unknownInput;
+            summary.unknownCachedInput += bucket.unknownCachedInput;
+            summary.unknownOutput += bucket.unknownOutput;
+            summary.unknownReasoning += bucket.unknownReasoning;
+          }
+        }
+      } catch (error) { this.error = 'storage_unavailable'; throw error; }
+      if (until % DIAGNOSTIC_METRIC_HOUR_MS === 0 || rollupEnd < until) {
+        addRawRows(await this.rows(
+          "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
+          [until % DIAGNOSTIC_METRIC_HOUR_MS === 0 ? until : rollupEnd, until, this.options.maxEvents]
+        ));
+      }
+    } else {
+      addRawRows(await this.rows(
+        "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
+        [effectiveSince, until, this.options.maxEvents]
+      ));
     }
     result.providers = [...providers].map(([source, stats]) => ({ source, ...stats }));
     return result;

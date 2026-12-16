@@ -1,5 +1,5 @@
 import { applyDiagnosticUsage, DiagnosticInputError, emptyDiagnosticUsageCounters, reconcileDiagnosticUsage } from './diagnostic-types.js';
-import type { Client, InValue, Transaction } from '@libsql/client';
+import type { Client, Transaction } from '@libsql/client';
 import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, DiagnosticUsageCounters, DiagnosticUsageSnapshot } from './diagnostic-types.js';
 export type { DiagnosticUsageSnapshot } from './diagnostic-types.js';
 
@@ -156,6 +156,15 @@ export async function readDiagnosticLosses(db: Client) {
   return diagnosticLosses(new Map(result.rows.map(row => [String(row.key), String(row.value)])));
 }
 
+export async function readDiagnosticMetricBuckets(db: Client, sinceHour: number, untilExclusive: number): Promise<DiagnosticMetricBucket[]> {
+  if (sinceHour >= untilExclusive) return [];
+  const result = await db.execute({
+    sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series',
+    args: [sinceHour, untilExclusive]
+  });
+  return result.rows.map(row => normalizeMetricBucket(JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>));
+}
+
 export async function readDiagnosticMetrics(db: Client | undefined, streamId: string | null, options: { since?: number; until?: number }, now: number): Promise<DiagnosticMetrics> {
   const until = options.until ?? now, since = options.since ?? until - 86400000;
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since > until || until > now) throw new DiagnosticInputError('Invalid diagnostic metrics window');
@@ -173,10 +182,7 @@ export async function readDiagnosticMetrics(db: Client | undefined, streamId: st
   result.coverage.droppedEvents = result.coverage.persistentDroppedEvents;
   const first = (await db.execute('SELECT min(hour) AS hour FROM diagnostic_metric_hours')).rows[0]?.hour;
   result.coverage.retainedFrom = first === null || first === undefined ? null : Number(first);
-  const args: InValue[] = [Math.max(alignedSince, hour(now - retentionMs)), until];
-  result.buckets = (await db.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series', args })).rows.map(row =>
-    normalizeMetricBucket(JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>)
-  );
+  result.buckets = await readDiagnosticMetricBuckets(db, Math.max(alignedSince, hour(now - retentionMs)), until);
   return result;
 }
 
@@ -334,19 +340,23 @@ function summaryTokens(entry: ReadableAttemptSummary): DiagnosticTokenCounts {
   };
 }
 
+function addTokenSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
+  target.input += bucket.inputTokens;
+  target.output += bucket.outputTokens;
+  target.cachedInput += counters.cachedInput;
+  target.uncachedInput += counters.uncachedInput;
+  target.reasoning += counters.reasoning;
+}
+
 function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
   target.attempts += bucket.count;
   if (bucket.dimensions.outcome === 'passed') target.succeeded += bucket.count;
   else if (bucket.dimensions.outcome === 'cancelled') target.cancelled += bucket.count;
   else target.failed += bucket.count;
-  target.input += bucket.inputTokens;
-  target.output += bucket.outputTokens;
+  addTokenSpend(target, bucket, counters);
   target.unknownInput += bucket.unknownInput;
   target.unknownOutput += bucket.unknownOutput;
-  target.cachedInput += counters.cachedInput;
-  target.uncachedInput += counters.uncachedInput;
   target.unknownCachedInput += counters.unknownCachedInput;
-  target.reasoning += counters.reasoning;
   target.unknownReasoning += counters.unknownReasoning;
 }
 
@@ -387,6 +397,10 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
         addAttempt(totals, bucket, counters);
         addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
         addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      } else if (bucket.inputTokens > 0 || bucket.outputTokens > 0 || counters.cachedInput > 0 || counters.uncachedInput > 0 || counters.reasoning > 0) {
+        addTokenSpend(totals, bucket, counters);
+        addTokenSpend(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+        addTokenSpend(tokensFor(hourMap, bucket.hour), bucket, counters);
       }
       if (source !== undefined) {
         let hours = routeHours.get(source);
