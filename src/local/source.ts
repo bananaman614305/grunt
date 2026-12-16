@@ -17,7 +17,7 @@ import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip, multiTurnHistoryUnsupported } from './routing.js';
-import type { AcceptanceCap, RoutingOptions } from './routing.js';
+import type { AcceptanceCap, AttemptCaps, RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
@@ -134,8 +134,8 @@ export class Sources {
       ...(local ? { failureReason: local } : {}) });
   };
   // One routed call to one source, with the provider watchdog.
-  private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal, cap?: AcceptanceCap): Promise<Completion> => {
-    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.watchProvider(source, r, s, output, cap) };
+  private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal, caps?: AttemptCaps): Promise<Completion> => {
+    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.watchProvider(source, r, s, output, caps) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
     const wasSignInRejected = source.signInRejected?.() === true;
     const wasOpenBefore = this.observation.observedAvailable(source.id) === true;
@@ -180,13 +180,14 @@ export class Sources {
       if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
     }
   };
-  private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void, cap?: AcceptanceCap): Promise<Completion> {
+  private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void, caps?: AttemptCaps): Promise<Completion> {
     caller.throwIfAborted();
     const timing = this.timing ?? providerTiming(source.acceptanceTimeoutMs);
     const hooks = routingAttemptHooks();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined, capTimer: NodeJS.Timeout | undefined, graceTimer: NodeJS.Timeout | undefined;
+    const preCommitTimers = new Set<NodeJS.Timeout>();
     let finished = false, awaitingAcceptance = false, nativeWork = false;
     let cutoffFired = false;
     let cutoffError: unknown;
@@ -208,11 +209,16 @@ export class Sources {
         graceTimer.unref();
       }
     };
-    const timeout = (acceptance: boolean, ms: number) => {
+    const timeout = (kind: 'acceptance' | 'silence' | 'pre_commit', ms: number) => {
       if (finished && !nativeWork) return;
       finished = true;
       if (caller.aborted) { triggerCutoff(caller.reason); return; }
-      const error = replayTimeout(`${source.id} ${acceptance ? 'did not accept the request' : 'was silent'} for ${ms / 1000} seconds`, !nativeWork);
+      const detail = kind === 'acceptance'
+        ? 'did not accept the request'
+        : kind === 'pre_commit'
+          ? 'did not produce a tool reply'
+          : 'was silent';
+      const error = replayTimeout(`${source.id} ${detail} for ${ms / 1000} seconds`, !nativeWork);
       markProviderDeadlineFailure(error);
       deadline.abort(error);
       triggerCutoff(error);
@@ -220,13 +226,16 @@ export class Sources {
     const arm = () => {
       clearTimeout(timer);
       const limit = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
-      timer = setTimeout(() => timeout(awaitingAcceptance, limit), limit);
+      timer = setTimeout(() => timeout(awaitingAcceptance ? 'acceptance' : 'silence', limit), limit);
     };
     const cancel = () => {
       finished = true;
       // Let delegated tools finish their abort cleanup before the caller returns.
       if (nativeWork) return;
       clearTimeout(timer);
+      clearTimeout(capTimer);
+      for (const preCommitTimer of preCommitTimers) clearTimeout(preCommitTimer);
+      preCommitTimers.clear();
       triggerCutoff(caller.reason);
     };
     caller.addEventListener('abort', cancel, { once: true });
@@ -234,7 +243,28 @@ export class Sources {
     // from dispatch unless bounded by the router's pre-acceptance cap when backups exist.
     // Streaming transports start the receipt window at the wire.
     arm();
-    if (cap) capTimer = setTimeout(() => { if (!finished && cap.applies()) timeout(true, cap.ms); }, cap.ms);
+    const scheduleAcceptanceCap = (cap: AcceptanceCap, delayMs: number) => {
+      clearTimeout(capTimer);
+      capTimer = setTimeout(() => {
+        if (finished) return;
+        if (cap.applies()) { timeout('acceptance', cap.ms); return; }
+        const nextMs = cap.recheckAfterMs?.();
+        if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) scheduleAcceptanceCap(cap, nextMs);
+      }, delayMs);
+    };
+    const schedulePreCommitCap = (cap: AcceptanceCap, delayMs: number) => {
+      const preCommitTimer = setTimeout(() => {
+        preCommitTimers.delete(preCommitTimer);
+        if (finished || nativeWork) return;
+        if (cap.applies()) { timeout('pre_commit', cap.ms); return; }
+        const nextMs = cap.recheckAfterMs?.();
+        if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) schedulePreCommitCap(cap, nextMs);
+      }, delayMs);
+      preCommitTimers.add(preCommitTimer);
+    };
+    const acceptanceCap = caps?.acceptance;
+    if (acceptanceCap) scheduleAcceptanceCap(acceptanceCap, acceptanceCap.ms);
+    for (const preCommit of caps?.preCommit ?? []) schedulePreCommitCap(preCommit, preCommit.ms);
     const accepted = routingAcceptance();
     const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
     const liveness = {
@@ -291,6 +321,8 @@ export class Sources {
       finished = true;
       clearTimeout(timer);
       clearTimeout(capTimer);
+      for (const preCommitTimer of preCommitTimers) clearTimeout(preCommitTimer);
+      preCommitTimers.clear();
       clearTimeout(graceTimer);
       caller.removeEventListener('abort', cancel);
     });

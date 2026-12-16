@@ -19,7 +19,8 @@ import { isDeclarativeAppAdapter, resolveRegistryMigrations, validateRegistry } 
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
-import { observeAttemptDispatch } from './diagnostic-types.js';
+import { diagnosticFetch, observeAttemptDispatch } from './diagnostic-types.js';
+import { readOpenAiStream } from './openai-stream.js';
 import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN } from './kilo.js';
@@ -2397,6 +2398,842 @@ it.each(['approval', 'size', 'gate'] as const)('skips the shorter pre-acceptance
     expect(zro.complete).not.toHaveBeenCalled();
   } finally {
     await pool.close();
+    vi.useRealTimers();
+  }
+});
+
+// Reproduction single-route-budget-starvation-1: a sticky route that accepts immediately (48ms)
+// and later fails replayably past 45s (e.g. opencode refused at 67.5s) must start recovery cleanly
+// and fail over to a healthy backup instead of returning HTTP 504 after 1 route.
+it('fails over to a healthy backup after an accepted sticky route fails replayably past 45s (single-route-budget-starvation-1)', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter, zroAdapter] });
+  let opencodeTurn = 0;
+  const turn2Started = Promise.withResolvers<void>();
+  const opencode: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      opencodeTurn++;
+      if (opencodeTurn === 1) return { text: 'opencode turn 1' };
+      const liveness = providerLiveness();
+      liveness?.awaitAcceptance();
+      turn2Started.resolve();
+      await new Promise<void>((resolve, reject) => {
+        const accepted = setTimeout(resolve, 48);
+        signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+      });
+      liveness?.accept();
+      await new Promise<void>((resolve, reject) => {
+        const failed = setTimeout(resolve, 67_452);
+        signal.addEventListener('abort', () => { clearTimeout(failed); reject(signal.reason); }, { once: true });
+      });
+      throw new SourceError('refused', 'opencode refused after 67.5s');
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'zro recovered after slow refusal' }))
+  };
+  const pool = new Sources([opencode, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  const post = (content: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'opencode-starvation-1' },
+    body: JSON.stringify({ model: 'grunt', stream: false, messages: [{ role: 'user', content }] })
+  });
+  try {
+    const turn1 = await post('turn 1');
+    expect(turn1.status).toBe(200);
+    expect(turn1.headers.get('x-grunt-source')).toBe('opencode');
+
+    const turn2Promise = post('turn 2');
+    await turn2Started.promise;
+    await vi.advanceTimersByTimeAsync(68_000);
+    const turn2 = await turn2Promise;
+    expect(turn2.status).toBe(200);
+    expect(turn2.headers.get('x-grunt-source')).toBe('zro');
+    await expect(turn2.json()).resolves.toMatchObject({ choices: [{ message: { content: 'zro recovered after slow refusal' } }] });
+    expect(zro.complete).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('applies the 30s pre-acceptance cap on a silent route when a backup recovers from cooldown before 30s', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  const darusStarted = Promise.withResolvers<void>();
+  let zroTurn = 0;
+  let darusTurn = 0;
+  const darus: Source = {
+    id: 'darus',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus ok' });
+      darusStarted.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => {
+      zroTurn++;
+      if (zroTurn === 1) throw new SourceError('quota', 'short rate limit', 10);
+      return { text: 'zro recovered backup' };
+    })
+  };
+  const pool = new Sources([zro, darus], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    // Turn 1: zro hits a 10s quota cooldown, darus succeeds and pins the session.
+    expect(await pool.complete({ ...request, sessionId: 'darus-cooldown-backup' }, new AbortController().signal))
+      .toEqual({ text: 'darus ok' });
+
+    // Turn 2 starts while zro is still cooling down (10s left). zro recovers at t=10s;
+    // at t=30s darus must still fail over to zro rather than burning 45s and returning 504.
+    const turn2 = pool.complete({ ...request, sessionId: 'darus-cooldown-backup' }, new AbortController().signal);
+    await darusStarted.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await turn2).toEqual({ text: 'zro recovered backup' });
+    expect(zro.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+// Reproduction exaone-tool-stall-1: after fast 403/429 failovers enter recovery, an SSE tool route
+// (e.g. exaone) that accepts with reasoning/malformed tool chunks and trickles for minutes without
+// committing visible output to the client must abort replayably instead of hanging 235s.
+it('bounds pre-commit reasoning/tool SSE stalls during recovery and fails over to a healthy backup (exaone-tool-stall-1)', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const kiloAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'kilo')!;
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const exaoneAdapter = { ...zroAdapter, id: 'exaone', model: 'k-exaone' };
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const encoder = new TextEncoder();
+
+  let trickle: ReturnType<typeof setInterval> | undefined;
+  const exaoneCancelled = vi.fn(() => clearInterval(trickle));
+  const exaoneStarted = Promise.withResolvers<void>();
+  const makeExaone = (): Source => ({
+    id: 'exaone',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      exaoneStarted.resolve();
+      const fetcher = diagnosticFetch(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const accepted = setTimeout(resolve, 9_800);
+          signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+        });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            let step = 0;
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              model: 'k-exaone',
+              choices: [{ index: 0, delta: { reasoning_content: 'thinking...' }, finish_reason: null }]
+            })}\n\n`));
+            // Trickle reasoning and broken tool JSON every 5s (continuously resetting silenceMs: 90s).
+            trickle = setInterval(() => {
+              step++;
+              const delta = step % 2 === 0
+                ? { tool_calls: [{ index: 0, id: step === 2 ? 'call_bad' : '', type: 'function', function: { name: step === 2 ? 'read' : '', arguments: '{bad' } }] }
+                : { reasoning_content: `still thinking ${step}` };
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                model: 'k-exaone',
+                choices: [{ index: 0, delta, finish_reason: null }]
+              })}\n\n`));
+            }, 5_000);
+          },
+          cancel: exaoneCancelled
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }, 'exaone', 'chat.completions', true);
+      const response = await fetcher('https://api.exaone.ai/v1/chat/completions', { method: 'POST', signal });
+      return readOpenAiStream(response, 'k-exaone', signal);
+    })
+  });
+
+  // Case 1: healthy backup zro exists behind exaone -> aborts exaone at 30s recovery pre-commit cap and succeeds on zro.
+  const fast403: Source = {
+    id: 'opencode', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => { throw new SourceError('refused', '403 forbidden'); })
+  };
+  const fast429: Source = {
+    id: 'kilo', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => { throw new SourceError('quota', '429 limited', 60); })
+  };
+  const exaone = makeExaone();
+  const zro: Source = {
+    id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({
+      text: '',
+      calls: [{ id: 'call_zro_1', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } }]
+    }))
+  };
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter, kiloAdapter, exaoneAdapter, zroAdapter] });
+  const pool = new Sources([fast403, fast429, exaone, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  try {
+    const started = Date.now();
+    const pending = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'exaone-stall-case-1' },
+      body: JSON.stringify({
+        model: 'grunt',
+        stream: true,
+        tools: [readTool],
+        tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Read README.md' }]
+      })
+    });
+    await exaoneStarted.promise;
+    await vi.advanceTimersByTimeAsync(31_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('zro');
+    const body = await response.text();
+    expect(body).toContain('call_zro_1');
+    expect(Date.now() - started).toBeLessThan(35_000);
+    expect(exaoneCancelled).toHaveBeenCalledOnce();
+    expect(zro.complete).toHaveBeenCalledOnce();
+    expect(pool.observationRoutes().find(route => route.id === 'exaone')?.cooldown).toMatchObject({ reason: 'timeout' });
+  } finally {
+    clearInterval(trickle);
+    await pool.close();
+  }
+
+  // Case 2: exaone is the last route in recovery (no backup remaining) -> still bounded at 90s instead of 235s.
+  let lastTrickle: ReturnType<typeof setInterval> | undefined;
+  const lastStarted = Promise.withResolvers<void>();
+  const lastExaone: Source = {
+    id: 'exaone',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      const liveness = providerLiveness();
+      liveness?.accept();
+      lastStarted.resolve();
+      lastTrickle = setInterval(() => liveness?.activity(), 5_000);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => { clearInterval(lastTrickle); reject(signal.reason); }, { once: true });
+      });
+    })
+  };
+  const lastRegistry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter, exaoneAdapter] });
+  const lastPool = new Sources([{ ...fast403, complete: vi.fn(async () => { throw new SourceError('quota', '429', 60); }) }, lastExaone], {
+    registry: () => lastRegistry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    const started = Date.now();
+    const pending = lastPool.complete({
+      ...request,
+      stream: true,
+      tools: [readTool],
+      sessionId: 'exaone-stall-case-2'
+    }, new AbortController().signal).catch(error => error);
+    await lastStarted.promise;
+    await vi.advanceTimersByTimeAsync(91_000);
+    const error = await pending;
+    expect(error).toMatchObject({ code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' } });
+    expect(Date.now() - started).toBeLessThan(95_000);
+    expect(lastPool.observationRoutes().find(route => route.id === 'exaone')?.cooldown).toMatchObject({ reason: 'timeout' });
+  } finally {
+    clearInterval(lastTrickle);
+    await lastPool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('never interrupts a tool turn once visible text has committed to the client or native work started', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter, zroAdapter] });
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object' } } };
+
+  // 1) Visible text commits past the 256-byte auto-tool preamble threshold at 5s, then streams slowly for 150s (> 90s pre-commit cap).
+  let textTick: ReturnType<typeof setInterval> | undefined;
+  let firstTimer: ReturnType<typeof setTimeout> | undefined;
+  const streamStarted = Promise.withResolvers<void>();
+  const encoder = new TextEncoder();
+  const streamingPrimary: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      streamStarted.resolve();
+      const response = new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          firstTimer = setTimeout(() => {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              model: 'opencode-model',
+              choices: [{ index: 0, delta: { content: 'Committed visible answer: ' + 'a'.repeat(280) }, finish_reason: null }]
+            })}\n\n`));
+            let chunks = 0;
+            textTick = setInterval(() => {
+              chunks++;
+              const done = chunks === 5;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                model: 'opencode-model',
+                choices: [{ index: 0, delta: { content: ` part-${chunks}` }, finish_reason: done ? 'stop' : null }]
+              })}\n\n${done ? 'data: [DONE]\n\n' : ''}`));
+              if (done) {
+                clearInterval(textTick);
+                controller.close();
+              }
+            }, 29_000);
+          }, 5_000);
+        },
+        cancel() {
+          clearTimeout(firstTimer);
+          clearInterval(textTick);
+        }
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      return readOpenAiStream(response, 'opencode-model', signal, { text: delta => { emitStreamText(delta); } });
+    })
+  };
+  const backup: Source = { id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'backup' })) };
+  const pool = new Sources([streamingPrimary, backup], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  try {
+    const responsePromise = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'long-committed-stream' },
+      body: JSON.stringify({
+        model: 'grunt',
+        stream: true,
+        tools: [readTool],
+        tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Explain the architecture in detail' }]
+      })
+    });
+    await streamStarted.promise;
+    await vi.advanceTimersByTimeAsync(155_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('opencode');
+    const text = await response.text();
+    expect(text).toContain('part-5');
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally {
+    clearTimeout(firstTimer);
+    clearInterval(textTick);
+    await pool.close();
+  }
+
+  // 2) Native CLI work started via beforeNativeWork() is not interrupted by the pre-commit stall cap.
+  let nativeTick: ReturnType<typeof setInterval> | undefined;
+  const nativeStarted = Promise.withResolvers<void>();
+  const nativePrimary: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal, _output, beforeNativeWork) => new Promise((resolve, reject) => {
+      const liveness = providerLiveness();
+      liveness?.accept();
+      beforeNativeWork?.();
+      nativeStarted.resolve();
+      nativeTick = setInterval(() => liveness?.activity(), 30_000);
+      const done = setTimeout(() => { clearInterval(nativeTick); resolve({ text: 'native work finished' }); }, 110_000);
+      signal.addEventListener('abort', () => { clearTimeout(done); clearInterval(nativeTick); reject(signal.reason); }, { once: true });
+    }))
+  };
+  const nativePool = new Sources([nativePrimary, backup], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    const pending = nativePool.complete({ ...request, tools: [readTool], sessionId: 'long-native-work' }, new AbortController().signal);
+    await nativeStarted.promise;
+    await vi.advanceTimersByTimeAsync(110_000);
+    expect(await pending).toEqual({ text: 'native work finished' });
+    expect(backup.complete).not.toHaveBeenCalled();
+  } finally {
+    clearInterval(nativeTick);
+    await nativePool.close();
+    vi.useRealTimers();
+  }
+});
+
+it('reserves recovery budget for an eligible backup when a tool route stalls late in recovery', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const exaoneAdapter = { ...zroAdapter, id: 'exaone', model: 'k-exaone' };
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter, exaoneAdapter, zroAdapter] });
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const encoder = new TextEncoder();
+
+  // Attempt 1 spends 20s of the 45s recovery budget before failing, leaving 25s.
+  const primaryStarted = Promise.withResolvers<void>();
+  const exaoneStarted = Promise.withResolvers<void>();
+  const slowFailPrimary: Source = {
+    id: 'opencode', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      primaryStarted.resolve();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 20_000);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+      });
+      throw new SourceError('upstream', 'opencode failed after 20s');
+    })
+  };
+  let trickle: ReturnType<typeof setInterval> | undefined;
+  const exaoneCancelled = vi.fn(() => clearInterval(trickle));
+  const exaone: Source = {
+    id: 'exaone', supportsFunctionTools: true, inferenceOnly: true, reportsProgress: true, available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      exaoneStarted.resolve();
+      const fetcher = diagnosticFetch(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const accepted = setTimeout(resolve, 5_000);
+          signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+        });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            let step = 0;
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              model: 'k-exaone',
+              choices: [{ index: 0, delta: { reasoning_content: 'late recovery reasoning' }, finish_reason: null }]
+            })}\n\n`));
+            trickle = setInterval(() => {
+              step++;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                model: 'k-exaone',
+                choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: step === 1 ? 'bad' : '', type: 'function', function: { name: step === 1 ? 'read' : '', arguments: '{bad' } }] }, finish_reason: null }]
+              })}\n\n`));
+            }, 3_000);
+          },
+          cancel: exaoneCancelled
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }, 'exaone', 'chat.completions', true);
+      const response = await fetcher('https://api.exaone.ai/v1/chat/completions', { method: 'POST', signal });
+      return readOpenAiStream(response, 'k-exaone', signal);
+    })
+  };
+  const zro: Source = {
+    id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({
+      text: '',
+      calls: [{ id: 'call_zro_late_recovery', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } }]
+    }))
+  };
+  const pool = new Sources([slowFailPrimary, exaone, zro], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  try {
+    const started = Date.now();
+    const pending = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'late-recovery-tool-stall' },
+      body: JSON.stringify({
+        model: 'grunt', stream: true, tools: [readTool], tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Read README.md' }]
+      })
+    });
+    // 20s primary + 13s budget-derived stall cutoff on exaone (reserving 12s for zro) = 33s total.
+    await primaryStarted.promise;
+    await vi.advanceTimersByTimeAsync(20_000);
+    await exaoneStarted.promise;
+    await vi.advanceTimersByTimeAsync(14_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('zro');
+    expect(await response.text()).toContain('call_zro_late_recovery');
+    expect(Date.now() - started).toBeLessThan(35_000);
+    expect(exaoneCancelled).toHaveBeenCalledOnce();
+    expect(zro.complete).toHaveBeenCalledOnce();
+  } finally {
+    clearInterval(trickle);
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('rechecks backup cooldown expiry after the 30s acceptance cap and fails over before the 45s budget expires', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const darusAdapter = migratedAdapter('darus');
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [darusAdapter, zroAdapter] });
+  const darusStarted = Promise.withResolvers<void>();
+  let zroTurn = 0;
+  let darusTurn = 0;
+  const darus: Source = {
+    id: 'darus', inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => {
+      darusTurn++;
+      if (darusTurn === 1) return Promise.resolve({ text: 'darus turn 1' });
+      darusStarted.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    })
+  };
+  const zro: Source = {
+    id: 'zro', inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => {
+      zroTurn++;
+      // Cooldown expires at 35s: AFTER the 30s acceptance cap fires, BEFORE the 45s deadline.
+      if (zroTurn === 1) throw new SourceError('quota', 'rate limited for 35s', 35);
+      return { text: 'zro recovered after 35s cooldown' };
+    })
+  };
+  const pool = new Sources([zro, darus], {
+    registry: () => registry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  const post = (content: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': 'darus-post-cap-cooldown' },
+    body: JSON.stringify({ model: 'grunt', stream: false, messages: [{ role: 'user', content }] })
+  });
+  try {
+    const turn1 = await post('turn 1');
+    expect(turn1.status).toBe(200);
+    expect(turn1.headers.get('x-grunt-source')).toBe('darus');
+
+    const turn2Promise = post('turn 2');
+    await darusStarted.promise;
+    // At 30s, zro is still cooling down; at 35s, zro becomes eligible and darus is cut off with 10s left.
+    await vi.advanceTimersByTimeAsync(36_000);
+    const turn2 = await turn2Promise;
+    expect(turn2.status).toBe(200);
+    expect(turn2.headers.get('x-grunt-source')).toBe('zro');
+    await expect(turn2.json()).resolves.toMatchObject({ choices: [{ message: { content: 'zro recovered after 35s cooldown' } }] });
+    expect(zro.complete).toHaveBeenCalledTimes(2);
+    expect(pool.observationRoutes().find(route => route.id === 'darus')?.cooldown).toMatchObject({ reason: 'timeout' });
+  } finally {
+    await pool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('arms the pre-commit tool stall cap when the only eligible backup is an automatic legacy fallback', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const exaoneAdapter = { ...zroAdapter, id: 'exaone', model: 'k-exaone' };
+  const registry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [exaoneAdapter] });
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const encoder = new TextEncoder();
+
+  // Case 1: one weighted route (exaone) + one healthy tool-capable legacy fallback -> stall cap arms at 90s and switches to legacy.
+  let trickle: ReturnType<typeof setInterval> | undefined;
+  const exaoneCancelled = vi.fn(() => clearInterval(trickle));
+  const exaoneStarted = Promise.withResolvers<void>();
+  const exaone: Source = {
+    id: 'exaone', supportsFunctionTools: true, inferenceOnly: true, reportsProgress: true, available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      exaoneStarted.resolve();
+      const fetcher = diagnosticFetch(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const accepted = setTimeout(resolve, 5_000);
+          signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+        });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            let step = 0;
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              model: 'k-exaone',
+              choices: [{ index: 0, delta: { reasoning_content: 'thinking forever' }, finish_reason: null }]
+            })}\n\n`));
+            trickle = setInterval(() => {
+              step++;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                model: 'k-exaone',
+                choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: step === 1 ? 'bad' : '', type: 'function', function: { name: step === 1 ? 'read' : '', arguments: '{bad' } }] }, finish_reason: null }]
+              })}\n\n`));
+            }, 5_000);
+          },
+          cancel: exaoneCancelled
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }, 'exaone', 'chat.completions', true);
+      const response = await fetcher('https://api.exaone.ai/v1/chat/completions', { method: 'POST', signal });
+      return readOpenAiStream(response, 'k-exaone', signal);
+    })
+  };
+  const legacy: Source = {
+    id: 'legacy', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({
+      text: '',
+      calls: [{ id: 'call_legacy_backup', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } }]
+    }))
+  };
+  const pool = new Sources([exaone, legacy], {
+    registry: () => registry,
+    unrouted: new Set(['legacy']),
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const app = createLocalApp(pool, { cwd: '/tmp' });
+  try {
+    const started = Date.now();
+    const pending = app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt', stream: true, tools: [readTool], tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Read README.md' }]
+      })
+    });
+    await exaoneStarted.promise;
+    await vi.advanceTimersByTimeAsync(91_000);
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('legacy');
+    expect(await response.text()).toContain('call_legacy_backup');
+    expect(Date.now() - started).toBeLessThan(95_000);
+    expect(exaoneCancelled).toHaveBeenCalledOnce();
+    expect(legacy.complete).toHaveBeenCalledOnce();
+  } finally {
+    clearInterval(trickle);
+    await pool.close();
+  }
+
+  // Case 2: an ineligible legacy fallback (no function tool support) does NOT cut off a slow valid primary tool reply.
+  let slowActivity: ReturnType<typeof setInterval> | undefined;
+  const slowStarted = Promise.withResolvers<void>();
+  const slowPrimary: Source = {
+    id: 'exaone', supportsFunctionTools: true, inferenceOnly: true, reportsProgress: true, available: vi.fn(async () => true),
+    complete: vi.fn((_req, signal) => new Promise((resolve, reject) => {
+      const liveness = providerLiveness();
+      liveness?.accept();
+      slowStarted.resolve();
+      slowActivity = setInterval(() => liveness?.activity(), 30_000);
+      const done = setTimeout(() => {
+        clearInterval(slowActivity);
+        resolve({ text: '', calls: [{ id: 'call_slow_valid', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } }] });
+      }, 95_000);
+      signal.addEventListener('abort', () => { clearTimeout(done); clearInterval(slowActivity); reject(signal.reason); }, { once: true });
+    }))
+  };
+  const noToolLegacy: Source = {
+    id: 'legacy', supportsFunctionTools: false, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'cannot run tools' }))
+  };
+  const ineligiblePool = new Sources([slowPrimary, noToolLegacy], {
+    registry: () => registry,
+    unrouted: new Set(['legacy']),
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  try {
+    const pending = ineligiblePool.complete({ ...request, tools: [readTool], sessionId: 'ineligible-legacy-no-cutoff' }, new AbortController().signal);
+    await slowStarted.promise;
+    await vi.advanceTimersByTimeAsync(96_000);
+    expect(await pending).toMatchObject({ calls: [{ id: 'call_slow_valid' }] });
+    expect(noToolLegacy.complete).not.toHaveBeenCalled();
+  } finally {
+    clearInterval(slowActivity);
+    await ineligiblePool.close();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('recovers onto a legacy fallback whose cached availability probe is still negative after a late primary refusal or Exaone tool stall', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const opencodeAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const exaoneAdapter = { ...zroAdapter, id: 'exaone', model: 'k-exaone' };
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const encoder = new TextEncoder();
+
+  // Case 1: late primary refusal (> 45s) with recovered legacy fallback whose cached probe is still false.
+  const refusalStarted = Promise.withResolvers<void>();
+  const lateRefusalPrimary: Source = {
+    id: 'opencode', supportsFunctionTools: true, inferenceOnly: true, available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      const liveness = providerLiveness();
+      liveness?.awaitAcceptance();
+      refusalStarted.resolve();
+      await new Promise<void>((resolve, reject) => {
+        const accepted = setTimeout(resolve, 48);
+        signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+      });
+      liveness?.accept();
+      await new Promise<void>((resolve, reject) => {
+        const failed = setTimeout(resolve, 67_452);
+        signal.addEventListener('abort', () => { clearTimeout(failed); reject(signal.reason); }, { once: true });
+      });
+      throw new SourceError('refused', 'opencode refused after 67.5s');
+    })
+  };
+  let legacyHealthy = false;
+  const recoveredLegacy1: Source = {
+    id: 'legacy', supportsFunctionTools: true, inferenceOnly: true,
+    available: vi.fn(async () => legacyHealthy),
+    complete: vi.fn(async () => ({ text: 'legacy recovered despite stale negative probe' }))
+  };
+  const refusalRegistry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [opencodeAdapter] });
+  const refusalPool = new Sources([lateRefusalPrimary, recoveredLegacy1], {
+    registry: () => refusalRegistry,
+    unrouted: new Set(['legacy']),
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const refusalApp = createLocalApp(refusalPool, { cwd: '/tmp' });
+  try {
+    const responsePromise = refusalApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', stream: false, messages: [{ role: 'user', content: 'run task' }] })
+    });
+    await refusalStarted.promise;
+    // Cache a negative availability probe while the primary is in flight (at 60s), shortly before
+    // the 67.5s refusal, then let legacy recover while that negative probe is still cached (< 30s TTL).
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await refusalPool.available(recoveredLegacy1)).toBe(false);
+    legacyHealthy = true;
+    await vi.advanceTimersByTimeAsync(8_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('legacy');
+    await expect(response.json()).resolves.toMatchObject({ choices: [{ message: { content: 'legacy recovered despite stale negative probe' } }] });
+    expect(recoveredLegacy1.complete).toHaveBeenCalledOnce();
+  } finally {
+    await refusalPool.close();
+  }
+
+  // Case 2: Exaone tool stall with recovered legacy fallback whose cached probe is still false.
+  let trickle: ReturnType<typeof setInterval> | undefined;
+  const exaoneCancelled = vi.fn(() => clearInterval(trickle));
+  const exaoneStarted = Promise.withResolvers<void>();
+  const stallingExaone: Source = {
+    id: 'exaone', supportsFunctionTools: true, inferenceOnly: true, reportsProgress: true, available: vi.fn(async () => true),
+    complete: vi.fn(async (_req, signal) => {
+      exaoneStarted.resolve();
+      const fetcher = diagnosticFetch(async () => {
+        await new Promise<void>((resolve, reject) => {
+          const accepted = setTimeout(resolve, 5_000);
+          signal.addEventListener('abort', () => { clearTimeout(accepted); reject(signal.reason); }, { once: true });
+        });
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            let step = 0;
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+              model: 'k-exaone',
+              choices: [{ index: 0, delta: { reasoning_content: 'thinking forever' }, finish_reason: null }]
+            })}\n\n`));
+            trickle = setInterval(() => {
+              step++;
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                model: 'k-exaone',
+                choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: step === 1 ? 'bad' : '', type: 'function', function: { name: step === 1 ? 'read' : '', arguments: '{bad' } }] }, finish_reason: null }]
+              })}\n\n`));
+            }, 5_000);
+          },
+          cancel: exaoneCancelled
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }, 'exaone', 'chat.completions', true);
+      const response = await fetcher('https://api.exaone.ai/v1/chat/completions', { method: 'POST', signal });
+      return readOpenAiStream(response, 'k-exaone', signal);
+    })
+  };
+  let legacy2Healthy = false;
+  const recoveredLegacy2: Source = {
+    id: 'legacy', supportsFunctionTools: true, inferenceOnly: true,
+    available: vi.fn(async () => legacy2Healthy),
+    complete: vi.fn(async () => ({
+      text: '',
+      calls: [{ id: 'call_legacy_stale_probe', type: 'function', function: { name: 'read', arguments: '{"path":"README.md"}' } }]
+    }))
+  };
+  const exaoneRegistry = admitListed({ ...legacyKiloRegistry, retired: [], adapters: [exaoneAdapter] });
+  const exaonePool = new Sources([stallingExaone, recoveredLegacy2], {
+    registry: () => exaoneRegistry,
+    unrouted: new Set(['legacy']),
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  });
+  const exaoneApp = createLocalApp(exaonePool, { cwd: '/tmp' });
+  try {
+    const started = Date.now();
+    const responsePromise = exaoneApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt', stream: true, tools: [readTool], tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Read README.md' }]
+      })
+    });
+    await exaoneStarted.promise;
+    // Cache a negative availability probe while Exaone is stalling (at 80s), shortly before the
+    // 90s pre-commit cutoff, then let legacy recover while that negative probe is still cached (< 30s TTL).
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(await exaonePool.available(recoveredLegacy2)).toBe(false);
+    legacy2Healthy = true;
+    await vi.advanceTimersByTimeAsync(11_000);
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('legacy');
+    expect(await response.text()).toContain('call_legacy_stale_probe');
+    expect(Date.now() - started).toBeLessThan(95_000);
+    expect(exaoneCancelled).toHaveBeenCalledOnce();
+    expect(recoveredLegacy2.complete).toHaveBeenCalledOnce();
+  } finally {
+    clearInterval(trickle);
+    await exaonePool.close();
+    log.mockRestore();
     vi.useRealTimers();
   }
 });
