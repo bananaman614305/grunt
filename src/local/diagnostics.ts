@@ -744,8 +744,6 @@ export class DiagnosticsStore {
         else bucketsByHour.set(bucket.hour, [bucket]);
       }
 
-      const hasPreMetricsHistory = startedAt === null
-        || (await this.db.execute({ sql: 'SELECT 1 FROM diagnostic_events WHERE at<? LIMIT 1', args: [startedAt] })).rows.length > 0;
       const hasLeadingOutOfWindow = effectiveSince > firstHour && (floor > firstHour || (await this.db.execute({
         sql: 'SELECT 1 FROM diagnostic_metric_seen WHERE at>=? AND at<? LIMIT 1',
         args: [firstHour, effectiveSince]
@@ -778,7 +776,7 @@ export class DiagnosticsStore {
           pushRange(rawRanges, hourStart, hourEnd);
         } else {
           addRollupBuckets(bucketsByHour.get(h) ?? []);
-          if (startedAt === null || (hasPreMetricsHistory && startedAt > hourStart)) coverage.complete = false;
+          if (startedAt === null || startedAt > hourStart) coverage.complete = false;
           const unseenStart = Math.max(hourStart, floor);
           if (unseenStart <= hourEnd) pushRange(unseenRawRanges, unseenStart, hourEnd);
         }

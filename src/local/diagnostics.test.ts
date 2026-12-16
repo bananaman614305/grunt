@@ -1158,4 +1158,23 @@ it('preserves and deduplicates retained pre-metrics events in a pruned partial h
   expect(rolling.requests).toEqual({ total: 2, succeeded: 2, failed: 0, cancelled: 0 });
   expect(rolling.attempts).toMatchObject({ total: 2, succeeded: 2, failed: 0, inputTokens: 120, outputTokens: 25 });
   expect(rolling.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: false });
+
+  // After normal pruning evicts every pre-metrics row, the same rolling window reaching before started_at
+  // must still report coverage.complete: false.
+  now = since + 2_500;
+  for (let i = 0; i < 45; i++) {
+    const rid = randomUUID(), aid = randomUUID();
+    value.record(event({ at: since + 2_100 + i, requestId: rid, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, attemptId: aid, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, attemptId: aid, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+  }
+  await value.flush();
+  const retainedAfterEviction = (await value.list({ limit: 500 })).events;
+  expect(retainedAfterEviction.some(row => row.requestId === legacyReq)).toBe(false);
+
+  now = since + 24 * hour + 500;
+  const afterEviction = await value.summary();
+  expect(afterEviction.requests).toEqual({ total: 46, succeeded: 46, failed: 0, cancelled: 0 });
+  expect(afterEviction.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: false });
 });
