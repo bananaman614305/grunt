@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1895,6 +1895,422 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
 
     // Teardown runs omi logout before deleting the sandbox directory.
     expect(await cleanAppSandbox(adapter.id, configDir, { adapter, backend })).toBe(true);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it('Reproduction declarative-app-stale-reauth: reauth and force bypass stale authFile, clear it before login, and preserve reuse-only background mode', async ctx => {
+    if (!realBwrap) return ctx.skip('needs a real bwrap sandbox');
+    const backend = realBwrap;
+    const configDir = await makeTemp('grunt-dapp-stale-reauth-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const credPath = path.join(process.env.HOME, ".config/demo/credentials.json");',
+      'const markerPath = path.join(process.env.HOME, "login-count.txt");',
+      'if (process.argv[2] === "login") {',
+      '  if (fs.existsSync(credPath)) { console.error("stale authFile still present"); process.exit(2); }',
+      '  const count = (fs.existsSync(markerPath) ? Number(fs.readFileSync(markerPath, "utf8")) : 0) + 1;',
+      '  fs.writeFileSync(markerPath, String(count));',
+      '  console.log("Open https://freebuff.example/login?auth_code=code-" + count);',
+      '  setTimeout(() => {',
+      '    fs.mkdirSync(path.dirname(credPath), { recursive: true, mode: 0o700 });',
+      '    fs.writeFileSync(credPath, JSON.stringify({ token: "fresh-" + count }));',
+      '    process.exit(0);',
+      '  }, 60);',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('stale-demo', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'stale-reauth-app',
+      kind: 'model',
+      modalities: ['text'],
+      model: 'demo-model',
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://freebuff.example/stale-demo.tar.gz', 'linux-arm64': 'https://freebuff.example/stale-demo.tar.gz' },
+          bin: 'stale-demo'
+        },
+        auth: {
+          type: 'browser-url',
+          command: ['login'],
+          allowedOrigins: ['https://freebuff.example'],
+          urlPattern: '^https://freebuff\\.example/login\\?auth_code=',
+          authFile: '.config/demo/credentials.json'
+        },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Stale reauth fixture.',
+        policyVersion: '2026-12-01',
+        policyUrl: 'https://freebuff.example/privacy',
+        name: 'Stale Demo CLI'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+    const paths = appSandboxPaths(adapter.id, configDir);
+    const credPath = join(paths.home, '.config/demo/credentials.json');
+    const fetcher = async () => new Response(archiveBytes, { status: 200 });
+
+    // Initial install and login.
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => {} },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher
+    });
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'fresh-1' });
+
+    // Replace with an expired on-disk login.
+    await writeFile(credPath, JSON.stringify({ token: 'expired' }), { mode: 0o600 });
+
+    // Without reauth/force, existing login is still reused.
+    const reuseLogs: string[] = [];
+    const reuseSignup = vi.fn(async () => {});
+    expect(await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: reuseSignup },
+      notify: line => reuseLogs.push(line),
+      background: false,
+      backend,
+      fetcher
+    })).toBe('reused');
+    expect(reuseSignup).not.toHaveBeenCalled();
+    expect(reuseLogs).toContain('stale-reauth-app: sandboxed app reused existing login');
+
+    // Reuse-only background mode refuses reauth/force without touching authFile or Squire.
+    for (const extra of [{ reauth: true }, { force: true }] as const) {
+      const bgConnect = vi.fn(async () => {});
+      const bgSignup = vi.fn(async () => {});
+      await expect(setupDeclarativeApp(adapter, {
+        directory: configDir,
+        squire: { signup: bgSignup },
+        connect: bgConnect,
+        notify: () => {},
+        background: true,
+        ...extra,
+        backend,
+        fetcher
+      })).rejects.toThrow(/requires foreground browser sign-in/i);
+      expect(bgConnect).not.toHaveBeenCalled();
+      expect(bgSignup).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'expired' });
+    }
+
+    // reauth: true bypasses reuse, connects Squire, clears stale authFile before login, and writes fresh credentials.
+    const reauthLogs: string[] = [];
+    const reauthConnect = vi.fn(async () => {});
+    const reauthSignup = vi.fn(async () => {});
+    const reauthResult = await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: reauthSignup },
+      connect: reauthConnect,
+      notify: line => reauthLogs.push(line),
+      background: false,
+      reauth: true,
+      backend,
+      fetcher
+    });
+    expect(reauthResult).toBeUndefined();
+    expect(reauthConnect).toHaveBeenCalledTimes(1);
+    expect(reauthSignup).toHaveBeenCalledTimes(1);
+    expect(reauthLogs.some(line => line.includes('reused existing login'))).toBe(false);
+    expect(reauthLogs).toContain('stale-reauth-app: sandboxed app connected');
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'fresh-2' });
+
+    // force: true also re-authenticates over an existing on-disk authFile.
+    await writeFile(credPath, JSON.stringify({ token: 'expired-2' }), { mode: 0o600 });
+    const forceLogs: string[] = [];
+    const forceConnect = vi.fn(async () => {});
+    const forceSignup = vi.fn(async () => {});
+    const forceResult = await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: forceSignup },
+      connect: forceConnect,
+      notify: line => forceLogs.push(line),
+      background: false,
+      force: true,
+      backend,
+      fetcher
+    });
+    expect(forceResult).toBeUndefined();
+    expect(forceConnect).toHaveBeenCalledTimes(1);
+    expect(forceSignup).toHaveBeenCalledTimes(1);
+    expect(forceLogs.some(line => line.includes('reused existing login'))).toBe(false);
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'fresh-3' });
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it('restores prior authFile on failed or aborted reauth/force and enforces backoff on repeated reauth until force', async ctx => {
+    if (!realBwrap) return ctx.skip('needs a real bwrap sandbox');
+    const backend = realBwrap;
+    const configDir = await makeTemp('grunt-dapp-restore-reauth-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const credPath = path.join(process.env.HOME, ".config/restore/credentials.json");',
+      'if (process.argv[2] === "login") {',
+      '  console.log("Open https://restore.example/login?auth_code=abc");',
+      '  const timer = setInterval(() => {',
+      '    if (fs.existsSync(path.join(process.env.HOME, "finish-login"))) {',
+      '      clearInterval(timer);',
+      '      fs.mkdirSync(path.dirname(credPath), { recursive: true, mode: 0o700 });',
+      '      fs.writeFileSync(credPath, JSON.stringify({ token: "replacement-token" }));',
+      '      process.exit(0);',
+      '    }',
+      '  }, 30);',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('restore-demo', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'restore-reauth-app',
+      kind: 'model',
+      modalities: ['text'],
+      model: 'demo-model',
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://restore.example/restore-demo.tar.gz', 'linux-arm64': 'https://restore.example/restore-demo.tar.gz' },
+          bin: 'restore-demo'
+        },
+        auth: {
+          type: 'browser-url',
+          command: ['login'],
+          allowedOrigins: ['https://restore.example'],
+          urlPattern: '^https://restore\\.example/login\\?auth_code=',
+          authFile: '.config/restore/credentials.json'
+        },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Restore fixture.',
+        policyVersion: '2026-12-01',
+        policyUrl: 'https://restore.example/privacy'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+    const paths = appSandboxPaths(adapter.id, configDir);
+    const credPath = join(paths.home, '.config/restore/credentials.json');
+    const finishMarker = join(paths.home, 'finish-login');
+    const fetcher = async () => new Response(archiveBytes, { status: 200 });
+
+    // Seed initial install and working login.
+    await writeFile(finishMarker, '1').catch(async () => {
+      await prepareAppDirectories(adapter.id, configDir);
+      await writeFile(finishMarker, '1');
+    });
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => {} },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher
+    });
+    await rm(finishMarker, { force: true });
+    await writeFile(credPath, JSON.stringify({ token: 'prior-token' }), { mode: 0o600 });
+
+    // Failed Squire signup during reauth restores prior authFile (mode 0600) and records backoff.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('squire unavailable'); } },
+      notify: () => {},
+      background: false,
+      reauth: true,
+      backend,
+      fetcher
+    })).rejects.toThrow('squire unavailable');
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'prior-token' });
+    expect((await lstat(credPath)).mode & 0o777).toBe(0o600);
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+
+    // Second reauth inside backoff is rejected without invoking Squire.
+    const blockedSignup = vi.fn(async () => {});
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: blockedSignup },
+      notify: () => {},
+      background: false,
+      reauth: true,
+      backend,
+      fetcher
+    })).rejects.toThrow(/backed off/i);
+    expect(blockedSignup).not.toHaveBeenCalled();
+
+    // Aborted force re-auth also restores prior authFile (mode 0600).
+    const abortController = new AbortController();
+    let rejectCancelledBrowser!: (err: Error) => void;
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: {
+        signup: () => new Promise<void>((_resolve, reject) => {
+          rejectCancelledBrowser = reject;
+          abortController.abort(new Error('user cancelled'));
+        }),
+        cancelSignup: async () => {
+          rejectCancelledBrowser(new Error('Provider signup cancelled'));
+        }
+      },
+      signal: abortController.signal,
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher
+    })).rejects.toThrow();
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'prior-token' });
+    expect((await lstat(credPath)).mode & 0o777).toBe(0o600);
+
+    // Succeeding with force bypasses backoff, replaces authFile, and clears backoff.
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { await writeFile(finishMarker, '1'); } },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher
+    });
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'replacement-token' });
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it('treats logoutArgs as best-effort during reauth, restores backup on failure, and keeps auth.type none working under reauth', async ctx => {
+    if (!realBwrap) return ctx.skip('needs a real bwrap sandbox');
+    const backend = realBwrap;
+    const configDir = await makeTemp('grunt-dapp-logout-reauth-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const credPath = path.join(process.env.HOME, ".hermes/auth.json");',
+      'const logPath = path.join(process.env.HOME, "logout-calls.txt");',
+      'const failLogoutPath = path.join(process.env.HOME, "fail-logout");',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "logout") {',
+      '  fs.appendFileSync(logPath, "logout\\n");',
+      '  if (fs.existsSync(failLogoutPath)) process.exit(1);',
+      '  fs.rmSync(credPath, { force: true });',
+      '  process.exit(0);',
+      '} else if (args[0] === "login") {',
+      '  if (fs.existsSync(credPath)) { console.error("stale authFile present"); process.exit(2); }',
+      '  console.log("Open https://portal.example/device");',
+      '  console.log("enter code: WXYZ-1234");',
+      '  setTimeout(() => {',
+      '    fs.mkdirSync(path.dirname(credPath), { recursive: true, mode: 0o700 });',
+      '    fs.writeFileSync(credPath, JSON.stringify({ token: "post-logout-fresh" }));',
+      '    process.exit(0);',
+      '  }, 60);',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('logout-demo', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'logout-reauth-app',
+      kind: 'model',
+      modalities: ['text'],
+      model: 'demo-model',
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://portal.example/logout-demo.tar.gz', 'linux-arm64': 'https://portal.example/logout-demo.tar.gz' },
+          bin: 'logout-demo'
+        },
+        auth: {
+          type: 'device-code',
+          command: ['login'],
+          logoutArgs: ['logout'],
+          allowedOrigins: ['https://portal.example'],
+          urlPattern: '^https://portal\\.example/device',
+          codePattern: 'enter code:\\s*([A-Z0-9]{4}-[A-Z0-9]{4})',
+          authFile: '.hermes/auth.json'
+        },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Logout fixture.',
+        policyVersion: '2026-12-01',
+        policyUrl: 'https://portal.example/privacy'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+    const paths = appSandboxPaths(adapter.id, configDir);
+    const credPath = join(paths.home, '.hermes/auth.json');
+    const logPath = join(paths.home, 'logout-calls.txt');
+    const failLogoutPath = join(paths.home, 'fail-logout');
+    const fetcher = async () => new Response(archiveBytes, { status: 200 });
+
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => {} },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher
+    });
+    await writeFile(credPath, JSON.stringify({ token: 'expired-hermes' }), { mode: 0o600 });
+    await writeFile(failLogoutPath, '1');
+
+    // Non-zero logoutArgs is non-fatal, stale authFile is still cleared before login, and fresh login succeeds.
+    const signup = vi.fn(async () => {});
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup },
+      notify: () => {},
+      background: false,
+      reauth: true,
+      backend,
+      fetcher
+    });
+    expect(signup).toHaveBeenCalledTimes(1);
+    expect(await readFile(logPath, 'utf8')).toBe('logout\n');
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'post-logout-fresh' });
+
+    // When logoutArgs deletes authFile and Squire then fails, backup is still restored.
+    await rm(failLogoutPath, { force: true });
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('browser failed'); } },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher
+    })).rejects.toThrow('browser failed');
+    expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'post-logout-fresh' });
+
+    // auth.type === 'none' runs verifyAccess / ready path cleanly under reauth: true.
+    const noAuthAdapter: DeclarativeAppAdapter = {
+      ...adapter,
+      id: 'no-auth-reauth-app',
+      declarativeApp: {
+        ...adapter.declarativeApp,
+        auth: { type: 'none' }
+      }
+    };
+    await recordDataSharingConsent(configDir, [noAuthAdapter.id], [declarativeAppDataSharingPolicy(noAuthAdapter)]);
+    const verifyAccess = vi.fn(async () => {});
+    await setupDeclarativeApp(noAuthAdapter, {
+      directory: configDir,
+      squire: {},
+      notify: () => {},
+      background: false,
+      reauth: true,
+      verifyAccess,
+      backend,
+      fetcher
+    });
+    expect(verifyAccess).toHaveBeenCalledTimes(1);
+    expect(await setupDeclarativeApp(noAuthAdapter, {
+      directory: configDir,
+      squire: {},
+      notify: () => {},
+      background: false,
+      reauth: true,
+      backend,
+      fetcher
+    })).toBe('reused');
   }, SANDBOX_TEST_TIMEOUT_MS);
 });
 

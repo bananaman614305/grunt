@@ -1,12 +1,17 @@
+import { execFileSync } from 'node:child_process';
 import type { setupFallbacks } from './fallback-setup.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DECLARATIVE_APP_INSTALL } from '../registry.js';
+import type { DeclarativeAppAdapter, Registry } from '../registry.js';
+import { appSandboxPaths, detectSandboxBackend } from './app-sandbox.js';
 import { createLocalApp } from './api.js';
 import { setupCrowLLM } from './crowllm-setup.js';
-import { recordDataSharingConsent } from './data-sharing.js';
+import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
+import { DeclarativeApp, setupDeclarativeApp } from './declarative-app.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKey, isDeadGrant, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
@@ -808,4 +813,136 @@ describe('dead key detection, background resignup queue, and verification before
         .rejects.toThrow('Signup completed without capturing a key');
     } finally { await planner.close(); }
   });
+
+  it('Reproduction declarative-app-stale-reauth: re-authenticates a logged_out declarative app via both queueResignup and sync-time candidates()', async ctx => {
+    const backend = await detectSandboxBackend();
+    if (backend?.kind !== 'bwrap') return ctx.skip('needs a real bwrap sandbox');
+    const cliDir = await mkdtemp(join(tmpdir(), 'grunt-reauth-cli-'));
+    try {
+      const cliScript = [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        'const path = require("node:path");',
+        'const credPath = path.join(process.env.HOME, ".config/manicode/credentials.json");',
+        'const args = process.argv.slice(2);',
+        'if (args[0] === "login") {',
+        '  if (fs.existsSync(credPath)) { console.error("stale authFile still present"); process.exit(2); }',
+        '  console.log("Open https://freebuff.example/login?auth_code=reauth123");',
+        '  setTimeout(() => {',
+        '    fs.mkdirSync(path.dirname(credPath), { recursive: true, mode: 0o700 });',
+        '    fs.writeFileSync(credPath, JSON.stringify({ token: "fresh-token" }));',
+        '    process.exit(0);',
+        '  }, 60);',
+        '} else {',
+        '  const raw = fs.existsSync(credPath) ? fs.readFileSync(credPath, "utf8") : "";',
+        '  if (!raw.includes("fresh-token")) { console.error("not logged in"); process.exit(1); }',
+        '  console.log("ready");',
+        '}'
+      ].join('\n') + '\n';
+      await writeFile(join(cliDir, 'demo-freebuff'), cliScript, { mode: 0o755 });
+      const tarPath = join(cliDir, 'demo-freebuff.tar.gz');
+      execFileSync('tar', ['-czf', tarPath, '-C', cliDir, 'demo-freebuff']);
+      const archive = await readFile(tarPath);
+
+      const adapter: DeclarativeAppAdapter = {
+        id: 'freebuff-reauth-fixture',
+        kind: 'model',
+        modalities: ['text'],
+        model: 'demo-model',
+        install: DECLARATIVE_APP_INSTALL,
+        declarativeApp: {
+          execution: 'inference',
+          installer: {
+            type: 'archive',
+            urls: { 'linux-x64': 'https://freebuff.example/demo-freebuff.tar.gz', 'linux-arm64': 'https://freebuff.example/demo-freebuff.tar.gz' },
+            bin: 'demo-freebuff'
+          },
+          auth: {
+            type: 'browser-url',
+            command: ['login'],
+            allowedOrigins: ['https://freebuff.example'],
+            urlPattern: '^https://freebuff\\.example/login\\?auth_code=',
+            authFile: '.config/manicode/credentials.json'
+          },
+          transport: {
+            type: 'oneshot-exec',
+            args: ['{{prompt}}'],
+            promptInput: 'arg',
+            output: { format: 'plain' },
+            errors: { loggedOut: 'not logged in' }
+          },
+          disclosure: 'Freebuff reauth fixture',
+          policyVersion: '2026-12-01',
+          policyUrl: 'https://freebuff.example/privacy',
+          name: 'Freebuff Fixture'
+        }
+      };
+      const registry: Registry = { published: '2026-12-15T00:00:00Z', adapters: [adapter] };
+      await recordDataSharingConsent(directory, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+      const paths = appSandboxPaths(adapter.id, directory);
+      const credPath = join(paths.home, '.config/manicode/credentials.json');
+
+      await setupDeclarativeApp(adapter, {
+        directory,
+        backend,
+        squire: { signup: async () => {} },
+        notify: () => {},
+        background: false,
+        fetcher: async () => new Response(archive, { status: 200 })
+      });
+
+      const source = new DeclarativeApp(adapter.id, { directory, adapter: () => adapter, backend });
+      const pool = new Sources([source]);
+      const logs: string[] = [];
+      const signup = vi.fn(async () => {});
+      const recovery = new SourceRecovery({
+        directory,
+        candidates: async () => await pool.signupCandidate(source) ? [adapter.id] : [],
+        open: async () => 0,
+        needsReauth: id => pool.needsKeyReplacement(id),
+        registry: () => registry,
+        notify: line => logs.push(line),
+        createSquire: () => ({
+          signup,
+          credentials: { list: async () => [], grant: async () => { throw new Error('unused'); } },
+          close: async () => {}
+        }),
+        verifyAttempt: async ({ id, signal }) => {
+          try {
+            await pool.complete({ model: id, cwd: directory, messages: [{ role: 'user', content: 'ready' }], tools: [], stream: false }, signal);
+            return { ok: true };
+          } catch (error) {
+            return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+          }
+        }
+      });
+
+      try {
+        // 1. Hot-path logged_out -> queueResignup re-authenticates and passes verification.
+        await writeFile(credPath, JSON.stringify({ token: 'expired-1' }), { mode: 0o600 });
+        await expect(pool.complete(chatRequest(adapter.id), AbortSignal.timeout(10_000))).rejects.toMatchObject({ code: 'logged_out' });
+        expect(pool.needsKeyReplacement(adapter.id)).toBe(true);
+        recovery.queueResignup(adapter.id);
+        await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(1), { timeout: 15_000 });
+        await vi.waitFor(() => expect(pool.needsKeyReplacement(adapter.id)).toBe(false), { timeout: 15_000 });
+        expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'fresh-token' });
+        expect(logs.some(line => line.includes('reused existing login'))).toBe(false);
+
+        // 2. Cold/sync-time logged_out -> candidates() + needsReauth re-authenticates and passes verification.
+        await writeFile(credPath, JSON.stringify({ token: 'expired-2' }), { mode: 0o600 });
+        await expect(pool.complete(chatRequest(adapter.id), AbortSignal.timeout(10_000))).rejects.toMatchObject({ code: 'logged_out' });
+        expect(pool.needsKeyReplacement(adapter.id)).toBe(true);
+        recovery.synced();
+        await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(2), { timeout: 15_000 });
+        await vi.waitFor(() => expect(pool.needsKeyReplacement(adapter.id)).toBe(false), { timeout: 15_000 });
+        expect(JSON.parse(await readFile(credPath, 'utf8'))).toEqual({ token: 'fresh-token' });
+        expect(logs.some(line => line.includes('reused existing login'))).toBe(false);
+      } finally {
+        await recovery.close();
+        await pool.close();
+      }
+    } finally {
+      await rm(cliDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

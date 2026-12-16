@@ -1109,7 +1109,7 @@ export async function bootstrapKilo(
   return result.reused.includes('kilo') ? ('reused' as const) : undefined;
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeExisting?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeExisting?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; reauth?: boolean; onAccessReused?: (id: string) => void; skipPreflight?: boolean } = {}) {
   const location = options.directory ?? configRoot();
   const currentRegistry = options.registry?.() ?? bundledRuntimeRegistry;
   if (!options.skipPreflight) {
@@ -1205,6 +1205,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           ...(provider === 'opencode' ? { verifyAccess: (signal: AbortSignal) => verifyOpenCode(
             openCodeApp(location, undefined, () => currentRegistry), AbortSignal.any([signal, AbortSignal.timeout(120000)])) } : {}),
           ...(options.force ? { force: true } : {}),
+          ...(options.reauth ? { reauth: true } : {}),
           connect: ensureConnected, ...signalOpt
         }));
         providers = providers.filter(id => id !== provider);

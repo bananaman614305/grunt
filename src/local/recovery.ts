@@ -79,6 +79,7 @@ export interface RecoveryOptions {
   signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
   resignupEligible?: (id: string) => boolean;
+  needsReauth?: (id: string) => boolean;
   notify?: (line: string) => void;
   // Full set of routes this pass is currently signing up concurrently.
   openingChange?: (active: ReadonlySet<string>) => void;
@@ -438,6 +439,7 @@ export class SourceRecovery {
           if (countedReserve) inFlightReserve++;
           if (replaceKey) this.activeResignups.add(id);
           const attemptSyncEpoch = this.syncEpoch;
+          const reauth = replaceKey || Boolean(this.options.needsReauth?.(id));
           let attemptResult: SignupAttemptResult | undefined;
           let setupPromise: Promise<{ unavailable: string[] }>;
           try {
@@ -452,6 +454,7 @@ export class SourceRecovery {
               ...(this.options.verifyAttempt ? { verifyAttempt: this.options.verifyAttempt } : {}),
               ...(squire ? { squire, ...(squire.connect ? { connect: () => connectSquire(squire) } : {}) } : {}),
               ...(replaceKey && isHybridAnonymousProvider(id) ? { kiloAccount: true } : {}),
+              ...(reauth ? { reauth: true } : {}),
               notify, signal,
               onAttemptResult: result => { if (result.id === id) attemptResult = result; },
               ...(this.options.registry ? { registry: this.options.registry } : {}),

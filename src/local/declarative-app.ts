@@ -1,7 +1,7 @@
 import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
@@ -14,6 +14,7 @@ import {
   knownAdapters,
   safePublicHttpsOrigin,
   safePublicHttpsUrl,
+  safeRelFilePath,
   scoutRetired
 } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
@@ -930,6 +931,40 @@ function validateAuthUrl(raw: string, auth: { allowedOrigins: string[]; urlPatte
   return parsed;
 }
 
+async function resolveExistingAuthFile(homeDir: string, relPath: string): Promise<string | undefined> {
+  if (!safeRelFilePath(relPath)) return undefined;
+  const realHome = await realpath(homeDir).catch(() => undefined);
+  if (!realHome) return undefined;
+  const target = join(realHome, relPath);
+  const parentReal = await realpath(dirname(target)).catch(() => undefined);
+  if (!parentReal || (parentReal !== realHome && !parentReal.startsWith(`${realHome}${sep}`))) return undefined;
+  const resolvedTarget = join(parentReal, basename(target));
+  const st = await lstat(resolvedTarget).catch(() => undefined);
+  if (!st || !st.isFile() || st.isSymbolicLink()) return undefined;
+  return resolvedTarget;
+}
+
+async function restoreAuthFileBackup(homeDir: string, backupPath: string, targetPath: string): Promise<void> {
+  const realHome = await realpath(homeDir).catch(() => undefined);
+  if (!realHome) return;
+  const current = await lstat(targetPath).catch(() => undefined);
+  if (current) {
+    if (!current.isFile() || current.isSymbolicLink() || current.size > 0) return;
+    await rm(targetPath, { force: true });
+  }
+  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const parentReal = await realpath(dirname(targetPath)).catch(() => undefined);
+  if (!parentReal || (parentReal !== realHome && !parentReal.startsWith(`${realHome}${sep}`))) return;
+  const safeTarget = join(parentReal, basename(targetPath));
+  try {
+    await rename(backupPath, safeTarget);
+  } catch {
+    const content = await readFile(backupPath);
+    await writeFile(safeTarget, content, { mode: 0o600, flag: 'wx' });
+  }
+  await chmod(safeTarget, 0o600);
+}
+
 export async function setupDeclarativeApp(
   adapter: DeclarativeAppAdapter,
   options: {
@@ -941,6 +976,7 @@ export async function setupDeclarativeApp(
     background: boolean;
     verifyAccess?(signal: AbortSignal): Promise<void>;
     force?: boolean;
+    reauth?: boolean;
     fetcher?: typeof fetch;
     now?: () => number;
     backend?: SandboxBackend;
@@ -984,9 +1020,11 @@ export async function setupDeclarativeApp(
       return;
     }
 
+    const reauthenticate = auth.type !== 'none' && Boolean(options.reauth || options.force);
+
     // Strict single-login reuse: recheck under the lock so concurrent setup calls
     // never launch a second login.
-    if (await checkAppAuth(adapter, directory, state.binaryRelPath, signal, options.backend)) {
+    if (!reauthenticate && await checkAppAuth(adapter, directory, state.binaryRelPath, signal, options.backend)) {
       notify(`${adapter.id}: sandboxed app reused existing login`);
       return 'reused';
     }
@@ -995,13 +1033,13 @@ export async function setupDeclarativeApp(
       notify(`${adapter.id}: sandboxed app ready (no login required)`);
       return;
     }
-    if (!options.force && state.signupBackoffUntil !== undefined && state.signupBackoffUntil > currentNow()) {
-      throw new Error(`${adapter.id} sign-in is backed off until ${new Date(state.signupBackoffUntil).toISOString()}`);
-    }
     const browser = auth.type === 'terminal' ? auth.browser : auth;
     if (options.background) {
       const method = browser ? 'browser' : 'terminal';
       throw new Error(`${adapter.id} requires foreground ${method} sign-in. Run: usegrunt add ${adapter.id}`);
+    }
+    if (!options.force && state.signupBackoffUntil !== undefined && state.signupBackoffUntil > currentNow()) {
+      throw new Error(`${adapter.id} sign-in is backed off until ${new Date(state.signupBackoffUntil).toISOString()}`);
     }
     if (browser) {
       if (!squire.signup) {
@@ -1082,10 +1120,54 @@ export async function setupDeclarativeApp(
     };
 
     let opener: Awaited<ReturnType<typeof createOpenerPipe>> | undefined;
+    let authBackupDir: string | undefined;
+    let backedUpAuthFile: { target: string; backup: string } | undefined;
+    let authed = false;
     try {
-      if (browser) opener = await createOpenerPipe(paths.tmp, auth.type === 'terminal' ? () => {} : handleCandidateUrl);
       const visible = sandboxPathsFor(backend, paths.pkg, loginWork);
       const binInSandbox = join(visible.pkg, state.binaryRelPath);
+      if (reauthenticate && auth.authFile) {
+        const existing = await resolveExistingAuthFile(paths.home, auth.authFile);
+        if (existing) {
+          authBackupDir = await mkdtemp(join(paths.tmp, 'auth-backup-'));
+          const backup = join(authBackupDir, 'auth-file');
+          if (auth.logoutArgs?.length) {
+            const content = await readFile(existing);
+            await writeFile(backup, content, { mode: 0o600, flag: 'wx' });
+          } else {
+            await rename(existing, backup);
+            await chmod(backup, 0o600);
+          }
+          backedUpAuthFile = { target: existing, backup };
+        }
+      }
+      if (reauthenticate && auth.logoutArgs?.length) {
+        try {
+          await runSandboxedCommand(binInSandbox, auth.logoutArgs, {
+            mode: 'run',
+            pkgDir: paths.pkg,
+            homeDir: paths.home,
+            workDir: loginWork,
+            extraRuntimeMounts: mounts,
+            ...(adapter.declarativeApp.env ? { env: adapter.declarativeApp.env } : {})
+          }, {
+            signal: AbortSignal.any([loginSignal, AbortSignal.timeout(10000)]),
+            timeoutMs: 10000,
+            maxOutputBytes: 64 * 1024,
+            backend
+          });
+        } catch {
+          // Best-effort logout before re-authentication; never block fresh login.
+        }
+        loginSignal.throwIfAborted();
+        if (backedUpAuthFile) {
+          const remaining = await lstat(backedUpAuthFile.target).catch(() => undefined);
+          if (remaining?.isFile() && !remaining.isSymbolicLink()) {
+            await rm(backedUpAuthFile.target, { force: true });
+          }
+        }
+      }
+      if (browser) opener = await createOpenerPipe(paths.tmp, auth.type === 'terminal' ? () => {} : handleCandidateUrl);
       const spec: SandboxMountSpec = {
         mode: 'auth',
         pkgDir: paths.pkg,
@@ -1104,7 +1186,6 @@ export async function setupDeclarativeApp(
         }
         return pairing !== undefined;
       };
-      let authed = false;
       if (auth.type === 'terminal') {
         const command = await sandboxInvocation(binInSandbox, auth.command, {
           ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
@@ -1181,6 +1262,9 @@ export async function setupDeclarativeApp(
       }, directory);
       notify(`${adapter.id}: sandboxed app connected`);
     } catch (err) {
+      if (backedUpAuthFile && !authed) {
+        await restoreAuthFileBackup(paths.home, backedUpAuthFile.backup, backedUpAuthFile.target).catch(() => {});
+      }
       const failedAt = currentNow();
       await writeAppState(adapter.id, {
         ...attemptState,
@@ -1198,6 +1282,7 @@ export async function setupDeclarativeApp(
       }
       await opener?.close();
       await rm(loginWork, { recursive: true, force: true }).catch(() => {});
+      if (authBackupDir) await rm(authBackupDir, { recursive: true, force: true }).catch(() => {});
     }
   });
 }

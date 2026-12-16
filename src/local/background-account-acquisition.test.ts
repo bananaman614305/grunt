@@ -535,3 +535,28 @@ it('keeps Kilo account approval parked after a normal Kilo request succeeds via 
     }
   }
 }, WAIT.timeout * 2);
+
+it('wires needsKeyReplacement into SourceRecovery so sync-time recovery passes reauth: true for logged_out routes', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-recovery-reauth-')); directories.push(directory);
+  const adapter = { ...historicalAdapter('anyapi'), id: 'reauth-sync-route', model: 'deepseek-v4.1-flash-free' };
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(Sources.prototype, 'needsKeyReplacement').mockImplementation(id => id === adapter.id);
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(opened);
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18802' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters: [adapter] });
+    await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
+    await vi.waitFor(() => expect(signup).toHaveBeenCalledOnce(), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    expect(signup).toHaveBeenCalledWith(expect.objectContaining({ adapters: [adapter.id], background: true, acquire: true, reauth: true }));
+  } finally {
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);

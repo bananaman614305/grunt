@@ -1462,4 +1462,43 @@ describe('concurrent background signups', () => {
       await recovery.close();
     }
   });
+
+  it('forwards reauth: true on both queueResignup and sync-time candidates() when needsReauth reports true', async () => {
+    const dir = await directory();
+    const seen: Array<{ id: string; reauth: boolean | undefined }> = [];
+    let needs = new Set<string>(['perch']);
+    let openCount = 0;
+    const setup = vi.fn(async (options: SetupOptions) => {
+      seen.push({ id: options.adapters![0]!, reauth: options.reauth });
+      return finishAttempt(options);
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['perch', 'zro'],
+      open: async () => openCount,
+      needsReauth: id => needs.has(id),
+      concurrency: 1,
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.synced();
+      await vi.waitFor(() => expect(seen).toHaveLength(2));
+      await finished(dir);
+      expect(seen).toEqual([
+        { id: 'perch', reauth: true },
+        { id: 'zro', reauth: undefined }
+      ]);
+
+      seen.length = 0;
+      needs = new Set();
+      openCount = RESERVE_CODING_ROUTES;
+      recovery.queueResignup('zro');
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      await finished(dir);
+      expect(seen).toEqual([{ id: 'zro', reauth: true }]);
+    } finally {
+      await recovery.close();
+    }
+  });
 });
