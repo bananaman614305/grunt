@@ -1114,3 +1114,48 @@ it('uses retained raw rows for hours with hourly metric series overflow and surf
   expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 1, succeeded: 1 })]);
   expect(summary.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: true });
 });
+
+it('preserves and deduplicates retained pre-metrics events in a pruned partial hour and marks coverage incomplete', async () => {
+  const path = await directory(), hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  // Seed a pre-metrics journal containing a legacy user request/attempt before metric rollups existed.
+  const legacyReq = randomUUID(), legacyAttempt = randomUUID();
+  const legacyEvents = [
+    event({ at: since + 1_000, requestId: legacyReq, type: 'request.start', kind: 'user', outcome: undefined }),
+    event({ at: since + 1_000, requestId: legacyReq, attemptId: legacyAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }),
+    event({ at: since + 1_001, requestId: legacyReq, attemptId: legacyAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 50, outputTokens: 10 }),
+    event({ at: since + 1_002, requestId: legacyReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 20 })
+  ];
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  try {
+    await db.execute(`CREATE TABLE diagnostic_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+      at INTEGER NOT NULL, request_id TEXT NOT NULL, source TEXT, type TEXT NOT NULL, outcome TEXT, data TEXT NOT NULL)`);
+    await db.batch(legacyEvents.map(row => ({
+      sql: 'INSERT INTO diagnostic_events(id,at,request_id,source,type,outcome,data) VALUES(?,?,?,?,?,?,?)',
+      args: [row.id, row.at, row.requestId, row.source ?? null, row.type, row.outcome ?? null, JSON.stringify(row)]
+    })), 'write');
+  } finally { db.close(); }
+  await chmod(join(path, 'diagnostics.db'), 0o600);
+
+  // Open after metrics start (started_at = since + 1_500), record a newer user request and skipped probe churn
+  // so pruning occurs in the same hour.
+  let now = since + 1_500;
+  const value = await store(path, { maxEvents: 40, maxAgeMs: 48 * hour, now: () => now });
+  const newerReq = randomUUID(), newerAttempt = randomUUID();
+  value.record(event({ at: since + 2_000, requestId: newerReq, type: 'request.start', kind: 'user', outcome: undefined }));
+  value.record(event({ at: since + 2_000, requestId: newerReq, attemptId: newerAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+  value.record(event({ at: since + 2_001, requestId: newerReq, attemptId: newerAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 70, outputTokens: 15 }));
+  value.record(event({ at: since + 2_002, requestId: newerReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 30 }));
+  for (let i = 0; i < 60; i++) {
+    const rid = randomUUID();
+    value.record(event({ at: since + 3_000 + i, requestId: rid, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at: since + 3_000 + i, requestId: rid, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+  }
+  await value.flush();
+
+  // Default rolling window starts at since + 500 (inside the partial hour, with both legacy and newer events inside).
+  now = since + 24 * hour + 500;
+  const rolling = await value.summary();
+  expect(rolling.requests).toEqual({ total: 2, succeeded: 2, failed: 0, cancelled: 0 });
+  expect(rolling.attempts).toMatchObject({ total: 2, succeeded: 2, failed: 0, inputTokens: 120, outputTokens: 25 });
+  expect(rolling.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: false });
+});

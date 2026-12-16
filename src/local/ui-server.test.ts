@@ -1466,6 +1466,36 @@ describe('UI snapshot resilience and mobile inspector', () => {
     expect(dom.el('sumTokCacheMeta').textContent).toBe('No attempts in window');
   });
 
+  it('uses cacheSummary.attempts in the live route inspector cache coverage row while keeping Attempts user-scoped', async () => {
+    const now = Date.UTC(2026, 11, 15, 0, 30);
+    const hour = Date.UTC(2026, 11, 15, 0, 0);
+    const baseMetrics = {
+      version: 1,
+      streamId: '00000000-0000-4000-8000-000000000001',
+      window: { since: now - 86400000, until: now, alignedSince: hour - 86400000, alignedUntil: hour + 3600000 },
+      coverage: { startedAt: hour - 86400000, retainedFrom: hour - 86400000, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: true, droppedEvents: 0, persistentDroppedEvents: 0 },
+      ingestionHealth: { enabled: true, available: true, queued: 0, droppedEvents: 0 },
+      histogram: { upperBoundsMs: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000], overflowBucket: true, cumulative: false },
+      buckets: [{
+        hour,
+        dimensions: { type: 'attempt.finish', kind: 'maintenance', outcome: 'passed', source: 'darus' },
+        count: 1, durationCount: 1, durationSumMs: 20, durationMaxMs: 20,
+        durationHistogram: [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        inputTokens: 1000, cachedInputTokens: 600, uncachedInputTokens: 400, outputTokens: 20,
+        reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
+      }],
+      limits: { retentionDays: 30, maxRows: 50000, maxSeriesPerHour: 256, maxSeenEventIds: 200000 }
+    };
+    const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now, { metrics: baseMetrics }), now: () => now });
+    const dom = await renderClientDom(snap, now);
+    expect(snap.routes[0]?.id).toBe('darus');
+    dom.el('routesTbody').children[0]!.click();
+    const detailText = dom.el('detailPanel').textContent;
+    expect(detailText).toContain('Cache reporting coverage1 / 1 attempts');
+    expect(detailText).not.toContain('1 / 0 attempts');
+    expect(detailText).toContain('Attempts0');
+  });
+
   it('leaves the cache card out of the static snapshot when diagnostics metrics are unavailable', async () => {
     const now = Date.now();
     const daemon = mockDaemonFetcher(now);

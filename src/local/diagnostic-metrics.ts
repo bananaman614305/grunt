@@ -356,8 +356,15 @@ function addTokenSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBuck
 }
 
 function addProbeSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
-  target.probeAttempts = (target.probeAttempts ?? 0) + bucket.count;
-  addTokenSpend(target, bucket, counters);
+  const inputMetered = Math.max(0, bucket.count - bucket.unknownInput);
+  const missingCache = Math.min(inputMetered, Math.max(0, counters.unknownCachedInput - bucket.unknownInput));
+  if (inputMetered > 0) target.probeAttempts = (target.probeAttempts ?? 0) + inputMetered;
+  target.input += bucket.inputTokens;
+  target.output += bucket.outputTokens;
+  target.cachedInput += counters.cachedInput;
+  target.uncachedInput += counters.uncachedInput;
+  target.reasoning += counters.reasoning;
+  target.unknownCachedInput += missingCache;
 }
 
 function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
@@ -408,7 +415,7 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
         addAttempt(totals, bucket, counters);
         addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
         addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
-      } else if (bucket.inputTokens > 0 || bucket.outputTokens > 0 || counters.cachedInput > 0 || counters.uncachedInput > 0 || counters.reasoning > 0) {
+      } else if (bucket.count > bucket.unknownInput || bucket.outputTokens > 0 || counters.reasoning > 0) {
         addProbeSpend(totals, bucket, counters);
         addProbeSpend(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
         addProbeSpend(tokensFor(hourMap, bucket.hour), bucket, counters);

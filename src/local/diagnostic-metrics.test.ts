@@ -177,6 +177,8 @@ it('scopes display request/attempt counts to user traffic while keeping metered 
   value.record(event({ type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 1000, cachedInputTokens: 500, outputTokens: 20 }));
   value.record(event({ type: 'request.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', durationMs: 10 }));
   value.record(event({ type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', inputTokens: 1000, cachedInputTokens: 600, outputTokens: 20 }));
+  // Same hourly series as the metered probe, but unmetered: must not diverge between metrics and summary fallback.
+  value.record(event({ type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'passed' }));
   value.record(event({ type: 'request.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', durationMs: 10 }));
   value.record(event({ type: 'attempt.finish', kind: 'setup', source: 'setup-src', outcome: 'failed' }));
 
@@ -196,7 +198,7 @@ it('scopes display request/attempt counts to user traffic while keeping metered 
     expect(aggregated.routeTokens.get('kilo')?.probeAttempts).toBeUndefined();
     expect(aggregated.routeTokens.get('probe')).toMatchObject({ attempts: 0, probeAttempts: 1, input: 1000, cachedInput: 600, output: 20 });
     expect(aggregated.routeTokens.has('setup-src')).toBe(false);
-    // Cache tokens and reporting coverage come from the same 2-attempt metered cohort (2/2), never 1/1.
+    // Cache tokens and reporting coverage come from the same 2-attempt metered cohort (2/2), never 1/1 or 2/3.
     expect(analyzeCacheStats(aggregated.totals, 1000)).toMatchObject({
       kind: 'measured', attempts: 2, measured: 2, cached: 1100, paired: 2000, unmeasuredInput: 0, pctExact: '55.0'
     });
@@ -209,6 +211,6 @@ it('scopes display request/attempt counts to user traffic while keeping metered 
     kind: 'measured', attempts: 2, measured: 2, cached: 1100, paired: 2000, unmeasuredInput: 0
   });
   // Quota accounting in routeHours still tracks all provider spend and attempts across user, maintenance, and setup probes.
-  expect(fromMetrics.routeHours.get('probe')?.get(start)).toMatchObject({ attempts: 1, input: 1000, output: 20 });
+  expect(fromMetrics.routeHours.get('probe')?.get(start)).toMatchObject({ attempts: 2, input: 1000, output: 20, unknownInput: 1 });
   expect(fromMetrics.routeHours.get('setup-src')?.get(start)).toMatchObject({ attempts: 1, failed: 1 });
 });

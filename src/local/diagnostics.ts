@@ -606,12 +606,15 @@ export class DiagnosticsStore {
       return provider;
     };
     const addProbeUsage = (target: DiagnosticAttemptSummary, row: StoredDiagnosticEvent) => {
-      if (row.inputTokens !== undefined) target.inputTokens += row.inputTokens;
-      if (row.inputTokens !== undefined && row.cachedInputTokens !== undefined && row.cachedInputTokens <= row.inputTokens) {
-        target.cachedInputTokens += row.cachedInputTokens;
-        target.uncachedInputTokens += row.inputTokens - row.cachedInputTokens;
-      } else {
-        target.unknownCachedInput += 1;
+      if (row.inputTokens !== undefined) {
+        target.probeAttempts = (target.probeAttempts ?? 0) + 1;
+        target.inputTokens += row.inputTokens;
+        if (row.cachedInputTokens !== undefined && row.cachedInputTokens <= row.inputTokens) {
+          target.cachedInputTokens += row.cachedInputTokens;
+          target.uncachedInputTokens += row.inputTokens - row.cachedInputTokens;
+        } else {
+          target.unknownCachedInput += 1;
+        }
       }
       if (row.outputTokens !== undefined) target.outputTokens += row.outputTokens;
       if (row.reasoningTokens !== undefined) target.reasoningTokens += row.reasoningTokens;
@@ -625,8 +628,7 @@ export class DiagnosticsStore {
           else result.requests.failed++;
         }
         if (row.type !== 'attempt.finish') continue;
-        const hasMeteredSpend = (row.inputTokens ?? 0) > 0 || (row.outputTokens ?? 0) > 0
-          || (row.cachedInputTokens ?? 0) > 0 || (row.reasoningTokens ?? 0) > 0;
+        const hasMeteredSpend = row.inputTokens !== undefined || (row.outputTokens ?? 0) > 0 || (row.reasoningTokens ?? 0) > 0;
         if (row.kind === 'user') {
           const provider = providerFor(row.source ?? 'unknown');
           for (const summary of [result.attempts, provider]) {
@@ -639,7 +641,6 @@ export class DiagnosticsStore {
         } else if (hasMeteredSpend) {
           const provider = providerFor(row.source ?? 'unknown');
           for (const summary of [result.attempts, provider]) {
-            summary.probeAttempts = (summary.probeAttempts ?? 0) + 1;
             addProbeUsage(summary, row);
           }
         }
@@ -654,8 +655,8 @@ export class DiagnosticsStore {
           else result.requests.failed += bucket.count;
         }
         if (bucket.dimensions.type !== 'attempt.finish') continue;
-        const hasMeteredSpend = bucket.inputTokens > 0 || bucket.outputTokens > 0
-          || bucket.cachedInputTokens > 0 || bucket.uncachedInputTokens > 0 || bucket.reasoningTokens > 0;
+        const inputMetered = Math.max(0, bucket.count - bucket.unknownInput);
+        const hasMeteredSpend = inputMetered > 0 || bucket.outputTokens > 0 || bucket.reasoningTokens > 0;
         if (bucket.dimensions.kind === 'user') {
           const provider = providerFor(bucket.dimensions.source ?? 'unknown');
           for (const summary of [result.attempts, provider]) {
@@ -674,15 +675,16 @@ export class DiagnosticsStore {
             summary.unknownReasoning += bucket.unknownReasoning;
           }
         } else if (hasMeteredSpend) {
+          const missingCache = Math.min(inputMetered, Math.max(0, bucket.unknownCachedInput - bucket.unknownInput));
           const provider = providerFor(bucket.dimensions.source ?? 'unknown');
           for (const summary of [result.attempts, provider]) {
-            summary.probeAttempts = (summary.probeAttempts ?? 0) + bucket.count;
+            if (inputMetered > 0) summary.probeAttempts = (summary.probeAttempts ?? 0) + inputMetered;
             summary.inputTokens += bucket.inputTokens;
             summary.cachedInputTokens += bucket.cachedInputTokens;
             summary.uncachedInputTokens += bucket.uncachedInputTokens;
             summary.outputTokens += bucket.outputTokens;
             summary.reasoningTokens += bucket.reasoningTokens;
-            summary.unknownCachedInput += bucket.unknownCachedInput;
+            summary.unknownCachedInput += missingCache;
           }
         }
       }
@@ -692,9 +694,13 @@ export class DiagnosticsStore {
     const firstHour = Math.floor(effectiveSince / H) * H;
     const lastHour = Math.floor(until / H) * H;
     let floor = 0;
+    let startedAt: number | null = null;
     let prunedHours = new Set<number>();
     try {
-      floor = Number((await this.db.execute("SELECT value FROM diagnostic_metric_meta WHERE key='deduplication_floor'")).rows[0]?.value ?? 0);
+      const metaRows = (await this.db.execute("SELECT key,value FROM diagnostic_metric_meta WHERE key IN ('deduplication_floor','started_at')")).rows;
+      const meta = new Map(metaRows.map(row => [String(row.key), Number(row.value)]));
+      floor = meta.get('deduplication_floor') ?? 0;
+      startedAt = meta.has('started_at') ? meta.get('started_at')! : null;
       const prunedRows = (await this.db.execute({
         sql: `SELECT DISTINCT (s.at / ${H}) * ${H} AS hour
           FROM diagnostic_metric_seen s
@@ -716,10 +722,11 @@ export class DiagnosticsStore {
     }
 
     const rawRanges: [number, number][] = [];
-    const pushRawRange = (start: number, end: number) => {
-      const previous = rawRanges.at(-1);
+    const unseenRawRanges: [number, number][] = [];
+    const pushRange = (ranges: [number, number][], start: number, end: number) => {
+      const previous = ranges.at(-1);
       if (previous && previous[1] + 1 === start) previous[1] = end;
-      else rawRanges.push([start, end]);
+      else ranges.push([start, end]);
     };
 
     try {
@@ -737,6 +744,8 @@ export class DiagnosticsStore {
         else bucketsByHour.set(bucket.hour, [bucket]);
       }
 
+      const hasPreMetricsHistory = startedAt === null
+        || (await this.db.execute({ sql: 'SELECT 1 FROM diagnostic_events WHERE at<? LIMIT 1', args: [startedAt] })).rows.length > 0;
       const hasLeadingOutOfWindow = effectiveSince > firstHour && (floor > firstHour || (await this.db.execute({
         sql: 'SELECT 1 FROM diagnostic_metric_seen WHERE at>=? AND at<? LIMIT 1',
         args: [firstHour, effectiveSince]
@@ -755,20 +764,23 @@ export class DiagnosticsStore {
         const outsideWindow = (h === firstHour && effectiveSince > firstHour && hasLeadingOutOfWindow)
           || (h === lastHour && until < lastHour + H - 1 && hasTrailingOutOfWindow);
         if (!isPruned) {
-          pushRawRange(hourStart, hourEnd);
+          pushRange(rawRanges, hourStart, hourEnd);
         } else if (hasOverflow) {
           coverage.overflowHours = true;
           coverage.complete = false;
-          pushRawRange(hourStart, hourEnd);
+          pushRange(rawRanges, hourStart, hourEnd);
         } else if (!hasRollup) {
           coverage.complete = false;
-          pushRawRange(hourStart, hourEnd);
+          pushRange(rawRanges, hourStart, hourEnd);
         } else if (outsideWindow) {
           coverage.incompleteBoundaryHours = true;
           coverage.complete = false;
-          pushRawRange(hourStart, hourEnd);
+          pushRange(rawRanges, hourStart, hourEnd);
         } else {
           addRollupBuckets(bucketsByHour.get(h) ?? []);
+          if (startedAt === null || (hasPreMetricsHistory && startedAt > hourStart)) coverage.complete = false;
+          const unseenStart = Math.max(hourStart, floor);
+          if (unseenStart <= hourEnd) pushRange(unseenRawRanges, unseenStart, hourEnd);
         }
       }
     } catch (error) { this.error = 'storage_unavailable'; throw error; }
@@ -778,6 +790,20 @@ export class DiagnosticsStore {
         "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
         [rangeStart, rangeEnd, this.options.maxEvents]
       ));
+    }
+    for (const [rangeStart, rangeEnd] of unseenRawRanges) {
+      const unseen = await this.rows(
+        `SELECT e.seq,e.data FROM diagnostic_events e
+         WHERE e.at>=? AND e.at<=?
+           AND e.type IN ('request.finish','attempt.finish')
+           AND NOT EXISTS (SELECT 1 FROM diagnostic_metric_seen s WHERE s.id=e.id)
+         ORDER BY e.seq ASC LIMIT ?`,
+        [rangeStart, rangeEnd, this.options.maxEvents]
+      );
+      if (unseen.length > 0) {
+        coverage.complete = false;
+        addRawRows(unseen);
+      }
     }
     result.providers = [...providers].map(([source, stats]) => ({ source, ...stats }));
     return result;
