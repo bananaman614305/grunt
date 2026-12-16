@@ -40,7 +40,8 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   const columns = Math.max(20, Math.min(240, Math.floor(options.width ?? 80)));
   const now = options.now ?? Date.now(), chalk = new Chalk({ level: options.color ? 1 : 0 });
   const offline = options.offline || isSnapshotStale(snapshot, now);
-  const approvals = new Set(snapshot.sources.filter(source => source.state === 'approval').map(source => source.id));
+  const approvalSources = snapshot.sources.filter(source => source.state === 'approval');
+  const approvals = new Set(approvalSources.map(source => source.id));
   const paint = (value: string, state: string) => {
     if (offline) return chalk.gray(value);
     if (state === 'ready' || state === 'available') return state === 'ready' ? chalk.green(value) : chalk.gray(value);
@@ -152,8 +153,9 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   if (!offline && approvals.size) {
     const ids = [...approvals];
     add(chalk.yellow(fit(`${approvals.size} action${approvals.size === 1 ? '' : 's'} needed · ${ids.map(providerDisplayName).join(', ')}`, columns)));
+    const allSquireSetup = approvalSources.every(source => source.detail?.includes('npx usegrunt setup'));
     const target = ids.length === 1 ? ids[0]! : '<provider>';
-    add(fit(`Run usegrunt setup or usegrunt add ${target} to resume.`, columns));
+    add(fit(allSquireSetup ? 'Run npx usegrunt setup to reconnect Trusty Squire.' : `Run usegrunt setup or usegrunt add ${target} to resume.`, columns));
     add(chalk.gray(fit('Other ready sources keep working.', columns)));
   } else if (options.notice) add(chalk.yellow(fit(options.notice, columns)));
   else add(chalk.gray(fit(offline ? 'Run usegrunt setup if the daemon is stopped.' : 'Available = configured; ready = verified reply.', columns)));

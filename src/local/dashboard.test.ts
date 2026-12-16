@@ -262,6 +262,30 @@ it('derives pending approvals from daemon snapshots and rejects out-of-range tim
   expect(() => parseStatus(data)).toThrow('Invalid local source status');
 });
 
+it('shows Trusty Squire reconnect guidance when all approvals point to npx usegrunt setup, and generic wording when mixed', () => {
+  const squireOnly = snapshot();
+  squireOnly.sources[2]!.state = 'approval';
+  squireOnly.sources[2]!.detail = 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect';
+  squireOnly.sources[3]!.state = 'approval';
+  squireOnly.sources[3]!.detail = 'setup incomplete: Trusty Squire sign-in needs you via npx usegrunt setup';
+  const squireView = renderDashboard(squireOnly, { width: 80, now });
+  expect(squireView).toContain('2 approvals');
+  expect(squireView).toContain('! Approval');
+  expect(squireView).toContain('2 actions needed');
+  expect(squireView).toContain('Run npx usegrunt setup to reconnect Trusty Squire.');
+  expect(squireView).not.toContain('usegrunt add <provider>');
+
+  const mixed = snapshot();
+  mixed.sources[2]!.state = 'approval';
+  mixed.sources[2]!.detail = 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect';
+  mixed.sources[3]!.state = 'approval';
+  mixed.sources[3]!.detail = 'setup incomplete: provider requires captcha; run usegrunt add opencode';
+  const mixedView = renderDashboard(mixed, { width: 80, now });
+  expect(mixedView).toContain('2 actions needed');
+  expect(mixedView).toContain('Run usegrunt setup or usegrunt add <provider> to resume.');
+  expect(mixedView).not.toContain('Run npx usegrunt setup to reconnect Trusty Squire.');
+});
+
 it('preserves safe model provenance and failure codes in JSON without forwarding arbitrary fields', async () => {
   const data = snapshot(); data.sources[0]!.modelKind = 'registry'; data.sources[3]!.errorCode = 'quota';
   const parsed = parseStatus({ ...data, credentials: 'must not pass', sources: data.sources.map(source => ({ ...source, prompt: 'must not pass' })) });

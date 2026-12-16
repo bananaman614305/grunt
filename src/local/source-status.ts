@@ -275,7 +275,10 @@ export class SourceStatus {
         entry.setupFailure = 'provider timed out during setup; retry later'; break;
       case 'Squire sign-in browser unavailable':
         entry.setupFailure = 'setup incomplete: Trusty Squire could not open a sign-in browser'; break;
-      case 'Squire unavailable': case 'browser could not continue':
+      case 'Squire unavailable':
+        entry.needsHumanVerification = true;
+        entry.setupFailure = 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect'; break;
+      case 'browser could not continue':
         entry.setupFailure = 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect'; break;
       case 'required software unavailable':
         entry.setupFailure = `setup incomplete: required software unavailable; run usegrunt add ${id}`; break;
@@ -877,8 +880,9 @@ export class SourceStatus {
       if (activeToolHold && activeToolHold.until > now && Number.isFinite(activeToolHold.until) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHold.until;
       }
-      if (row.state !== 'disabled' && options.retired?.(id)) row.state = 'unavailable';
-      if (entry.needsHumanVerification && (row.state === 'unknown' || row.state === 'unavailable')) row.state = 'approval';
+      const retired = options.retired?.(id) ?? false;
+      if (row.state !== 'disabled' && retired) row.state = 'unavailable';
+      if (!retired && entry.needsHumanVerification && (row.state === 'unknown' || row.state === 'unavailable')) row.state = 'approval';
       if (row.state === 'available' || row.state === 'ready' || row.state === 'answering') {
         delete row.failureCause;
         delete row.httpStatus;

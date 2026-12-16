@@ -326,6 +326,48 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
     expect(snap.earliestResetAt).toBe(now + 3600000);
   });
 
+  it('emits npx usegrunt setup for Squire approval blockers while keeping usegrunt add for provider approvals', async () => {
+    const now = 1795830000000;
+    const snap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          sources: [
+            {
+              id: 'zro',
+              state: 'approval',
+              active: 0,
+              routable: false,
+              detail: 'setup incomplete: Squire could not finish; run npx usegrunt setup to reconnect'
+            },
+            {
+              id: 'runcrate',
+              state: 'approval',
+              active: 0,
+              routable: false,
+              detail: 'setup incomplete: Trusty Squire sign-in needs you via npx usegrunt setup'
+            },
+            {
+              id: 'perch',
+              state: 'approval',
+              active: 0,
+              routable: false,
+              detail: 'setup incomplete: provider requires captcha; run usegrunt add perch'
+            }
+          ]
+        }
+      })
+    });
+    expect(snap.routes.find(r => r.id === 'zro')).toMatchObject({ state: 'approval', actionCommand: 'npx usegrunt setup', comesBackKind: 'manual' });
+    expect(snap.routes.find(r => r.id === 'runcrate')).toMatchObject({ state: 'approval', actionCommand: 'npx usegrunt setup', comesBackKind: 'manual' });
+    expect(snap.routes.find(r => r.id === 'perch')).toMatchObject({ state: 'approval', actionCommand: 'usegrunt add perch', comesBackKind: 'manual' });
+  });
+
   it('derives idle rather than provider_exhausted when routable routes remain and keeps legacy provider_exhausted parsing', async () => {
     const now = 1795830000000;
     const idleSnap = await collectUiSnapshot({

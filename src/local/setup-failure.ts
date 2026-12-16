@@ -94,6 +94,7 @@ export function setupFailureReason(error: unknown): string {
   if (!(error instanceof Error)) return 'setup failed';
   const ownerAction = classifyOwnerActionStop(error.message);
   if (ownerAction) return ownerAction;
+  if (isSquireUpgradeOrProfileError(error)) return 'Squire unavailable';
   if (/\b(?:noVNC|x11vnc|Xvfb|unshowable)\b/i.test(error.message)) return 'Squire sign-in browser unavailable';
   if (/\b(?:EPERM|EACCES|EROFS)\b|read.only file system/i.test(error.message)) return 'configuration write blocked';
   if (/no (?:eligible|tool-capable) adapter|model pool unavailable/i.test(error.message)) return 'model pool unavailable';
@@ -102,7 +103,7 @@ export function setupFailureReason(error: unknown): string {
   if (/needs? uv or Python/i.test(error.message)) return 'requires uv or a newer Python';
   if (/\b(?:not signed in|logged out|authentication|unauthorized|sign-in required)\b/i.test(error.message)) return 'sign-in required';
   if (/\b(?:timed out|timeout|did not answer)\b/i.test(error.message)) return 'timed out';
-  if (isSquireUpgradeOrProfileError(error) || /Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony/i.test(error.message)) return 'Squire unavailable';
+  if (/Squire .*unavailable|repair the broker|Connect Trusty Squire|Could not connect Grunt (?:embedded signup|to Trusty Squire)|sign-in ceremony/i.test(error.message)) return 'Squire unavailable';
   if (/release checksum|package integrity/i.test(error.message)) return 'download failed integrity check';
   if (/release download|package download/i.test(error.message)) return 'download failed';
   if (/native .*pairing|native login/i.test(error.message)) return 'native CLI pairing incomplete';
