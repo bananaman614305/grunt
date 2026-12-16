@@ -3133,16 +3133,18 @@ it('recovers onto a legacy fallback whose cached availability probe is still neg
   });
   const refusalApp = createLocalApp(refusalPool, { cwd: '/tmp' });
   try {
-    // Cache a negative availability probe on legacy, then let legacy recover before the request runs.
-    expect(await refusalPool.available(recoveredLegacy1)).toBe(false);
-    legacyHealthy = true;
     const responsePromise = refusalApp.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: 'grunt', stream: false, messages: [{ role: 'user', content: 'run task' }] })
     });
     await refusalStarted.promise;
-    await vi.advanceTimersByTimeAsync(68_000);
+    // Cache a negative availability probe while the primary is in flight (at 60s), shortly before
+    // the 67.5s refusal, then let legacy recover while that negative probe is still cached (< 30s TTL).
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await refusalPool.available(recoveredLegacy1)).toBe(false);
+    legacyHealthy = true;
+    await vi.advanceTimersByTimeAsync(8_000);
     const response = await responsePromise;
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe('legacy');
@@ -3205,8 +3207,6 @@ it('recovers onto a legacy fallback whose cached availability probe is still neg
   });
   const exaoneApp = createLocalApp(exaonePool, { cwd: '/tmp' });
   try {
-    expect(await exaonePool.available(recoveredLegacy2)).toBe(false);
-    legacy2Healthy = true;
     const started = Date.now();
     const responsePromise = exaoneApp.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST',
@@ -3217,7 +3217,12 @@ it('recovers onto a legacy fallback whose cached availability probe is still neg
       })
     });
     await exaoneStarted.promise;
-    await vi.advanceTimersByTimeAsync(91_000);
+    // Cache a negative availability probe while Exaone is stalling (at 80s), shortly before the
+    // 90s pre-commit cutoff, then let legacy recover while that negative probe is still cached (< 30s TTL).
+    await vi.advanceTimersByTimeAsync(80_000);
+    expect(await exaonePool.available(recoveredLegacy2)).toBe(false);
+    legacy2Healthy = true;
+    await vi.advanceTimersByTimeAsync(11_000);
     const response = await responsePromise;
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe('legacy');
