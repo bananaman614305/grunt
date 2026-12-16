@@ -197,6 +197,7 @@ export interface DiagnosticTokenCounts {
   unknownOutput: number;
   unknownReasoning: number;
   attempts: number;
+  probeAttempts?: number;
   succeeded: number;
   failed: number;
   cancelled: number;
@@ -210,6 +211,7 @@ export interface DiagnosticTimeBucket {
   output: number;
   reasoning: number;
   attempts: number;
+  probeAttempts?: number;
   unknownCachedInput: number;
 }
 
@@ -320,11 +322,13 @@ function matchesAttemptCohort(target: DiagnosticTokenCounts, entry: ReadableAtte
 function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: ReadableAttemptSummary, fields: ReturnType<typeof legacySummaryFields>) {
   // Summary rows can have been pruned or received a delayed usage update.
   if (!matchesAttemptCohort(target, entry)) return;
-  const counters = tokenCounters(entry, entry.total);
+  const probeAttempts = nonNegativeCounter(entry.probeAttempts) ? entry.probeAttempts : 0;
+  const counters = tokenCounters(entry, entry.total + probeAttempts);
   if (fields.cache) {
     target.cachedInput = counters.cachedInput;
     target.uncachedInput = counters.uncachedInput;
     target.unknownCachedInput = counters.unknownCachedInput;
+    if (probeAttempts > 0) target.probeAttempts = probeAttempts;
   }
   if (fields.reasoning) {
     target.reasoning = counters.reasoning;
@@ -333,8 +337,10 @@ function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: Readable
 }
 
 function summaryTokens(entry: ReadableAttemptSummary): DiagnosticTokenCounts {
+  const probeAttempts = nonNegativeCounter(entry.probeAttempts) ? entry.probeAttempts : 0;
   return {
-    ...tokenCounters(entry, entry.total),
+    ...tokenCounters(entry, entry.total + probeAttempts),
+    ...(probeAttempts > 0 ? { probeAttempts } : {}),
     attempts: entry.total, succeeded: entry.succeeded, failed: entry.failed, cancelled: entry.cancelled,
     input: entry.inputTokens, output: entry.outputTokens, unknownInput: entry.unknownInput, unknownOutput: entry.unknownOutput
   };
@@ -346,6 +352,12 @@ function addTokenSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBuck
   target.cachedInput += counters.cachedInput;
   target.uncachedInput += counters.uncachedInput;
   target.reasoning += counters.reasoning;
+  target.unknownCachedInput += counters.unknownCachedInput;
+}
+
+function addProbeSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
+  target.probeAttempts = (target.probeAttempts ?? 0) + bucket.count;
+  addTokenSpend(target, bucket, counters);
 }
 
 function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
@@ -356,7 +368,6 @@ function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket,
   addTokenSpend(target, bucket, counters);
   target.unknownInput += bucket.unknownInput;
   target.unknownOutput += bucket.unknownOutput;
-  target.unknownCachedInput += counters.unknownCachedInput;
   target.unknownReasoning += counters.unknownReasoning;
 }
 
@@ -398,9 +409,9 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
         addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
         addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
       } else if (bucket.inputTokens > 0 || bucket.outputTokens > 0 || counters.cachedInput > 0 || counters.uncachedInput > 0 || counters.reasoning > 0) {
-        addTokenSpend(totals, bucket, counters);
-        addTokenSpend(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
-        addTokenSpend(tokensFor(hourMap, bucket.hour), bucket, counters);
+        addProbeSpend(totals, bucket, counters);
+        addProbeSpend(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+        addProbeSpend(tokensFor(hourMap, bucket.hour), bucket, counters);
       }
       if (source !== undefined) {
         let hours = routeHours.get(source);
@@ -436,8 +447,8 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
   }
   totals.failovers = Math.max(0, totals.attempts - totals.requests);
   const history: DiagnosticTimeBucket[] = [...hourMap].sort(([a], [b]) => a - b).map(
-    ([hour, { input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput }]) =>
-      ({ hour, input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput })
+    ([hour, { input, cachedInput, uncachedInput, output, reasoning, attempts, probeAttempts, unknownCachedInput }]) =>
+      ({ hour, input, cachedInput, uncachedInput, output, reasoning, attempts, ...(probeAttempts ? { probeAttempts } : {}), unknownCachedInput })
   );
   const quotaCoverage = metrics ? { window: metrics.window, coverage: metrics.coverage, limits: metrics.limits } : null;
   return { totals, routeTokens, routeHours, history, metricsAvailable: Boolean(metrics || summary), quotaCoverage };

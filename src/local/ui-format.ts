@@ -100,10 +100,12 @@ export interface UiCacheStats {
   pctRounded: string;
 }
 
-type CacheTokens = Pick<DiagnosticTokenCounts, 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>;
+type CacheTokens = Pick<DiagnosticTokenCounts, 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'> & {
+  probeAttempts?: number;
+};
 
 export function analyzeCacheStats(t: CacheTokens, lowSampleTokens: number): UiCacheStats {
-  const attempts = t.attempts || 0;
+  const attempts = (t.attempts || 0) + (typeof t.probeAttempts === 'number' ? t.probeAttempts : 0);
   const unknown = typeof t.unknownCachedInput === 'number' ? t.unknownCachedInput : attempts;
   if (attempts <= 0) return { kind: 'none', attempts: 0, cached: 0, uncached: 0, paired: 0, measured: 0, unknown, unmeasuredInput: 0, pctExact: '0.0', pctRounded: '0' };
   const cached = t.cachedInput || 0;

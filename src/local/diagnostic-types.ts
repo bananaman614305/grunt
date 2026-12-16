@@ -157,6 +157,13 @@ export function reconcileDiagnosticUsage(target: DiagnosticUsageCounters, before
 
 export interface DiagnosticAttemptSummary extends DiagnosticUsageCounters {
   total: number; succeeded: number; failed: number; cancelled: number;
+  /** Metered non-user probe attempts included in token and cache totals. */
+  probeAttempts?: number;
+}
+export interface DiagnosticSummaryCoverage {
+  complete: boolean;
+  incompleteBoundaryHours: boolean;
+  overflowHours: boolean;
 }
 export interface DiagnosticSummary {
   streamId: string | null;
@@ -165,6 +172,7 @@ export interface DiagnosticSummary {
   attempts: DiagnosticAttemptSummary;
   providers: (DiagnosticAttemptSummary & { source: string })[];
   health: DiagnosticHealth;
+  coverage?: DiagnosticSummaryCoverage;
 }
 export interface AttemptUsageCounts {
   inputTokens: number;

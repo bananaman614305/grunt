@@ -1068,14 +1068,49 @@ it('reconciles summary counts from hourly rollups after upgrading a database alr
     expect(remainingUserPassed).toBe(0);
   } finally { rawDb.close(); }
 
-  // Reopen the already-pruned database on the upgraded store and verify summary matches hourly metrics.
-  now = since + 30 * 60_000;
-  const upgraded = await store(path, { maxEvents: 500, maxAgeMs: 24 * hour, now: () => now });
+  // Reopen the already-pruned database on the upgraded store and verify summary matches hourly metrics
+  // for hour-aligned, default 24h rolling (starting inside the first hour with all events inside), and
+  // mid-hour windows that cannot recover exact boundary counts.
+  now = since + 24 * hour + 500;
+  const upgraded = await store(path, { maxEvents: 500, maxAgeMs: 48 * hour, now: () => now });
   const summaryAligned = await upgraded.summary({ since });
-  const summaryDefault24h = await upgraded.summary();
-  for (const summary of [summaryAligned, summaryDefault24h]) {
+  const summaryDefaultRolling = await upgraded.summary();
+  for (const summary of [summaryAligned, summaryDefaultRolling]) {
     expect(summary.requests).toEqual({ total: 373, succeeded: 362, failed: 11, cancelled: 0 });
     expect(summary.attempts).toMatchObject({ total: 373, succeeded: 362, failed: 11, cancelled: 0, inputTokens: 36200, outputTokens: 7240 });
     expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 373, succeeded: 362, failed: 11 })]);
+    expect(summary.coverage).toEqual({ complete: true, incompleteBoundaryHours: false, overflowHours: false });
   }
+  const summaryMidBoundary = await upgraded.summary({ since: since + 1_500 });
+  expect(summaryMidBoundary.coverage).toEqual({ complete: false, incompleteBoundaryHours: true, overflowHours: false });
+});
+
+it('uses retained raw rows for hours with hourly metric series overflow and surfaces the coverage gap', async () => {
+  const hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  let now = since;
+  const value = await store(undefined, { maxEvents: 100, maxAgeMs: 24 * hour, now: () => now });
+
+  // Saturate the 256 hourly series cap with skipped maintenance probes on distinct sources so later events overflow.
+  for (let i = 0; i < 270; i++) {
+    const requestId = randomUUID(), at = since + 100 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: `probe-${i}`, outcome: 'skipped' }));
+    if (i % 50 === 49) await value.flush();
+  }
+  const userReq = randomUUID(), userAttempt = randomUUID();
+  value.record(event({ at: since + 2_000, requestId: userReq, type: 'request.start', kind: 'user', outcome: undefined }));
+  value.record(event({ at: since + 2_000, requestId: userReq, attemptId: userAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+  value.record(event({ at: since + 2_001, requestId: userReq, attemptId: userAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ at: since + 2_002, requestId: userReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 25 }));
+  await value.flush();
+  now = since + 30 * 60_000;
+
+  const metrics = await value.metrics({ since, until: now });
+  expect(metrics.coverage.overflowEvents).toBeGreaterThan(0);
+
+  const summary = await value.summary({ since });
+  expect(summary.requests).toEqual({ total: 1, succeeded: 1, failed: 0, cancelled: 0 });
+  expect(summary.attempts).toMatchObject({ total: 1, succeeded: 1, failed: 0, cancelled: 0, inputTokens: 10, outputTokens: 2 });
+  expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 1, succeeded: 1 })]);
+  expect(summary.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: true });
 });
