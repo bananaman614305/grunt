@@ -1,5 +1,5 @@
 import { applyDiagnosticUsage, DiagnosticInputError, emptyDiagnosticUsageCounters, reconcileDiagnosticUsage } from './diagnostic-types.js';
-import type { Client, InValue, Transaction } from '@libsql/client';
+import type { Client, Transaction } from '@libsql/client';
 import type { DiagnosticAttemptSummary, DiagnosticEvent, DiagnosticHealth, DiagnosticSummary, DiagnosticUsageCounters, DiagnosticUsageSnapshot } from './diagnostic-types.js';
 export type { DiagnosticUsageSnapshot } from './diagnostic-types.js';
 
@@ -156,6 +156,15 @@ export async function readDiagnosticLosses(db: Client) {
   return diagnosticLosses(new Map(result.rows.map(row => [String(row.key), String(row.value)])));
 }
 
+export async function readDiagnosticMetricBuckets(db: Client, sinceHour: number, untilExclusive: number): Promise<DiagnosticMetricBucket[]> {
+  if (sinceHour >= untilExclusive) return [];
+  const result = await db.execute({
+    sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series',
+    args: [sinceHour, untilExclusive]
+  });
+  return result.rows.map(row => normalizeMetricBucket(JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>));
+}
+
 export async function readDiagnosticMetrics(db: Client | undefined, streamId: string | null, options: { since?: number; until?: number }, now: number): Promise<DiagnosticMetrics> {
   const until = options.until ?? now, since = options.since ?? until - 86400000;
   if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || since > until || until > now) throw new DiagnosticInputError('Invalid diagnostic metrics window');
@@ -173,10 +182,7 @@ export async function readDiagnosticMetrics(db: Client | undefined, streamId: st
   result.coverage.droppedEvents = result.coverage.persistentDroppedEvents;
   const first = (await db.execute('SELECT min(hour) AS hour FROM diagnostic_metric_hours')).rows[0]?.hour;
   result.coverage.retainedFrom = first === null || first === undefined ? null : Number(first);
-  const args: InValue[] = [Math.max(alignedSince, hour(now - retentionMs)), until];
-  result.buckets = (await db.execute({ sql: 'SELECT data FROM diagnostic_metric_hours WHERE hour>=? AND hour<? ORDER BY hour,series', args })).rows.map(row =>
-    normalizeMetricBucket(JSON.parse(String(row.data)) as Partial<DiagnosticMetricBucket>)
-  );
+  result.buckets = await readDiagnosticMetricBuckets(db, Math.max(alignedSince, hour(now - retentionMs)), until);
   return result;
 }
 
@@ -191,6 +197,7 @@ export interface DiagnosticTokenCounts {
   unknownOutput: number;
   unknownReasoning: number;
   attempts: number;
+  probeAttempts?: number;
   succeeded: number;
   failed: number;
   cancelled: number;
@@ -204,6 +211,7 @@ export interface DiagnosticTimeBucket {
   output: number;
   reasoning: number;
   attempts: number;
+  probeAttempts?: number;
   unknownCachedInput: number;
 }
 
@@ -314,11 +322,13 @@ function matchesAttemptCohort(target: DiagnosticTokenCounts, entry: ReadableAtte
 function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: ReadableAttemptSummary, fields: ReturnType<typeof legacySummaryFields>) {
   // Summary rows can have been pruned or received a delayed usage update.
   if (!matchesAttemptCohort(target, entry)) return;
-  const counters = tokenCounters(entry, entry.total);
+  const probeAttempts = nonNegativeCounter(entry.probeAttempts) ? entry.probeAttempts : 0;
+  const counters = tokenCounters(entry, entry.total + probeAttempts);
   if (fields.cache) {
     target.cachedInput = counters.cachedInput;
     target.uncachedInput = counters.uncachedInput;
     target.unknownCachedInput = counters.unknownCachedInput;
+    if (probeAttempts > 0) target.probeAttempts = probeAttempts;
   }
   if (fields.reasoning) {
     target.reasoning = counters.reasoning;
@@ -327,11 +337,34 @@ function mergeLegacyTokenCounters(target: DiagnosticTokenCounts, entry: Readable
 }
 
 function summaryTokens(entry: ReadableAttemptSummary): DiagnosticTokenCounts {
+  const probeAttempts = nonNegativeCounter(entry.probeAttempts) ? entry.probeAttempts : 0;
   return {
-    ...tokenCounters(entry, entry.total),
+    ...tokenCounters(entry, entry.total + probeAttempts),
+    ...(probeAttempts > 0 ? { probeAttempts } : {}),
     attempts: entry.total, succeeded: entry.succeeded, failed: entry.failed, cancelled: entry.cancelled,
     input: entry.inputTokens, output: entry.outputTokens, unknownInput: entry.unknownInput, unknownOutput: entry.unknownOutput
   };
+}
+
+function addTokenSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
+  target.input += bucket.inputTokens;
+  target.output += bucket.outputTokens;
+  target.cachedInput += counters.cachedInput;
+  target.uncachedInput += counters.uncachedInput;
+  target.reasoning += counters.reasoning;
+  target.unknownCachedInput += counters.unknownCachedInput;
+}
+
+function addProbeSpend(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
+  const inputMetered = Math.max(0, bucket.count - bucket.unknownInput);
+  const missingCache = Math.min(inputMetered, Math.max(0, counters.unknownCachedInput - bucket.unknownInput));
+  if (inputMetered > 0) target.probeAttempts = (target.probeAttempts ?? 0) + inputMetered;
+  target.input += bucket.inputTokens;
+  target.output += bucket.outputTokens;
+  target.cachedInput += counters.cachedInput;
+  target.uncachedInput += counters.uncachedInput;
+  target.reasoning += counters.reasoning;
+  target.unknownCachedInput += missingCache;
 }
 
 function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket, counters: ReturnType<typeof tokenCounters>) {
@@ -339,14 +372,9 @@ function addAttempt(target: DiagnosticTokenCounts, bucket: ReadableMetricBucket,
   if (bucket.dimensions.outcome === 'passed') target.succeeded += bucket.count;
   else if (bucket.dimensions.outcome === 'cancelled') target.cancelled += bucket.count;
   else target.failed += bucket.count;
-  target.input += bucket.inputTokens;
-  target.output += bucket.outputTokens;
+  addTokenSpend(target, bucket, counters);
   target.unknownInput += bucket.unknownInput;
   target.unknownOutput += bucket.unknownOutput;
-  target.cachedInput += counters.cachedInput;
-  target.uncachedInput += counters.uncachedInput;
-  target.unknownCachedInput += counters.unknownCachedInput;
-  target.reasoning += counters.reasoning;
   target.unknownReasoning += counters.unknownReasoning;
 }
 
@@ -372,7 +400,8 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
   if (metrics) {
     const histogram = Array.from({ length: DIAGNOSTIC_LATENCY_BOUNDS_MS.length + 1 }, () => 0);
     for (const bucket of metrics.buckets) {
-      if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
+      const isUser = bucket.dimensions.kind === undefined || bucket.dimensions.kind === 'user';
+      if (bucket.dimensions.type === 'request.finish' && isUser && bucket.dimensions.outcome !== 'skipped') {
         totals.requests += bucket.count;
         if (bucket.dimensions.outcome === 'passed') totals.requestsPassed += bucket.count;
         else if (bucket.dimensions.outcome === 'cancelled') totals.requestsCancelled += bucket.count;
@@ -382,9 +411,15 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
       if (bucket.dimensions.type !== 'attempt.finish') continue;
       const source = bucket.dimensions.source;
       const counters = tokenCounters(bucket, bucket.count);
-      addAttempt(totals, bucket, counters);
-      addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
-      addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      if (isUser) {
+        addAttempt(totals, bucket, counters);
+        addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+        addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      } else if (bucket.count > bucket.unknownInput || bucket.outputTokens > 0 || counters.reasoning > 0) {
+        addProbeSpend(totals, bucket, counters);
+        addProbeSpend(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+        addProbeSpend(tokensFor(hourMap, bucket.hour), bucket, counters);
+      }
       if (source !== undefined) {
         let hours = routeHours.get(source);
         if (!hours) {
@@ -419,8 +454,8 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
   }
   totals.failovers = Math.max(0, totals.attempts - totals.requests);
   const history: DiagnosticTimeBucket[] = [...hourMap].sort(([a], [b]) => a - b).map(
-    ([hour, { input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput }]) =>
-      ({ hour, input, cachedInput, uncachedInput, output, reasoning, attempts, unknownCachedInput })
+    ([hour, { input, cachedInput, uncachedInput, output, reasoning, attempts, probeAttempts, unknownCachedInput }]) =>
+      ({ hour, input, cachedInput, uncachedInput, output, reasoning, attempts, ...(probeAttempts ? { probeAttempts } : {}), unknownCachedInput })
   );
   const quotaCoverage = metrics ? { window: metrics.window, coverage: metrics.coverage, limits: metrics.limits } : null;
   return { totals, routeTokens, routeHours, history, metricsAvailable: Boolean(metrics || summary), quotaCoverage };

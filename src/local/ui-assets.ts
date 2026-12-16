@@ -1610,7 +1610,7 @@ export const UI_CLIENT_JS = `(function () {
     s3.appendChild(kvRow('Input tokens (gross)', fmtNum(r.tokens.input), true));
     s3.appendChild(kvRow('Cached input (measured)', rCachedVal, true));
     s3.appendChild(kvRow('Uncached input (measured)', rCs.measured > 0 ? fmtNum(rCs.uncached) : 'Unreported', true));
-    s3.appendChild(kvRow('Cache reporting coverage', fmtNum(rCs.measured) + ' / ' + fmtNum(r.tokens.attempts || 0) + ' attempts' + (rCs.unknown > 0 ? ' (' + fmtNum(rCs.unknown) + ' unknown)' : ''), true));
+    s3.appendChild(kvRow('Cache reporting coverage', fmtNum(rCs.measured) + ' / ' + fmtNum(rCs.attempts || 0) + ' attempts' + (rCs.unknown > 0 ? ' (' + fmtNum(rCs.unknown) + ' unknown)' : ''), true));
     s3.appendChild(kvRow('Output tokens', fmtNum(r.tokens.output), true));
     s3.appendChild(kvRow('Reasoning (in output)', fmtNum(r.tokens.reasoning), true));
     s3.appendChild(kvRow('Attempts', fmtNum(r.tokens.attempts) + (r.tokens.unknownInput ? ' (' + r.tokens.unknownInput + ' unmeasured)' : ''), true));

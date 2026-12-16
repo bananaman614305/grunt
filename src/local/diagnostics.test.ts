@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { createClient } from '@libsql/client';
 import { ID_PATTERN } from '../registry.js';
 import { DiagnosticsStore } from './diagnostics.js';
+import { aggregateDiagnosticMetrics } from './diagnostic-metrics.js';
 import { diagnosticFetch, diagnosticIdentifier, recordAttemptFailure, sanitizeDiagnosticEvent, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import { Sources, SourceError, preventReplay } from './source.js';
@@ -824,4 +825,356 @@ it('backfills partially metered and multi-late attempts once per response and ex
     unknownInput: 0,
     unknownOutput: 0
   });
+});
+
+it('retains passed user request chains under heavy maintenance churn and reconciles summary with hourly metrics (reconcile-diag-counts-1)', async () => {
+  const hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0), window = { since, until: since + hour };
+  let now = since;
+  const value = await store(undefined, { maxEvents: 1000, maxAgeMs: 24 * hour, now: () => now });
+
+  // Record 200 passed user requests and 11 failed user requests with full start/attempt/finish chains.
+  for (let i = 0; i < 200; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 1_000 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 100, outputTokens: 20 }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 50 }));
+  }
+  for (let i = 0; i < 11; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 2_000 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'failed', errorCode: 'upstream' }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'failed', errorCode: 'upstream', durationMs: 80 }));
+  }
+  await value.flush();
+
+  // Record failed maintenance and setup probes plus 2,000 skipped maintenance checks (4,000+ rows).
+  for (let i = 0; i < 28; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 3_000 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'failed', errorCode: 'upstream' }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: 'probe', outcome: 'failed', errorCode: 'upstream' }));
+  }
+  for (let i = 0; i < 5; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 4_000 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'setup', outcome: undefined }));
+    value.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', errorCode: 'upstream' }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', errorCode: 'upstream' }));
+  }
+  for (let i = 0; i < 2000; i++) {
+    const requestId = randomUUID(), at = since + 5_000 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+    if (i % 200 === 199) await value.flush();
+  }
+  await value.flush();
+  now = window.until;
+
+  // Paginate all retained events to verify every user chain survived pruning.
+  const retained: DiagnosticEvent[] = [];
+  let after: string | undefined;
+  for (;;) {
+    const page = await value.list({ after, limit: 500 });
+    retained.push(...page.events);
+    if (page.events.length < 500 || !page.nextCursor) break;
+    after = page.nextCursor;
+  }
+  expect(retained).toHaveLength(1000);
+  expect(retained.filter(row => row.kind === 'user' && row.type === 'request.start')).toHaveLength(211);
+  expect(retained.filter(row => row.kind === 'user' && row.type === 'request.finish' && row.outcome === 'passed')).toHaveLength(200);
+  expect(retained.filter(row => row.kind === 'user' && row.type === 'request.finish' && row.outcome === 'failed')).toHaveLength(11);
+
+  const metrics = await value.metrics(window);
+  const summary = await value.summary({ since });
+  const aggregated = aggregateDiagnosticMetrics(metrics);
+
+  expect(summary.requests).toEqual({ total: 211, succeeded: 200, failed: 11, cancelled: 0 });
+  expect(summary.attempts).toMatchObject({ total: 211, succeeded: 200, failed: 11, cancelled: 0, inputTokens: 20000, outputTokens: 4000 });
+  expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 211, succeeded: 200, failed: 11 })]);
+  expect(aggregated.totals).toMatchObject({
+    requests: 211, requestsPassed: 200, requestsFailed: 11, requestsCancelled: 0,
+    attempts: 211, succeeded: 200, failed: 11, cancelled: 0, failovers: 0
+  });
+  expect(buildRecoveryAudit(retained, window, metrics)).toMatchObject({
+    passed: 200, classified: 200, failed: 11, classifiedFailures: 11, countsMatch: true
+  });
+});
+
+it('upgrades pre-existing diagnostics.db indexes and protects user lifecycle chains under incident saturation', async () => {
+  const path = await directory(), at = Date.UTC(2026, 11, 15, 12);
+  // Seed a pre-upgrade SQLite database with the old non-user-scoped lifecycle and eviction indexes.
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  try {
+    await db.executeMultiple(`
+      CREATE TABLE diagnostic_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+        at INTEGER NOT NULL, request_id TEXT NOT NULL, source TEXT, type TEXT NOT NULL, outcome TEXT, data TEXT NOT NULL,
+        incident INTEGER NOT NULL DEFAULT 0);
+      CREATE INDEX diagnostic_events_request_lifecycle ON diagnostic_events(seq) WHERE type IN ('request.start','request.finish');
+      CREATE INDEX diagnostic_events_eviction ON diagnostic_events(CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END,seq);
+    `);
+    const olderIncidents = Array.from({ length: 50 }, (_, i) =>
+      event({ at: at - 10_000 + i, kind: 'maintenance', type: 'request.finish', outcome: 'failed', source: 'probe' })
+    );
+    await db.batch(olderIncidents.map(row => ({
+      sql: 'INSERT INTO diagnostic_events(id,at,request_id,source,type,outcome,data,incident) VALUES(?,?,?,?,?,?,?,1)',
+      args: [row.id, row.at, row.requestId, row.source ?? null, row.type, row.outcome ?? null, JSON.stringify(row)]
+    })), 'write');
+  } finally { db.close(); }
+  await chmod(join(path, 'diagnostics.db'), 0o600);
+
+  const value = await store(path, { maxEvents: 60, now: () => at });
+  expect(value.health().available).toBe(true);
+
+  const checkDb = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  try {
+    const indexes = (await checkDb.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='diagnostic_events'"))
+      .rows.map(row => String(row.name));
+    expect(indexes).toContain('diagnostic_events_user_request_lifecycle');
+    expect(indexes).toContain('diagnostic_events_maintenance_skipped');
+    expect(indexes).toContain('diagnostic_events_eviction');
+    expect(indexes).not.toContain('diagnostic_events_request_lifecycle');
+    expect(indexes).not.toContain('diagnostic_events_eviction_v2');
+  } finally { checkDb.close(); }
+
+  // With maxEvents=60 (lifecycleReserve=6, attemptReserve=6) and 50 existing incident rows,
+  // 3 complete user chains (6 request markers + 6 attempt markers) must survive 200 skipped maintenance checks.
+  const userIds: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID();
+    userIds.push(requestId);
+    value.record(event({ at: at + i, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at: at + i, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at: at + i, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+    value.record(event({ at: at + i, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+  }
+  await value.flush();
+  for (let i = 0; i < 200; i++) {
+    const requestId = randomUUID();
+    value.record(event({ at: at + 100 + i, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at: at + 100 + i, requestId, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+  }
+  await value.flush();
+
+  const events = (await value.list({ limit: 500 })).events;
+  expect(events).toHaveLength(60);
+  for (const requestId of userIds) {
+    expect(events.filter(row => row.requestId === requestId).map(row => row.type))
+      .toEqual(['request.start', 'attempt.start', 'attempt.finish', 'request.finish']);
+  }
+});
+
+it('keeps successful maintenance probe traces intact while evicting skipped maintenance probes first', async () => {
+  const hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  let now = since;
+  const value = await store(undefined, { maxEvents: 100, maxAgeMs: 24 * hour, now: () => now });
+
+  // Record a complete 4-event successful maintenance probe plus 10 passed user chains (44 rows total).
+  const probeReq = randomUUID(), probeAttempt = randomUUID();
+  value.record(event({ at: since + 100, requestId: probeReq, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+  value.record(event({ at: since + 101, requestId: probeReq, attemptId: probeAttempt, type: 'attempt.start', kind: 'maintenance', source: 'probe', outcome: undefined }));
+  value.record(event({ at: since + 102, requestId: probeReq, attemptId: probeAttempt, type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ at: since + 103, requestId: probeReq, type: 'request.finish', kind: 'maintenance', source: 'probe', outcome: 'passed', durationMs: 20 }));
+  for (let i = 0; i < 10; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID();
+    value.record(event({ at: since + 200 + i, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at: since + 200 + i, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at: since + 200 + i, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+    value.record(event({ at: since + 200 + i, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+  }
+  await value.flush();
+
+  // Flood with 500 skipped maintenance probes (1,000 rows) under maxEvents=100.
+  for (let i = 0; i < 500; i++) {
+    const requestId = randomUUID();
+    value.record(event({ at: since + 1_000 + i, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at: since + 1_000 + i, requestId, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+    if (i % 100 === 99) await value.flush();
+  }
+  await value.flush();
+  now = since + hour;
+
+  const probeTrace = (await value.trace(probeReq)).events;
+  expect(probeTrace.map(row => row.type)).toEqual(['request.start', 'attempt.start', 'attempt.finish', 'request.finish']);
+  const retained = (await value.list({ limit: 500 })).events;
+  expect(retained).toHaveLength(100);
+  expect(retained.filter(row => row.kind === 'user' && row.type === 'request.finish')).toHaveLength(10);
+});
+
+it('reconciles summary counts from hourly rollups after upgrading a database already pruned by main (reconcile-diag-counts-1)', async () => {
+  const path = await directory(), hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  let now = since;
+
+  // Populate a database with 362 passed + 11 failed user chains, 28 failed maintenance, 5 failed setup,
+  // and 600 skipped maintenance checks, then simulate main's old pruning that evicted user passes.
+  const seeded = await store(path, { maxEvents: 10_000, maxAgeMs: 24 * hour, now: () => now });
+  for (let i = 0; i < 362; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 1_000 + i;
+    seeded.record(event({ at, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 100, outputTokens: 20 }));
+    seeded.record(event({ at, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 40 }));
+    if (i % 100 === 99) await seeded.flush();
+  }
+  for (let i = 0; i < 11; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 2_000 + i;
+    seeded.record(event({ at, requestId, type: 'request.start', kind: 'user', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'failed', errorCode: 'upstream' }));
+    seeded.record(event({ at, requestId, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'failed', errorCode: 'upstream', durationMs: 70 }));
+  }
+  for (let i = 0; i < 28; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 3_000 + i;
+    seeded.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'maintenance', source: 'probe', outcome: 'failed', errorCode: 'upstream' }));
+    seeded.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: 'probe', outcome: 'failed', errorCode: 'upstream' }));
+  }
+  for (let i = 0; i < 5; i++) {
+    const requestId = randomUUID(), attemptId = randomUUID(), at = since + 4_000 + i;
+    seeded.record(event({ at, requestId, type: 'request.start', kind: 'setup', outcome: undefined }));
+    seeded.record(event({ at, requestId, attemptId, type: 'attempt.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', errorCode: 'upstream' }));
+    seeded.record(event({ at, requestId, type: 'request.finish', kind: 'setup', source: 'setup-src', outcome: 'failed', errorCode: 'upstream' }));
+  }
+  for (let i = 0; i < 600; i++) {
+    const requestId = randomUUID(), at = since + 5_000 + i;
+    seeded.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    seeded.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+    if (i % 100 === 99) await seeded.flush();
+  }
+  await seeded.close();
+
+  // Apply main's old non-user-scoped prune (maxEvents=500, lifecycleReserve=50, attemptReserve=50)
+  // so every passed user request.finish and most passed user attempt.finish rows are gone before upgrade.
+  const rawDb = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  try {
+    await rawDb.execute({
+      sql: `DELETE FROM diagnostic_events WHERE seq IN (
+        SELECT seq FROM diagnostic_events WHERE seq NOT IN (
+          SELECT seq FROM diagnostic_events WHERE type IN ('request.start','request.finish') ORDER BY seq DESC LIMIT 50
+        )
+        AND seq NOT IN (
+          SELECT seq FROM diagnostic_events WHERE type IN ('attempt.start','attempt.finish')
+            AND CASE WHEN json_valid(data) THEN json_extract(data,'$.kind')='user' AND json_extract(data,'$.attemptId') IS NOT NULL END
+          ORDER BY seq DESC LIMIT 50
+        )
+        ORDER BY CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END, seq
+        LIMIT max(0,(SELECT count(*) FROM diagnostic_events)-500)
+      )`,
+      args: []
+    });
+    const remainingUserPassed = Number((await rawDb.execute(
+      "SELECT count(*) AS count FROM diagnostic_events WHERE type='request.finish' AND outcome='passed' AND json_extract(data,'$.kind')='user'"
+    )).rows[0]?.count);
+    expect(remainingUserPassed).toBe(0);
+  } finally { rawDb.close(); }
+
+  // Reopen the already-pruned database on the upgraded store and verify summary matches hourly metrics
+  // for hour-aligned, default 24h rolling (starting inside the first hour with all events inside), and
+  // mid-hour windows that cannot recover exact boundary counts.
+  now = since + 24 * hour + 500;
+  const upgraded = await store(path, { maxEvents: 500, maxAgeMs: 48 * hour, now: () => now });
+  const summaryAligned = await upgraded.summary({ since });
+  const summaryDefaultRolling = await upgraded.summary();
+  for (const summary of [summaryAligned, summaryDefaultRolling]) {
+    expect(summary.requests).toEqual({ total: 373, succeeded: 362, failed: 11, cancelled: 0 });
+    expect(summary.attempts).toMatchObject({ total: 373, succeeded: 362, failed: 11, cancelled: 0, inputTokens: 36200, outputTokens: 7240 });
+    expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 373, succeeded: 362, failed: 11 })]);
+    expect(summary.coverage).toEqual({ complete: true, incompleteBoundaryHours: false, overflowHours: false });
+  }
+  const summaryMidBoundary = await upgraded.summary({ since: since + 1_500 });
+  expect(summaryMidBoundary.coverage).toEqual({ complete: false, incompleteBoundaryHours: true, overflowHours: false });
+});
+
+it('uses retained raw rows for hours with hourly metric series overflow and surfaces the coverage gap', async () => {
+  const hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  let now = since;
+  const value = await store(undefined, { maxEvents: 100, maxAgeMs: 24 * hour, now: () => now });
+
+  // Saturate the 256 hourly series cap with skipped maintenance probes on distinct sources so later events overflow.
+  for (let i = 0; i < 270; i++) {
+    const requestId = randomUUID(), at = since + 100 + i;
+    value.record(event({ at, requestId, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at, requestId, type: 'request.finish', kind: 'maintenance', source: `probe-${i}`, outcome: 'skipped' }));
+    if (i % 50 === 49) await value.flush();
+  }
+  const userReq = randomUUID(), userAttempt = randomUUID();
+  value.record(event({ at: since + 2_000, requestId: userReq, type: 'request.start', kind: 'user', outcome: undefined }));
+  value.record(event({ at: since + 2_000, requestId: userReq, attemptId: userAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+  value.record(event({ at: since + 2_001, requestId: userReq, attemptId: userAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+  value.record(event({ at: since + 2_002, requestId: userReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 25 }));
+  await value.flush();
+  now = since + 30 * 60_000;
+
+  const metrics = await value.metrics({ since, until: now });
+  expect(metrics.coverage.overflowEvents).toBeGreaterThan(0);
+
+  const summary = await value.summary({ since });
+  expect(summary.requests).toEqual({ total: 1, succeeded: 1, failed: 0, cancelled: 0 });
+  expect(summary.attempts).toMatchObject({ total: 1, succeeded: 1, failed: 0, cancelled: 0, inputTokens: 10, outputTokens: 2 });
+  expect(summary.providers).toEqual([expect.objectContaining({ source: 'kilo', total: 1, succeeded: 1 })]);
+  expect(summary.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: true });
+});
+
+it('preserves and deduplicates retained pre-metrics events in a pruned partial hour and marks coverage incomplete', async () => {
+  const path = await directory(), hour = 3_600_000, since = Date.UTC(2026, 11, 15, 0);
+  // Seed a pre-metrics journal containing a legacy user request/attempt before metric rollups existed.
+  const legacyReq = randomUUID(), legacyAttempt = randomUUID();
+  const legacyEvents = [
+    event({ at: since + 1_000, requestId: legacyReq, type: 'request.start', kind: 'user', outcome: undefined }),
+    event({ at: since + 1_000, requestId: legacyReq, attemptId: legacyAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }),
+    event({ at: since + 1_001, requestId: legacyReq, attemptId: legacyAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 50, outputTokens: 10 }),
+    event({ at: since + 1_002, requestId: legacyReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 20 })
+  ];
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  try {
+    await db.execute(`CREATE TABLE diagnostic_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+      at INTEGER NOT NULL, request_id TEXT NOT NULL, source TEXT, type TEXT NOT NULL, outcome TEXT, data TEXT NOT NULL)`);
+    await db.batch(legacyEvents.map(row => ({
+      sql: 'INSERT INTO diagnostic_events(id,at,request_id,source,type,outcome,data) VALUES(?,?,?,?,?,?,?)',
+      args: [row.id, row.at, row.requestId, row.source ?? null, row.type, row.outcome ?? null, JSON.stringify(row)]
+    })), 'write');
+  } finally { db.close(); }
+  await chmod(join(path, 'diagnostics.db'), 0o600);
+
+  // Open after metrics start (started_at = since + 1_500), record a newer user request and skipped probe churn
+  // so pruning occurs in the same hour.
+  let now = since + 1_500;
+  const value = await store(path, { maxEvents: 40, maxAgeMs: 48 * hour, now: () => now });
+  const newerReq = randomUUID(), newerAttempt = randomUUID();
+  value.record(event({ at: since + 2_000, requestId: newerReq, type: 'request.start', kind: 'user', outcome: undefined }));
+  value.record(event({ at: since + 2_000, requestId: newerReq, attemptId: newerAttempt, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+  value.record(event({ at: since + 2_001, requestId: newerReq, attemptId: newerAttempt, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 70, outputTokens: 15 }));
+  value.record(event({ at: since + 2_002, requestId: newerReq, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 30 }));
+  for (let i = 0; i < 60; i++) {
+    const rid = randomUUID();
+    value.record(event({ at: since + 3_000 + i, requestId: rid, type: 'request.start', kind: 'maintenance', outcome: undefined }));
+    value.record(event({ at: since + 3_000 + i, requestId: rid, type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'skipped' }));
+  }
+  await value.flush();
+
+  // Default rolling window starts at since + 500 (inside the partial hour, with both legacy and newer events inside).
+  now = since + 24 * hour + 500;
+  const rolling = await value.summary();
+  expect(rolling.requests).toEqual({ total: 2, succeeded: 2, failed: 0, cancelled: 0 });
+  expect(rolling.attempts).toMatchObject({ total: 2, succeeded: 2, failed: 0, inputTokens: 120, outputTokens: 25 });
+  expect(rolling.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: false });
+
+  // After normal pruning evicts every pre-metrics row, the same rolling window reaching before started_at
+  // must still report coverage.complete: false.
+  now = since + 2_500;
+  for (let i = 0; i < 45; i++) {
+    const rid = randomUUID(), aid = randomUUID();
+    value.record(event({ at: since + 2_100 + i, requestId: rid, type: 'request.start', kind: 'user', outcome: undefined }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, attemptId: aid, type: 'attempt.start', kind: 'user', source: 'kilo', outcome: undefined }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, attemptId: aid, type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+    value.record(event({ at: since + 2_100 + i, requestId: rid, type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed' }));
+  }
+  await value.flush();
+  const retainedAfterEviction = (await value.list({ limit: 500 })).events;
+  expect(retainedAfterEviction.some(row => row.requestId === legacyReq)).toBe(false);
+
+  now = since + 24 * hour + 500;
+  const afterEviction = await value.summary();
+  expect(afterEviction.requests).toEqual({ total: 46, succeeded: 46, failed: 0, cancelled: 0 });
+  expect(afterEviction.coverage).toEqual({ complete: false, incompleteBoundaryHours: false, overflowHours: false });
 });
