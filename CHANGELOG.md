@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.89 — 2026-12-15
+
+- Show recoverable Grunt failovers as amber warnings in Pi instead of red errors while keeping red errors strictly for terminal failures that stop Grunt, with `resumeSteer` gating for partial-output aborts (#605).
+- Reserve recovery backup budget so a single slow attempt cannot starve fallback routes, bound pre-commit tool stalls, recheck cooldowns, and align automatic legacy fallback eligibility (#604).
+- Keep passed user diagnostic events from being evicted by maintenance churn, reconcile diagnostic summary counts with hourly metric rollups (preserving pre-metrics events and marking pruned pre-metrics hours incomplete), and align dashboard spend and cache reporting coverage including the route inspector denominator (#603).
+- Respect `declarative.catalogModel` in registry drift checks so catalog-resolved routes are not false-evicted (#602).
+
 ## 0.10.88 — 2026-12-14
 
 - Replay multi-turn conversation history in OpenCode over `/chat/completions` using shared marker expansion, failing fast on unsupported endpoints or replay misses so Grunt fails over cleanly without context loss (#600).
