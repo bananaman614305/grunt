@@ -4062,7 +4062,7 @@ it('Pi skips registerProvider when GRUNT_PI_RESUME_STEER=0 and blocks partial-ou
   expect(fallback.sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it('Pi blocks native auto-retry after mid-stream partial output on Grunt', async () => {
+it.skipIf(!hasPi)('Pi blocks native auto-retry after mid-stream partial output on Grunt', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-partial-noretry-'));
   const sessionDir = join(dir, 'sessions');
   let requests = 0;
