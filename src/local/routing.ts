@@ -1183,10 +1183,9 @@ export class StickyRouter {
           };
           const unroutedBlockReason = (candidate: Source, backupRegistry: Registry) => {
             const id = candidate.id;
-            if (this.options.disabled?.has(id)) return 'disabled';
             if (routedRequest.piSession && !(this.listed(id) && this.gateEligibleForDispatch(id))) return 'request_refused';
             if (this.registered(id, backupRegistry)) {
-              return this.evaluateRouteEligibility(candidate, routedRequest, backupRegistry, routedTextRequest, checkInput, sizeRefused.has(id));
+              return this.evaluateRouteEligibility(candidate, routedRequest, backupRegistry, routedTextRequest, checkInput);
             }
             const imageUnsupported = routedTextRequest !== routedRequest && !this.supportsInput(id, true);
             if (imageUnsupported && !routedTextRequest) return 'input_unsupported';
@@ -1199,7 +1198,8 @@ export class StickyRouter {
             if (otherSources.some(candidate => !attempted.has(candidate.id) && !blockReason(candidate, backupRegistry) && backupAvailable(candidate.id))) {
               return true;
             }
-            return unroutedSources.some(candidate => !attempted.has(candidate.id) && !unroutedBlockReason(candidate, backupRegistry) && backupAvailable(candidate.id));
+            // The automatic fallback chain dispatches unrouted routes without consulting cached availability probes.
+            return unroutedSources.some(candidate => !attempted.has(candidate.id) && !unroutedBlockReason(candidate, backupRegistry));
           };
           const nextBackupEligibleAt = (): number | undefined => {
             if (hasOpaqueFallback) return undefined;
@@ -1208,23 +1208,24 @@ export class StickyRouter {
             let earliest = Infinity;
             const inspect = (candidate: Source, routed: boolean) => {
               const id = candidate.id;
-              if (attempted.has(id) || !backupAvailable(id)) return;
+              if (attempted.has(id) || (routed && !backupAvailable(id))) return;
               const blocked = routed ? blockReason(candidate, backupRegistry) : unroutedBlockReason(candidate, backupRegistry);
               if (!blocked) {
                 earliest = Math.min(earliest, now + 1);
                 return;
               }
               if (blocked === 'cooldown') {
-                if (routed) {
+                const registered = routed || this.registered(id, backupRegistry);
+                if (registered) {
                   const adapter = backupRegistry.adapters.find(entry => entry.id === id);
                   if (adapter && !this.gateEligible(adapter, backupRegistry)) return;
                 }
-                const hold = this.cooldown(id, workload);
+                const hold = registered ? this.cooldown(id, workload) : undefined;
                 if (hold && hold.until === Infinity) return;
                 const holdUntil = hold && hold.until > now ? hold.until : 0;
-                const local = candidate.localLimit?.() ?? observation.activeLocalLimit(id);
+                const local = candidate.localLimit?.() ?? (routed ? observation.activeLocalLimit(id) : undefined);
                 const localUntil = local?.retryAt !== undefined && local.retryAt > now ? local.retryAt : 0;
-                const missUntil = this.gateMissUntil(id);
+                const missUntil = registered ? this.gateMissUntil(id) : 0;
                 const readyAt = Math.max(holdUntil, localUntil, missUntil > now ? missUntil : 0);
                 if (readyAt > now && Number.isFinite(readyAt)) earliest = Math.min(earliest, readyAt);
                 return;
