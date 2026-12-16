@@ -1,16 +1,21 @@
 import { appendFileSync } from 'node:fs';
 import type * as NodeFs from 'node:fs';
-import { chmod, link, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { chmod, link, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir, userInfo } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  defaultLockDirectoryCandidates,
+  ensureLockDirectory,
   ensurePrivateDirectory,
   ensurePrivateSqliteFile,
   readPrivateFile,
   readPrivateJson,
-  removeGroupWrite
+  removeGroupWrite,
+  serializePrivateFile,
+  writePrivateFileAtomic
 } from './private-file.js';
+import setupVitestLockDir from '../test-lock-setup.js';
 import {
   readPrivateJsonSync,
   syncDirectory,
@@ -128,4 +133,221 @@ it('caps synchronous private JSON reads at maxBytes + 1 when a file grows after 
     .toThrow('overgrown-private-json');
   expect(grew).toBe(true);
   expect(fsHooks.bytesReadTotal).toBe(maxBytes + 1);
+});
+
+it('falls back past existing 0700 lock directories that fail writability probes', async () => {
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-fallback-'));
+  const primary = join(root, 'primary');
+  const secondary = join(root, 'secondary');
+  await mkdir(primary, { mode: 0o700 });
+  await mkdir(secondary, { mode: 0o700 });
+  if (process.platform !== 'win32') {
+    await chmod(primary, 0o700);
+    await chmod(secondary, 0o700);
+  }
+  const canonicalPrimary = await realpath(primary);
+  const canonicalSecondary = await realpath(secondary);
+
+  for (const code of ['EROFS', 'EACCES'] as const) {
+    const probed: string[] = [];
+    const selected = await ensureLockDirectory({
+      env: {},
+      candidates: [primary, secondary],
+      probeWritable: async dir => {
+        probed.push(await realpath(dir));
+        if (await realpath(dir) === canonicalPrimary) {
+          throw Object.assign(new Error(`${code}: read-only lock directory`), { code });
+        }
+      }
+    });
+    expect(selected).toBe(canonicalSecondary);
+    expect(probed).toEqual([canonicalPrimary, canonicalSecondary]);
+  }
+
+  await expect(ensureLockDirectory({
+    env: {},
+    candidates: [primary, secondary],
+    probeWritable: async () => {
+      throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+    }
+  })).rejects.toThrow('Could not prepare private file lock directory');
+});
+
+it('honors a valid absolute GRUNT_PRIVATE_FILE_LOCK_DIR override, handles concurrent probes, and fails closed on unsafe overrides', async () => {
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-override-'));
+  const overrideDir = join(root, 'locks');
+  const fallbackDir = join(root, 'fallback');
+  await mkdir(overrideDir, { mode: 0o700 });
+  await mkdir(fallbackDir, { mode: 0o700 });
+  if (process.platform !== 'win32') {
+    await chmod(overrideDir, 0o700);
+    await chmod(fallbackDir, 0o700);
+  }
+
+  expect(await ensureLockDirectory({ env: { GRUNT_PRIVATE_FILE_LOCK_DIR: overrideDir } }))
+    .toBe(await realpath(overrideDir));
+  expect(await readdir(overrideDir)).toEqual([]);
+
+  // Concurrent private-file operations use unique O_EXCL probes and direct stripes into the override directory.
+  const previousLockDir = process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+  process.env.GRUNT_PRIVATE_FILE_LOCK_DIR = overrideDir;
+  try {
+    const targetA = join(root, 'a.json');
+    const targetB = join(root, 'b.json');
+    await Promise.all([
+      writePrivateFileAtomic(targetA, '{"a":1}'),
+      writePrivateFileAtomic(targetB, '{"b":2}'),
+      serializePrivateFile(targetA, async () => 'ok')
+    ]);
+  } finally {
+    if (previousLockDir === undefined) delete process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+    else process.env.GRUNT_PRIVATE_FILE_LOCK_DIR = previousLockDir;
+  }
+  const entries = await readdir(overrideDir);
+  expect(entries.some(name => name.endsWith('.lock.db'))).toBe(true);
+  expect(entries.some(name => name.startsWith('.probe-'))).toBe(false);
+
+  // Explicitly empty override fails closed without falling back.
+  await expect(ensureLockDirectory({
+    env: { GRUNT_PRIVATE_FILE_LOCK_DIR: '' },
+    candidates: [fallbackDir]
+  })).rejects.toThrow('Could not prepare private file lock directory');
+
+  // Relative path fails closed without falling back.
+  await expect(ensureLockDirectory({
+    env: { GRUNT_PRIVATE_FILE_LOCK_DIR: 'relative-locks' },
+    candidates: [fallbackDir]
+  })).rejects.toThrow('Could not prepare private file lock directory');
+
+  // Symlink (with or without trailing separator), dot-segment, and symlink-traversal
+  // paths like link/../locks fail closed before normalizing or creating any directory.
+  const symlinkDir = join(root, 'lock-link');
+  await symlink(overrideDir, symlinkDir);
+  const siblingTarget = join(root, 'escaped-locks');
+  for (const badLink of [
+    symlinkDir,
+    `${symlinkDir}${sep}`,
+    `${symlinkDir}${sep}.`,
+    `${symlinkDir}${sep}..${sep}locks`,
+    `${symlinkDir}${sep}..${sep}escaped-locks`
+  ]) {
+    await expect(ensureLockDirectory({
+      env: { GRUNT_PRIVATE_FILE_LOCK_DIR: badLink },
+      candidates: [fallbackDir]
+    })).rejects.toThrow('Could not prepare private file lock directory');
+  }
+  await expect(stat(siblingTarget)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  // Group/world-accessible directory fails closed without falling back.
+  if (process.platform !== 'win32') {
+    const sharedDir = join(root, 'shared-locks');
+    await mkdir(sharedDir, { mode: 0o755 });
+    await chmod(sharedDir, 0o755);
+    await expect(ensureLockDirectory({
+      env: { GRUNT_PRIVATE_FILE_LOCK_DIR: sharedDir },
+      candidates: [fallbackDir]
+    })).rejects.toThrow('Could not prepare private file lock directory');
+  }
+
+  // Unwritable override fails closed without falling back to candidates.
+  await expect(ensureLockDirectory({
+    env: { GRUNT_PRIVATE_FILE_LOCK_DIR: overrideDir },
+    candidates: [fallbackDir],
+    probeWritable: async dir => {
+      if (await realpath(dir) === await realpath(overrideDir)) {
+        throw Object.assign(new Error('EROFS'), { code: 'EROFS' });
+      }
+    }
+  })).rejects.toThrow('Could not prepare private file lock directory');
+});
+
+it('keeps default lock candidates independent of HOME, XDG_RUNTIME_DIR, and TMPDIR for host-fixed paths', async () => {
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-env-'));
+  const prevHome = process.env.HOME;
+  const prevXdg = process.env.XDG_RUNTIME_DIR;
+  const prevTmp = process.env.TMPDIR;
+  process.env.HOME = join(root, 'fake-home');
+  process.env.XDG_RUNTIME_DIR = join(root, 'fake-xdg');
+  process.env.TMPDIR = join(root, 'fake-tmp');
+  try {
+    const candidates = defaultLockDirectoryCandidates();
+    const osHome = userInfo().homedir;
+    const expectedHome = process.platform === 'win32'
+      ? join(osHome, 'AppData', 'Local', 'usegrunt-private-file-locks')
+      : join(osHome, '.cache', 'usegrunt-private-file-locks');
+    expect(candidates[0]).toBe(expectedHome);
+    if (process.platform !== 'win32') {
+      expect(candidates[1]).toBe(join('/tmp', `usegrunt-private-file-locks-${process.getuid?.() ?? 'user'}`));
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevXdg === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = prevXdg;
+    if (prevTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmp;
+  }
+});
+
+it('isolates Vitest runs via globalSetup and preserves a caller-provided GRUNT_PRIVATE_FILE_LOCK_DIR', async () => {
+  // Verify Vitest globalSetup populated GRUNT_PRIVATE_FILE_LOCK_DIR for this test worker.
+  const activeLockDir = process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+  expect(activeLockDir).toBeTruthy();
+  expect((await stat(activeLockDir!)).isDirectory()).toBe(true);
+
+  root = await mkdtemp(join(resolve(tmpdir()), 'vitest-lock-setup-'));
+  const callerDir = join(root, 'caller-locks');
+  await mkdir(callerDir, { mode: 0o700 });
+
+  const previous = process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+  try {
+    // When unset, setup creates a 0700 temp dir and teardown cleans it up.
+    delete process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+    const teardown = await setupVitestLockDir();
+    const createdDir = process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+    expect(createdDir).toBeTruthy();
+    expect(typeof teardown).toBe('function');
+    const createdStat = await stat(createdDir!);
+    expect(createdStat.isDirectory()).toBe(true);
+    if (process.platform !== 'win32') {
+      expect(createdStat.mode & 0o777).toBe(0o700);
+    }
+    await teardown?.();
+    expect(process.env.GRUNT_PRIVATE_FILE_LOCK_DIR).toBeUndefined();
+    await expect(stat(createdDir!)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // When already set (including explicitly empty), setup leaves the caller's value untouched.
+    for (const preset of [callerDir, ''] as const) {
+      process.env.GRUNT_PRIVATE_FILE_LOCK_DIR = preset;
+      const noopTeardown = await setupVitestLockDir();
+      expect(noopTeardown).toBeUndefined();
+      expect(process.env.GRUNT_PRIVATE_FILE_LOCK_DIR).toBe(preset);
+    }
+    expect((await stat(callerDir)).isDirectory()).toBe(true);
+
+    // With a writable relative TMPDIR, setup still exports an absolute override accepted by ensureLockDirectory.
+    const relTmpBase = join(root, 'rel-tmp');
+    await mkdir(relTmpBase, { mode: 0o700 });
+    const prevTmpDir = process.env.TMPDIR;
+    const prevTmp = process.env.TMP;
+    const prevTemp = process.env.TEMP;
+    delete process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+    const relTmpPath = relative(process.cwd(), relTmpBase);
+    process.env.TMPDIR = relTmpPath;
+    process.env.TMP = relTmpPath;
+    process.env.TEMP = relTmpPath;
+    let relTeardown: (() => Promise<void>) | void;
+    try {
+      relTeardown = await setupVitestLockDir();
+      const createdFromRelTmp = process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+      expect(createdFromRelTmp).toBeTruthy();
+      expect(isAbsolute(createdFromRelTmp!)).toBe(true);
+      expect(await ensureLockDirectory()).toBe(await realpath(createdFromRelTmp!));
+    } finally {
+      await relTeardown?.();
+      if (prevTmpDir === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmpDir;
+      if (prevTmp === undefined) delete process.env.TMP; else process.env.TMP = prevTmp;
+      if (prevTemp === undefined) delete process.env.TEMP; else process.env.TEMP = prevTemp;
+    }
+  } finally {
+    if (previous === undefined) delete process.env.GRUNT_PRIVATE_FILE_LOCK_DIR;
+    else process.env.GRUNT_PRIVATE_FILE_LOCK_DIR = previous;
+  }
 });

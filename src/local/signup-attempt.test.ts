@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import type { OpenClientSessionOptions, SquireClientSession } from '@trusty-squire/mcp/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -42,7 +43,7 @@ const sessions: SetupSession[] = [];
 const originalOpenCodeConfig = process.env.OPENCODE_CONFIG;
 
 async function tempDir(prefix = 'grunt-signup-attempt-'): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const dir = await mkdtemp(join(resolve(tmpdir()), prefix));
   directories.push(dir);
   return dir;
 }
@@ -1615,10 +1616,178 @@ describe('SignupAttempt unified lifecycle owner', () => {
       }, process.argv[1]);
       process.stdout.write('written\\n');
     `;
+    const holdProgram = `
+      import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath } from ${JSON.stringify(beatapiModule)};
+      import { serializePrivateFile } from ${JSON.stringify(privateFileModule)};
+      import { writeFile, rename } from 'node:fs/promises';
+      const dir = process.argv[1];
+      const file = beatapiGrantPath(dir);
+      await serializePrivateFile(file, async () => {
+        process.stdout.write('locked\\n');
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const tmp = file + '.child.tmp';
+        await writeFile(tmp, JSON.stringify({
+          version: 1,
+          base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_zyxwvutsrqponmlk',
+          token: 'child-locked-newer-token',
+          upstream_origin: BEATAPI_ORIGIN,
+          model: BEATAPI_MODEL,
+          verified_at: new Date().toISOString(),
+          free_account_verified: true,
+          lifetime_paid: 0,
+          payment_method_present: false,
+          auto_recharge: false,
+          credit_provenance: 'signup',
+          baseline_balance: 2
+        }), { mode: 0o600 });
+        await rename(tmp, file);
+      });
+    `;
 
-    // Case 1: Parent holds cross-process lock, spawns child writer with DIFFERENT
-    // XDG_RUNTIME_DIR / HOME / TMPDIR (must STILL block on the exact same canonical receipt lock),
-    // then parent deletes old file under the lock; child acquires the lock next and saves the newer grant.
+    // On Linux with a working bwrap sandbox, run both cross-process cases inside an
+    // isolated filesystem with GRUNT_PRIVATE_FILE_LOCK_DIR unset so production lock
+    // selection (not Vitest's test override) is exercised across differing HOME /
+    // XDG_RUNTIME_DIR / TMPDIR without touching ~/.cache/usegrunt-private-file-locks.
+    const backend = await sandbox.detectSandboxBackend();
+    if (backend?.kind === 'bwrap') {
+      const checkoutRoot = await realpath(process.cwd());
+      const repoRoot = await realpath(fileURLToPath(new URL('../..', import.meta.url)));
+      const roBindRoots = [...new Set([checkoutRoot, repoRoot])];
+      const probeArgs = ['--ro-bind', '/', '/', '--tmpfs', '/tmp'];
+      for (const bindRoot of roBindRoots) probeArgs.push('--ro-bind', bindRoot, bindRoot);
+      probeArgs.push('--chdir', checkoutRoot, '--dev', '/dev', '--proc', '/proc', '--', process.execPath, '-e', '');
+      const bwrapWorks = await new Promise<boolean>(resolveProbe => {
+        const probe = spawn(backend.binary, probeArgs, { stdio: ['ignore', 'ignore', 'ignore'], cwd: checkoutRoot });
+        probe.once('error', () => resolveProbe(false));
+        probe.once('exit', code => resolveProbe(code === 0));
+      });
+      if (bwrapWorks) {
+        const workRoot = await realpath(await tempDir('grunt-beatapi-iso-'));
+        const isoConfigDir = join(workRoot, 'config');
+        const parentHomeDir = join(workRoot, 'parent-home');
+        const parentRuntimeDir = join(workRoot, 'parent-xdg');
+        const parentTmpDir = join(workRoot, 'parent-tmp');
+        const childHomeDir = join(workRoot, 'child-home');
+        const childRuntimeDir = join(workRoot, 'child-xdg');
+        const childTmpDir = join(workRoot, 'child-tmp');
+        for (const p of [isoConfigDir, parentHomeDir, parentRuntimeDir, parentTmpDir, childHomeDir, childRuntimeDir, childTmpDir]) {
+          await mkdir(p, { recursive: true, mode: 0o700 });
+        }
+        const driver = `
+          import { spawn } from 'node:child_process';
+          import { once } from 'node:events';
+          import { readFile, rm } from 'node:fs/promises';
+          import { beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from ${JSON.stringify(beatapiModule)};
+          import { ensureLockDirectory, hashFileBuffer, restorePrivateFileIfCurrent, serializePrivateFile } from ${JSON.stringify(privateFileModule)};
+
+          if (process.env.GRUNT_PRIVATE_FILE_LOCK_DIR !== undefined) {
+            throw new Error('expected GRUNT_PRIVATE_FILE_LOCK_DIR to be unset');
+          }
+          const expectedLockDir = \`/tmp/usegrunt-private-file-locks-\${process.getuid?.() ?? 'user'}\`;
+          const selectedLockDir = await ensureLockDirectory();
+          if (selectedLockDir !== expectedLockDir) {
+            throw new Error(\`expected production fallback lock dir \${expectedLockDir}, got \${selectedLockDir}\`);
+          }
+
+          const dir = ${JSON.stringify(isoConfigDir)};
+          const originalGrant = ${JSON.stringify(originalGrant)};
+          await writeBeatAPIGrant(originalGrant, dir);
+          const grantFile = beatapiGrantPath(dir);
+          const originalHash = hashFileBuffer(await readFile(grantFile));
+
+          const childEnv = {
+            ...process.env,
+            XDG_RUNTIME_DIR: ${JSON.stringify(childRuntimeDir)},
+            HOME: ${JSON.stringify(childHomeDir)},
+            TMPDIR: ${JSON.stringify(childTmpDir)}
+          };
+          delete childEnv.GRUNT_PRIVATE_FILE_LOCK_DIR;
+
+          // Case 1: Parent holds production cross-process lock while child has different HOME / XDG_RUNTIME_DIR / TMPDIR.
+          let child;
+          let childDone;
+          await serializePrivateFile(grantFile, async () => {
+            child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', ${JSON.stringify(program)}, dir], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+              cwd: ${JSON.stringify(checkoutRoot)},
+              env: childEnv
+            });
+            childDone = new Promise((resolveDone, reject) => {
+              let out = '';
+              let err = '';
+              child.stdout.on('data', chunk => { out += String(chunk); });
+              child.stderr.on('data', chunk => { err += String(chunk); });
+              child.once('error', reject);
+              child.once('exit', code => code === 0 ? resolveDone(out) : reject(new Error(\`child exit \${code}: \${err}\`)));
+            });
+            await new Promise(resolveWait => setTimeout(resolveWait, 150));
+            if (child.exitCode !== null) throw new Error(\`child exited early with \${child.exitCode}\`);
+            await rm(grantFile, { force: true });
+          });
+          if ((await childDone).trim() !== 'written') throw new Error('expected child to write grant');
+          if ((await readBeatAPIGrant(dir)).token !== 'second-process-newer-token') {
+            throw new Error('expected second-process-newer-token');
+          }
+
+          // Case 2: Child holds production cross-process lock and replaces grant while parent rollback waits.
+          await writeBeatAPIGrant(originalGrant, dir);
+          const holder = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', ${JSON.stringify(holdProgram)}, dir], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            cwd: ${JSON.stringify(checkoutRoot)},
+            env: childEnv
+          });
+          const holderExited = once(holder, 'exit');
+          try {
+            await new Promise((resolveReady, reject) => {
+              holder.stdout.once('data', chunk => String(chunk).includes('locked') ? resolveReady() : reject(new Error(String(chunk))));
+              holder.once('error', reject);
+              holder.once('exit', code => reject(new Error(\`holder exited early: \${code}\`)));
+            });
+            const restored = await restorePrivateFileIfCurrent(grantFile, originalHash, undefined);
+            if (restored !== false) throw new Error(\`expected restored=false, got \${restored}\`);
+            await holderExited;
+            if ((await readBeatAPIGrant(dir)).token !== 'child-locked-newer-token') {
+              throw new Error('expected child-locked-newer-token');
+            }
+          } finally {
+            if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+          }
+        `;
+        const parentEnv = {
+          ...process.env,
+          XDG_RUNTIME_DIR: parentRuntimeDir,
+          HOME: parentHomeDir,
+          TMPDIR: parentTmpDir
+        };
+        delete parentEnv.GRUNT_PRIVATE_FILE_LOCK_DIR;
+        const bwrapArgs = ['--ro-bind', '/', '/', '--tmpfs', '/tmp'];
+        for (const bindRoot of roBindRoots) bwrapArgs.push('--ro-bind', bindRoot, bindRoot);
+        bwrapArgs.push(
+          '--bind', workRoot, workRoot,
+          '--chdir', checkoutRoot,
+          '--dev', '/dev',
+          '--proc', '/proc',
+          '--',
+          process.execPath, '--import', 'tsx', '--input-type=module', '-e', driver
+        );
+        const bwrapChild = spawn(backend.binary, bwrapArgs, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          cwd: checkoutRoot,
+          env: parentEnv
+        });
+        const result = await new Promise<{ code: number | null; stderr: string }>((resolveExit, reject) => {
+          let stderr = '';
+          bwrapChild.stderr!.on('data', chunk => { stderr += String(chunk); });
+          bwrapChild.once('error', reject);
+          bwrapChild.once('exit', code => resolveExit({ code, stderr }));
+        });
+        expect(result.stderr).toBe('');
+        expect(result.code).toBe(0);
+        return;
+      }
+    }
+
+    // Fallback when bwrap is unavailable: exercise cross-process serialization under the active lock dir.
     const childRuntimeDir = await tempDir('grunt-child-xdg-');
     const childHomeDir = await tempDir('grunt-child-home-');
     const childTmpDir = await tempDir('grunt-child-tmp-');
@@ -1654,33 +1823,6 @@ describe('SignupAttempt unified lifecycle owner', () => {
     // Case 2: Child process (with different XDG_RUNTIME_DIR / HOME / TMPDIR) holds the lock and replaces
     // the grant while parent's rollback waits on the lock; rollback must observe the newer grant hash and leave it intact.
     await writeBeatAPIGrant(originalGrant, dir);
-    const holdProgram = `
-      import { BEATAPI_MODEL, BEATAPI_ORIGIN, beatapiGrantPath } from ${JSON.stringify(beatapiModule)};
-      import { serializePrivateFile } from ${JSON.stringify(privateFileModule)};
-      import { writeFile, rename } from 'node:fs/promises';
-      const dir = process.argv[1];
-      const file = beatapiGrantPath(dir);
-      await serializePrivateFile(file, async () => {
-        process.stdout.write('locked\\n');
-        await new Promise(resolve => setTimeout(resolve, 150));
-        const tmp = file + '.child.tmp';
-        await writeFile(tmp, JSON.stringify({
-          version: 1,
-          base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_zyxwvutsrqponmlk',
-          token: 'child-locked-newer-token',
-          upstream_origin: BEATAPI_ORIGIN,
-          model: BEATAPI_MODEL,
-          verified_at: new Date().toISOString(),
-          free_account_verified: true,
-          lifetime_paid: 0,
-          payment_method_present: false,
-          auto_recharge: false,
-          credit_provenance: 'signup',
-          baseline_balance: 2
-        }), { mode: 0o600 });
-        await rename(tmp, file);
-      });
-    `;
     const holder = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', holdProgram, dir], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv
