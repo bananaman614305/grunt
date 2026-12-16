@@ -12,7 +12,7 @@ import type { Completion, ModelRequest, Source } from './source.js';
 import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readOpenAiStream } from './openai-stream.js';
-import { ATTEMPT_ACCEPTANCE_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
+import { ATTEMPT_ACCEPTANCE_MS, MAX_FAILED_ATTEMPT_BUDGET_MS, RECOVERY_TOOL_PRE_COMMIT_STALL_MS, TOOL_PRE_COMMIT_STALL_MS } from './routing.js';
 import { createLocalApp } from './api.js';
 import { openAcpClient } from './acp-client.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -169,6 +169,8 @@ it('reports the default timing windows', () => {
   expect(PROVIDER_TIMING).toEqual({ acceptanceMs: 30000, silenceMs: 90000 });
   expect(ATTEMPT_ACCEPTANCE_MS).toBe(30000);
   expect(MAX_FAILED_ATTEMPT_BUDGET_MS).toBe(45000);
+  expect(TOOL_PRE_COMMIT_STALL_MS).toBe(90000);
+  expect(RECOVERY_TOOL_PRE_COMMIT_STALL_MS).toBe(30000);
   const sources = new Sources([next()]);
   expect(sources.observationConfig()).toMatchObject({
     providerAcceptanceMs: 30000,
@@ -611,7 +613,7 @@ it('keeps bare HTTP 200 SSE headers in awaitingAcceptance and aborts at acceptan
   }
 });
 
-it.each(['silence', 'upstream'] as const)('charges full post-acceptance elapsed time to failedAttemptBudgetMs on mid-stream %s failure', async kind => {
+it.each(['silence', 'upstream'] as const)('starts a clean recovery window when attempt 1 fails mid-stream (%s) past failedAttemptBudgetMs, while still bounding accepted recovery retries', async kind => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const started = Promise.withResolvers<void>();
@@ -646,9 +648,60 @@ it.each(['silence', 'upstream'] as const)('charges full post-acceptance elapsed 
     failedAttemptBudgetMs: 45_000
   }, new Set(), { acceptanceMs: 30_000, silenceMs: 50_000 });
   try {
-    const pending = pool.complete(request, new AbortController().signal).catch(error => error);
+    const pending = pool.complete(request, new AbortController().signal);
     await started.promise;
-    // Accepts at 10s (clearing live budgetTimer), then fails at 60s total (> 45s failedAttemptBudgetMs).
+    // Attempt 1 accepts at 10s, then fails replayably at 60s (> 45s failedAttemptBudgetMs).
+    // Recovery starts cleanly so the healthy backup still gets a turn instead of 504 after 1 route.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await expect(pending).resolves.toEqual({ text: 'next answer' });
+    expect(backup.complete).toHaveBeenCalledOnce();
+  } finally {
+    await pool.close();
+  }
+
+  // Once already in recovery (attempt 2+), a post-acceptance failure past the 45s recovery deadline still stops recovery.
+  const zroAdapter = legacyKiloRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const triRegistry = admitListed({ ...legacyKiloRegistry, adapters: [...registry.adapters, { ...zroAdapter, weight: 0.5 }] });
+  const fastFail: Source = {
+    id: 'kilo',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => { throw new SourceError('upstream', 'fast fail'); })
+  };
+  const recoveryStarted = Promise.withResolvers<void>();
+  const slowRecovery: Source = {
+    id: 'opencode',
+    inferenceOnly: true,
+    reportsProgress: true,
+    available: async () => true,
+    complete: async (_req, signal) => {
+      const liveness = providerLiveness()!;
+      liveness.awaitAcceptance();
+      recoveryStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 10_000));
+      liveness.accept();
+      if (kind === 'silence') {
+        return new Promise<Completion>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 50_000));
+      const failure = new SourceError('upstream', 'opencode returned an upstream stream error', undefined, undefined, {
+        transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'stream_format', streamCause: 'error_event'
+      });
+      failure.replay = 'safe';
+      throw failure;
+    }
+  };
+  const third: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'third' })) };
+  const triPool = new Sources([fastFail, slowRecovery, third], {
+    registry: () => triRegistry,
+    random: () => 0,
+    failedAttemptBudgetMs: 45_000
+  }, new Set(), { acceptanceMs: 30_000, silenceMs: 50_000 });
+  try {
+    const pending = triPool.complete(request, new AbortController().signal).catch(error => error);
+    await recoveryStarted.promise;
     await vi.advanceTimersByTimeAsync(60_000);
     const error = await pending;
     expect(error).toMatchObject({
@@ -656,9 +709,9 @@ it.each(['silence', 'upstream'] as const)('charges full post-acceptance elapsed 
       replay: 'safe',
       diagnostics: { failureReason: 'deadline' }
     });
-    expect(error.message).toContain('Failed-attempt recovery budget (45s) exhausted after 1 route');
-    expect(backup.complete).not.toHaveBeenCalled();
+    expect(error.message).toContain('Failed-attempt recovery budget (45s) exhausted after 2 routes');
+    expect(third.complete).not.toHaveBeenCalled();
   } finally {
-    await pool.close();
+    await triPool.close();
   }
 });
