@@ -136,7 +136,7 @@ export function defaultLockDirectoryCandidates(): string[] {
   if (process.platform !== 'win32') {
     candidates.push(join('/tmp', suffix));
   }
-  const tmpCandidate = join(tmpdir(), suffix);
+  const tmpCandidate = join(resolve(tmpdir()), suffix);
   if (!candidates.includes(tmpCandidate)) {
     candidates.push(tmpCandidate);
   }
@@ -159,11 +159,23 @@ async function probeWritableDirectory(dir: string): Promise<void> {
   }
 }
 
+function normalizeLockDirectoryPath(dir: string): string | undefined {
+  if (!dir || !isAbsolute(dir)) return undefined;
+  const root = parse(dir).root;
+  const separator = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const rawSegments = dir.slice(root.length).split(separator).filter(part => part.length > 0);
+  if (rawSegments.some(part => part === '.' || part === '..')) {
+    return undefined;
+  }
+  return rawSegments.length === 0 ? root : join(root, ...rawSegments);
+}
+
 async function validateLockDirectoryCandidate(
   dir: string,
   probeWritable: (directory: string) => Promise<void>
 ): Promise<string | undefined> {
-  const target = resolve(dir);
+  const target = normalizeLockDirectoryPath(dir);
+  if (!target) return undefined;
   try {
     await mkdir(target, { recursive: true, mode: 0o700 });
     const info = await lstat(target);
@@ -186,18 +198,15 @@ export interface LockDirectoryOptions {
 /**
  * Resolves a writable private lock directory on the local host. When
  * `GRUNT_PRIVATE_FILE_LOCK_DIR` is set, only that absolute directory is
- * accepted (failing closed if unsafe or unwritable). Otherwise picks the first
- * writable candidate from a caller-environment-independent host list so a
- * daemon and CLI running with different `XDG_RUNTIME_DIR`, `HOME`, or `TMPDIR`
- * values select the same lock for a canonical file path.
+ * accepted (failing closed if empty, unsafe, or unwritable). Otherwise picks
+ * the first writable candidate from a caller-environment-independent host list
+ * so a daemon and CLI running with different `XDG_RUNTIME_DIR`, `HOME`, or
+ * `TMPDIR` values select the same lock for a canonical file path.
  */
 export async function ensureLockDirectory(options: LockDirectoryOptions = {}): Promise<string> {
   const probeWritable = options.probeWritable ?? probeWritableDirectory;
   const override = gruntEnv('PRIVATE_FILE_LOCK_DIR', options.env);
-  if (override) {
-    if (!isAbsolute(override)) {
-      throw new Error('Could not prepare private file lock directory');
-    }
+  if (override !== undefined) {
     const validated = await validateLockDirectoryCandidate(override, probeWritable);
     if (validated) return validated;
     throw new Error('Could not prepare private file lock directory');
