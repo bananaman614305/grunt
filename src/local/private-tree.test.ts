@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import type * as NodeFs from 'node:fs';
 import { chmod, link, mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   defaultLockDirectoryCandidates,
@@ -136,7 +136,7 @@ it('caps synchronous private JSON reads at maxBytes + 1 when a file grows after 
 });
 
 it('falls back past existing 0700 lock directories that fail writability probes', async () => {
-  root = await mkdtemp(join(tmpdir(), 'private-lock-fallback-'));
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-fallback-'));
   const primary = join(root, 'primary');
   const secondary = join(root, 'secondary');
   await mkdir(primary, { mode: 0o700 });
@@ -174,7 +174,7 @@ it('falls back past existing 0700 lock directories that fail writability probes'
 });
 
 it('honors a valid absolute GRUNT_PRIVATE_FILE_LOCK_DIR override, handles concurrent probes, and fails closed on unsafe overrides', async () => {
-  root = await mkdtemp(join(tmpdir(), 'private-lock-override-'));
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-override-'));
   const overrideDir = join(root, 'locks');
   const fallbackDir = join(root, 'fallback');
   await mkdir(overrideDir, { mode: 0o700 });
@@ -262,7 +262,7 @@ it('honors a valid absolute GRUNT_PRIVATE_FILE_LOCK_DIR override, handles concur
 });
 
 it('keeps default lock candidates independent of HOME, XDG_RUNTIME_DIR, and TMPDIR for host-fixed paths', async () => {
-  root = await mkdtemp(join(tmpdir(), 'private-lock-env-'));
+  root = await mkdtemp(join(resolve(tmpdir()), 'private-lock-env-'));
   const prevHome = process.env.HOME;
   const prevXdg = process.env.XDG_RUNTIME_DIR;
   const prevTmp = process.env.TMPDIR;
@@ -292,7 +292,7 @@ it('isolates Vitest runs via globalSetup and preserves a caller-provided GRUNT_P
   expect(activeLockDir).toBeTruthy();
   expect((await stat(activeLockDir!)).isDirectory()).toBe(true);
 
-  root = await mkdtemp(join(tmpdir(), 'vitest-lock-setup-'));
+  root = await mkdtemp(join(resolve(tmpdir()), 'vitest-lock-setup-'));
   const callerDir = join(root, 'caller-locks');
   await mkdir(callerDir, { mode: 0o700 });
 
