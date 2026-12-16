@@ -15,19 +15,25 @@ function registerRuntime() {
 }
 const registeredRuntime = registerRuntime();
 
-export default function gruntSessionExtension(pi) {
-  const nativePiPromise = import('@earendil-works/pi-coding-agent').catch(() => undefined);
+export default function gruntSessionExtension(pi, nativePiArg, piAiArg) {
+  const nativePiPromise = nativePiArg !== undefined
+    ? Promise.resolve(nativePiArg)
+    : import('@earendil-works/pi-coding-agent').catch(() => undefined);
+  const piAiPromise = piAiArg !== undefined
+    ? Promise.resolve(piAiArg)
+    : import('@earendil-works/pi-ai').catch(() => import('@mariozechner/pi-ai')).catch(() => undefined);
+  const depsPromise = Promise.all([nativePiPromise, piAiPromise]);
   if (!registeredRuntime) {
     const active = new URL('./grunt-session.js', import.meta.url);
     try {
       const script = readFileSync(active, 'utf8');
       if (script.startsWith('// Managed by Grunt:') && !script.includes(`const runtimeBase = '${runtimeBase}';`)) {
         active.searchParams.set('reload', randomUUID());
-        return nativePiPromise.then(nativePi => import(active.href).then(module => module.default(pi, nativePi)));
+        return depsPromise.then(([nativePi, piAi]) => import(active.href).then(module => module.default(pi, nativePi, piAi)));
       }
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
   }
-  return nativePiPromise.then(nativePi => import(runtimeBase + '__PI_SESSION_MODULE_FILE__').then(module => module.default(pi, nativePi)));
+  return depsPromise.then(([nativePi, piAi]) => import(runtimeBase + '__PI_SESSION_MODULE_FILE__').then(module => module.default(pi, nativePi, piAi)));
 }

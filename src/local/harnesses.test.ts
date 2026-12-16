@@ -1476,7 +1476,11 @@ it.skipIf(!hasPi).each([
     expect(requests[0]!.messages.at(-1)).toEqual({ role: 'user', text: prompt });
     expect(requests[0]!.messages[0]).toMatchObject({ text: expect.stringContaining('[GRUNT STATE ') });
     expect(requests.map(({ messages }) => messages.filter(message => message.role === 'user').map(message => message.text)))
-      .toEqual([[prompt], [prompt, 'Providers are back. Continue where you left off.']]);
+      .toEqual([[prompt], [prompt]]);
+    const sessionFiles = await readdir(join(dir, 'sessions'));
+    const sessionLog = await readFile(join(dir, 'sessions', sessionFiles.find(file => file.endsWith('.jsonl'))!), 'utf8');
+    expect(sessionLog).not.toContain('Providers are back.');
+    expect(sessionLog).not.toContain('"stopReason":"error"');
     expect(requests[0]!.session).toBeTruthy();
     expect(requests[1]!.session).toBe(requests[0]!.session);
     expect(statusReads).toHaveLength(2);
@@ -3542,3 +3546,384 @@ it.skipIf(!hasPi)('Pi restores native read and edit tools, guidelines, and diff 
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 }, 25_000);
+
+function createMockPiEventStream() {
+  const queue: Array<Record<string, unknown>> = [];
+  const waiting: Array<(result: IteratorResult<Record<string, unknown>>) => void> = [];
+  let done = false;
+  let resolveResult!: (value: Record<string, unknown>) => void;
+  const finalResult = new Promise<Record<string, unknown>>(resolve => { resolveResult = resolve; });
+  return {
+    push(event: Record<string, unknown>) {
+      if (done) return;
+      if (event.type === 'done' || event.type === 'error') {
+        done = true;
+        resolveResult((event.type === 'done' ? event.message : event.error) as Record<string, unknown>);
+      }
+      const next = waiting.shift();
+      if (next) next({ value: event, done: false });
+      else queue.push(event);
+    },
+    end(result?: Record<string, unknown>) {
+      done = true;
+      if (result !== undefined) resolveResult(result);
+      while (waiting.length) waiting.shift()!({ value: undefined, done: true });
+    },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        if (queue.length) yield queue.shift()!;
+        else if (done) return;
+        else {
+          const item = await new Promise<IteratorResult<Record<string, unknown>>>(resolve => waiting.push(resolve));
+          if (item.done) return;
+          yield item.value;
+        }
+      }
+    },
+    result: () => finalResult
+  };
+}
+
+async function setupWrappedPiSession(options: {
+  innerStreamSimple: (...args: unknown[]) => ReturnType<typeof createMockPiEventStream>;
+  withRegisterProvider?: boolean;
+  withPiAi?: boolean;
+}) {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-stream-wrap-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await installPiExtension(extPath);
+  const mod = await import(`${pathToFileURL(extPath).href}?wrap=${Math.random()}`) as {
+    default: (pi: Record<string, unknown>, nativePi?: unknown, piAi?: unknown) => Promise<void>;
+  };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<unknown> | unknown>();
+  const sendUserMessage = vi.fn();
+  const registeredProviders = new Map<string, Record<string, unknown>>();
+  const registerProvider = vi.fn((name: string, config: Record<string, unknown>) => {
+    registeredProviders.set(name, config);
+  });
+  const pi: Record<string, unknown> = {
+    sendUserMessage,
+    on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler),
+    ...(options.withRegisterProvider === false ? {} : { registerProvider })
+  };
+  const piAi = options.withPiAi === false ? undefined : {
+    createAssistantMessageEventStream: createMockPiEventStream,
+    getApiProvider: (api: string) => api === 'openai-completions' ? { streamSimple: options.innerStreamSimple } : undefined
+  };
+  await mod.default(pi, undefined, piAi);
+  return { handlers, sendUserMessage, registerProvider, registeredProviders };
+}
+
+it.each([
+  {
+    name: '504 recovery_timeout with duration',
+    errorMessage: '504: {"error":{"type":"server_error","code":"timeout","message":"Failed-attempt recovery budget (45s) exhausted after 2 routes","retry":{"retryable":true,"reason":"recovery_timeout","request_refused_routes":["kilo"],"request_bytes":4096}}}',
+    expectedWarning: 'Route timed out after 45s; failing over to next Grunt route...'
+  },
+  {
+    name: '429 pool_exhausted',
+    errorMessage: '429: {"error":{"type":"pool_exhausted","code":"globally_exhausted","message":"All routes busy","retry":{"retryable":true,"reason":"pool_exhausted"}}}',
+    expectedWarning: 'Grunt routes busy; waiting for next available route...'
+  },
+  {
+    name: '503 generic retryable error',
+    errorMessage: '503: {"error":{"message":"temporary upstream issue","retry":{"retryable":true,"reason":"overloaded"}}}',
+    expectedWarning: 'Grunt route unavailable; failing over to next available route...'
+  }
+])('Pi streamSimple wrapper handles retryable $name with amber warning and no red error', async ({ errorMessage, expectedWarning }) => {
+  vi.useFakeTimers({ now: 2_000_000 });
+  let attempt = 0;
+  const innerStreamSimple = vi.fn(() => {
+    attempt += 1;
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      if (attempt === 1) {
+        stream.push({ type: 'start', partial: { role: 'assistant', provider: 'grunt', content: [] } });
+        stream.push({
+          type: 'error',
+          reason: 'error',
+          error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [] }
+        });
+        stream.end();
+        return;
+      }
+      const message = { role: 'assistant', provider: 'grunt', stopReason: 'stop', content: [{ type: 'text', text: 'Recovered answer.' }] };
+      stream.push({ type: 'start', partial: { ...message, content: [] } });
+      stream.push({ type: 'text_start', contentIndex: 0, partial: { ...message, content: [{ type: 'text', text: '' }] } });
+      stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Recovered answer.', partial: message });
+      stream.push({ type: 'text_end', contentIndex: 0, content: 'Recovered answer.', partial: message });
+      stream.push({ type: 'done', reason: 'stop', message });
+      stream.end();
+    });
+    return stream;
+  });
+
+  const { handlers, sendUserMessage, registeredProviders } = await setupWrappedPiSession({ innerStreamSimple });
+  const notify = vi.fn();
+  const setWorkingMessage = vi.fn();
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const ctx = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    sessionManager: { getSessionId: () => 'pi-warn-session' },
+    ui: { notify, setWorkingMessage }
+  };
+  await handlers.get('session_start')!({ reason: 'startup' }, ctx);
+  const wrapped = registeredProviders.get('grunt')?.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  expect(typeof wrapped).toBe('function');
+
+  const fetcher = vi.fn(async () => Response.json({ ready: true }));
+  vi.stubGlobal('fetch', fetcher);
+
+  const out = wrapped(model, { messages: [{ role: 'user', content: 'Hello' }] }, { signal: new AbortController().signal });
+  const events: Array<Record<string, unknown>> = [];
+  const collect = (async () => {
+    for await (const event of out) events.push(event);
+  })();
+
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(innerStreamSimple).toHaveBeenCalledTimes(1);
+  expect(notify).toHaveBeenCalledExactlyOnceWith(expectedWarning, 'warning');
+  expect(expectedWarning).not.toContain('{');
+  expect(setWorkingMessage).toHaveBeenCalledWith('Waiting for next Grunt route...');
+
+  await vi.advanceTimersByTimeAsync(1);
+  await collect;
+
+  expect(innerStreamSimple).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledWith('http://127.0.0.1:8788/v1/retry-status', expect.any(Object));
+  expect(events.map(e => e.type)).toEqual(['start', 'text_start', 'text_delta', 'text_end', 'done']);
+  expect(events.some(e => e.type === 'error')).toBe(false);
+  expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+});
+
+it.each([
+  '400: {"error":{"type":"invalid_request_error","message":"Bad request"}}',
+  '403: {"error":{"type":"auth_error","message":"Forbidden"}}',
+  '504: {"type":"pool_exhausted","retry":{"retryable":false}}',
+  'Connection error: connect ECONNREFUSED 127.0.0.1:8788'
+])('Pi streamSimple wrapper passes non-retryable stopping error through without warning: %s', async errorMessage => {
+  const innerStreamSimple = vi.fn(() => {
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      stream.push({
+        type: 'error',
+        reason: 'error',
+        error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [] }
+      });
+      stream.end();
+    });
+    return stream;
+  });
+
+  const { handlers, sendUserMessage, registeredProviders } = await setupWrappedPiSession({ innerStreamSimple });
+  const notify = vi.fn();
+  const setWorkingMessage = vi.fn();
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const ctx = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    ui: { notify, setWorkingMessage }
+  };
+  await handlers.get('session_start')!({ reason: 'startup' }, ctx);
+  const fetcher = vi.fn();
+  vi.stubGlobal('fetch', fetcher);
+
+  const wrapped = registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const out = wrapped(model, { messages: [{ role: 'user', content: 'Hello' }] }, { signal: new AbortController().signal });
+  const events: Array<Record<string, unknown>> = [];
+  for await (const event of out) events.push(event);
+
+  expect(innerStreamSimple).toHaveBeenCalledTimes(1);
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ type: 'error', reason: 'error', error: { stopReason: 'error', errorMessage } });
+  expect(notify).not.toHaveBeenCalled();
+  expect(setWorkingMessage).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(sendUserMessage).not.toHaveBeenCalled();
+});
+
+it('Pi streamSimple wrapper forwards mid-stream failure after partial output without silent replay or double-retry', async () => {
+  const errorMessage = '504: {"error":{"message":"Failed-attempt recovery budget (45s) exhausted","retry":{"retryable":true,"reason":"recovery_timeout"}}}';
+  const errorMsg = { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [{ type: 'text', text: 'Partial ' }], timestamp: 42 };
+  const innerStreamSimple = vi.fn(() => {
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      stream.push({ type: 'start', partial: { role: 'assistant', provider: 'grunt', content: [] } });
+      stream.push({ type: 'text_start', contentIndex: 0, partial: { role: 'assistant', provider: 'grunt', content: [{ type: 'text', text: '' }] } });
+      stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Partial ', partial: { role: 'assistant', provider: 'grunt', content: [{ type: 'text', text: 'Partial ' }] } });
+      stream.push({ type: 'error', reason: 'error', error: errorMsg });
+      stream.end();
+    });
+    return stream;
+  });
+
+  const { handlers, sendUserMessage, registeredProviders } = await setupWrappedPiSession({ innerStreamSimple });
+  const notify = vi.fn();
+  const setWorkingMessage = vi.fn();
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const ctx = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    signal: new AbortController().signal,
+    hasPendingMessages: () => false,
+    ui: { notify, setWorkingMessage }
+  };
+  await handlers.get('session_start')!({ reason: 'startup' }, ctx);
+  const fetcher = vi.fn();
+  vi.stubGlobal('fetch', fetcher);
+
+  const wrapped = registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const out = wrapped(model, { messages: [{ role: 'user', content: 'Stream' }] }, { signal: new AbortController().signal });
+  const events: Array<Record<string, unknown>> = [];
+  for await (const event of out) events.push(event);
+
+  expect(innerStreamSimple).toHaveBeenCalledTimes(1);
+  expect(events.map(e => e.type)).toEqual(['start', 'text_start', 'text_delta', 'error']);
+  expect(notify).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+
+  // agent_end must not double-retry a stream error already handled by the wrapper.
+  await handlers.get('agent_end')!({ messages: [{ ...errorMsg }] }, ctx);
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(sendUserMessage).not.toHaveBeenCalled();
+});
+
+it('Pi streamSimple wrapper aborts cleanly during failover wait and restores working message', async () => {
+  vi.useFakeTimers({ now: 3_000_000 });
+  const innerStreamSimple = vi.fn(() => {
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      stream.push({
+        type: 'error',
+        reason: 'error',
+        error: {
+          role: 'assistant',
+          provider: 'grunt',
+          stopReason: 'error',
+          errorMessage: '429: {"error":{"type":"pool_exhausted","retry":{"retryable":true,"reason":"pool_exhausted"}}}',
+          content: []
+        }
+      });
+      stream.end();
+    });
+    return stream;
+  });
+
+  const { handlers, registeredProviders } = await setupWrappedPiSession({ innerStreamSimple });
+  const notify = vi.fn();
+  const setWorkingMessage = vi.fn();
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const ctx = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    ui: { notify, setWorkingMessage }
+  };
+  await handlers.get('session_start')!({ reason: 'startup' }, ctx);
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ready: false, retryAt: Date.now() + 60_000 })));
+
+  const controller = new AbortController();
+  const wrapped = registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const out = wrapped(model, { messages: [{ role: 'user', content: 'Wait then cancel' }] }, { signal: controller.signal });
+  const events: Array<Record<string, unknown>> = [];
+  const collect = (async () => {
+    for await (const event of out) events.push(event);
+  })();
+
+  await vi.advanceTimersByTimeAsync(100);
+  expect(notify).toHaveBeenCalledExactlyOnceWith('Grunt routes busy; waiting for next available route...', 'warning');
+  expect(setWorkingMessage).toHaveBeenCalledWith('Waiting for next Grunt route...');
+
+  controller.abort();
+  await collect;
+
+  expect(innerStreamSimple).toHaveBeenCalledTimes(1);
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ type: 'error', reason: 'aborted', error: { stopReason: 'aborted' } });
+  expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+});
+
+it('Pi extension skips registerProvider when grunt is absent from modelRegistry and registers idempotently once present', async () => {
+  const innerStreamSimple = vi.fn(() => createMockPiEventStream());
+  const { handlers, registerProvider } = await setupWrappedPiSession({ innerStreamSimple });
+
+  const withoutGrunt = {
+    cwd: dir,
+    model: { provider: 'anthropic', id: 'claude' },
+    modelRegistry: { getProvider: () => undefined }
+  };
+  await handlers.get('session_start')!({ reason: 'startup' }, withoutGrunt);
+  await handlers.get('model_select')!({ model: withoutGrunt.model }, withoutGrunt);
+  expect(registerProvider).not.toHaveBeenCalled();
+
+  const withGrunt = {
+    cwd: dir,
+    model: { provider: 'grunt', id: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined }
+  };
+  await handlers.get('model_select')!({ model: withGrunt.model }, withGrunt);
+  await handlers.get('model_select')!({ model: withGrunt.model }, withGrunt);
+  await handlers.get('session_start')!({ reason: 'startup' }, withGrunt);
+  expect(registerProvider).toHaveBeenCalledTimes(1);
+  expect(registerProvider).toHaveBeenCalledWith('grunt', expect.objectContaining({ api: 'openai-completions', streamSimple: expect.any(Function) }));
+
+  // Reload re-registers the provider cleanly.
+  await handlers.get('session_start')!({ reason: 'reload' }, withGrunt);
+  expect(registerProvider).toHaveBeenCalledTimes(2);
+});
+
+it('Pi streamSimple wrapper respects GRUNT_PI_RESUME_STEER=0 and falls back to agent_end when registerProvider is absent', async () => {
+  vi.useFakeTimers({ now: 4_000_000 });
+  const errorMessage = '504: {"error":{"message":"Failed-attempt recovery budget (45s) exhausted","retry":{"retryable":true,"reason":"recovery_timeout"}}}';
+
+  // 1) GRUNT_PI_RESUME_STEER=0 passes retryable errors through unchanged without warning or retry.
+  vi.stubEnv('GRUNT_PI_RESUME_STEER', '0');
+  const innerStreamSimple = vi.fn(() => {
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      stream.push({ type: 'error', reason: 'error', error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [] } });
+      stream.end();
+    });
+    return stream;
+  });
+  const disabled = await setupWrappedPiSession({ innerStreamSimple });
+  const notify = vi.fn();
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const ctx = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    ui: { notify, setWorkingMessage: vi.fn() }
+  };
+  await disabled.handlers.get('session_start')!({ reason: 'startup' }, ctx);
+  const wrapped = disabled.registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const events: Array<Record<string, unknown>> = [];
+  for await (const event of wrapped(model, { messages: [{ role: 'user', content: 'hi' }] }, { signal: new AbortController().signal })) {
+    events.push(event);
+  }
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ type: 'error', reason: 'error' });
+  expect(notify).not.toHaveBeenCalled();
+
+  // 2) Older Pi without registerProvider falls back to agent_end recovery.
+  vi.stubEnv('GRUNT_PI_RESUME_STEER', '1');
+  const fallback = await setupWrappedPiSession({ innerStreamSimple, withRegisterProvider: false });
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ready: true })));
+  const fallbackCtx = {
+    cwd: dir,
+    model,
+    signal: new AbortController().signal,
+    hasPendingMessages: () => false
+  };
+  const pending = fallback.handlers.get('agent_end')!({
+    messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage }]
+  }, fallbackCtx);
+  await vi.advanceTimersByTimeAsync(5000);
+  await pending;
+  expect(fallback.sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
