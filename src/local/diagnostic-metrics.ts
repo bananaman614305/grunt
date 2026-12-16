@@ -372,7 +372,8 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
   if (metrics) {
     const histogram = Array.from({ length: DIAGNOSTIC_LATENCY_BOUNDS_MS.length + 1 }, () => 0);
     for (const bucket of metrics.buckets) {
-      if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
+      const isUser = bucket.dimensions.kind === undefined || bucket.dimensions.kind === 'user';
+      if (bucket.dimensions.type === 'request.finish' && isUser && bucket.dimensions.outcome !== 'skipped') {
         totals.requests += bucket.count;
         if (bucket.dimensions.outcome === 'passed') totals.requestsPassed += bucket.count;
         else if (bucket.dimensions.outcome === 'cancelled') totals.requestsCancelled += bucket.count;
@@ -382,9 +383,11 @@ export function aggregateDiagnosticMetrics(metrics: ReadableDiagnosticMetrics | 
       if (bucket.dimensions.type !== 'attempt.finish') continue;
       const source = bucket.dimensions.source;
       const counters = tokenCounters(bucket, bucket.count);
-      addAttempt(totals, bucket, counters);
-      addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
-      addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      if (isUser) {
+        addAttempt(totals, bucket, counters);
+        addAttempt(tokensFor(routeTokens, source ?? 'unknown'), bucket, counters);
+        addAttempt(tokensFor(hourMap, bucket.hour), bucket, counters);
+      }
       if (source !== undefined) {
         let hours = routeHours.get(source);
         if (!hours) {

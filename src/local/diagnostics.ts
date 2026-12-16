@@ -46,8 +46,12 @@ const attemptSummary = (): DiagnosticAttemptSummary => ({
   ...emptyDiagnosticUsageCounters()
 });
 
-const evictionPriority = "CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END";
-const requestLifecycleMarkers = "type IN ('request.start','request.finish')";
+const evictionPriority = `CASE WHEN incident=1 THEN 2
+  WHEN type='route.skip' OR outcome='skipped'
+    OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.kind')='maintenance' END) THEN 0
+  ELSE 1 END`;
+const userRequestLifecycleMarkers = `type IN ('request.start','request.finish') AND CASE WHEN json_valid(data)
+  THEN json_extract(data,'$.kind')='user' END`;
 const userAttemptMarkers = `type IN ('attempt.start','attempt.finish') AND CASE WHEN json_valid(data)
   THEN json_extract(data,'$.kind')='user' AND json_extract(data,'$.attemptId') IS NOT NULL END`;
 const diagnosticBatchSize = 64;
@@ -67,41 +71,47 @@ function insertDiagnosticEvents(tx: Transaction, events: DiagnosticEvent[], inci
 
 async function initializeIncidentRetention(tx: Transaction) {
   const { rows } = await tx.execute('PRAGMA table_info(diagnostic_events)');
-  if (rows.some(row => row.name === 'incident')) return;
-  // Backfill the existing journal without changing its cursor or metrics.
+  if (!rows.some(row => row.name === 'incident')) {
+    // Backfill the existing journal without changing its cursor or metrics.
+    await tx.executeMultiple(`
+      ALTER TABLE diagnostic_events ADD COLUMN incident INTEGER NOT NULL DEFAULT 0;
+      UPDATE diagnostic_events SET incident=1 WHERE request_id IN (
+        SELECT request_id FROM diagnostic_events GROUP BY request_id
+        HAVING max(outcome='failed' OR type='attempt.failure'
+          OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.failureReason') END)='length')
+          OR sum(type='attempt.start')>1
+      );
+      CREATE INDEX diagnostic_events_incidents ON diagnostic_events(request_id) WHERE incident=1;
+      CREATE TRIGGER diagnostic_events_mark_incident AFTER INSERT ON diagnostic_events
+      WHEN NEW.outcome='failed' OR NEW.type='attempt.failure' OR json_extract(NEW.data,'$.failureReason')='length'
+        OR EXISTS (SELECT 1 FROM diagnostic_events WHERE request_id=NEW.request_id AND incident=1)
+        OR (NEW.type='attempt.start' AND EXISTS (
+          SELECT 1 FROM diagnostic_events WHERE request_id=NEW.request_id AND type='attempt.start' AND seq<NEW.seq
+        ))
+      BEGIN
+        UPDATE diagnostic_events SET incident=1 WHERE request_id=NEW.request_id AND incident=0;
+      END;
+    `);
+  }
+  // Upgrade older journals to user-scoped lifecycle and eviction indexes.
   await tx.executeMultiple(`
-    ALTER TABLE diagnostic_events ADD COLUMN incident INTEGER NOT NULL DEFAULT 0;
-    UPDATE diagnostic_events SET incident=1 WHERE request_id IN (
-      SELECT request_id FROM diagnostic_events GROUP BY request_id
-      HAVING max(outcome='failed' OR type='attempt.failure'
-        OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.failureReason') END)='length')
-        OR sum(type='attempt.start')>1
-    );
-    CREATE INDEX diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq);
-    CREATE INDEX diagnostic_events_incidents ON diagnostic_events(request_id) WHERE incident=1;
-    CREATE TRIGGER diagnostic_events_mark_incident AFTER INSERT ON diagnostic_events
-    WHEN NEW.outcome='failed' OR NEW.type='attempt.failure' OR json_extract(NEW.data,'$.failureReason')='length'
-      OR EXISTS (SELECT 1 FROM diagnostic_events WHERE request_id=NEW.request_id AND incident=1)
-      OR (NEW.type='attempt.start' AND EXISTS (
-        SELECT 1 FROM diagnostic_events WHERE request_id=NEW.request_id AND type='attempt.start' AND seq<NEW.seq
-      ))
-    BEGIN
-      UPDATE diagnostic_events SET incident=1 WHERE request_id=NEW.request_id AND incident=0;
-    END;
+    CREATE INDEX IF NOT EXISTS diagnostic_events_eviction_v2 ON diagnostic_events(${evictionPriority},seq);
+    DROP INDEX IF EXISTS diagnostic_events_eviction;
+    DROP INDEX IF EXISTS diagnostic_events_request_lifecycle;
   `);
 }
 
 async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents: number) {
   await tx.execute({ sql: 'DELETE FROM diagnostic_events WHERE at<?', args: [cutoff] });
-  // Keep recent starts and finishes even when older incidents fill the raw
-  // cap. Give user attempts their own reserve so request markers and
-  // maintenance churn cannot evict all of their attempt records.
-  const lifecycleReserve = Math.min(1024, Math.max(0, maxEvents - 1), Math.max(2, Math.floor(maxEvents / 10)));
+  // Keep recent user request and attempt lifecycle markers even when older
+  // incidents fill the raw cap, so maintenance churn cannot evict user passes
+  // or split user request and attempt chains.
+  const lifecycleReserve = Math.min(4096, Math.max(0, maxEvents - 1), Math.max(2, Math.floor(maxEvents / 10)));
   const attemptReserve = Math.min(lifecycleReserve, Math.max(0, maxEvents - lifecycleReserve - 1));
   await tx.execute({ sql: `
     DELETE FROM diagnostic_events WHERE seq IN (
       SELECT seq FROM diagnostic_events WHERE seq NOT IN (
-        SELECT seq FROM diagnostic_events WHERE ${requestLifecycleMarkers} ORDER BY seq DESC LIMIT ?
+        SELECT seq FROM diagnostic_events WHERE ${userRequestLifecycleMarkers} ORDER BY seq DESC LIMIT ?
       )
       AND seq NOT IN (
         SELECT seq FROM diagnostic_events WHERE ${userAttemptMarkers} ORDER BY seq DESC LIMIT ?
@@ -160,7 +170,7 @@ export class DiagnosticsStore {
           CREATE INDEX IF NOT EXISTS diagnostic_events_request ON diagnostic_events(request_id,seq);
           CREATE INDEX IF NOT EXISTS diagnostic_events_time ON diagnostic_events(at);
           CREATE INDEX IF NOT EXISTS diagnostic_events_source ON diagnostic_events(source,seq);
-          CREATE INDEX IF NOT EXISTS diagnostic_events_request_lifecycle ON diagnostic_events(seq) WHERE ${requestLifecycleMarkers};
+          CREATE INDEX IF NOT EXISTS diagnostic_events_user_request_lifecycle ON diagnostic_events(seq) WHERE ${userRequestLifecycleMarkers};
           CREATE INDEX IF NOT EXISTS diagnostic_events_user_attempt_lifecycle ON diagnostic_events(seq) WHERE ${userAttemptMarkers};
           ${diagnosticMetricSchema}`);
         const tx = await db!.transaction('write');
@@ -550,10 +560,14 @@ export class DiagnosticsStore {
   async summary(options: { since?: number } = {}): Promise<DiagnosticSummary> {
     const until = this.options.now(), since = options.since ?? until - 86400000;
     if (!finite(since) || since > until) throw new DiagnosticInputError('Invalid diagnostic time');
-    const rows = await this.rows('SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? ORDER BY seq ASC LIMIT ?', [Math.max(since, until - this.options.maxAgeMs), until, this.options.maxEvents]);
+    const rows = await this.rows(
+      "SELECT seq,data FROM diagnostic_events WHERE at>=? AND at<=? AND type IN ('request.finish','attempt.finish') ORDER BY seq ASC LIMIT ?",
+      [Math.max(since, until - this.options.maxAgeMs), until, this.options.maxEvents]
+    );
     const result: DiagnosticSummary = { streamId: this.streamId, window: { since, until }, requests: { total: 0, succeeded: 0, failed: 0, cancelled: 0 }, attempts: attemptSummary(), providers: [], health: this.health() };
     const providers = new Map<string, DiagnosticAttemptSummary>();
     for (const row of rows) {
+      if (row.kind !== 'user') continue;
       if (row.type === 'request.finish' && row.outcome !== 'skipped') { result.requests.total++; if (row.outcome === 'passed') result.requests.succeeded++; else if (row.outcome === 'cancelled') result.requests.cancelled++; else result.requests.failed++; }
       if (row.type !== 'attempt.finish') continue;
       const source = row.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }

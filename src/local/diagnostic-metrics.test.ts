@@ -10,7 +10,7 @@ import { createClient } from '@libsql/client';
 import { DiagnosticsStore } from './diagnostics.js';
 import { sanitizeDiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { DIAGNOSTIC_LATENCY_BOUNDS_MS, DIAGNOSTIC_METRIC_MAX_SEEN, DIAGNOSTIC_METRIC_MAX_SERIES_PER_HOUR } from './diagnostic-metrics.js';
+import { aggregateDiagnosticMetrics, DIAGNOSTIC_LATENCY_BOUNDS_MS, DIAGNOSTIC_METRIC_MAX_SEEN, DIAGNOSTIC_METRIC_MAX_SERIES_PER_HOUR } from './diagnostic-metrics.js';
 
 const paths: string[] = [], stores: DiagnosticsStore[] = [];
 const start = 1795363200000;
@@ -168,4 +168,26 @@ it('marks version transitions once and labels metrics windows as whole hours', a
   expect(result.window).toEqual({ since: start + 500, until: start + 9000, alignedSince: start, alignedUntil: start + 3600000 });
   expect(result.buckets.filter(row => row.dimensions.type === 'release.marker').map(row => row.dimensions.runtimeVersion).sort()).toEqual(['0.9.6', '0.9.7']);
   await expect(second.value.metrics({ since: start + 10001 })).rejects.toThrow('Invalid diagnostic metrics window');
+});
+
+it('scopes aggregated display request and attempt totals to user traffic while preserving provider quota routeHours', async () => {
+  const { value } = await open();
+  value.record(event({ type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 250 }));
+  value.record(event({ type: 'attempt.finish', kind: 'user', source: 'kilo', outcome: 'passed', inputTokens: 100, outputTokens: 20 }));
+  value.record(event({ type: 'request.finish', kind: 'maintenance', source: 'kilo', outcome: 'failed', durationMs: 10 }));
+  value.record(event({ type: 'attempt.finish', kind: 'maintenance', source: 'kilo', outcome: 'failed', inputTokens: 15, outputTokens: 5 }));
+  value.record(event({ type: 'request.finish', kind: 'setup', source: 'kilo', outcome: 'failed', durationMs: 10 }));
+  value.record(event({ type: 'attempt.finish', kind: 'setup', source: 'kilo', outcome: 'passed', inputTokens: 10, outputTokens: 2 }));
+
+  const metrics = await value.metrics({ since: start, until: start + 10000 });
+  const aggregated = aggregateDiagnosticMetrics(metrics);
+
+  expect(aggregated.totals).toMatchObject({
+    requests: 1, requestsPassed: 1, requestsFailed: 0, requestsCancelled: 0,
+    attempts: 1, succeeded: 1, failed: 0, cancelled: 0, failovers: 0,
+    input: 100, output: 20
+  });
+  expect(aggregated.routeTokens.get('kilo')).toMatchObject({ attempts: 1, input: 100, output: 20 });
+  // Quota accounting in routeHours still tracks all provider spend across user, maintenance, and setup probes.
+  expect(aggregated.routeHours.get('kilo')?.get(start)).toMatchObject({ attempts: 3, input: 125, output: 27 });
 });
