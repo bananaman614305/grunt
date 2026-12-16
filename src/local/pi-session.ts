@@ -7,8 +7,30 @@ import type * as PiAuditBundle from './pi-audit.js';
 import type * as PiToolsBundle from './pi-tools.js';
 import { carryOverPiReport } from './pi-carryover.js';
 import type { PiCarryoverMessage } from './pi-carryover.js';
-import { gruntRouteError, resumePiTurn, RESUME_BACKOFF_BASE_MS, RESUME_BACKOFF_MAX_MS } from './pi-resume.js';
-import type { PiAgentMessage, PiRuntimeTools, PiSessionContext, PiToolHookEvents, RuntimeEntry } from './pi-session-types.js';
+import {
+  formatGruntFailoverWarning,
+  gruntRouteError,
+  resolveGruntBaseUrl,
+  resumePiTurn,
+  waitForGruntFailover,
+  RESUME_BACKOFF_BASE_MS,
+  RESUME_BACKOFF_MAX_MS
+} from './pi-resume.js';
+import type { GruntRouteError } from './pi-resume.js';
+import type {
+  PiAgentMessage,
+  PiAiModule,
+  PiAssistantMessageEventStream,
+  PiRuntimeTools,
+  PiSessionContext,
+  PiStreamContext,
+  PiStreamEvent,
+  PiStreamModel,
+  PiStreamOptions,
+  PiStreamSimpleFn,
+  PiToolHookEvents,
+  RuntimeEntry
+} from './pi-session-types.js';
 import { GRUNT_TOOLS, registerGruntWebTools } from './pi-web-tools.js';
 
 type PiContextHooks = ReturnType<typeof PiContextBundle.createPiContext>;
@@ -42,6 +64,7 @@ interface PiHookEvents extends PiToolHookEvents {
 interface PiRuntime extends PiRuntimeTools, Pick<PiToolsBundle.PiExtensionLike, 'getSettings'> {
   on: <K extends keyof PiHookEvents>(event: K, listener: (...args: PiHookEvents[K]) => unknown) => void;
   appendEntry?: (kind: string, data: RuntimeEntry) => unknown;
+  registerProvider?: (name: string, config: Record<string, unknown>) => void;
   registerTool?: (tool: object) => void;
   sendMessage?: (message: PiCarryoverMessage) => void;
   sendUserMessage?: (message: string, options: { deliverAs: 'steer' }) => void;
@@ -91,7 +114,57 @@ function readAddonSettings(): PiAddonSettings | undefined {
   return undefined;
 }
 
-export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsBundle.NativePiToolsModule) {
+function resolveInnerOpenAICompletionsStream(piAi?: PiAiModule): PiStreamSimpleFn | undefined {
+  return piAi?.getApiProvider?.('openai-completions')?.streamSimple
+    ?? piAi?.openAICompletionsApi?.()?.streamSimple
+    ?? piAi?.streamSimpleOpenAICompletions
+    ?? piAi?.streamSimple;
+}
+
+function hasGruntProvider(ctx?: PiSessionContext): boolean {
+  const registry = ctx?.modelRegistry;
+  if (typeof registry?.getProvider === 'function') return Boolean(registry.getProvider('grunt'));
+  if (typeof registry?.find === 'function') return Boolean(registry.find('grunt', 'grunt'));
+  return false;
+}
+
+function hasAssistantOutput(message: PiAgentMessage | undefined): boolean {
+  if (!message) return false;
+  if (typeof message.content === 'string') return message.content.length > 0;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some(part => {
+    if (!part || typeof part !== 'object') return false;
+    const block = part as { type?: unknown; text?: unknown; thinking?: unknown };
+    if (block.type === 'text') return typeof block.text === 'string' && block.text.length > 0;
+    if (block.type === 'thinking') return typeof block.thinking === 'string' && block.thinking.length > 0;
+    return true;
+  });
+}
+
+function buildTerminalMessage(
+  model: PiStreamModel,
+  stopReason: 'aborted' | 'error',
+  errorMessage: string,
+  template?: PiAgentMessage
+): PiAgentMessage {
+  return {
+    ...(template ?? {}),
+    role: 'assistant',
+    content: [],
+    api: template?.api ?? model.api ?? 'openai-completions',
+    provider: template?.provider ?? model.provider,
+    model: template?.model ?? model.id ?? 'grunt',
+    usage: template?.usage ?? {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    },
+    stopReason,
+    errorMessage,
+    timestamp: Date.now()
+  };
+}
+
+export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsBundle.NativePiToolsModule, piAi?: PiAiModule) {
   const settings = readAddonSettings();
   const enabled = (name: string, setting: unknown) => process.env[name] === undefined ? setting !== false : process.env[name] !== '0';
   const contextPruner = enabled('GRUNT_PI_CONTEXT_PRUNER', settings?.contextPruner);
@@ -102,6 +175,197 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   const veritaserum = enabled('GRUNT_PI_VERITASERUM', settings?.veritaserum);
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
   let managedRead = false;
+  let activeCtx: PiSessionContext | undefined;
+  let providerRegistered = false;
+  const handledStreamErrors = new WeakSet<object>();
+  let lastWrapperError: { errorMessage?: string | undefined; timestamp?: number | undefined } | undefined;
+  const recordWrapperError = (message: PiAgentMessage | undefined) => {
+    if (!message || typeof message !== 'object') return;
+    handledStreamErrors.add(message);
+    lastWrapperError = { errorMessage: message.errorMessage, timestamp: message.timestamp };
+  };
+  const wasHandledByWrapper = (message: PiAgentMessage | undefined): boolean => {
+    if (!message) return false;
+    if (handledStreamErrors.has(message)) return true;
+    return Boolean(
+      lastWrapperError
+      && lastWrapperError.errorMessage === message.errorMessage
+      && (lastWrapperError.timestamp === undefined || message.timestamp === undefined || lastWrapperError.timestamp === message.timestamp)
+    );
+  };
+  const wrapGruntStream = (
+    model: PiStreamModel,
+    context: PiStreamContext,
+    options: PiStreamOptions | undefined,
+    innerStreamSimple: PiStreamSimpleFn,
+    createStream: () => PiAssistantMessageEventStream
+  ): PiAssistantMessageEventStream => {
+    if (model?.provider !== 'grunt' || !resumeSteer) {
+      return innerStreamSimple(model, context, options);
+    }
+    const out = createStream();
+    const signal = options?.signal;
+    let workingMessageSet = false;
+    const setWorking = (message?: string) => {
+      workingMessageSet = message !== undefined;
+      activeCtx?.ui?.setWorkingMessage?.(message);
+    };
+    const clearWorking = () => {
+      if (!workingMessageSet) return;
+      workingMessageSet = false;
+      activeCtx?.ui?.setWorkingMessage?.(undefined);
+    };
+    let terminated = false;
+    const finishWithEvent = (event: PiStreamEvent) => {
+      if (terminated) return;
+      terminated = true;
+      clearWorking();
+      out.push(event);
+      out.end();
+    };
+    void (async () => {
+      try {
+        for (;;) {
+          if (signal?.aborted) {
+            const aborted = buildTerminalMessage(model, 'aborted', 'Request was aborted');
+            recordWrapperError(aborted);
+            finishWithEvent({ type: 'error', reason: 'aborted', error: aborted });
+            return;
+          }
+          let inner: PiAssistantMessageEventStream;
+          try {
+            inner = innerStreamSimple(model, context, options);
+          } catch (err) {
+            const reason = signal?.aborted ? 'aborted' : 'error';
+            const message = buildTerminalMessage(
+              model,
+              reason,
+              reason === 'aborted' ? 'Request was aborted' : (err instanceof Error ? err.message : String(err))
+            );
+            recordWrapperError(message);
+            finishWithEvent({ type: 'error', reason, error: message });
+            return;
+          }
+          let bufferedStart: PiStreamEvent | undefined;
+          let emittedOutput = false;
+          let retryableFailure: { event: PiStreamEvent; routeError: GruntRouteError; message: PiAgentMessage } | undefined;
+          for await (const event of inner) {
+            if (event.type === 'start') {
+              bufferedStart = event;
+              continue;
+            }
+            if (event.type === 'error') {
+              const errorEvent = event as { type: 'error'; reason: 'error' | 'aborted'; error: PiAgentMessage };
+              const routeError = !emittedOutput && errorEvent.reason === 'error'
+                && errorEvent.error?.stopReason !== 'aborted' && !signal?.aborted
+                ? gruntRouteError(errorEvent.error?.errorMessage) : null;
+              if (routeError && resolveGruntBaseUrl(activeCtx, model)) {
+                retryableFailure = { event: errorEvent, routeError, message: errorEvent.error };
+                break;
+              }
+              recordWrapperError(errorEvent.error);
+              finishWithEvent(errorEvent);
+              return;
+            }
+            if (event.type === 'done') {
+              clearWorking();
+              resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+              lastWrapperError = undefined;
+              if (bufferedStart && !emittedOutput) {
+                out.push(bufferedStart);
+                bufferedStart = undefined;
+              }
+              finishWithEvent(event);
+              return;
+            }
+            if (!emittedOutput) {
+              emittedOutput = true;
+              clearWorking();
+              resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+              lastWrapperError = undefined;
+              if (bufferedStart) {
+                out.push(bufferedStart);
+                bufferedStart = undefined;
+              }
+            }
+            out.push(event);
+          }
+          if (!retryableFailure) {
+            clearWorking();
+            if (!terminated) {
+              terminated = true;
+              out.end();
+            }
+            return;
+          }
+          const ready = await waitForGruntFailover({
+            pi,
+            ctx: activeCtx,
+            model,
+            messages: context?.messages,
+            tools: context?.tools,
+            sessionId: typeof options?.sessionId === 'string' ? options.sessionId : undefined,
+            error: retryableFailure.routeError,
+            backoffMs: resumeBackoffMs,
+            signal,
+            onConfirmedRetryable: (confirmedError) => {
+              const warning = formatGruntFailoverWarning(confirmedError, retryableFailure?.message?.errorMessage);
+              activeCtx?.ui?.notify?.(warning, 'warning');
+              setWorking('Waiting for next Grunt route...');
+            }
+          });
+          if (signal?.aborted) {
+            const aborted = buildTerminalMessage(model, 'aborted', 'Request was aborted', retryableFailure.message);
+            recordWrapperError(aborted);
+            finishWithEvent({ type: 'error', reason: 'aborted', error: aborted });
+            return;
+          }
+          if (!ready) {
+            recordWrapperError(retryableFailure.message);
+            finishWithEvent(retryableFailure.event);
+            return;
+          }
+          resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
+          setWorking('Retrying on next Grunt route...');
+        }
+      } catch (err) {
+        if (!terminated) {
+          const reason = signal?.aborted ? 'aborted' : 'error';
+          const message = buildTerminalMessage(
+            model,
+            reason,
+            reason === 'aborted' ? 'Request was aborted' : (err instanceof Error ? err.message : String(err))
+          );
+          recordWrapperError(message);
+          finishWithEvent({ type: 'error', reason, error: message });
+        }
+      } finally {
+        clearWorking();
+        if (!terminated) {
+          terminated = true;
+          out.end();
+        }
+      }
+    })();
+    return out;
+  };
+  const ensureGruntStreamWrapper = (ctx?: PiSessionContext) => {
+    if (ctx) activeCtx = ctx;
+    if (!resumeSteer || providerRegistered || typeof pi.registerProvider !== 'function' || !hasGruntProvider(ctx ?? activeCtx)) return;
+    const createStream = piAi?.createAssistantMessageEventStream;
+    const innerStreamSimple = resolveInnerOpenAICompletionsStream(piAi);
+    if (typeof createStream !== 'function' || typeof innerStreamSimple !== 'function') return;
+    try {
+      pi.registerProvider('grunt', {
+        api: 'openai-completions',
+        streamSimple: (model: PiStreamModel, context: PiStreamContext, options?: PiStreamOptions) =>
+          wrapGruntStream(model, context, options, innerStreamSimple, createStream)
+      });
+      providerRegistered = true;
+    } catch {
+      // Keep agent_end fallback active if provider registration fails.
+    }
+  };
   let piContext: Promise<PiContextHooks | undefined> | undefined;
   function loadPiContext() {
     if (contextPruner) return piContext ??= loadContextBundle()
@@ -142,6 +406,9 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     piContext = undefined;
     receipts = undefined;
     compactedState = undefined;
+    lastWrapperError = undefined;
+    if (event?.reason === 'reload') providerRegistered = false;
+    ensureGruntStreamWrapper(ctx);
     syncGruntTools(ctx?.model);
     if (carryOver && ctx?.model?.provider === 'grunt') return carryOverPiReport(pi, event, ctx);
   });
@@ -178,6 +445,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   });
 
   pi.on('context', async (event, ctx) => {
+    activeCtx = ctx;
     if (ctx?.model?.provider !== 'grunt') return;
     const { messages } = event;
     const stateStart = messages.findLastIndex(message => message.role !== 'custom' || message.customType !== 'grunt_state') + 1;
@@ -206,6 +474,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   });
 
   pi.on('input', async (event, ctx) => {
+    activeCtx = ctx;
     if (event.source === 'extension') return;
     const hooks = await receiptHooks(ctx);
     if (hooks) await hooks.state.beginPrompt(ctx.cwd);
@@ -217,6 +486,8 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
 
   pi.on('before_agent_start', async (event, ctx) => {
     compactedState = undefined;
+    lastWrapperError = undefined;
+    ensureGruntStreamWrapper(ctx);
     const hooks = await receiptHooks(ctx);
     if (!hooks) return;
     if (!hooks.state.baseline) await hooks.state.beginPrompt(ctx.cwd);
@@ -254,6 +525,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   });
 
   pi.on('before_provider_headers', (event, ctx) => {
+    activeCtx = ctx;
     if (ctx.model?.provider !== 'grunt') return;
     const sessionId = ctx.sessionManager?.getSessionId?.();
     if (typeof sessionId === 'string' && sessionId.trim()) {
@@ -262,10 +534,17 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   });
 
   pi.on('agent_end', async (event, ctx) => {
+    activeCtx = ctx;
     const last = event.messages.at(-1);
+    if (last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error' && hasAssistantOutput(last)) {
+      lastWrapperError = undefined;
+      if (resumeSteer) ctx.abort?.();
+      return;
+    }
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
       ? gruntRouteError(last.errorMessage) : null;
     if (!error) {
+      lastWrapperError = undefined;
       resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
       const sessionId = ctx.sessionManager?.getSessionId?.();
       if (!sessionId || !ctx.cwd) return;
@@ -291,6 +570,10 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
       }
       return;
     }
+    if (wasHandledByWrapper(last)) {
+      lastWrapperError = undefined;
+      return;
+    }
     if (!resumeSteer || !pi.sendUserMessage
       || !await resumePiTurn(pi, ctx, event.messages, error, resumeBackoffMs)) return;
     resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
@@ -299,9 +582,12 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
   });
 
-  if (typeof pi.registerTool !== 'function') return;
+  pi.on('model_select', (event, ctx) => {
+    ensureGruntStreamWrapper(ctx);
+    syncGruntTools(event?.model);
+  });
 
-  pi.on('model_select', (event) => syncGruntTools(event?.model));
+  if (typeof pi.registerTool !== 'function') return;
 
   registerGruntWebTools(pi.registerTool.bind(pi));
 
