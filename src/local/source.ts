@@ -17,7 +17,7 @@ import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip, multiTurnHistoryUnsupported } from './routing.js';
-import type { AttemptCaps, RoutingOptions } from './routing.js';
+import type { AcceptanceCap, AttemptCaps, RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
@@ -187,7 +187,7 @@ export class Sources {
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined, capTimer: NodeJS.Timeout | undefined, graceTimer: NodeJS.Timeout | undefined;
-    const preCommitTimers: NodeJS.Timeout[] = [];
+    const preCommitTimers = new Set<NodeJS.Timeout>();
     let finished = false, awaitingAcceptance = false, nativeWork = false;
     let cutoffFired = false;
     let cutoffError: unknown;
@@ -235,6 +235,7 @@ export class Sources {
       clearTimeout(timer);
       clearTimeout(capTimer);
       for (const preCommitTimer of preCommitTimers) clearTimeout(preCommitTimer);
+      preCommitTimers.clear();
       triggerCutoff(caller.reason);
     };
     caller.addEventListener('abort', cancel, { once: true });
@@ -242,13 +243,28 @@ export class Sources {
     // from dispatch unless bounded by the router's pre-acceptance cap when backups exist.
     // Streaming transports start the receipt window at the wire.
     arm();
+    const scheduleAcceptanceCap = (cap: AcceptanceCap, delayMs: number) => {
+      clearTimeout(capTimer);
+      capTimer = setTimeout(() => {
+        if (finished) return;
+        if (cap.applies()) { timeout('acceptance', cap.ms); return; }
+        const nextMs = cap.recheckAfterMs?.();
+        if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) scheduleAcceptanceCap(cap, nextMs);
+      }, delayMs);
+    };
+    const schedulePreCommitCap = (cap: AcceptanceCap, delayMs: number) => {
+      const preCommitTimer = setTimeout(() => {
+        preCommitTimers.delete(preCommitTimer);
+        if (finished || nativeWork) return;
+        if (cap.applies()) { timeout('pre_commit', cap.ms); return; }
+        const nextMs = cap.recheckAfterMs?.();
+        if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) schedulePreCommitCap(cap, nextMs);
+      }, delayMs);
+      preCommitTimers.add(preCommitTimer);
+    };
     const acceptanceCap = caps?.acceptance;
-    if (acceptanceCap) capTimer = setTimeout(() => { if (!finished && acceptanceCap.applies()) timeout('acceptance', acceptanceCap.ms); }, acceptanceCap.ms);
-    for (const preCommit of caps?.preCommit ?? []) {
-      preCommitTimers.push(setTimeout(() => {
-        if (!finished && !nativeWork && preCommit.applies()) timeout('pre_commit', preCommit.ms);
-      }, preCommit.ms));
-    }
+    if (acceptanceCap) scheduleAcceptanceCap(acceptanceCap, acceptanceCap.ms);
+    for (const preCommit of caps?.preCommit ?? []) schedulePreCommitCap(preCommit, preCommit.ms);
     const accepted = routingAcceptance();
     const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
     const liveness = {
@@ -306,6 +322,7 @@ export class Sources {
       clearTimeout(timer);
       clearTimeout(capTimer);
       for (const preCommitTimer of preCommitTimers) clearTimeout(preCommitTimer);
+      preCommitTimers.clear();
       clearTimeout(graceTimer);
       caller.removeEventListener('abort', cancel);
     });

@@ -206,6 +206,7 @@ export function gateSkip(missUntil: number) {
 export interface AcceptanceCap {
   ms: number;
   applies: () => boolean;
+  recheckAfterMs?: () => number | undefined;
 }
 
 export interface AttemptCaps {
@@ -574,6 +575,7 @@ export class StickyRouter {
       preAcceptanceCapMs?: number | undefined;
       preCommitCaps?: readonly { ms: number; requiresBackup: boolean }[] | undefined;
       hasEligibleBackup?: (() => boolean) | undefined;
+      nextBackupEligibleAt?: (() => number | undefined) | undefined;
     }
   ): Promise<Completion> {
     const activeBudget = options.budget;
@@ -604,11 +606,12 @@ export class StickyRouter {
       let recording = false;
       let nativeWork = false;
       let preAcceptanceTimer: NodeJS.Timeout | undefined;
-      const preCommitTimers: NodeJS.Timeout[] = [];
+      const preCommitTimers = new Set<NodeJS.Timeout>();
       const finish = (keepLive = false) => {
         done = true;
         clearTimeout(preAcceptanceTimer);
         for (const timer of preCommitTimers) clearTimeout(timer);
+        preCommitTimers.clear();
         if (!keepLive) {
           deadline.close();
           signal.removeEventListener('abort', abort);
@@ -646,14 +649,25 @@ export class StickyRouter {
       };
       const active = () => !done && !settled && !budgetExpired;
       const deadline = attemptDeadline(() => activeBudget?.remaining() ?? Infinity, controller, expireBudget, active, () => bind(source), activeBudget?.onAcceptedFailure);
+      const nextBackupRecheckMs = (stillApplicable: () => boolean): number | undefined => {
+        if (!stillApplicable() || !options.nextBackupEligibleAt) return undefined;
+        const nextAt = options.nextBackupEligibleAt();
+        if (nextAt === undefined || !Number.isFinite(nextAt)) return undefined;
+        const waitMs = Math.max(1, nextAt - this.now());
+        const remainingMs = activeBudget?.remaining() ?? Infinity;
+        if (Number.isFinite(remainingMs) && waitMs >= remainingMs) return undefined;
+        return waitMs;
+      };
       const acceptanceCap: AcceptanceCap | undefined = preAcceptanceCapMs === undefined ? undefined : {
         ms: preAcceptanceCapMs,
-        applies: () => active() && deadline.waiting() && (options.hasEligibleBackup?.() ?? true)
+        applies: () => active() && deadline.waiting() && (options.hasEligibleBackup?.() ?? true),
+        recheckAfterMs: () => nextBackupRecheckMs(() => active() && deadline.waiting())
       };
       const preCommitCaps: AcceptanceCap[] = preCommitSpecs.map(spec => ({
         ms: spec.ms,
         applies: () => active() && !deadline.committed() && !nativeWork
-          && (!spec.requiresBackup || (options.hasEligibleBackup?.() ?? true))
+          && (!spec.requiresBackup || (options.hasEligibleBackup?.() ?? true)),
+        ...(spec.requiresBackup ? { recheckAfterMs: () => nextBackupRecheckMs(() => active() && !deadline.committed() && !nativeWork) } : {})
       }));
       const caps: AttemptCaps | undefined = acceptanceCap || preCommitCaps.length
         ? { ...(acceptanceCap ? { acceptance: acceptanceCap } : {}), ...(preCommitCaps.length ? { preCommit: preCommitCaps } : {}) }
@@ -676,6 +690,25 @@ export class StickyRouter {
         }
         settleReject(signal.aborted ? signal.reason : timeoutError);
       };
+      const scheduleAcceptanceTimer = (cap: AcceptanceCap, delayMs: number) => {
+        clearTimeout(preAcceptanceTimer);
+        preAcceptanceTimer = setTimeout(() => {
+          if (!active()) return;
+          if (cap.applies()) { void onCapTimeout('acceptance', cap); return; }
+          const nextMs = cap.recheckAfterMs?.();
+          if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) scheduleAcceptanceTimer(cap, nextMs);
+        }, delayMs);
+      };
+      const schedulePreCommitTimer = (cap: AcceptanceCap, delayMs: number) => {
+        const timer = setTimeout(() => {
+          preCommitTimers.delete(timer);
+          if (!active() || nativeWork) return;
+          if (cap.applies()) { void onCapTimeout('pre_commit', cap); return; }
+          const nextMs = cap.recheckAfterMs?.();
+          if (nextMs !== undefined && Number.isFinite(nextMs) && nextMs > 0) schedulePreCommitTimer(cap, nextMs);
+        }, delayMs);
+        preCommitTimers.add(timer);
+      };
       const hooks = {
         ...deadline.hooks,
         nativeWork: () => { nativeWork = true; },
@@ -688,10 +721,8 @@ export class StickyRouter {
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) { abort(); return; }
       if (!this.watchedAttempt) {
-        if (acceptanceCap) preAcceptanceTimer = setTimeout(() => { void onCapTimeout('acceptance', acceptanceCap); }, acceptanceCap.ms);
-        for (const preCommit of preCommitCaps) {
-          preCommitTimers.push(setTimeout(() => { void onCapTimeout('pre_commit', preCommit); }, preCommit.ms));
-        }
+        if (acceptanceCap) scheduleAcceptanceTimer(acceptanceCap, acceptanceCap.ms);
+        for (const preCommit of preCommitCaps) schedulePreCommitTimer(preCommit, preCommit.ms);
       }
       void (async () => {
         try {
@@ -1140,15 +1171,72 @@ export class StickyRouter {
           const otherSources = !explicit
             ? this.sources.filter(candidate => candidate.id !== primary.id && !this.options.unrouted?.has(candidate.id))
             : [];
+          const unroutedSources = !explicit && fallback
+            ? this.sources.filter(candidate => candidate.id !== primary.id && this.options.unrouted?.has(candidate.id))
+            : [];
+          const hasOpaqueFallback = !explicit && fallback !== undefined && unroutedSources.length === 0;
+          const hasPotentialBackup = otherSources.length > 0 || unroutedSources.length > 0 || hasOpaqueFallback;
+          const backupAvailable = (id: string) => {
+            const available = this.availability.peek(id);
+            return available === true || available === undefined
+              || metadataOnlyDenial(observation.errorCode(id), observation.failureCause(id));
+          };
+          const unroutedBlockReason = (candidate: Source, backupRegistry: Registry) => {
+            const id = candidate.id;
+            if (this.options.disabled?.has(id)) return 'disabled';
+            if (routedRequest.piSession && !(this.listed(id) && this.gateEligibleForDispatch(id))) return 'request_refused';
+            if (this.registered(id, backupRegistry)) {
+              return this.evaluateRouteEligibility(candidate, routedRequest, backupRegistry, routedTextRequest, checkInput, sizeRefused.has(id));
+            }
+            const imageUnsupported = routedTextRequest !== routedRequest && !this.supportsInput(id, true);
+            if (imageUnsupported && !routedTextRequest) return 'input_unsupported';
+            const payload = imageUnsupported && routedTextRequest ? routedTextRequest : routedRequest;
+            return sourceBlock(candidate, payload, checkInput, this.options.pending, this);
+          };
           const hasEligibleBackup = () => {
+            if (hasOpaqueFallback) return true;
             const backupRegistry = this.options.registry();
-            return otherSources.some(candidate => {
+            if (otherSources.some(candidate => !attempted.has(candidate.id) && !blockReason(candidate, backupRegistry) && backupAvailable(candidate.id))) {
+              return true;
+            }
+            return unroutedSources.some(candidate => !attempted.has(candidate.id) && !unroutedBlockReason(candidate, backupRegistry) && backupAvailable(candidate.id));
+          };
+          const nextBackupEligibleAt = (): number | undefined => {
+            if (hasOpaqueFallback) return undefined;
+            const backupRegistry = this.options.registry();
+            const now = this.now();
+            let earliest = Infinity;
+            const inspect = (candidate: Source, routed: boolean) => {
               const id = candidate.id;
-              if (attempted.has(id) || blockReason(candidate, backupRegistry)) return false;
-              const available = this.availability.peek(id);
-              return available === true || available === undefined
-                || metadataOnlyDenial(observation.errorCode(id), observation.failureCause(id));
-            });
+              if (attempted.has(id) || !backupAvailable(id)) return;
+              const blocked = routed ? blockReason(candidate, backupRegistry) : unroutedBlockReason(candidate, backupRegistry);
+              if (!blocked) {
+                earliest = Math.min(earliest, now + 1);
+                return;
+              }
+              if (blocked === 'cooldown') {
+                if (routed) {
+                  const adapter = backupRegistry.adapters.find(entry => entry.id === id);
+                  if (adapter && !this.gateEligible(adapter, backupRegistry)) return;
+                }
+                const hold = this.cooldown(id, workload);
+                if (hold && hold.until === Infinity) return;
+                const holdUntil = hold && hold.until > now ? hold.until : 0;
+                const local = candidate.localLimit?.() ?? observation.activeLocalLimit(id);
+                const localUntil = local?.retryAt !== undefined && local.retryAt > now ? local.retryAt : 0;
+                const missUntil = this.gateMissUntil(id);
+                const readyAt = Math.max(holdUntil, localUntil, missUntil > now ? missUntil : 0);
+                if (readyAt > now && Number.isFinite(readyAt)) earliest = Math.min(earliest, readyAt);
+                return;
+              }
+              if (blocked === 'request_refused' && !multiTurnHistoryUnsupported(candidate, routedRequest)) {
+                const missUntil = this.gateMissUntil(id);
+                if (missUntil > now && Number.isFinite(missUntil)) earliest = Math.min(earliest, missUntil);
+              }
+            };
+            for (const candidate of otherSources) inspect(candidate, true);
+            for (const candidate of unroutedSources) inspect(candidate, false);
+            return Number.isFinite(earliest) ? earliest : undefined;
           };
           const run = async (source: Source, child: AbortSignal, markAdmitted: () => void, caps?: AttemptCaps) => {
             markAdmitted();
@@ -1183,7 +1271,7 @@ export class StickyRouter {
           const onAcceptedFailure = (error: unknown) => {
             if (!recoveryBudgeted || recoveryStart !== undefined) return;
             if (error instanceof SourceError && (!canReplay(error) || error.retryReason === 'recovery_timeout')) return;
-            if (!hasEligibleBackup() && fallback === undefined) return;
+            if (!hasEligibleBackup()) return;
             recoveryStart = { wall: Date.now(), clock: this.now() };
           };
           const liveBudget = recoveryBudgeted
@@ -1201,7 +1289,7 @@ export class StickyRouter {
             ? Math.min(configuredAcceptanceCap, recoveryAcceptanceCap)
             : configuredAcceptanceCap;
           const budgetRemainingMs = liveBudget ? Math.max(0, liveBudget.remaining()) : Infinity;
-          const preAcceptanceCapMs = !explicit && otherSources.length > 0
+          const preAcceptanceCapMs = !explicit && hasPotentialBackup
             && Number.isFinite(effectiveAcceptanceCap) && effectiveAcceptanceCap > 0
             && effectiveAcceptanceCap < budgetRemainingMs
             ? effectiveAcceptanceCap : undefined;
@@ -1210,19 +1298,32 @@ export class StickyRouter {
           const preCommitCaps: { ms: number; requiresBackup: boolean }[] = [];
           if (toolsRequired) {
             const hasGeneralCap = Number.isFinite(configuredPreCommitCap) && configuredPreCommitCap > 0;
-            const effectiveRecoveryCap = recoveryStart !== undefined && hasGeneralCap
-              && Number.isFinite(recoveryPreCommitCap) && recoveryPreCommitCap > 0
-              ? Math.min(configuredPreCommitCap, recoveryPreCommitCap)
-              : undefined;
-            if (effectiveRecoveryCap !== undefined && otherSources.length > 0 && effectiveRecoveryCap < configuredPreCommitCap) {
-              preCommitCaps.push({ ms: effectiveRecoveryCap, requiresBackup: true });
+            if (recoveryStart !== undefined && hasGeneralCap && hasPotentialBackup) {
+              const baseRecoveryCap = Number.isFinite(recoveryPreCommitCap) && recoveryPreCommitCap > 0
+                ? Math.min(configuredPreCommitCap, recoveryPreCommitCap)
+                : configuredPreCommitCap;
+              // Reserve room within the remaining recovery budget so a stalling route aborts
+              // with enough time left to dispatch and accept an eligible backup route.
+              const backupReserveMs = Number.isFinite(budgetRemainingMs)
+                ? Math.min(
+                    Number.isFinite(effectiveAcceptanceCap) && effectiveAcceptanceCap > 0 ? effectiveAcceptanceCap : Infinity,
+                    Math.floor(budgetRemainingMs / 2)
+                  )
+                : 0;
+              const budgetDerivedCap = Number.isFinite(budgetRemainingMs)
+                ? Math.max(1, budgetRemainingMs - backupReserveMs)
+                : Infinity;
+              const effectiveRecoveryCap = Math.min(baseRecoveryCap, budgetDerivedCap);
+              if (effectiveRecoveryCap < configuredPreCommitCap) {
+                preCommitCaps.push({ ms: effectiveRecoveryCap, requiresBackup: true });
+              }
             }
-            if (hasGeneralCap && (recoveryStart !== undefined || otherSources.length > 0)) {
+            if (hasGeneralCap && (recoveryStart !== undefined || hasPotentialBackup)) {
               preCommitCaps.push({ ms: configuredPreCommitCap, requiresBackup: recoveryStart === undefined });
             }
           }
           const result = await this.runAttempt(primary, signal, run, source => { task.source = source.id; },
-            unreserve, fail, { budget: liveBudget, preAcceptanceCapMs, preCommitCaps, hasEligibleBackup });
+            unreserve, fail, { budget: liveBudget, preAcceptanceCapMs, preCommitCaps, hasEligibleBackup, nextBackupEligibleAt });
           signal.throwIfAborted();
           const chosen = primary.id;
           task.source = chosen;
