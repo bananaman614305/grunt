@@ -21,6 +21,7 @@ export interface PiSessionContext {
   };
   ui?: PiUiContext;
   signal?: AbortSignal;
+  abort?: () => void;
   hasPendingMessages?: () => boolean;
   getContextUsage?: () => { tokens?: number } | undefined;
 }

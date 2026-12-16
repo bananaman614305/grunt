@@ -3701,7 +3701,12 @@ it.each([
 
 it.each([
   '400: {"error":{"type":"invalid_request_error","message":"Bad request"}}',
+  '400: {"error":{"message":"Bad request","retry":{"retryable":true,"reason":"recovery_timeout"}}}',
+  '401: {"error":{"message":"Unauthorized","retry":{"retryable":true}}}',
   '403: {"error":{"type":"auth_error","message":"Forbidden"}}',
+  '403: {"error":{"message":"Forbidden","retry":{"retryable":true,"reason":"quota"}}}',
+  '500: {"error":{"type":"configuration_error","message":"Bad config","retry":{"retryable":true}}}',
+  '500: {"error":{"type":"authentication_error","message":"Invalid key","retry":{"retryable":true}}}',
   '504: {"type":"pool_exhausted","retry":{"retryable":false}}',
   'Connection error: connect ECONNREFUSED 127.0.0.1:8788'
 ])('Pi streamSimple wrapper passes non-retryable stopping error through without warning: %s', async errorMessage => {
@@ -3765,11 +3770,13 @@ it('Pi streamSimple wrapper forwards mid-stream failure after partial output wit
   const notify = vi.fn();
   const setWorkingMessage = vi.fn();
   const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const abort = vi.fn();
   const ctx = {
     cwd: dir,
     model,
     modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
     signal: new AbortController().signal,
+    abort,
     hasPendingMessages: () => false,
     ui: { notify, setWorkingMessage }
   };
@@ -3787,10 +3794,120 @@ it('Pi streamSimple wrapper forwards mid-stream failure after partial output wit
   expect(notify).not.toHaveBeenCalled();
   expect(fetcher).not.toHaveBeenCalled();
 
-  // agent_end must not double-retry a stream error already handled by the wrapper.
+  // agent_end must not double-retry a partial-output error and aborts native auto-retry.
   await handlers.get('agent_end')!({ messages: [{ ...errorMsg }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   expect(sendUserMessage).not.toHaveBeenCalled();
+  expect(abort).toHaveBeenCalledTimes(1);
+});
+
+it('Pi streamSimple wrapper confirms stripped 504 disposition via /v1/retry-status before warning', async () => {
+  vi.useFakeTimers({ now: 3_500_000 });
+  const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+
+  // 1) Stripped 504 confirmed non-retryable -> NO amber warning, NO working message, red error forwarded.
+  const nonRetryableInner = vi.fn(() => {
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      stream.push({
+        type: 'error',
+        reason: 'error',
+        error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage: '504 Gateway Timeout', content: [], timestamp: 91 }
+      });
+      stream.end();
+    });
+    return stream;
+  });
+  const s1 = await setupWrappedPiSession({ innerStreamSimple: nonRetryableInner });
+  const notify1 = vi.fn();
+  const setWorking1 = vi.fn();
+  const ctx1 = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    sessionManager: { getSessionId: () => 'flat-504-nonretryable' },
+    signal: new AbortController().signal,
+    hasPendingMessages: () => false,
+    ui: { notify: notify1, setWorkingMessage: setWorking1 }
+  };
+  await s1.handlers.get('session_start')!({ reason: 'startup' }, ctx1);
+  const fetch1 = vi.fn(async () => Response.json({ ready: true, lastFailure: { retryable: false, reason: 'timeout' } }));
+  vi.stubGlobal('fetch', fetch1);
+
+  const wrapped1 = s1.registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const events1: Array<Record<string, unknown>> = [];
+  for await (const event of wrapped1(model, { messages: [{ role: 'user', content: 'hi' }] }, { signal: new AbortController().signal })) {
+    events1.push(event);
+  }
+  expect(fetch1).toHaveBeenCalledTimes(1);
+  expect(nonRetryableInner).toHaveBeenCalledTimes(1);
+  expect(notify1).not.toHaveBeenCalled();
+  expect(setWorking1).not.toHaveBeenCalled();
+  expect(events1).toHaveLength(1);
+  expect(events1[0]).toMatchObject({ type: 'error', reason: 'error', error: { errorMessage: '504 Gateway Timeout' } });
+
+  // 2) Stripped 504 confirmed retryable -> warns ONLY after /v1/retry-status confirms, then retries cleanly.
+  let attempt = 0;
+  const retryableInner = vi.fn(() => {
+    attempt += 1;
+    const stream = createMockPiEventStream();
+    queueMicrotask(() => {
+      if (attempt === 1) {
+        stream.push({
+          type: 'error',
+          reason: 'error',
+          error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage: '504 Gateway Timeout', content: [] }
+        });
+      } else {
+        const message = { role: 'assistant', provider: 'grunt', stopReason: 'stop', content: [{ type: 'text', text: 'Recovered.' }] };
+        stream.push({ type: 'start', partial: { ...message, content: [] } });
+        stream.push({ type: 'text_delta', contentIndex: 0, delta: 'Recovered.', partial: message });
+        stream.push({ type: 'done', reason: 'stop', message });
+      }
+      stream.end();
+    });
+    return stream;
+  });
+  const s2 = await setupWrappedPiSession({ innerStreamSimple: retryableInner });
+  const notify2 = vi.fn();
+  const setWorking2 = vi.fn();
+  const ctx2 = {
+    cwd: dir,
+    model,
+    modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    sessionManager: { getSessionId: () => 'flat-504-retryable' },
+    ui: { notify: notify2, setWorkingMessage: setWorking2 }
+  };
+  await s2.handlers.get('session_start')!({ reason: 'startup' }, ctx2);
+  const firstPoll = Promise.withResolvers<Response>();
+  const fetch2 = vi.fn()
+    .mockReturnValueOnce(firstPoll.promise)
+    .mockImplementation(async () => Response.json({ ready: true }));
+  vi.stubGlobal('fetch', fetch2);
+
+  const wrapped2 = s2.registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  const events2: Array<Record<string, unknown>> = [];
+  const collect2 = (async () => {
+    for await (const event of wrapped2(model, { messages: [{ role: 'user', content: 'hi' }] }, { signal: new AbortController().signal })) {
+      events2.push(event);
+    }
+  })();
+
+  await vi.advanceTimersByTimeAsync(10);
+  // Still awaiting /v1/retry-status confirmation: no warning yet.
+  expect(fetch2).toHaveBeenCalledTimes(1);
+  expect(notify2).not.toHaveBeenCalled();
+
+  firstPoll.resolve(Response.json({ ready: true, lastFailure: { retryable: true, reason: 'recovery_timeout' } }));
+  await vi.advanceTimersByTimeAsync(10);
+  expect(notify2).toHaveBeenCalledExactlyOnceWith('Grunt route timed out; failing over to next available route...', 'warning');
+  expect(setWorking2).toHaveBeenCalledWith('Waiting for next Grunt route...');
+
+  await vi.advanceTimersByTimeAsync(5000);
+  await collect2;
+  expect(retryableInner).toHaveBeenCalledTimes(2);
+  expect(events2.map(e => e.type)).toEqual(['start', 'text_delta', 'done']);
+  expect(setWorking2).toHaveBeenLastCalledWith(undefined);
 });
 
 it('Pi streamSimple wrapper aborts cleanly during failover wait and restores working message', async () => {
@@ -3877,53 +3994,119 @@ it('Pi extension skips registerProvider when grunt is absent from modelRegistry 
   expect(registerProvider).toHaveBeenCalledTimes(2);
 });
 
-it('Pi streamSimple wrapper respects GRUNT_PI_RESUME_STEER=0 and falls back to agent_end when registerProvider is absent', async () => {
+it('Pi skips registerProvider when GRUNT_PI_RESUME_STEER=0 and blocks partial-output replay in agent_end fallback', async () => {
   vi.useFakeTimers({ now: 4_000_000 });
   const errorMessage = '504: {"error":{"message":"Failed-attempt recovery budget (45s) exhausted","retry":{"retryable":true,"reason":"recovery_timeout"}}}';
 
-  // 1) GRUNT_PI_RESUME_STEER=0 passes retryable errors through unchanged without warning or retry.
+  // 1) GRUNT_PI_RESUME_STEER=0 skips registerProvider completely so an existing custom streamer stays untouched.
   vi.stubEnv('GRUNT_PI_RESUME_STEER', '0');
-  const innerStreamSimple = vi.fn(() => {
+  const existingStreamer = vi.fn(() => {
     const stream = createMockPiEventStream();
     queueMicrotask(() => {
-      stream.push({ type: 'error', reason: 'error', error: { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [] } });
+      const message = { role: 'assistant', provider: 'grunt', stopReason: 'stop', content: [{ type: 'text', text: 'Custom streamer handled it.' }] };
+      stream.push({ type: 'start', partial: { ...message, content: [] } });
+      stream.push({ type: 'done', reason: 'stop', message });
       stream.end();
     });
     return stream;
   });
+  const innerStreamSimple = vi.fn(() => createMockPiEventStream());
   const disabled = await setupWrappedPiSession({ innerStreamSimple });
-  const notify = vi.fn();
+  disabled.registeredProviders.set('grunt', { api: 'openai-completions', streamSimple: existingStreamer });
   const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
   const ctx = {
     cwd: dir,
     model,
     modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
-    ui: { notify, setWorkingMessage: vi.fn() }
+    ui: { notify: vi.fn(), setWorkingMessage: vi.fn() }
   };
   await disabled.handlers.get('session_start')!({ reason: 'startup' }, ctx);
-  const wrapped = disabled.registeredProviders.get('grunt')!.streamSimple as (m: unknown, c: unknown, o: unknown) => ReturnType<typeof createMockPiEventStream>;
+  await disabled.handlers.get('model_select')!({ model }, ctx);
+  await disabled.handlers.get('before_agent_start')!({ systemPrompt: '' }, ctx);
+  expect(disabled.registerProvider).not.toHaveBeenCalled();
+  const activeStreamer = disabled.registeredProviders.get('grunt')!.streamSimple as typeof existingStreamer;
+  expect(activeStreamer).toBe(existingStreamer);
   const events: Array<Record<string, unknown>> = [];
-  for await (const event of wrapped(model, { messages: [{ role: 'user', content: 'hi' }] }, { signal: new AbortController().signal })) {
-    events.push(event);
-  }
-  expect(events).toHaveLength(1);
-  expect(events[0]).toMatchObject({ type: 'error', reason: 'error' });
-  expect(notify).not.toHaveBeenCalled();
+  for await (const event of activeStreamer()) events.push(event);
+  expect(existingStreamer).toHaveBeenCalledTimes(1);
+  expect(innerStreamSimple).not.toHaveBeenCalled();
+  expect(events.at(-1)).toMatchObject({ type: 'done', message: { content: [{ type: 'text', text: 'Custom streamer handled it.' }] } });
 
-  // 2) Older Pi without registerProvider falls back to agent_end recovery.
+  // 2) Older Pi without registerProvider falls back to agent_end recovery only when no output streamed.
   vi.stubEnv('GRUNT_PI_RESUME_STEER', '1');
   const fallback = await setupWrappedPiSession({ innerStreamSimple, withRegisterProvider: false });
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ready: true })));
+  const fetcher = vi.fn(async () => Response.json({ ready: true }));
+  vi.stubGlobal('fetch', fetcher);
+  const abort = vi.fn();
   const fallbackCtx = {
     cwd: dir,
     model,
     signal: new AbortController().signal,
+    abort,
     hasPendingMessages: () => false
   };
+  // Partial output already visible -> must NOT poll, must NOT steer, and must abort native auto-retry.
+  await fallback.handlers.get('agent_end')!({
+    messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [{ type: 'text', text: 'Partial output' }] }]
+  }, fallbackCtx);
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(fallback.sendUserMessage).not.toHaveBeenCalled();
+  expect(abort).toHaveBeenCalledTimes(1);
+
+  // Pre-output error -> agent_end fallback recovers normally.
   const pending = fallback.handlers.get('agent_end')!({
-    messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage }]
+    messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [] }]
   }, fallbackCtx);
   await vi.advanceTimersByTimeAsync(5000);
   await pending;
   expect(fallback.sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
+
+it('Pi blocks native auto-retry after mid-stream partial output on Grunt', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-partial-noretry-'));
+  const sessionDir = join(dir, 'sessions');
+  let requests = 0;
+  const server = createServer((req, res) => {
+    if (req.url === '/v1/retry-status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ready: true }));
+      return;
+    }
+    requests += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write(`data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Partial output before drop' }, finish_reason: null }] })}\n\n`);
+    // End stream abruptly without finish_reason so Pi classifies it as a retryable stream drop.
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected loopback port');
+  try {
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    // Explicitly enable Pi native auto-retry to prove Grunt blocks partial-output replay.
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: true, maxRetries: 2, baseDelayMs: 50 } }));
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', 'Stream something'
+      ], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 15_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+    expect(requests).toBe(1);
+    const sessionFiles = await readdir(sessionDir);
+    const sessionLog = await readFile(join(sessionDir, sessionFiles.find(file => file.endsWith('.jsonl'))!), 'utf8');
+    expect(sessionLog).toContain('Partial output before drop');
+    expect(sessionLog).toContain('"stopReason":"error"');
+    expect(sessionLog).not.toContain('Providers are back.');
+    expect(result.code).not.toBeNull();
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}, 20_000);

@@ -128,6 +128,19 @@ function hasGruntProvider(ctx?: PiSessionContext): boolean {
   return false;
 }
 
+function hasAssistantOutput(message: PiAgentMessage | undefined): boolean {
+  if (!message) return false;
+  if (typeof message.content === 'string') return message.content.length > 0;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some(part => {
+    if (!part || typeof part !== 'object') return false;
+    const block = part as { type?: unknown; text?: unknown; thinking?: unknown };
+    if (block.type === 'text') return typeof block.text === 'string' && block.text.length > 0;
+    if (block.type === 'thinking') return typeof block.thinking === 'string' && block.thinking.length > 0;
+    return true;
+  });
+}
+
 function buildTerminalMessage(
   model: PiStreamModel,
   stopReason: 'aborted' | 'error',
@@ -285,9 +298,6 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
             }
             return;
           }
-          const warning = formatGruntFailoverWarning(retryableFailure.routeError, retryableFailure.message?.errorMessage);
-          activeCtx?.ui?.notify?.(warning, 'warning');
-          setWorking('Waiting for next Grunt route...');
           const ready = await waitForGruntFailover({
             pi,
             ctx: activeCtx,
@@ -297,7 +307,12 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
             sessionId: typeof options?.sessionId === 'string' ? options.sessionId : undefined,
             error: retryableFailure.routeError,
             backoffMs: resumeBackoffMs,
-            signal
+            signal,
+            onConfirmedRetryable: (confirmedError) => {
+              const warning = formatGruntFailoverWarning(confirmedError, retryableFailure?.message?.errorMessage);
+              activeCtx?.ui?.notify?.(warning, 'warning');
+              setWorking('Waiting for next Grunt route...');
+            }
           });
           if (signal?.aborted) {
             const aborted = buildTerminalMessage(model, 'aborted', 'Request was aborted', retryableFailure.message);
@@ -336,7 +351,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   };
   const ensureGruntStreamWrapper = (ctx?: PiSessionContext) => {
     if (ctx) activeCtx = ctx;
-    if (providerRegistered || typeof pi.registerProvider !== 'function' || !hasGruntProvider(ctx ?? activeCtx)) return;
+    if (!resumeSteer || providerRegistered || typeof pi.registerProvider !== 'function' || !hasGruntProvider(ctx ?? activeCtx)) return;
     const createStream = piAi?.createAssistantMessageEventStream;
     const innerStreamSimple = resolveInnerOpenAICompletionsStream(piAi);
     if (typeof createStream !== 'function' || typeof innerStreamSimple !== 'function') return;
@@ -521,6 +536,11 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   pi.on('agent_end', async (event, ctx) => {
     activeCtx = ctx;
     const last = event.messages.at(-1);
+    if (last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error' && hasAssistantOutput(last)) {
+      lastWrapperError = undefined;
+      ctx.abort?.();
+      return;
+    }
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
       ? gruntRouteError(last.errorMessage) : null;
     if (!error) {
