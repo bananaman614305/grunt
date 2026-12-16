@@ -484,6 +484,44 @@ it.each([...OWNER_ACTION_REASONS])('surfaces %s as approval in GET /v1/status (w
   } finally { await sources.close(); }
 });
 
+it('surfaces Squire unavailable as approval while keeping browser hiccups and retired routes unavailable', async () => {
+  const zro = fake('zro');
+  const beatapi = fake('beatapi');
+  vi.mocked(zro.available).mockResolvedValue(false);
+  vi.mocked(beatapi.available).mockResolvedValue(false);
+  const sources = new Sources([zro, beatapi], { registry: () => legacyKiloRegistry });
+  try {
+    await sources.available(zro);
+    await sources.available(beatapi);
+    sources.setSetupFailure('zro', 'Squire unavailable; private detail');
+    sources.setSetupFailure('beatapi', 'browser could not continue; private detail');
+    const app = createLocalApp(sources);
+    const snap = parseStatus(await (await app.request('http://127.0.0.1:8788/v1/status')).json());
+    const zroRow = snap.sources.find(item => item.id === 'zro')!;
+    const beatapiRow = snap.sources.find(item => item.id === 'beatapi')!;
+    expect(zroRow.state).toBe('approval');
+    expect(zroRow.detail).toContain('npx usegrunt setup');
+    expect(zroRow.detail).not.toContain('private detail');
+    expect(beatapiRow.state).toBe('unavailable');
+    expect(beatapiRow.detail).not.toContain('private detail');
+
+    sources.healthy('zro');
+    expect(sources.status().sources.find(item => item.id === 'zro')?.state).toBe('available');
+  } finally { await sources.close(); }
+
+  const retiredStatus = new SourceStatus(['zro']);
+  retiredStatus.setSetupFailure('zro', 'Squire unavailable');
+  const retiredSnap = retiredStatus.snapshot({
+    ids: ['zro'],
+    disabled: new Set(),
+    pending: new Set(),
+    verifying: new Set(),
+    preparing: new Set(),
+    retired: id => id === 'zro'
+  });
+  expect(retiredSnap.sources[0]?.state).toBe('unavailable');
+});
+
 it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accurately on /v1/status', async () => {
   let now = 10_000;
   let releaseActive!: () => void;

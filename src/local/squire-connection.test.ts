@@ -1173,6 +1173,7 @@ it.skipIf(!BetterSqlite)('surfaces a broker upgrade error before reporting conne
       expect(err?.message).toContain('does not support TRUSTY_SQUIRE_PROFILE=grunt');
       expect(err?.message).toContain(SQUIRE_UPDATE_COMMAND);
       expect(err?.message).not.toContain('[redacted]');
+      expect(setupFailureReason(err)).toBe('Squire unavailable');
       expect(SQUIRE_CONNECT_COMMAND).toContain(`@trusty-squire/mcp@${PINNED_SQUIRE_VERSION}`);
     } finally {
       await squire.close();

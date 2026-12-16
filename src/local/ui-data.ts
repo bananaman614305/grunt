@@ -150,7 +150,9 @@ const REFILL_LABELS: Record<string, string> = {
 };
 
 function actionCommandFor(source: SourceSnapshot): string | null {
-  if (source.state === 'approval') return `usegrunt add ${source.id}`;
+  if (source.state === 'approval') {
+    return source.detail?.includes('npx usegrunt setup') ? 'npx usegrunt setup' : `usegrunt add ${source.id}`;
+  }
   if (source.errorCode === 'logged_out' || source.errorCode === 'not_installed') return `usegrunt add ${source.id}`;
   if (source.state === 'unavailable' && source.errorCode !== 'refused') return `usegrunt add ${source.id}`;
   return null;

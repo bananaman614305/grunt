@@ -387,6 +387,12 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(err)).toBe('Squire unavailable');
 
       expect(SQUIRE_CLIENT_TOO_OLD).toContain(SQUIRE_UPDATE_COMMAND);
+      expect(setupFailureReason(new Error(SQUIRE_CLIENT_TOO_OLD))).toBe('Squire unavailable');
+      expect(setupFailureReason(new Error(
+        `Running Trusty Squire broker does not support TRUSTY_SQUIRE_PROFILE=grunt; upgrade and restart the broker service. Run: ${SQUIRE_UPDATE_COMMAND}`
+      ))).toBe('Squire unavailable');
+      expect(setupFailureReason(new Error('EACCES: permission denied, open /etc/grunt'))).toBe('configuration write blocked');
+      expect(setupFailureReason(new Error('EROFS: read-only file system'))).toBe('configuration write blocked');
       // Contract: both commands run a valid module against the pinned package and load only modules and
       // exports that package provides. squire-connection.test.ts runs the update program against live brokers.
       for (const command of [SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND]) expectSquireProgramMatchesPinnedPackage(squireProgram(command));
