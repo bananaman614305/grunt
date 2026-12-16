@@ -152,6 +152,7 @@ it.each([
     ...process.env,
     TRUSTY_SQUIRE_ACCOUNT_ID: 'acc_personal',
     TRUSTY_SQUIRE_PROFILE_DIR: '/personal/chrome-profile',
+    TRUSTY_SQUIRE_AGENT_IDENTITY: 'ambient-harness',
   };
   if (configured === undefined) delete env.TRUSTY_SQUIRE_PROFILE;
   else env.TRUSTY_SQUIRE_PROFILE = configured;
@@ -192,6 +193,7 @@ it.each([
   expect(recorded).toHaveLength(2);
   expect(recorded[0]).toMatchObject({
     profile: expectedEnv,
+    identity: 'grunt',
     ...(expectedAccountId ? { accountId: expectedAccountId } : {}),
   });
   if (!expectedAccountId) {

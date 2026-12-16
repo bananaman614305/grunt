@@ -1252,6 +1252,7 @@ export async function connectSignupBrowser(input: {
     signal.throwIfAborted();
     const env = {
       ...childEnv,
+      TRUSTY_SQUIRE_AGENT_IDENTITY: 'grunt',
       TRUSTY_SQUIRE_SKIP_VERSION_CHECK: '1',
     };
     const args = [

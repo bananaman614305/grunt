@@ -73,6 +73,7 @@ const SQUIRE_INLINE_PREAMBLE = [
   'const p = (process.env.TRUSTY_SQUIRE_PROFILE ?? "").trim() || "grunt";',
   'if (p !== "default") { delete process.env.TRUSTY_SQUIRE_ACCOUNT_ID; delete process.env.TRUSTY_SQUIRE_PROFILE_DIR; }',
   'process.env.TRUSTY_SQUIRE_PROFILE = p;',
+  'process.env.TRUSTY_SQUIRE_AGENT_IDENTITY = "grunt";',
   'process.env["TRUSTY_SQUIRE_" + "SKIP_VERSION_CHECK"] = "1";',
   'const d = (process.env.PATH ?? "").split(delimiter).find(x => existsSync(join(x, "..", "@trusty-squire", "mcp", "dist", "install", "cli.js")));',
   'if (!d) throw new Error("Missing @trusty-squire/mcp");',

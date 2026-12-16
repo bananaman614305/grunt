@@ -395,7 +395,11 @@ describe('dependency-hints', () => {
       expect(setupFailureReason(new Error('EROFS: read-only file system'))).toBe('configuration write blocked');
       // Contract: both commands run a valid module against the pinned package and load only modules and
       // exports that package provides. squire-connection.test.ts runs the update program against live brokers.
-      for (const command of [SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND]) expectSquireProgramMatchesPinnedPackage(squireProgram(command));
+      for (const command of [SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND]) {
+        const program = squireProgram(command);
+        expectSquireProgramMatchesPinnedPackage(program);
+        expect(program).toContain('process.env.TRUSTY_SQUIRE_AGENT_IDENTITY = "grunt";');
+      }
       expect(SQUIRE_CONNECT_COMMAND).not.toContain('\\');
       expect(SQUIRE_UPDATE_COMMAND).not.toContain('\\');
       expect(SQUIRE_CONNECT_COMMAND).not.toMatch(/[A-Za-z0-9_+/-]{32,}={0,2}/);
