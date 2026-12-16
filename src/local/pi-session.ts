@@ -538,7 +538,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     const last = event.messages.at(-1);
     if (last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error' && hasAssistantOutput(last)) {
       lastWrapperError = undefined;
-      ctx.abort?.();
+      if (resumeSteer) ctx.abort?.();
       return;
     }
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'

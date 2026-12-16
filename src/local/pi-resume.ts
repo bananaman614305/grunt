@@ -79,7 +79,8 @@ const TERMINAL_ERROR_CODES = new Set([
   'misconfigured',
   'model_not_found'
 ]);
-const RETRYABLE_CLIENT_STATUSES = new Set(['402', '408', '429']);
+// Known terminal request, auth, and configuration HTTP statuses.
+const TERMINAL_CLIENT_STATUSES = new Set(['400', '401', '403', '404', '405', '413', '414', '415', '422']);
 
 function isTerminalGruntError(error: GruntRouteError): boolean {
   const type = typeof error.type === 'string' ? error.type.toLowerCase() : '';
@@ -94,8 +95,8 @@ export function gruntRouteError(message: unknown): GruntRouteError | null {
   // SDK retry wrappers can prepend a delay before the HTTP status.
   const prefix = /^(?:.*?\)\. )?([45]\d\d)(?:: *| +)/.exec(message);
   const status = prefix?.[1];
-  // Request, auth, and configuration 4xx errors are always terminal.
-  if (status?.startsWith('4') && !RETRYABLE_CLIENT_STATUSES.has(status)) return null;
+  // Known terminal request, auth, and configuration HTTP statuses never enter failover.
+  if (status && TERMINAL_CLIENT_STATUSES.has(status)) return null;
   try {
     const body: unknown = JSON.parse(message.slice(prefix?.[0].length ?? 0));
     if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
@@ -103,8 +104,7 @@ export function gruntRouteError(message: unknown): GruntRouteError | null {
     if (!errorValue || typeof errorValue !== 'object' || Array.isArray(errorValue)) return null;
     const error = errorValue as GruntRouteError;
     const bodyStatus = (body as Record<string, unknown>).status ?? error.status;
-    if (typeof bodyStatus === 'number' && bodyStatus >= 400 && bodyStatus < 500
-      && !RETRYABLE_CLIENT_STATUSES.has(String(bodyStatus))) return null;
+    if (typeof bodyStatus === 'number' && TERMINAL_CLIENT_STATUSES.has(String(bodyStatus))) return null;
     if (isTerminalGruntError(error)) return null;
     if (error?.retry) return error.retry.retryable === true ? { ...error, ...error.retry } : null;
     // Older daemons only identify pool exhaustion and quota structurally.

@@ -3626,6 +3626,11 @@ it.each([
     expectedWarning: 'Grunt routes busy; waiting for next available route...'
   },
   {
+    name: '409 explicitly retryable overload',
+    errorMessage: '409: {"error":{"message":"transient conflict","retry":{"retryable":true,"reason":"overloaded"}}}',
+    expectedWarning: 'Grunt route unavailable; failing over to next available route...'
+  },
+  {
     name: '503 generic retryable error',
     errorMessage: '503: {"error":{"message":"temporary upstream issue","retry":{"retryable":true,"reason":"overloaded"}}}',
     expectedWarning: 'Grunt route unavailable; failing over to next available route...'
@@ -4014,16 +4019,23 @@ it('Pi skips registerProvider when GRUNT_PI_RESUME_STEER=0 and blocks partial-ou
   const disabled = await setupWrappedPiSession({ innerStreamSimple });
   disabled.registeredProviders.set('grunt', { api: 'openai-completions', streamSimple: existingStreamer });
   const model = { provider: 'grunt', id: 'grunt', api: 'openai-completions', baseUrl: 'http://127.0.0.1:8788/v1' };
+  const disabledAbort = vi.fn();
   const ctx = {
     cwd: dir,
     model,
     modelRegistry: { getProvider: (name: string) => name === 'grunt' ? { id: 'grunt' } : undefined },
+    abort: disabledAbort,
     ui: { notify: vi.fn(), setWorkingMessage: vi.fn() }
   };
   await disabled.handlers.get('session_start')!({ reason: 'startup' }, ctx);
   await disabled.handlers.get('model_select')!({ model }, ctx);
   await disabled.handlers.get('before_agent_start')!({ systemPrompt: '' }, ctx);
   expect(disabled.registerProvider).not.toHaveBeenCalled();
+  // With recovery disabled, agent_end also leaves Pi's native retry untouched (does not call ctx.abort).
+  await disabled.handlers.get('agent_end')!({
+    messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [{ type: 'text', text: 'Partial output' }] }]
+  }, ctx);
+  expect(disabledAbort).not.toHaveBeenCalled();
   const activeStreamer = disabled.registeredProviders.get('grunt')!.streamSimple as typeof existingStreamer;
   expect(activeStreamer).toBe(existingStreamer);
   const events: Array<Record<string, unknown>> = [];
@@ -4062,8 +4074,11 @@ it('Pi skips registerProvider when GRUNT_PI_RESUME_STEER=0 and blocks partial-ou
   expect(fallback.sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it.skipIf(!hasPi)('Pi blocks native auto-retry after mid-stream partial output on Grunt', async () => {
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-partial-noretry-'));
+it.skipIf(!hasPi).each([
+  { resumeEnv: '1', expectedRequests: 1 },
+  { resumeEnv: '0', expectedRequests: 3 }
+])('Pi native auto-retry after mid-stream partial output respects GRUNT_PI_RESUME_STEER=$resumeEnv', async ({ resumeEnv, expectedRequests }) => {
+  dir = await mkdtemp(join(tmpdir(), `grunt-pi-partial-retry-${resumeEnv}-`));
   const sessionDir = join(dir, 'sessions');
   let requests = 0;
   const server = createServer((req, res) => {
@@ -4082,9 +4097,9 @@ it.skipIf(!hasPi)('Pi blocks native auto-retry after mid-stream partial output o
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Expected loopback port');
   try {
-    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, GRUNT_PI_RESUME_STEER: resumeEnv };
     await configurePi(address.port, { env });
-    // Explicitly enable Pi native auto-retry to prove Grunt blocks partial-output replay.
+    // Explicitly enable Pi native auto-retry to verify both settings.
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: true, maxRetries: 2, baseDelayMs: 50 } }));
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn('pi', [
@@ -4099,7 +4114,7 @@ it.skipIf(!hasPi)('Pi blocks native auto-retry after mid-stream partial output o
       child.on('error', error => { clearTimeout(timer); reject(error); });
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
-    expect(requests).toBe(1);
+    expect(requests).toBe(expectedRequests);
     const sessionFiles = await readdir(sessionDir);
     const sessionLog = await readFile(join(sessionDir, sessionFiles.find(file => file.endsWith('.jsonl'))!), 'utf8');
     expect(sessionLog).toContain('Partial output before drop');
