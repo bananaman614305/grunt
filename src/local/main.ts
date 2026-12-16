@@ -162,6 +162,7 @@ export function start(env = process.env) {
     ...(backgroundSignupConcurrency !== undefined ? { concurrency: backgroundSignupConcurrency } : {}),
     eligible: id => routable(id),
     resignupEligible: id => listedAndSupported(id) && sources.sources.some(source => source.id === id && !source.refusalRecorded?.()),
+    needsReauth: id => sources.needsKeyReplacement(id),
     candidates: async () => {
       await firstSignals;
       const ids: string[] = [];

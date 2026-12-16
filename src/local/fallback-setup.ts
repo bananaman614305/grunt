@@ -111,6 +111,7 @@ export async function setupFallbacks(options: {
   background?: boolean;
   acquire?: boolean;
   kiloAccount?: boolean;
+  reauth?: boolean;
   session?: SetupSession;
   claimLease?: boolean;
   verifyAttempt?: (input: { id: string; reused: boolean; signal: AbortSignal }) => Promise<SignupAttemptVerifyResult | void>;
@@ -303,6 +304,7 @@ export async function setupFallbacks(options: {
               background: reuseOnly,
               skipPreflight: true,
               onAccessReused: () => context.markReused(),
+              ...(options.reauth ? { reauth: true } : {}),
               ...(options.registry ? { registry: options.registry } : {}),
               signal: context.signal
             });
