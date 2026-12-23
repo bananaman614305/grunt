@@ -65,6 +65,7 @@ export const legacyPoolRegistry: Registry = resolveRegistryMigrations(withLegacy
 
 // Wire IDs used in the recorded transport fixtures.
 const fixtureModels: Readonly<Record<string, string>> = {
+  'aperture-ai': 'particle-ai/particle-1:free',
   darus: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE',
   millionseek: 'deepseek-v4.1-flash-free',
   openference: 'DeepSeek-V4.1-Flash-1017-Free',
@@ -97,10 +98,13 @@ export function migratedAdapter(id: string) {
 // Historical provider tests install their own registry. Production never reads these entries.
 export function historicalRegistry(): Registry {
   const registry = structuredClone(legacyKiloRegistry);
-  const historical = [...retiredAdapters, legacyPollinations, legacyFikra].map(adapter => {
-    const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
-    return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);
-  });
+  const activeIds = new Set(registry.adapters.map(adapter => adapter.id));
+  const historical = [...retiredAdapters, legacyPollinations, legacyFikra]
+    .filter(adapter => !activeIds.has(adapter.id))
+    .map(adapter => {
+      const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
+      return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);
+    });
   registry.adapters.push(...historical);
   registry.retired = (registry.retired ?? []).filter(id => !historical.some(entry => entry.id === id));
   // Transport fixtures exercise the historical adapter even after a benchmark retires its model.

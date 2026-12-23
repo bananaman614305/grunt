@@ -36,7 +36,8 @@ it('derives declarative display names from registry metadata while keeping built
   expect(providerDisplayName('opencode')).toBe('OpenCode');
   expect(providerDisplayName('tokenharbor')).toBe('TokenHarbor');
   expect(providerDisplayName('millionseek')).toBe('MillionSeek');
-  for (const retired of ['apinex', 'kenari', 'fikra', 'goedel', 'aperture-ai', 'reflection-beam']) {
+  expect(providerDisplayName('aperture-ai')).toBe('Aperture AI daily free models');
+  for (const retired of ['apinex', 'kenari', 'fikra', 'goedel', 'reflection-beam']) {
     expect(PROVIDER_DISPLAY_NAMES).not.toHaveProperty(retired);
     expect(providerDisplayName(retired)).toBe(retired);
   }

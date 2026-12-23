@@ -90,7 +90,8 @@ describe('historical registry repins', () => {
     const nemotron = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free';
     expect(automatic(() => best(kilo, [nemotron]))).toBeUndefined();
     expect(best(kilo, [nemotron, particle])).toBe(particle); // 137b886
-    expect(bundledRegistry.retired).toContain('kilo');
+    expect(bundledRegistry.retired).not.toContain('kilo');
+    expect(bundledRegistry.adapters.some(adapter => adapter.id === 'kilo')).toBe(true);
   });
 
   it('recognizes Fikra’s economy spelling and the Hermes family change', () => {

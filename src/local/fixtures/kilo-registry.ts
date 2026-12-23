@@ -9,6 +9,9 @@ export const historicalKilo: Adapter = {
 };
 
 export function withHistoricalKilo(registry: Registry): Registry {
+  if (registry.adapters.some(adapter => adapter.id === 'kilo')) {
+    return structuredClone(registry);
+  }
   const [first, ...remaining] = registry.adapters.map(adapter => ({ ...adapter }));
   return {
     ...registry,
