@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-14T20:57:58Z",
+  "published": "2026-12-23T05:22:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -9,6 +9,16 @@
         "text"
       ],
       "install": "npm:opencode-ai"
+    },
+    {
+      "id": "kilo",
+      "kind": "model",
+      "modalities": [
+        "text",
+        "image"
+      ],
+      "install": "builtin:kilo",
+      "model": "particle-ai/particle-1:free"
     },
     {
       "id": "zro",
@@ -145,6 +155,16 @@
       "install": "builtin:freepi",
       "signup": "https://freepi.ai",
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
+    },
+    {
+      "id": "aperture-ai",
+      "kind": "model",
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:aperture-ai",
+      "signup": "https://www.aperture-ai.run/login.html",
+      "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
     },
     {
       "id": "exaone",
@@ -527,11 +547,11 @@
         "aperture-ai.run",
         "*.aperture-ai.run"
       ],
-      "setupInstructions": "After signing in, open /chat.html and its ordinary Dashboard control. Capture the existing account API key and complete any verification the account requests. Verify the Free plan and leave paid routing and BYOK disabled.",
+      "setupInstructions": "After signing in, open /chat.html and its ordinary Dashboard control. Capture the existing account API key and complete any verification the account requests. Do not enable paid routing or BYOK.",
       "disclosure": "Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.",
       "policyVersion": "2026-11-20",
       "policyUrl": "https://www.aperture-ai.run/privacy.html",
-      "name": "Aperture Free Nemotron 3.5 Lightning",
+      "name": "Aperture AI daily free models",
       "strictJsonFinish": true,
       "reuseAccountKey": true
     },
@@ -930,10 +950,8 @@
     "gemini",
     "zai",
     "kenari",
-    "aperture-ai",
     "inferall",
     "anyapi",
-    "opper",
-    "kilo"
+    "opper"
   ]
 }

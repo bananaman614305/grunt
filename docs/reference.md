@@ -675,10 +675,17 @@ Token Harbor uses `deepseek-v4.1-flash:free`; its weekly allowance is shared acr
 
 <a id="kilo-free-models"></a>
 
-The Kilo route is retired. Kilo removed `particle-ai/particle-1:free` from
-its public catalog, and the available free models did not pass both the coding
-benchmark gate and live tool qualification. Grunt excludes Kilo from routing
-and setup when it reads a registry that records the retirement.
+Kilo uses `particle-ai/particle-1:free`, post-trained from DeepSeek V4.1 Flash,
+with a listed 1M-token context, image input support, and native function calls.
+It calls the public `https://ai-gateway.kilo.ai/api/v1` endpoint without an
+account or API key (or a vaulted Kilo key at `/api/gateway/chat/completions`
+when configured). Before inference, Grunt checks that the exact catalog entry is
+free (`isFree: true`, zero prompt/completion/other pricing), has at least 128K
+context, and supports `tools` and `max_tokens`. It accepts only that exact
+returned model with zero reported inference cost (`cost: 0` and zero
+`cost_details`) and valid correlated function calls. Router aliases such as
+`kilo-auto/free` and `openrouter/free` are never used. The separate Reflection
+Beam route remains retired.
 
 CrowLLM is available as an optional local source through `npx usegrunt add crowllm`.
 It is outside the default registry while context capacity and live tools remain
@@ -799,13 +806,14 @@ To use a GatewayAI key from the environment, set `GRUNT_VAULT_DARUS_KEY` and
 
 Owner qualification on November 20, 2026 passed an attributed Grunt reply, a native function call and a cold request with 201,076 input tokens. The provider publishes request quotas, not a fixed daily token budget.
 
-Aperture's pool lists `baidu/ernie-5.5-flash-preview:free` (the November
-qualification route) and `nvidia/nemotron-3.5-lightning:free`. When ERNIE was
-removed from the live catalog, Grunt verified and enabled the Nemotron route.
-Squire reuses the user's scoped key or completes one ordinary Free account
-signup with sealed email/password inputs. After login, the Dashboard control on
-`/chat.html` exposes the key for direct vault capture. Squire must complete
-any verification requested by the account.
+Aperture selects dynamically from its live zero-priced `/api/v1/models` catalog
+by model score (currently `particle-ai/particle-1:free`, 1M context, after
+earlier `baidu/ernie-5.5-flash-preview:free` and
+`nvidia/nemotron-3.5-lightning:free` entries). Squire reuses the user's scoped
+key or completes one ordinary Free account signup with sealed email/password
+inputs. After login, the Dashboard control on `/chat.html` exposes the key for
+direct vault capture. Squire must complete any verification requested by the
+account.
 
 Before every request Grunt verifies `valid: true` and `plan: free` at `/auth/me`,
 then checks the exact model at `/api/v1/models` for zero prompt, completion and

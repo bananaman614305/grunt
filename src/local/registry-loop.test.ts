@@ -20,6 +20,7 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 const DAY_MS = 24 * 3_600_000;
 const legacyPublication = JSON.parse(readFileSync(new URL('../../site/v4/registry.json', import.meta.url), 'utf8')) as Registry;
 const fixtureOffers: Readonly<Record<string, string>> = {
+  'aperture-ai': 'particle-ai/particle-1:free',
   darus: 'gtw/deepseek-deepseek-v4.1-flash-gatewayai-FREE',
   exaone: 'k-exaone',
   nous: 'qwen/qwen4-max:free'

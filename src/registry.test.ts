@@ -175,7 +175,7 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   await sync.load(); await sync.sync(); await sync.sync();
   expect(synced).toHaveBeenCalledTimes(2);
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
-  await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['zro']);
+  await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
 it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified value of %s', toolQualified => {
   const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'opencode'
@@ -263,7 +263,7 @@ it('upgrades the frozen Darus pin to a dynamic catalog route', () => {
 });
 
 it('retires disabled routes in the canonical registry before publication applies expiry rules', () => {
-  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'aperture-ai', 'inferall', 'anyapi', 'opper']) {
+  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'inferall', 'anyapi', 'opper']) {
     expect(bundledRegistry.retired ?? [], id).toContain(id);
     expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
   }
@@ -364,8 +364,9 @@ it('orders active routes by fleet reliability prior (falling back to registry or
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
   const now = Date.parse('2026-12-01T19:00:00Z');
   const registryOrder = recommendedAdapters(bundledRegistry, now);
-  expect(registryOrder.slice(0, 4).map(adapter => adapter.id)).toEqual(['opencode', 'zro', 'tokenharbor', 'runcrate']);
-  expect(registryOrder.map(adapter => adapter.id)).not.toContain('kilo');
+  expect(registryOrder.slice(0, 4).map(adapter => adapter.id)).toEqual(['opencode', 'kilo', 'zro', 'tokenharbor']);
+  expect(registryOrder.map(adapter => adapter.id)).toContain('kilo');
+  expect(registryOrder.map(adapter => adapter.id)).toContain('aperture-ai');
   expect(registryOrder.map(adapter => adapter.id)).not.toContain('reflection-beam');
   const fleetPrior = (id: string) => id === 'runcrate'
     ? { alpha: 9, beta: 1, toolAlpha: 9, toolBeta: 1, ttftP50Ms: 1200, tpsP50: 40, distinctInstalls: 5 }
@@ -427,7 +428,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('reads shipped adapter modalities from the registry', () => {
   const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const image = ['tokenharbor', 'runcrate', 'cloudflare'];
+  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
@@ -443,8 +444,8 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image modalities on active image routes and keeps retired model offers out of the published pool', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'runcrate', 'tokenharbor']);
-  const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper', 'kilo'];
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'kilo', 'runcrate', 'tokenharbor']);
+  const removed = ['gemini', 'zai', 'kenari', 'inferall', 'anyapi', 'opper'];
   for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedCatalogRegistry(bundledRegistry)]) {
     expect(feed.retired).toEqual(expect.arrayContaining(removed));
     expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);

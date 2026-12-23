@@ -242,8 +242,9 @@ describe('model gate', () => {
     expect(() => validateRegistry({ ...legacyFeed, modelScores: null })).toThrow('Invalid model records');
   });
 
-  it('keeps Particle 1 admitted on a historical feed and closes automatic Kilo dispatch on the current feed', () => {
-    expect(dispatchGate.run({ automatic: true }, () => admittedModels('kilo'))).toEqual([]);
+  it('keeps Particle 1 admitted on both the current and historical Kilo feeds', () => {
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels('kilo')))
+      .toEqual(['particle-ai/particle-1:free']);
     expect(dispatchGate.run({ automatic: true }, () => admittedModels('kilo', legacyKiloRegistry)))
       .toEqual(['particle-ai/particle-1:free']);
   });
