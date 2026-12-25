@@ -1,0 +1,86 @@
+{
+  "date": "2026-12-25",
+  "findings": [
+    {
+      "route": "kilo",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [
+        "upstage/solar-mini-4-5-free"
+      ],
+      "missing": [],
+      "evidence": [
+        {
+          "date": "2026-12-25",
+          "endpoint": "https://ai-gateway.kilo.ai/api/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "particle-ai/particle-1:free"
+          ],
+          "present": [
+            "particle-ai/particle-1:free"
+          ],
+          "expiredModels": [
+            "moonshotai/kimi-k2.7-code-highspeed"
+          ]
+        }
+      ],
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models"
+    },
+    {
+      "route": "reflection-beam",
+      "retired": true,
+      "status": "ok",
+      "http": 200,
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models",
+      "promotions": [],
+      "missing": [],
+      "reentry": "zero-price frontier model reappeared",
+      "reentryModels": [
+        "upstage/solar-mini-4-5-free",
+        "particle-ai/particle-1:free"
+      ]
+    }
+  ],
+  "retirements": [],
+  "probations": [],
+  "promotions": [
+    {
+      "route": "kilo",
+      "candidate": false,
+      "models": [
+        "upstage/solar-mini-4-5-free"
+      ],
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models"
+    }
+  ],
+  "reentries": [
+    {
+      "route": "reflection-beam",
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models",
+      "models": [
+        "upstage/solar-mini-4-5-free",
+        "particle-ai/particle-1:free"
+      ],
+      "reason": "zero-price frontier model reappeared"
+    }
+  ],
+  "blockedGateCandidates": [
+    {
+      "id": "axforge",
+      "signup": "https://console.axforge.ai",
+      "blockedGate": {
+        "reason": "card",
+        "checkedAt": "2026-12-02",
+        "notes": "Console /keys redirects to card check ('Check a card' for 3M free tokens/30d); no API key can be created without adding a card."
+      }
+    }
+  ]
+}
