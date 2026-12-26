@@ -492,7 +492,7 @@ export class DeclarativeApi implements Source {
     if (!this.supportsSharedQuota(adapter) || model !== adapter.model
       || new URL(grant.base_url).origin !== new URL(adapter.declarative.baseUrl).origin) return;
     return configuredQuotaKey(this.options.directory ?? configRoot(), this.id,
-      `${grant.base_url}${adapter.declarative.apiPath}`, model, grant.token);
+      `${grant.base_url}${adapter.declarative.apiPath}`, model, grant.token, this.options.env);
   }
 
   get sharedQuotaKey() {

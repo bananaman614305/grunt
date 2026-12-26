@@ -1,20 +1,27 @@
 import { createHmac } from 'node:crypto';
 import { resolve } from 'node:path';
+import { gruntEnv } from '../brand.js';
 import { safePublicHttpsOrigin } from '../registry.js';
 import { asRecord } from './plain-object.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
 import type { CapacityScopeKey } from './routing-history.js';
 
-// This identity covers only the exact credential, route and model that were used.
+// This identity covers only the exact credential, endpoint and model that were used.
 // It makes no claim that a provider groups different keys or models together.
 export function configuredQuotaKey(directory: string, source: string, endpoint: string,
-  model: string, token: string): CapacityScopeKey | undefined {
+  model: string, token: string, env: NodeJS.ProcessEnv = process.env): CapacityScopeKey | undefined {
+  if (!model.trim() || !token.trim()) return;
   const url = new URL(endpoint);
   if (!safePublicHttpsOrigin(url.origin) || url.username || url.password || url.search || url.hash) return;
-  const digest = createHmac('sha256', token)
+  // Carry the original route digest for local processes still using the v1 ledger.
+  const legacy = createHmac('sha256', token)
     .update(JSON.stringify(['grunt-provider-capacity-v1', resolve(directory), source, url.href, model]))
     .digest('hex');
-  return `account:${digest}`;
+  if (gruntEnv('SHARED_QUOTA_ALIASES', env) !== '1') return `account:${legacy}`;
+  const digest = createHmac('sha256', token)
+    .update(JSON.stringify(['grunt-provider-allowance-v1', resolve(directory), url.href, model]))
+    .digest('hex');
+  return `allowance:${digest}:${legacy}`;
 }
 
 const numeric = /^\d+(?:\.\d+)?$/;

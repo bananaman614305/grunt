@@ -6,6 +6,7 @@ import { createLocalApp } from './api.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { configuredQuotaKey } from './provider-capacity-scope.js';
 import { RoutingHistory, type CapacityScopeKey } from './routing-history.js';
 import { noteCapacityDispatch, SourceError, Sources, type ModelRequest, type Source } from './source.js';
 
@@ -146,4 +147,45 @@ it('ignores a legacy unscoped quota for a participating source and retains its s
     try { await pool.close(); }
     finally { await history.close(); await rm(directory, { recursive: true, force: true }); }
   }
+});
+
+it('skips an alias during fallback without a database and admits a rotated credential immediately', async () => {
+  const ids = ['kilo', 'numes'];
+  const shared = (id: string) => configuredQuotaKey(tmpdir(), id, 'https://example.com/v1/chat/completions',
+    'fixture-model', changed === id ? 'rotated-fixture-key' : 'fixture-key', { GRUNT_SHARED_QUOTA_ALIASES: '1' })!;
+  const calls: string[] = [];
+  let time = Date.now(), changed: string | undefined;
+  const retryAt = time + 30_000;
+  const sources: Source[] = ids.map(id => ({
+    id, available: async () => true,
+    sharedQuotaKey: async () => shared(id),
+    async complete() {
+      calls.push(id);
+      if (calls.length === 1) {
+        const error = new SourceError('quota', 'Limited', 30, undefined, { httpStatus: 429 });
+        error.sharedQuota = { key: shared(id), retryAt };
+        throw error;
+      }
+      return { text: id };
+    }
+  }));
+  const registry = admitListed({ ...legacyKiloRegistry,
+    adapters: ids.map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!) });
+  const pool = new Sources(sources, { registry: () => registry, now: () => time, random: () => 0.4 });
+  const run = () => pool.complete({ model: 'grunt', cwd: tmpdir(), stream: false, tools: [],
+    messages: [{ role: 'user', content: 'Synthetic turn.' }] }, AbortSignal.timeout(1000));
+  try {
+    await expect(run()).rejects.toThrow();
+    expect(calls).toHaveLength(1);
+    changed = ids.find(id => id !== calls[0]);
+    time++;
+    await expect(run()).resolves.toMatchObject({ text: changed });
+    changed = undefined;
+    time++;
+    await expect(run()).rejects.toThrow();
+    expect(calls).toHaveLength(2);
+    time = retryAt;
+    await expect(run()).resolves.toHaveProperty('text');
+    expect(calls).toHaveLength(3);
+  } finally { await pool.close(); }
 });

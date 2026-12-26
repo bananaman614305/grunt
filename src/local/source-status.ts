@@ -10,7 +10,7 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { diagnosticErrors, diagnosticPoolStates, currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { CAPACITY_BUCKET_MS, isCapacityScopeKey, freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import { CAPACITY_BUCKET_MS, CAPACITY_QUOTA_LIMIT, allowanceKey, isCapacityScopeKey, freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { CapacityScopeKey, CapacitySnapshot, CapacityUsage, InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { AccountParkingError, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './diagnostic-types.js';
@@ -170,6 +170,7 @@ export class SourceStatus {
   private limitWrites = Promise.resolve();
   private history: RoutingHistory | undefined;
   private capacityKeys = new Map<string, CapacityScopeKey>();
+  private allowanceDeadlines = new Map<CapacityScopeKey, number>();
   private capacityQuota = new Map<string, { key: CapacityScopeKey; retryAt: number }>();
   private localCapacityQuota = new Map<string, { hold: RoutingBackoff; sequence: number }>();
   private capacityAttemptKeys = new WeakMap<SourceError, CapacityScopeKey>();
@@ -425,6 +426,9 @@ export class SourceStatus {
     else this.capacityKeys.set(id, key);
     this.localCapacityQuota.delete(id);
     this.capacityQuota.delete(id);
+    const allowance = key && allowanceKey(key);
+    const deadline = allowance && this.allowanceDeadlines.get(allowance);
+    if (key && deadline) this.applyCapacityHold(id, key, deadline);
     const entry = this.entry(id);
     if (entry.failure === 'quota' && !entry.localLimit) {
       delete entry.retryAt; delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
@@ -439,9 +443,11 @@ export class SourceStatus {
       restoredAt = (await this.history?.capacityQuota(id, key, this.now()))?.resetAt;
     } catch { /* Continue with local evidence if storage is unavailable. */ }
     signal.throwIfAborted();
-    const local = this.capacityQuota.get(id);
-    const retryAt = Math.max(restoredAt ?? 0, local?.key === key ? local.retryAt : 0);
     if (this.capacityKeys.get(id) === expected) this.setCapacityKey(id, key);
+    const local = this.capacityQuota.get(id);
+    const allowance = allowanceKey(key);
+    const retryAt = Math.max(restoredAt ?? 0, local?.key === key ? local.retryAt : 0,
+      allowance ? this.allowanceDeadlines.get(allowance) ?? 0 : 0);
     const now = this.now();
     if (retryAt > now) {
       this.applyCapacityHold(id, key, retryAt);
@@ -468,7 +474,28 @@ export class SourceStatus {
     if (usage && until >= this.now() - CAPACITY_USAGE_WINDOW_MS) return { ...usage, from, until, complete };
   }
   private applyCapacityHold(id: string, key: CapacityScopeKey, retryAt: number) {
-    if (key !== this.capacityKeys.get(id) || retryAt <= this.now() || retryAt <= (this.sharedQuotaRetryAt(id) ?? 0)) return;
+    const now = this.now();
+    if (retryAt <= now) return;
+    const allowance = allowanceKey(key);
+    if (!allowance) {
+      if (this.capacityKeys.get(id) === key) this.holdRoute(id, key, retryAt);
+      return;
+    }
+    // Retain a deadline when an alias is discovered late or a credential rotates back.
+    retryAt = Math.max(retryAt, this.allowanceDeadlines.get(allowance) ?? 0);
+    if (this.allowanceDeadlines.size >= CAPACITY_QUOTA_LIMIT) {
+      for (const [scope, until] of this.allowanceDeadlines) if (until <= now) this.allowanceDeadlines.delete(scope);
+    }
+    if (this.allowanceDeadlines.size < CAPACITY_QUOTA_LIMIT || this.allowanceDeadlines.has(allowance)) {
+      this.allowanceDeadlines.set(allowance, retryAt);
+    }
+    // A fallback may already be queued in this request, before the next database read.
+    for (const [route, current] of this.capacityKeys) {
+      if (allowanceKey(current) === allowance) this.holdRoute(route, current, retryAt);
+    }
+  }
+  private holdRoute(id: string, key: CapacityScopeKey, retryAt: number) {
+    if (retryAt <= (this.sharedQuotaRetryAt(id) ?? 0)) return;
     this.capacityQuota.set(id, { key, retryAt });
     this.notifyRestoredHold?.(id, this.nextCapacityRecoveryAt(id) ?? retryAt);
   }
