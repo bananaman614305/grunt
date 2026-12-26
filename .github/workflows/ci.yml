@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    if: github.event.repository.private == false
+    needs: pi-compatibility
+    if: ${{ !cancelled() && github.event.repository.private == false }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -53,6 +54,52 @@ jobs:
         run: |
           pnpm rebuild
           node -e "import('node:module').then(m => { const req = m.createRequire(import.meta.resolve('@trusty-squire/mcp')); const Database = req('better-sqlite3'); const db = new Database(':memory:'); const row = db.prepare('select sqlite_version() as version').get(); db.close(); if (!row?.version) throw new Error('missing sqlite version'); console.log('Loaded better-sqlite3 SQLite', row.version); })"
+      - name: Require each pinned Pi check
+        if: ${{ !cancelled() && needs.pi-compatibility.result != 'success' }}
+        run: |
+          echo "The Pi compatibility matrix must pass." >&2
+          exit 1
+  pi-compatibility:
+    name: Pi ${{ matrix.pi }}
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pi: ['0.85.1', '0.99.1']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Run loopback compatibility tests with pinned Pi
+        env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: |
+          prefix="$RUNNER_TEMP/pi-install"
+          export PI_CODING_AGENT_DIR="$RUNNER_TEMP/pi-profile"
+          mkdir -p "$PI_CODING_AGENT_DIR"
+          npm install --prefix "$prefix" --no-audit --no-fund --ignore-scripts "@earendil-works/pi-coding-agent@$PI_VERSION"
+          test -x "$prefix/node_modules/.bin/pi"
+          export PATH="$prefix/node_modules/.bin:$PATH"
+          version=$(pi --version)
+          printf '%s\n' "$version"
+          test "$version" = "$PI_VERSION"
+          pnpm exec vitest run src/local/harnesses.test.ts src/local/pi-session.test.ts \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/pi-tests.json"
+          node --input-type=module - "$RUNNER_TEMP/pi-tests.json" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const { testResults } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          if (testResults.length !== 2 || testResults.some(file =>
+            !file.assertionResults.length || file.assertionResults.some(test => test.status !== 'passed'))) {
+            throw new Error('Expected both Pi compatibility suites to execute without skips');
+          }
+          NODE
   opencode-acceptance:
     if: github.event_name == 'workflow_dispatch' && inputs.opencode_acceptance && github.event.repository.private == false
     runs-on: ubuntu-latest

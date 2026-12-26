@@ -27,6 +27,7 @@ import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { PoolExhaustedError, SourceError } from './source-contract.js';
+import type { ToolCall } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
 const staging = vi.hoisted(() => ({ bootId: undefined as string | undefined, newBuild: false, fail: false, edit: '', audit: '',
@@ -110,6 +111,45 @@ export async function auditPiTurn(input) {
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
 const managedPi = (port = 19878, contextWindow = 36864) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
+type PiFixtureSchema = {
+  type?: string | string[];
+  anyOf?: PiFixtureSchema[];
+  required?: string[];
+  properties?: Record<string, PiFixtureSchema>;
+  items?: PiFixtureSchema;
+};
+function acceptsNull(schema: PiFixtureSchema): boolean {
+  return schema.type === 'null' || (Array.isArray(schema.type) && schema.type.includes('null'))
+    || schema.anyOf?.some(acceptsNull) === true;
+}
+function fillRequiredNullableArgs(value: unknown, schema: PiFixtureSchema): void {
+  if (!value || typeof value !== 'object') return;
+  const isArray = Array.isArray(value);
+  const shape = schema.anyOf?.find(candidate => candidate.type === (isArray ? 'array' : 'object')) ?? schema;
+  if (isArray) {
+    const { items } = shape;
+    if (items) for (const item of value) fillRequiredNullableArgs(item, items);
+    return;
+  }
+  const args = value as Record<string, unknown>;
+  for (const [key, property] of Object.entries(shape.properties ?? {})) {
+    if (Object.hasOwn(args, key)) {
+      fillRequiredNullableArgs(args[key], property);
+    } else if (shape.required?.includes(key) && acceptsNull(property)) {
+      args[key] = null;
+    }
+  }
+}
+// Pi's strict wire schemas make optional fields required and represent omissions as null.
+function withPiWireArguments(tools: ModelRequest['tools'], call: ToolCall): ToolCall {
+  const tool = tools.find(candidate => candidate.type === 'function'
+    && (candidate.function as { name?: string } | undefined)?.name === call.function.name);
+  const schema = (tool?.function as { parameters?: PiFixtureSchema } | undefined)?.parameters;
+  if (!schema) throw new Error(`Pi did not advertise a schema for ${call.function.name}`);
+  const args: unknown = JSON.parse(call.function.arguments);
+  fillRequiredNullableArgs(args, schema);
+  return { ...call, function: { ...call.function, arguments: JSON.stringify(args) } };
+}
 const PI_SESSION_EXTENSION_SOURCE = await getPiSessionExtensionSource();
 const PI_SESSION_BUNDLE = await bundlePiModule('session');
 const PI_SUPPORT_BUNDLES = Promise.all((['audit', 'context', 'receipts', 'tools'] as const).map(async name =>
@@ -329,7 +369,8 @@ it.skipIf(!hasPi)('Pi keeps disjoint pages visible and retains spill references 
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true, complete: async request => {
     const step = steps[requests.length];
     requests.push(request);
-    return step ? { text: '', calls: step, finishReason: 'tool_calls' } : { text: 'Context check complete.' };
+    return step ? { text: '', calls: step.map(call => withPiWireArguments(request.tools, call)), finishReason: 'tool_calls' }
+      : { text: 'Context check complete.' };
   } }]);
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
@@ -527,7 +568,7 @@ it.skipIf(!hasPi).each([
     'test file fixture text\n'.repeat(300),
     '<div>é</div>\n'.repeat(350)
   ];
-  const cleanCommand = 'node --test sessions/sample.test.cjs';
+  const cleanCommand = 'node --test --test-reporter=spec sessions/sample.test.cjs';
   const mixedCommand = cleanCommand + " && printf 'throw Error()' >> sessions/sample.test.cjs";
   const runTest = verbose || ['clean test', 'test then edit'].includes(scenario);
   const finalCommand = verbose ? `cat verbose.log && ${cleanCommand} && cat verbose.log`
@@ -549,11 +590,11 @@ it.skipIf(!hasPi).each([
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
     complete: async request => {
       requests.push(request);
-      if (requests.length === 1) return { text: '', calls, finishReason: 'tool_calls' };
-      if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [{
+      if (requests.length === 1) return { text: '', calls: calls.map(call => withPiWireArguments(request.tools, call)), finishReason: 'tool_calls' };
+      if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [withPiWireArguments(request.tools, {
         type: 'function', id: 'call_next_' + requests.length,
         function: { name: 'bash', arguments: JSON.stringify({ command: requests.length === 6 ? finalCommand : 'printf recent' }) }
-      }] };
+      })] };
       if (claimPass && requests.length === 7) return { text: 'All tests passed.' };
       return { text: 'Replay finished' };
     } }]);
@@ -784,6 +825,8 @@ it.skipIf(!hasPi)('Pi retries the user instruction after auto-compaction without
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
     complete: async request => {
       const last = String(request.messages.at(-1)?.content);
+      // Pi 0.99 can summarize the interrupted instruction in a separate checkpoint.
+      if (last.includes('Create a concise checkpoint') && last.includes(instruction)) return { text: instruction };
       return { text: last.includes('structured context checkpoint summary') ? summary : 'violet-17' };
     } }]);
   let app: ReturnType<typeof createLocalApp>;
@@ -802,14 +845,20 @@ it.skipIf(!hasPi)('Pi retries the user instruction after auto-compaction without
     app = createLocalApp(pool, { cwd: dir, port: address.port });
     const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
     await configurePi(address.port, { env });
-    await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false },
-      compaction: { modelOverrides: { 'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE, keepRecentTokens: 1 } } }
-    }));
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false }, compaction: { keepRecentTokens: 1 } }));
+    const settingsProbe = join(dir, 'compaction-settings.mjs');
+    const effectiveSetting = join(dir, 'keep-recent-tokens.txt');
+    await writeFile(settingsProbe, `
+      import { writeFile } from 'node:fs/promises';
+      export default pi => pi.on('session_before_compact', async ({ preparation }) => {
+        await writeFile(${JSON.stringify(effectiveSetting)}, String(preparation.settings.keepRecentTokens));
+      });
+    `);
     await mockPiAudit(await runtime(dir), 'return { blocked: false };');
     const sessionDir = join(dir, 'sessions');
     const stdout = await new Promise<string>((resolve, reject) => {
       const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--thinking', 'off',
-        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir, '--mode', 'json',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir, '--mode', 'json', '--extension', settingsProbe,
         'Remember this code for my next request: violet-17.', instruction
       ], { cwd: dir, env, timeout: 12_000 }, (error, output, stderr) => {
         if (error) reject(new Error(`${error.message}\n${stderr}\n${output.slice(-2000)}`));
@@ -820,10 +869,11 @@ it.skipIf(!hasPi)('Pi retries the user instruction after auto-compaction without
     const events = stdout.trim().split('\n').map(line => JSON.parse(line));
     expect(events.find(event => event.type === 'compaction_end')).toMatchObject({ willRetry: true,
       result: { summary: expect.stringContaining(summary) } });
+    expect(await readFile(effectiveSetting, 'utf8')).toBe('1');
     const retry = requests.at(-1)!;
     expect(retry.map(message => message.text)).toContainEqual(expect.stringContaining(summary));
     expect(retry).toContainEqual({ role: 'user', text: expect.stringMatching(/^\[GRUNT STATE /) });
-    expect(retry.at(-1)?.text).not.toMatch(/^\[GRUNT STATE /);
+    expect(retry.at(-1)).toEqual({ role: 'user', text: expect.stringContaining(instruction) });
     const [file] = await readdir(sessionDir);
     const entries = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(entries).not.toContainEqual(expect.objectContaining({ type: 'custom_message', customType: 'grunt_state' }));
@@ -3050,9 +3100,12 @@ it.skipIf(!hasPi)('Pi with reasoning:true preserves streamed reasoning_content a
     }
     turn += 1;
     if (turn === 1) {
+      const call = withPiWireArguments(body.tools as ModelRequest['tools'], {
+        id: 'call_read_1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: notePath }) }
+      });
       return sse([
         { model: 'deepseek-v4.1-flash', choices: [{ index: 0, delta: { reasoning_content: 'Plan: read hello.txt first.' }, finish_reason: null }] },
-        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_read_1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: notePath }) } }] }, finish_reason: 'tool_calls' }] },
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...call }] }, finish_reason: 'tool_calls' }] },
         { choices: [], usage: { prompt_tokens: 100, completion_tokens: 30, completion_tokens_details: { reasoning_tokens: 18 } } }
       ]);
     }
@@ -3102,6 +3155,9 @@ it.skipIf(!hasPi)('Pi with reasoning:true preserves streamed reasoning_content a
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain('secret-token-42');
     expect(upstreamPayloads).toHaveLength(2);
+    expect(upstreamPayloads[1]!.messages).toContainEqual(expect.objectContaining({
+      role: 'tool', tool_call_id: 'call_read_1', content: expect.stringContaining('secret-token-42')
+    }));
     // Verify Pi's saved session JSONL actually captured both thinking blocks and reasoning_tokens usage.
     const sessionFiles = (await readdir(sessionDir)).filter(f => f.endsWith('.jsonl'));
     expect(sessionFiles.length).toBeGreaterThan(0);
@@ -3369,21 +3425,21 @@ it.skipIf(!hasPi).each(['managed', 'native'])('Pi uses %s read and edit tools in
         return {
           text: '',
           finishReason: 'tool_calls',
-          calls: [{ type: 'function', id: 'call_outline', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } }],
+          calls: [withPiWireArguments(request.tools, { type: 'function', id: 'call_outline', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } })],
         };
       }
       if (requests.length === 2) {
         return {
           text: '',
           finishReason: 'tool_calls',
-          calls: [{ type: 'function', id: 'call_slice', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html', offset: fnLine, limit: 3 }) } }],
+          calls: [withPiWireArguments(request.tools, { type: 'function', id: 'call_slice', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html', offset: fnLine, limit: 3 }) } })],
         };
       }
       if (requests.length === 3) {
         return {
           text: '',
           finishReason: 'tool_calls',
-          calls: [{
+          calls: [withPiWireArguments(request.tools, {
             type: 'function',
             id: 'call_edit',
             function: {
@@ -3395,12 +3451,12 @@ it.skipIf(!hasPi).each(['managed', 'native'])('Pi uses %s read and edit tools in
                   : [{ oldText: '      return "hello " + name;', newText: '      return "hi " + name;' }],
               }),
             },
-          }],
+          })],
         };
       }
       if (requests.length === 4) return {
         text: '', finishReason: 'tool_calls',
-        calls: [{ type: 'function', id: 'call_unicode', function: { name: 'read', arguments: JSON.stringify({ path: 'résumé\u202ftoday.txt' }) } }],
+        calls: [withPiWireArguments(request.tools, { type: 'function', id: 'call_unicode', function: { name: 'read', arguments: JSON.stringify({ path: 'résumé\u202ftoday.txt' }) } })],
       };
       return { text: 'Updated computeGreeting.' };
     },
@@ -3799,11 +3855,11 @@ it('Pi streamSimple wrapper forwards mid-stream failure after partial output wit
   expect(notify).not.toHaveBeenCalled();
   expect(fetcher).not.toHaveBeenCalled();
 
-  // agent_end must not double-retry a partial-output error and aborts native auto-retry.
+  // The wrapper handles partial output before Pi evaluates native retry.
   await handlers.get('agent_end')!({ messages: [{ ...errorMsg }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   expect(sendUserMessage).not.toHaveBeenCalled();
-  expect(abort).toHaveBeenCalledTimes(1);
+  expect(abort).not.toHaveBeenCalled();
 });
 
 it('Pi streamSimple wrapper confirms stripped 504 disposition via /v1/retry-status before warning', async () => {
@@ -4057,13 +4113,13 @@ it('Pi skips registerProvider when GRUNT_PI_RESUME_STEER=0 and blocks partial-ou
     abort,
     hasPendingMessages: () => false
   };
-  // Partial output already visible -> must NOT poll, must NOT steer, and must abort native auto-retry.
+  // The fallback leaves partial output visible without polling or steering.
   await fallback.handlers.get('agent_end')!({
     messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage, content: [{ type: 'text', text: 'Partial output' }] }]
   }, fallbackCtx);
   expect(fetcher).not.toHaveBeenCalled();
   expect(fallback.sendUserMessage).not.toHaveBeenCalled();
-  expect(abort).toHaveBeenCalledTimes(1);
+  expect(abort).not.toHaveBeenCalled();
 
   // Pre-output error -> agent_end fallback recovers normally.
   const pending = fallback.handlers.get('agent_end')!({
@@ -4081,8 +4137,10 @@ it.skipIf(!hasPi).each([
   dir = await mkdtemp(join(tmpdir(), `grunt-pi-partial-retry-${resumeEnv}-`));
   const sessionDir = join(dir, 'sessions');
   let requests = 0;
+  let recoveryPolls = 0;
   const server = createServer((req, res) => {
     if (req.url === '/v1/retry-status') {
+      recoveryPolls += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ready: true }));
       return;
@@ -4115,6 +4173,7 @@ it.skipIf(!hasPi).each([
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
     expect(requests).toBe(expectedRequests);
+    expect(recoveryPolls).toBe(0);
     const sessionFiles = await readdir(sessionDir);
     const sessionLog = await readFile(join(sessionDir, sessionFiles.find(file => file.endsWith('.jsonl'))!), 'utf8');
     expect(sessionLog).toContain('Partial output before drop');
