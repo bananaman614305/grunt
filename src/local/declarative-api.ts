@@ -51,7 +51,9 @@ import {
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
 import type { ProviderCredentialMode, ProviderGrant } from './provider-grant.js';
+import { configuredQuotaKey } from './provider-capacity-scope.js';
 import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
+import type { CapacityScopeKey } from './routing-history.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
@@ -481,6 +483,34 @@ export class DeclarativeApi implements Source {
     return (await resolveProviderCredential(this.id, this.options.directory ?? configRoot(), 'declarative', { env: this.options.env })).grant;
   }
 
+  private supportsSharedQuota(adapter: DeclarativeAdapter) {
+    const compatible = adapter.declarative.compatibleApi;
+    return Boolean(adapter.model && compatible && !compatible.catalogAvailabilityPath);
+  }
+
+  private compatibleQuotaKey(adapter: DeclarativeAdapter, grant: ProviderGrant, model: string) {
+    if (!this.supportsSharedQuota(adapter) || model !== adapter.model
+      || new URL(grant.base_url).origin !== new URL(adapter.declarative.baseUrl).origin) return;
+    return configuredQuotaKey(this.options.directory ?? configRoot(), this.id,
+      `${grant.base_url}${adapter.declarative.apiPath}`, model, grant.token);
+  }
+
+  get sharedQuotaKey() {
+    const adapter = this.entry();
+    const model = adapter?.model;
+    if (!adapter || !model || !this.supportsSharedQuota(adapter)) return undefined;
+    return async () => {
+      try {
+        if (declarativeRetired(adapter, this.now) || !await this.approved(adapter)) return undefined;
+        const grant = await this.compatibleGrant(adapter);
+        this.assertActiveEntry(adapter, model);
+        return this.compatibleQuotaKey(adapter, grant, model);
+      } catch {
+        return undefined;
+      }
+    };
+  }
+
   async hasConfiguredAccess() {
     const adapter = this.entry();
     if (!adapter) return false;
@@ -518,8 +548,10 @@ export class DeclarativeApi implements Source {
   private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
     const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
     const retry = original?.retryAfter ?? (remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining);
-    return new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
+    const failure = new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
       retry, original?.output, original?.diagnostics);
+    if (original?.sharedQuota) failure.sharedQuota = original.sharedQuota;
+    return failure;
   }
 
   private readModelCatalog(adapter: DeclarativeAdapter, grant: ProviderGrant, read: (signal: AbortSignal) => Promise<{ body: Record<string, unknown>; headers: Headers }>,
@@ -616,6 +648,7 @@ export class DeclarativeApi implements Source {
         || Boolean(legacyVerify?.(model) && legacyVerify?.(value))
       : legacyVerify;
     const allowanceConfig = config.allowance;
+    const sharedQuotaKey = this.compatibleQuotaKey(adapter, grant, model);
     return {
       ...compatibleHttpCompletion({
         source: this.id,
@@ -641,7 +674,8 @@ export class DeclarativeApi implements Source {
         } : {}),
         preserveFinish: config.preserveFinish === true
       }),
-      failure: response => this.responseFailure(response, 'chat.completions', adapter, model, grant),
+      sharedQuotaKey,
+      failure: response => this.responseFailure(response, 'chat.completions', adapter, model, grant, sharedQuotaKey),
       ...(allowanceConfig ? {
         recover: async (error: SourceError, attempt: AbortSignal) => {
           if (error.code !== 'quota') return error;
@@ -676,7 +710,8 @@ export class DeclarativeApi implements Source {
     endpoint: 'account' | 'models' | 'chat.completions',
     adapter: DeclarativeAdapter,
     model?: string,
-    grant?: ProviderGrant
+    grant?: ProviderGrant,
+    sharedQuotaKey?: CapacityScopeKey
   ): Promise<Error> {
     // Only a route that reads a live catalog can pick another model.
     const catalog = adapter.declarative.compatibleApi
@@ -685,6 +720,7 @@ export class DeclarativeApi implements Source {
     return openAiHttpFailure(response, this.id, {
       grant,
       endpoint,
+      sharedQuotaKey,
       now: this.now,
       handleUpstreamBusy: true,
       ...(model && catalog ? {

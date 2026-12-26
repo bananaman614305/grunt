@@ -352,11 +352,61 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   availability read, setup or a maintenance check is recorded but advisory
   for routing. Any recorded refusal stops new signups until a success or
   `usegrunt add <provider> --force`.
-- **Named sources.** A request that names a source always reaches it, even
-  while it is benched or its admission read says no. Benches affect automatic
-  routing only. A named source that fails reports its own error.
+- **Named sources.** A named route bypasses automatic benches and admission
+  ranking. Sources that honor named-request quota cooldowns still apply known
+  reset deadlines. A named source that fails reports its own error.
 - **Exhausted pool.** When no route can answer, Grunt returns HTTP 429 with a
   `Retry-After` (the earliest known reset, or 60 seconds), never HTTP 402.
+
+### Shared capacity and retry deadlines
+
+Routers using the same private configuration directory share a capacity ledger
+in `routing-history.db`. This includes the local daemon and compatible worker
+processes once both run the upgraded code. A user attempt or maintenance check
+can report a verified deadline. On direct, fixed-model compatible HTTP routes,
+an upstream inference HTTP 429 with a valid positive `Retry-After` or
+`Retry-After-Ms` can hold automatic dispatch until the deadline. The longest
+active deadline wins. The next eligible request can try again at expiry.
+
+The scope must match the installation, route, endpoint, model and credential.
+The database stores an opaque keyed digest. Status exposes no credential or
+digest. Proxy grants, ambiguous IP-wide limits, body-only hints and estimates
+from an allowance check do not establish this shared deadline. Local pacing
+and other existing retry rules still apply. The ledger does not reserve a
+slot or cancel requests that were already in flight.
+
+`usegrunt status --json` exposes optional `sources[].capacityUsage` for
+recently active providers. The counters cover dispatched logical attempts
+across processes, including failed and cancelled attempts. A single attempt
+can issue multiple HTTP requests. `rateLimited` counts failed attempts with
+HTTP 429. Each token direction has separate known and unknown counts. A zero
+total with no known samples means usage was unavailable.
+
+The snapshot covers the current and preceding minute buckets. Use `from`
+and `until` (epoch milliseconds) for the actual interval. `complete` indicates
+local coverage and can be false at startup, after inactivity or after
+eviction. Usage buckets are retained for about two hours, subject to a row
+cap. Activity outside this installation can consume the same allowance.
+Consult `quotaObserved` for provider readings, `quotaPolicy` for documented
+limits and `retryAt` for an active hold. A scheduled refill alone does not
+establish that a provider will accept the next request.
+
+### Adaptive capacity experiment
+
+`GRUNT_ADAPTIVE_CAPACITY=1` opts in at daemon startup. The daemon uses up to 64
+local dispatch observations per route scope from the preceding 15 minutes.
+Repeated short provider rate limits separated by successful requests can reveal
+fewer 429s at wider spacing. A route with that pattern can lose up to half its
+existing draw weight while recent dispatch spacing falls inside the observed range. Recent
+success at close spacing can restore its full weight. Coarse, complete shared
+usage from the same scope can reduce the penalty. The daemon uses local
+dispatch times to infer spacing.
+
+The experiment changes only the odds of a contested automatic draw. Healthy
+sticky sessions stay bound, named routes and a sole eligible route serve as
+usual, and registry, model, input, tool, and retry checks still apply. The
+experiment adds no dispatch wait or cooldown. Existing provider resets still
+apply. Leave the flag unset for the default routing policy.
 
 ### Usable-output shadow experiment
 

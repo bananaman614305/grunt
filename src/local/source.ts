@@ -11,7 +11,7 @@ import { isKeyAuthRejection, isStaleAuthRejection } from './dead-key.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
-import type { RoutingHistory } from './routing-history.js';
+import type { CapacityScopeKey, RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, localRequestRefusal, outputTruncation, quotaHintSeconds, withRoutingWorkload } from './routing-history.js';
 import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
@@ -22,10 +22,12 @@ import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
 import { MAINTENANCE_CHECK_TIMEOUT } from './maintenance.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 import {
   NO_TOOL_SOURCE,
   PoolExhaustedError,
   RequestError,
+  SharedQuotaDispatchError,
   SourceError,
   answeredBy,
   canReplay,
@@ -42,13 +44,14 @@ import {
   replayTimeout,
   toolCapable,
   toolRouteBlockReason,
-  unsupportedToolTypes
+  unsupportedToolTypes,
+  withCapacityDispatch
 } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool } from './source-contract.js';
 import { routingAcceptance, routingAttemptHooks, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
-import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
+import { PROVIDER_TIMING, abortable, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
 export * from './source-contract.js';
 export { guardToolCalls };
@@ -89,6 +92,7 @@ export class Sources {
         const override = modelOverride?.(id);
         return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, override);
       },
+      capacitySources: () => this.sources,
     });
     this.availability = new SourceAvailability(this.observation);
     this.observation.observePositiveAvailability(id => {
@@ -153,7 +157,7 @@ export class Sources {
     }
     catch (error) {
       const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
-      if ((!signal.aborted || classified) && error instanceof SourceError && error.code !== 'cancelled') {
+      if ((!signal.aborted || classified) && error instanceof SourceError && error.code !== 'cancelled' && !(error instanceof SharedQuotaDispatchError)) {
         // The fixed chain below logs its own failures.
         if (this.router && !this.unrouted(source.id)) console.error(`grunt source: ${source.id} failed (${failureLabel(error)}) for model ${this.safeModel(request.model)}`);
         try { source.failed?.(error); } catch { /* Diagnostics must never affect routing. */ }
@@ -263,7 +267,43 @@ export class Sources {
     if (acceptanceCap) scheduleAcceptanceCap(acceptanceCap, acceptanceCap.ms);
     for (const preCommit of caps?.preCommit ?? []) schedulePreCommitCap(preCommit, preCommit.ms);
     const accepted = routingAcceptance();
-    const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
+    const context = currentDiagnosticContext();
+    const diagnosticAcceptance = context?.providerAccepted;
+    const adaptive = context?.kind === 'user' ? this.routing?.adaptiveCapacity : undefined;
+    const scoped = this.observation.participatesInSharedQuota(source.id);
+    const trackDispatch = this.observation.tracksCapacityUsage || adaptive !== undefined || scoped;
+    const expectedScope = scoped ? this.observation.cachedSharedQuotaKey(source.id) : undefined;
+    const checkScope = (key: CapacityScopeKey) => {
+      if (request.model === source.id && !source.respectQuotaCooldown && context?.kind !== 'maintenance') return;
+      return this.observation.checkCapacityScope(source.id, expectedScope, key, signal);
+    };
+    const now = this.routing?.now ?? Date.now;
+    let startedAt: number | undefined, scopeKey: CapacityScopeKey | undefined, mixedScope = false;
+    const noteDispatch = () => { startedAt ??= now(); };
+    const trackScope = (key: CapacityScopeKey) => {
+      noteDispatch();
+      if (scopeKey !== undefined && scopeKey !== key) mixedScope = true;
+      scopeKey = key;
+    };
+    const record = (result?: Completion, error?: unknown) => {
+      if (startedAt === undefined) return;
+      const observedScope = mixedScope ? undefined : scopeKey;
+      if (observedScope) this.observation.recordCapacityAttemptKey(error, observedScope);
+      const classified429 = error instanceof SourceError && error.code === 'quota' && error.diagnostics?.httpStatus === 429
+        && !isLocalLimitReason(error.diagnostics.failureReason);
+      const outcome = result ? 'passed' : classified429 ? 'failed' : caller.aborted || error instanceof SourceError && error.code === 'cancelled' ? 'cancelled' : 'failed';
+      const at = now();
+      this.observation.recordCapacityUsage(source.id, { at, outcome, ...(classified429 ? { rateLimited: true } : {}),
+        ...(observedScope ? { scopeKey: observedScope } : {}), ...(result?.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
+        ...(result?.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }) });
+      if (!adaptive || scoped && !observedScope) return;
+      const retryAfter = error instanceof SourceError ? error.retryAfter : undefined;
+      const short429 = classified429 && (retryAfter === undefined || Number.isFinite(retryAfter) && retryAfter >= 0 && retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS);
+      try {
+        adaptive.record(source.id, observedScope, { startedAt, finishedAt: at,
+          outcome: result ? 'passed' : short429 ? 'rate_limit' : 'other', ...(retryAfter === undefined ? {} : { retryAfter }) });
+      } catch { /* Adaptive observations cannot change the attempt. */ }
+    };
     const liveness = {
       caller,
       awaitAcceptance: () => {
@@ -288,13 +328,16 @@ export class Sources {
       signal.throwIfAborted();
       hooks?.dispatch?.();
       try {
-        const result = await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
+        const complete = () => withProviderLiveness(liveness, () => source.complete(request, signal, () => {
           if (!finished) output?.();
         }, () => {
           signal.throwIfAborted();
           nativeWork = true;
           hooks?.nativeWork?.();
         }));
+        const tracked = () => scoped ? withCapacityDispatch(trackScope, complete, checkScope) : complete();
+        const result = await (trackDispatch && context
+          ? withDiagnosticContext({ ...context, providerDispatched: noteDispatch }, tracked) : tracked());
         if (cutoffFired) throw cutoffError;
         return result;
       } catch (error) {
@@ -311,8 +354,13 @@ export class Sources {
     })();
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
-    return Promise.race([work, cutoff]).then(undefined, error => {
+    return Promise.race([work, cutoff]).then(result => {
+      if (trackDispatch) record(result);
+      return result;
+    }, async error => {
+      if (trackDispatch) record(undefined, error);
       hooks?.failed?.(error);
+      if (error instanceof SourceError && error.sharedQuota) await this.observation.recordSharedQuota(source.id, error);
       throw error;
     }).finally(() => {
       finished = true;
@@ -380,12 +428,18 @@ export class Sources {
   add(source: Source) { this.sources.push(source); }
   setDiagnostics(store: DiagnosticsStore) { this.diagnostics = store; this.observation.setDiagnostics(store); }
   setRoutingHistory(store: RoutingHistory) { return this.observation.setRoutingHistory(store); }
+  refreshCapacityStatus(signal?: AbortSignal) {
+    return signal ? abortable(() => this.observation.refreshCapacity(true), signal) : this.observation.refreshCapacity(true);
+  }
   setFeedback(feedback: Parameters<SourceStatus['setFeedback']>[0]) { this.observation.setFeedback(feedback); }
   setSetupFailure(id: string, reason: string | undefined) { this.observation.setSetupFailure(id, reason); }
   flushRoutingHistory() { return this.observation.flushRoutingHistory(); }
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
-  routingPolicy(): 'baseline' | 'cost-shadow-v1' { return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline'; }
+  routingPolicy(): NonNullable<DiagnosticEvent['routingPolicy']> {
+    if (this.routing?.adaptiveCapacity) return this.routing.usableOutputShadow ? 'adaptive-capacity-v1+cost-shadow-v1' : 'adaptive-capacity-v1';
+    return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline';
+  }
   observationConfig() {
     const timing = this.timing ?? PROVIDER_TIMING;
     return {
@@ -424,7 +478,11 @@ export class Sources {
     return this.observation.snapshot({ ids: this.sources.map(source => source.id), disabled: this.disabledModels,
       retired: id => this.retired(id), pending: this.pending, verifying: this.verifying, preparing: this.preparing,
       ...(this.router ? { listed: (id: string) => this.unrouted(id) || this.router!.listed(id) } : {}),
-      ...(router ? { cooldown: (id: string) => router.cooldown(id) } : {}),
+      cooldown: id => {
+        const hold = router?.cooldown(id);
+        const capacity = this.observation.capacityQuotaRetryAt(id);
+        return capacity !== undefined && capacity > (hold?.until ?? 0) ? { until: capacity, code: 'quota' } : hold;
+      },
       model: id => {
         const adapter = this.routing?.registry().adapters.find(adapter => adapter.id === id);
         // A rotation is a configured set, not an assertion about which model
@@ -549,8 +607,12 @@ export class Sources {
     const now = () => (this.routing?.now ?? Date.now)();
     const source = this.sources.find(source => source.id === id);
     if (!source) return { outcome: 'deferred', code: 'not_installed' };
+    await abortable(() => this.observation.refreshCapacity(), caller);
+    caller.throwIfAborted();
     const recoveryEvidence = (state: PoolSnapshot['sources'][number]): MaintenanceResult | undefined => {
-      const deadline = this.registeredRouter?.nextRecoveryAt(id);
+      const routedDeadline = this.registeredRouter?.nextRecoveryAt(id), capacityDeadline = this.observation.nextCapacityRecoveryAt(id);
+      const deadline = routedDeadline !== undefined && capacityDeadline !== undefined
+        ? Math.max(routedDeadline, capacityDeadline) : routedDeadline ?? capacityDeadline;
       const retryAt = deadline ?? this.observation.retryAt(id);
       const currentTime = now();
       if (retryAt !== undefined && retryAt > currentTime) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
@@ -649,6 +711,7 @@ export class Sources {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: now() };
       } catch (error) {
         caller.throwIfAborted();
+        if (error instanceof SharedQuotaDispatchError) return { outcome: 'deferred', code: 'quota', retryAt: error.retryAt };
         const newer = newerEvidence();
         if (newer) return newer;
         const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
@@ -779,7 +842,7 @@ export class Sources {
       throw parkedAccountError(parked);
     }
     if (namedSource?.respectQuotaCooldown) {
-      await this.observation.refreshRoutingHistory();
+      await abortable(() => this.observation.refreshRoutingHistory(), signal);
       signal.throwIfAborted();
       const remaining = this.observation.quotaRetryAt(request.model) - (this.routing?.now ?? Date.now)();
       if (remaining > 0) {
@@ -817,7 +880,7 @@ export class Sources {
   }
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources,
     routedFailure?: SourceError): Promise<Completion> {
-    await this.observation.refreshRoutingHistory();
+    await abortable(() => this.observation.refreshRoutingHistory(), signal);
     signal.throwIfAborted();
     const known = this.sources.some(s => s.id === request.model);
     const automatic = request.model === 'grunt' || !known;

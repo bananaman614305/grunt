@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { diagnosticErrors, ProviderFailureCause, SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { asRecord } from './plain-object.js';
 
+export type CapacityScopeKey = `${'account' | 'ip' | 'provider'}:${string}`;
 export type ErrorCode = typeof diagnosticErrors[number];
 
 export class SourceError extends Error {
@@ -12,6 +14,7 @@ export class SourceError extends Error {
   requestRefusedRoutes?: readonly string[];
   replay?: 'safe' | 'unsafe';
   failureCause?: ProviderFailureCause;
+  sharedQuota?: { key: CapacityScopeKey; retryAt: number };
   // The provider reported a rate limit, possibly inside a successful HTTP response.
   rateLimited?: true;
   constructor(public code: ErrorCode, message: string, public retryAfter?: number, public output?: string, public diagnostics?: SafeDiagnosticMetadata) { super(message); }
@@ -63,6 +66,7 @@ export function poolExhausted(message: string, terminal: boolean, requestRefused
 function copyRetryMetadata(from: SourceError, to: SourceError) {
   if (from.retryReason) to.retryReason = from.retryReason;
   if (from.rateLimited) to.rateLimited = true;
+  if (from.sharedQuota) to.sharedQuota = from.sharedQuota;
   if (from.replay) to.replay = from.replay;
   if (isProviderDeadlineFailure(from)) markProviderDeadlineFailure(to);
 }
@@ -111,6 +115,22 @@ export function isTimeoutAbortReason(reason: unknown): boolean {
 const providerDeadlineFailures = new WeakSet<SourceError>();
 export const markProviderDeadlineFailure = (error: SourceError) => { providerDeadlineFailures.add(error); };
 export const isProviderDeadlineFailure = (error: unknown) => error instanceof SourceError && providerDeadlineFailures.has(error);
+
+interface CapacityDispatch {
+  record: (key: CapacityScopeKey) => void;
+  check: ((key: CapacityScopeKey) => Promise<void> | undefined) | undefined;
+}
+const capacityDispatch = new AsyncLocalStorage<CapacityDispatch>();
+export const withCapacityDispatch = <T>(record: CapacityDispatch['record'], run: () => T, check?: CapacityDispatch['check']): T =>
+  capacityDispatch.run({ record, check }, run);
+export const noteCapacityDispatch = (key: CapacityScopeKey) => capacityDispatch.getStore()?.record(key);
+export const checkCapacityDispatch = (key: CapacityScopeKey) => capacityDispatch.getStore()?.check?.(key);
+
+export class SharedQuotaDispatchError extends SourceError {
+  constructor(source: string, readonly retryAt: number, now: number) {
+    super('quota', `${source} reported quota exhaustion`, Math.ceil((retryAt - now) / 1000));
+  }
+}
 
 export function preventReplay(error: unknown, message: string): SourceError {
   const failure = error instanceof SourceError ? error : new SourceError('upstream', message);
@@ -703,6 +723,8 @@ export interface Source {
   slowUpstream?: SlowUpstreamPolicy | undefined;
   // Honor known quota resets even for requests that explicitly name this source.
   respectQuotaCooldown?: boolean | undefined;
+  // Resolve the current participating route's opaque scope from local configuration.
+  sharedQuotaKey?: (() => Promise<CapacityScopeKey | undefined>) | undefined;
   availabilityTimeoutMs?: number | undefined;
   // Local access can remain configured when a live availability probe fails.
   hasConfiguredAccess?(): Promise<boolean>;

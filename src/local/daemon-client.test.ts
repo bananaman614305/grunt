@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRuntimeRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { fetchObservation, fetchStatus, installedPort, MAX_OBSERVATION_BYTES, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
+import { fetchObservation, fetchStatus, installedPort, MAX_OBSERVATION_BYTES, parseStatus, PROVIDER_DISPLAY_NAMES, providerDisplayName, registryDisplayNames } from './daemon-client.js';
 import { runningRuntimeVersion } from './runtime-version.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { start } from './main.js';
@@ -127,6 +127,25 @@ it('bounds daemon observation payloads in fetchObservation and runningRuntimeVer
     port: 8788,
     fetcher: async () => new Response('x'.repeat(200_000), { status: 200, headers: { 'Content-Type': 'application/json' } })
   })).rejects.toThrow('Local status response too large');
+});
+
+it('keeps bounded shared capacity counters without exposing scope identifiers or inventing usage', () => {
+  const until = 1_800_000_000_000;
+  const usage = {
+    from: until - 60_000, until, complete: false,
+    attempts: 4, passed: 1, failed: 2, cancelled: 1, rateLimited: 2,
+    inputTokens: 50, outputTokens: 0, knownInput: 2, unknownInput: 2, knownOutput: 0, unknownOutput: 4
+  };
+  const parse = (capacityUsage?: unknown) => parseStatus({
+    version: 1, updatedAt: until, activeRequests: 0, sources: [{ id: 'kilo', active: 0, state: 'ready', capacityUsage }]
+  }).sources[0]!;
+  expect(parse()).not.toHaveProperty('capacityUsage');
+  expect(parse(usage)).toHaveProperty('capacityUsage', usage);
+  expect(JSON.stringify(parse({ ...usage, scopeKey: 'private-key' }))).not.toContain('private-key');
+  for (const invalid of [{ complete: 'yes' }, { from: until + 1 }, { rateLimited: 3 }, { passed: -1 },
+    { attempts: 5 }, { unknownOutput: 0 }, { inputTokens: 2 ** 54 }, { outputTokens: 0.1 }]) {
+    expect(parse({ ...usage, ...invalid })).not.toHaveProperty('capacityUsage');
+  }
 });
 
 it('accepts only decimal digits in GRUNT_PORT at startup', async () => {
