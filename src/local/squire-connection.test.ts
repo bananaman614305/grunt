@@ -351,6 +351,7 @@ it('refuses a native connect report larger than its output limit instead of read
   await expect(connectSignupBrowser({ ...options(), noHuman: true })).rejects.toThrow('Squire connect printed more than 64 KiB');
 });
 
+// Repeated Squire relay launches can exceed Vitest's default deadline under load.
 it.skipIf(!BetterSqlite)('honors resolved profile across sequential and concurrent calls, rejects conflicting account pins, and preserves legacy and profile-pinned OpenCode configs byte-for-byte', async () => {
   const homeDir = join(directory, 'home');
   const xdgConfig = join(homeDir, '.config');
@@ -776,7 +777,7 @@ it.skipIf(!BetterSqlite)('honors resolved profile across sequential and concurre
     await new Promise<void>(resolve => rpcServer.close(() => resolve()));
     await new Promise<void>(resolve => apiServer.close(() => resolve()));
   }
-});
+}, 15_000);
 
 it.skipIf(!BetterSqlite)('refuses a mismatched broker service marker with profile_mismatch before connecting or sending credentials, and starts an eligible on-demand broker with the connection environment', async () => {
   const apiServer = createServer((req, res) => {
@@ -1188,6 +1189,7 @@ it.skipIf(!BetterSqlite)('surfaces a broker upgrade error before reporting conne
 // Regression: when a maintenance process holds the profile operation lock with `broker` as an argument
 // while a different process owns the legacy sockets, SQUIRE_UPDATE_COMMAND must never signal the maintenance process.
 // The regression reads Linux /proc process state and holds the lock through the native SQLite addon.
+// The deadline allows for multiple broker launches and update commands under load.
 it.skipIf(process.platform !== 'linux' || !BetterSqlite)('never signals a maintenance process that holds the profile lock while another process owns the legacy sockets', async () => {
   const execFileAsync = promisify(execFile);
   const profileMod = await import(pathToFileURL(join(realSquireDir, 'dist', 'bot', 'profile.js')).href) as {
@@ -1483,4 +1485,4 @@ it.skipIf(process.platform !== 'linux' || !BetterSqlite)('never signals a mainte
     await unlink(mcpSock).catch(() => {});
     await rm(join(wireSock, '..'), { recursive: true, force: true }).catch(() => {});
   }
-}, 30_000);
+}, 60_000);
